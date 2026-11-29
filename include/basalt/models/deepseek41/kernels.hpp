@@ -11,6 +11,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -32,6 +33,10 @@ using kernels::kHcSplits;
 using kernels::RouterArgs;
 using kernels::router;
 
+/// In-place version of hc_post. f and coef are disjoint from x.
+void hc_post_inplace(const float* f, float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
+                     void* stream);
+
 // ---- row norms ------------------------------------------------------------------------------------------------
 
 // The row norms are shared (basalt/kernels/row_norm.hpp).
@@ -44,6 +49,10 @@ struct EngramArgs {
     int n_embd = 5120;
     float rms_eps = 1e-20f;
 };
+
+/// Dequantizes `n_rows` external FP8 Engram rows (264 bytes/row: 256 E4M3 weights then 8 E8M0 scales)
+/// into `out` ([n_rows][256] float), bit-exact with engram_row_f32(kEngramExternalFp8, 256, ...).
+void engram_dequant_ext_fp8(const uint8_t* raw, float* out, size_t n_rows, void* stream);
 
 /// The post-op on the projected rows. kv[T][(4+1)*n_embd] is wkv . rows (key copies 0..3, then the value);
 /// gate_w[4][n_embd] is the per-copy gate weight (row c at c*n_embd). In place on x[T][4][n_embd]:

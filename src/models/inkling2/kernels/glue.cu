@@ -13,6 +13,7 @@
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
+#include "vq4.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -202,6 +203,7 @@ __device__ __forceinline__ void norm_out(const float (&x)[kPer], const float (&w
         y[j] = x[j] * inv * w[j];
         if (f32) f32[(size_t) r * kWidth + threadIdx.x + j * kThreads] = y[j];
     }
+    if (q8) q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
     if (xh) {
 #pragma unroll
         for (int j = 0; j < kPer; ++j) {
@@ -209,9 +211,7 @@ __device__ __forceinline__ void norm_out(const float (&x)[kPer], const float (&w
             if (bf16) static_cast<uint16_t*>(xh)[at] = __bfloat16_as_ushort(__float2bfloat16_rn(y[j]));
             else static_cast<uint16_t*>(xh)[at] = __half_as_ushort(__float2half_rn(y[j]));
         }
-        return;
     }
-    q8_store3(y, reinterpret_cast<Q81*>(q8) + (size_t) r * (kWidth / 32), wp, lane);
 }
 
 using prep::conv_in;
@@ -223,8 +223,9 @@ using prep::conv_in;
 // exits before the wait (so the rows' blocks reach their wait at once): its threads request 32 KiB pieces of the one or
 // two runs (the ring may wrap) of the keys and of the values. Up to kKvAheadCells positions: a longer run does
 // not stay in L2 through the projections and is read twice.
-constexpr int kKvAheadCells = 256;
+[[maybe_unused]] constexpr int kKvAheadCells = 256;   // unused on Ada
 __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // the bulk L2 prefetch is sm_90+: an Ada card reads the cells when used
     const int p0 = a.kv_pos[0];
     if (a.ring_k && threadIdx.x < 3 * 3) {   // ring entry j = 1..3 positions back of the key, value and output rings
         const int j = threadIdx.x % 3 + 1, which = threadIdx.x / 3;
@@ -243,7 +244,8 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
     const uint64_t b1 = (uint64_t) run1 * a.kv_cell, b2 = (uint64_t) run2 * a.kv_cell;
     constexpr uint64_t kPiece = 32768;
     const uint64_t n1 = (b1 + kPiece - 1) / kPiece, n2 = (b2 + kPiece - 1) / kPiece;
-    for (uint64_t j = threadIdx.x; j < 2 * (n1 + n2); j += blockDim.x) {
+    const uint64_t arrays = a.kv_vcell ? 1 : 2;   // values of another cell size (4-bit rows): the keys only
+    for (uint64_t j = threadIdx.x; j < arrays * (n1 + n2); j += blockDim.x) {
         const char* base = (const char*) (j < n1 + n2 ? a.kv_k : a.kv_v);
         const uint64_t i = j % (n1 + n2);
         const uint64_t start = i < n1 ? (uint64_t) c0 * a.kv_cell + i * kPiece : (i - n1) * kPiece;
@@ -251,6 +253,9 @@ __device__ __forceinline__ void kv_read_ahead(const MixNorm& a) {
         const uint64_t take = min(kPiece, end - start);
         asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(base + start), "r"((unsigned) take) : "memory");
     }
+#else
+    (void) a;
+#endif
 }
 
 __global__ void __launch_bounds__(kThreads) mix_norm_kernel(MixNorm a) {
@@ -740,13 +745,21 @@ __global__ void __launch_bounds__(128) prepare_kernel(AttnPrep a) {
         void* cache = w ? (b ? sc.v : a.v_cache) : (b ? sc.k : a.k_cache);
         float val[4], raw[4], f, scale[2] = {};
         prep::kv_row(a, r, p, g, w, lane, wt, val, raw, f, ring, b ? at.row0[k] : 0, scale);
-        const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
-        void* row = static_cast<uint8_t*>(cache) + ((size_t) (p % a.cap) * kKvHeads + g) * row_bytes;
-        if (a.nvfp4) {
-            prep::store_kv_nvfp4(row, val, f, w == 0, lane);
+        if (w == 1 && a.v_q4) {   // the head's values rotated into their 4-bit row
+            const float vv[4] = {__fmul_rn(val[0], f), __fmul_rn(val[1], f), __fmul_rn(val[2], f), __fmul_rn(val[3], f)};
+            vq4::store_row(static_cast<uint8_t*>(cache) + ((size_t) (p % a.cap) * kKvHeads + g) * kVq4HeadBytes, lane, vv);
+        } else if (a.int8 && a.v_q4) {   // --kv i8v4: the head's key row into its block
+            const float kv[4] = {val[0] * f, val[1] * f, val[2] * f, val[3] * f};
+            prep::store_i8v4(cache, p % a.cap, g, lane, kv, scale[0]);
         } else {
+            const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
+            void* row = static_cast<uint8_t*>(cache) + ((size_t) (p % a.cap) * kKvHeads + g) * row_bytes;
+            if (a.nvfp4) {
+                prep::store_kv_nvfp4(row, val, f, w == 0, lane);
+            } else {
 #pragma unroll
-            for (int u = 0; u < 4; ++u) prep::store_kv(row, a.fp8, a.int8, lane * 4 + u, val[u] * f, scale, lane);
+                for (int u = 0; u < 4; ++u) prep::store_kv(row, a.fp8, a.int8, lane * 4 + u, val[u] * f, scale, lane);
+            }
         }
         *reinterpret_cast<float4*>(ring + (size_t) (p % kConvRing) * (kKvHeads * kHeadDim) + g * kHeadDim + lane * 4) =
             make_float4(raw[0], raw[1], raw[2], raw[3]);
@@ -826,7 +839,7 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
         for (int j = 0; j < kPer; ++j) a.mix_out[(size_t) r * kWidth + threadIdx.x + j * kThreads] = mixed[j];
         return;
     }
-    norm_out(mixed, nw, a.eps, nullptr, a.xh, a.xh_bf16, a.norm_out, r, red);
+    norm_out(mixed, nw, a.eps, a.q8, a.xh, a.xh_bf16, a.norm_out, r, red);
 }
 
 void check_rows(int rows, const char* what) {

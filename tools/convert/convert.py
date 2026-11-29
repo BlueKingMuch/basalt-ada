@@ -23,8 +23,10 @@ Inputs
                      tensor with a section of its own (the Engram table) whose shard stops after its header is copied
                      from BASE's section of the same tensor
   --mmproj FILE      the vision projector GGUF (required unless --no-vision)
-  --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (LICENSE and config.json are embedded, the
-                     weights are not read); the pack is the GGUF's tensors as they are, with the next-n block as mtp/*
+  --hf-dir DIR       hy_v4_flash only: the tencent/Hy4-flash directory (config.json and, if there, LICENSE are embedded,
+                     the weights are not read); the pack is the GGUF's tensors as they are, with a next-n block as mtp/*
+  --engram-strata FILE  hy_v4_flash with --gguf: the Engram rows stay in Strata's Engram-Q8 file, read in place
+                     (meta.engram.external); the GGUF's table may sit in a shard that holds only its header
   --nvfp4            hy4flash: the release pack from the BF16 GGUF (tools/convert/hy4flash_bf16.py): routed experts rounded
                      to NVFP4, projections to Q8_0 (--dense-q6k: Q6_K where rows are whole blocks), the Engram table to
                      E4M3; needs --hf-dir (its tokenizer files must equal the GGUF's); --dfly FILE adds the drafter
@@ -132,6 +134,9 @@ import arch as A  # noqa: E402
 import hc8 as H  # noqa: E402
 import model_sections as S  # noqa: E402
 from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, ModelWriter, Stream, append_section, undo_append  # noqa: E402
+import numpy as np  # noqa: E402
+
+REQUANT_SECTION = "gguf.q8_0"   # float projections the engine reads only quantized (arch.q8_0_if_float), as Q8_0
 
 FINGERPRINT_BYTES = 64 << 20
 
@@ -254,7 +259,7 @@ def source_tensors(model: S.SourceModel, own_sections=()):
         a, n = g.data_start + t.offset, t.expected_bytes()
         tensors.append((name, p, a, n, t))
     order = {p: i for i, p in enumerate(model.paths)}
-    tensors.sort(key=lambda x: (order[x[1]], x[2]))      # sequential reads per shard
+    tensors.sort(key=lambda x: (order.get(x[1], len(order)), x[2]))      # sequential reads per shard
     return kv, tensors
 
 
@@ -393,6 +398,14 @@ def convert(a) -> None:
         if not arch.dspark_ok:
             die(f"{arch.name} packs take no --dspark drafter")
         check_dspark(dspark)
+    engram_strata = Path(a.engram_strata) if getattr(a, "engram_strata", None) else None
+    if engram_strata is not None:
+        if not hasattr(arch, "strata_engram"):
+            die(f"{arch.name} packs take no --engram-strata")
+        if base is not None or a.sections_from:
+            die("--engram-strata and --sections-from both supply the Engram table; give one")
+        if not engram_strata.is_file():
+            die(f"missing input: {engram_strata}")
     vision = arch.side_sections and not a.no_vision
     if arch.mmproj_only and a.mmproj and not a.no_vision:
         vision = True
@@ -421,8 +434,13 @@ def convert(a) -> None:
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
-        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None else frozenset(),
+        model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None or engram_strata else frozenset(),
                               size_of=lambda name, t: arch.own_section_bytes(name, t))
+        if getattr(a, "external_engram_fp8", None):
+            if arch.name != "deepseek41" or base is not None:
+                raise S.ConvertError("--external-engram-fp8 requires a new DeepSeek pack")
+            from deepseek_external import prepare
+            arch = prepare(model, a.external_engram_fp8)
         kv, tensors = source_tensors(model, arch.own_sections)
         own = {n: model.where[n][1] for n in arch.own_sections if n in model.where}
         if not arch.side_sections:
@@ -441,7 +459,13 @@ def convert(a) -> None:
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
             dense = S.Dense(model, a.compat_bf16, arch)
-            experts = S.Experts(model)
+            # the layers that hold routed experts (hy4flash's layer 0 is a dense FFN)
+            experts = S.Experts(model, sorted({int(n.split(".")[1]) for n in model.where if S.is_expert(n)}))
+        # float projections the engine reads only quantized: rounded to Q8_0 into a section of their own
+        rx = getattr(arch, "q8_0_if_float", None)
+        requant = [x for x in tensors if rx is not None and rx.match(x[0]) and x[4].type_name in ("F32", "F16", "BF16")]
+        if requant:
+            tensors = [x for x in tensors if x not in requant]
         mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
@@ -484,10 +508,27 @@ def convert(a) -> None:
             offs = w.add_parts("gguf", [(src, off, size) for _, src, off, size, _ in tensors], TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             tensor_offsets = dict(zip((x[0] for x in tensors), offs))
+            requant_entries = {}
+            if requant:
+                blob = bytearray()
+                for name, _, _, _, ti in requant:
+                    raw = np.asarray(model.bytes(name))
+                    x = (raw.view(np.float32) if ti.type_name == "F32" else
+                         raw.view(np.float16).astype(np.float32) if ti.type_name == "F16" else
+                         S._bf16_to_f32(raw.view(np.uint16)))
+                    q = S.q8_0(x)
+                    blob += b"\0" * (-len(blob) % TENSOR_ALIGN)
+                    requant_entries[name] = {"type": "Q8_0", "type_id": 8, "shape": [int(d) for d in ti.shape],
+                                             "bytes": len(q), "offset": len(blob), "section": REQUANT_SECTION,
+                                             "from": ti.type_name}
+                    blob += q
+                job.bytes(REQUANT_SECTION, bytes(blob))
             own_entries = {}
             copied = []
             for name, section in arch.own_sections.items():
                 t = own[name]
+                if engram_strata is not None:   # the rows stay in the Strata file (meta.engram.external)
+                    continue
                 if name in model.short:   # its shard stops after the header: the same tensor's section in the base
                     size = arch.own_section_bytes(name, t)
                     bt = base_meta.get("tensors", {}).get(name, {})
@@ -582,8 +623,10 @@ def convert(a) -> None:
                 "gguf_kv": kv,
                 "tensors": {**{n: {"type": t.type_name, "type_id": t.type_id, "shape": [int(d) for d in t.shape],
                                    "bytes": nb, "offset": tensor_offsets[n]}
-                               for n, _, _, nb, t in tensors}, **own_entries},
-                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records},
+                               for n, _, _, nb, t in tensors}, **own_entries, **requant_entries},
+                "conversions": {"compat_bf16": a.compat_bf16, "tensors": dense.records,
+                                **({"q8_0_from_float": {"rounding": "ggml's reference Q8_0", "section": REQUANT_SECTION,
+                                                        "tensors": sorted(requant_entries)}} if requant_entries else {})},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
                 "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
@@ -596,6 +639,9 @@ def convert(a) -> None:
                 **({"dspark": base_meta["dspark"]} if base is not None and "dspark" in base_meta else {}),
                 **({"dfly2": base_meta["dfly2"]} if base is not None and "dfly2" in base_meta else {}),
             }
+            if engram_strata is not None:
+                meta["engram"] = arch.strata_engram(kv, own, engram_strata)
+                meta["sources"].append(source_record(engram_strata))
             if mtp_gguf is not None:
                 meta["mtp"] = {"source": "gguf", "layers": mtp_ids, "format": "as stored in the GGUF",
                                "sections": ["mtp/dense", "mtp/dense.index", "mtp/experts", "mtp/experts.layout"],
@@ -610,7 +656,7 @@ def convert(a) -> None:
                     meta["license"] = {**lic, **hf_meta["license"]}
                 meta["sources"] += [{"path": f"hf/{n}", "size": (hf_dir / n).stat().st_size,
                                      "sha256": hashlib.sha256((hf_dir / n).read_bytes()).hexdigest()}
-                                    for n in ("config.json", "LICENSE")]
+                                    for n in ("config.json", "LICENSE") if (hf_dir / n).is_file()]
             if base is not None:
                 meta["sections_from"] = {"path": Path(a.sections_from).name, "size": Path(a.sections_from).stat().st_size,
                                          "fingerprint_sha256_first_last_64mib_and_size": fingerprint(Path(a.sections_from)),
@@ -894,7 +940,10 @@ def main():
     ap.add_argument("--gguf", action="append", metavar="FILE",
                     help="the model's GGUF: shard 1 of a split model (the others are found beside it), or repeat per shard")
     ap.add_argument("--mmproj", help="vision projector GGUF (required unless --no-vision)")
-    ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (LICENSE, config.json)")
+    ap.add_argument("--hf-dir", metavar="DIR", help="hy_v4_flash: the tencent/Hy4-flash directory (config.json, LICENSE if there)")
+    ap.add_argument("--engram-strata", metavar="FILE",
+                    help="hy_v4_flash with --gguf: the Engram rows stay in this Strata Engram-Q8 file, read in place; the "
+                         "GGUF's table may sit in a shard that holds only its header")
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
@@ -913,6 +962,7 @@ def main():
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
+    ap.add_argument("--external-engram-fp8", help="local root holding existing FP8 Engram safetensors (DeepSeek only)")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--requant-dense-q6k", metavar="PACK.basalt",
                     help="copy PACK with its Q8_0 dense projections requantized to Q6_K")

@@ -76,7 +76,7 @@ public:
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
     /// first, and a row the cache lacks waits for the disk.
     void warm_token_table() const;
-    ngram::PleReader& engram_reader() const { return *engram_; }
+    EngramReader& engram_reader() const { return *engram_; }
     int experts_fd() const { return experts_fd_; }
     const std::string& path() const { return path_; }
     /// Diagnostics (off by default): replay recorded expert outputs; dump per-layer tensors.
@@ -122,7 +122,8 @@ public:
 
 private:
     /// Opens the pack and allocates every dense tensor, their reads queued in `reads`.
-    bool load(const std::string& path, core::LoadPlan& reads, bool ple_ram, std::string& err);
+    bool load(const std::string& path, core::LoadPlan& reads, bool ple_ram, std::string& err,
+              const std::string& dspark, const std::string& projector);
 
     core::LoadPlan* planning_ = nullptr;
     CacheFormat cache_format_ = CacheFormat::Fp8;
@@ -143,7 +144,7 @@ private:
     static int64_t ctxp_default();
     int embd_fd_ = -1;
     int experts_fd_ = -1;
-    std::unique_ptr<ngram::PleReader> engram_;
+    std::unique_ptr<EngramReader> engram_;
 };
 
 }  // namespace basalt::models::deepseek41

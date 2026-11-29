@@ -28,6 +28,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--dump-residual") o.dump_residual = args.next("--dump-residual");
     else if (a == "--dump-mixed") o.dump_mixed = args.next("--dump-mixed");
     else if (a == "--dump-routing") o.dump_routing = args.next("--dump-routing");
+    else if (a == "--ple-gguf") o.ple_gguf = args.next("--ple-gguf");
     else if (a == "--ple-io") o.ple_io = args.next("--ple-io");
     else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(args.next("--ple-row-cache"));
     else if (a == "--ple-inflight") o.ple_inflight = std::atoi(args.next("--ple-inflight"));
@@ -59,6 +60,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec-oracle") o.spec_oracle = args.next("--spec-oracle");
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
+    else if (a == "--dflash2") o.dflash2 = args.next("--dflash2");
+    else if (a == "--drafter") o.drafter = args.next("--drafter");
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
     else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
@@ -109,7 +112,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
         else { basalt::log::error("basalt", "--cvec-dir: per-layer or single:L, got '%s'", d.c_str()); { code = 2; return true; } }
     }
-    else if (a == "--adapt-swaps") o.adapt_swaps = std::atoi(args.next("--adapt-swaps"));
+    else if (a == "--adapt-swaps") { o.adapt_swaps = std::atoi(args.next("--adapt-swaps")); o.adapt_swaps_set = true; }
     else if (a == "--peer-exclusive") { o.peer_exclusive = true; o.peer_exclusive_given = true; }
     else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(args.next("--peer-adapt-swaps"));
     else if (a == "--expert-profile-save") o.expert_profile_save = args.next("--expert-profile-save");

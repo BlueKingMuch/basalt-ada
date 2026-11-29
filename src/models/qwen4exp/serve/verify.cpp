@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 #include "basalt/core/load_progress.hpp"
@@ -58,6 +59,8 @@ int QfnRuntime::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
+    const int solo_max_t = std::max(o.spec, 2);
+    const int win_max_t = o.batch > 0 ? std::max({basalt::kernels::kVerifyMaxT, o.spec, o.batch, 2}) : solo_max_t;
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -91,7 +94,7 @@ int QfnRuntime::init_verify() {
         for (int st = 1; st < n_stages; ++st) {
             bool ok_s = false;
             if (split_same) {
-                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err);
+                ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err);
             } else {
                 GpuStage& gs = *stages[(size_t) st - 1];
                 const basalt::core::OnDevice on(gs.dev);
@@ -103,7 +106,7 @@ int QfnRuntime::init_verify() {
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
                 if (!fixed_experts(vs, gs.dev)) return 1;
-                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err);
+                ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_max_t, err);
                 split_drive.cache_base[st] = gs.cache.device_slot(0);
                 split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                 split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -141,7 +144,7 @@ int QfnRuntime::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!fixed_experts(vs, gs.dev)) return 1;
-            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
+            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, solo_max_t, err)) {
                 basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
                 return 1;
             }
@@ -158,16 +161,27 @@ int QfnRuntime::init_verify() {
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
     ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
+    ver.set_solo_max_t(solo_max_t);
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
-    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err) ||
-        (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err))) {
+    ver.set_link_gbps(main_link_gbps);
+    ver.set_df2_tap(mtp.is_dflash2());
+    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err)) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
+    if (mtp_on) {
+        if (mtp.is_dflash2()) mtp.set_ver_tap(ver.df2_tap(), ver.df2_tap_stride_rows());
+        if (!mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+        if (mtp.is_dflash2()) sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+    }
+    if (pipe_on) ver_b.set_df2_tap(mtp.is_dflash2());
+    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, solo_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
@@ -178,6 +192,7 @@ int QfnRuntime::init_verify() {
             for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
             basalt::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
             const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            if (o.vision) vk.set_mrope_stride((int64_t) mrope_host.size() / 3);
             if (!vk.init_slots(ptrs, err)) {
                 basalt::log::error("basalt serve", "--batch, stage %zu: %s", k + 1, err.c_str());
                 return 1;
@@ -196,28 +211,11 @@ int QfnRuntime::init_verify() {
 
 int QfnRuntime::capture_windows() {
 
-    // every window width's graph is captured before READY, not by the first request that needs it
+    // every window width's graph is captured before READY, not by the first request that needs it; a lone request in
+    // another slot session updates the shared solo graphs in place (cudaGraphExecUpdate) instead of keeping a copy per slot
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
-    }
-    // the solo windows of every slot session, so a lone request in any slot runs the solo path in place
-    if (o.serve && slot0_is_solo && o.batch > 1) {
-        const auto tw = Clock::now();
-        size_t free0 = 0, total0 = 0;
-        basalt::core::gpu_mem_info(&free0, &total0);
-        for (int b = 1; b < o.batch; ++b) {
-            make_view(rviews[(size_t) b], b);
-            if (!ver.warm_session(&rviews[(size_t) b], err)) {
-                basalt::log::error("basalt serve", "capturing slot %d's solo windows failed: %s", b, err.c_str());
-                return 1;
-            }
-        }
-        size_t free1 = 0;
-        basalt::core::gpu_mem_info(&free1, &total0);
-        basalt::log::info("basalt serve", "solo windows of %d more slot sessions captured in %.0f ms (%.1f MiB of VRAM)",
-                     o.batch - 1, std::chrono::duration<double, std::milli>(Clock::now() - tw).count(),
-                     (double) ((int64_t) free0 - (int64_t) free1) / 1048576.0);
     }
     S = o.spec;
     S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S

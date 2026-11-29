@@ -138,13 +138,14 @@ __global__ void __launch_bounds__(THREADS) commit_seg(QsaSegCommit a, float thet
     const QsaSegCommitLayer& L = a.layer[blockIdx.x];
     const QsaSeg sg = a.segs[blockIdx.y];
     if (sg.slot < 0) return;   // an unused entry of the table
-    const QsaSegSlot& sl = L.slots[sg.slot];
+    const QsaSegSlot sl = qsa_slot_global(L.slots[sg.slot]);
+    const int32_t* slot_mtab = mtab != nullptr ? mtab + (size_t) sl.mrope_off * 3 : nullptr;
     for (int i = threadIdx.x; i < (R - 1) * D; i += THREADS) sl.tail[i] = ((const volatile float*) sl.tail_snap)[i];
     __syncthreads();
     for (int t = 0; t < sg.len; ++t) {
         append_one<TAB>(L.raw + (size_t) (sg.first + t) * D, a.pos + (size_t) sg.slot * a.pos_stride + t, 0, L.gamma,
                         a.epsilon, sl.tail, sl.dead, sl.pooled, sl.block_pos, sl.max_cells, theta_scale, freq_scale,
-                        corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                        corr_low, corr_high, ext_factor, mscale, slot_mtab, rt);
         __syncthreads();
     }
 }

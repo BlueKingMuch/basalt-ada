@@ -9,6 +9,7 @@
 #include "basalt/core/on_device.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -58,13 +59,6 @@ Verifier::~Verifier() {
     for (auto& e : exec_nr_)
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
-    for (auto& kv : solo_sets_) {
-        for (auto& e : kv.second.exec)
-            if (e) cudaGraphExecDestroy(e);
-        for (auto& e : kv.second.exec_nr)
-            if (e) cudaGraphExecDestroy(e);
-        if (kv.second.commit) cudaGraphExecDestroy(kv.second.commit);
-    }
     for (auto& kv : exec_bm_)
         if (kv.second) cudaGraphExecDestroy(kv.second);
     for (auto& kv : commit_bm_)
@@ -126,6 +120,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     basalt::kernels::hc_fused_init();
     basalt::kernels::wait_abort_init();
     basalt::kernels::mid_chain_init();
+    (void) basalt::kernels::dec_gdn_rec_supported((int) g.n_embd);   // once per card, outside any capture (its kernels' shared memory)
     wt_ = &wt;
     g_ = &g;
     ss_ = &ss;
@@ -269,6 +264,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_win_ = b.take<float>(2 * T * HC * N);
         ple_key_ = b.take<float>(T * HC * N); ple_val_ = b.take<float>(T * N);
         ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
+        if (df2_tap_on_) df2_tap_ = b.take<float>(5 * T * N);
     };
     Bump count;
     carve(count);

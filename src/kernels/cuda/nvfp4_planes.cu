@@ -82,8 +82,8 @@ __global__ void q8_gs_kernel(const unsigned* __restrict__ amax, float* __restric
     const float a = __uint_as_float(*amax);
     *scale = a > 0.0f ? a / (6.0f * 448.0f) : 1.0f;
 }
-__global__ void q8_to_planes_kernel(const uint8_t* __restrict__ blocks, int64_t rows, int64_t K, const float* __restrict__ scale,
-                                    uint8_t* __restrict__ dst) {
+__global__ void q8_to_planes_kernel(const uint8_t* __restrict__ blocks, int64_t rows, int64_t plane_rows, int64_t K,
+                                    const float* __restrict__ scale, uint8_t* __restrict__ dst) {
     const int64_t ng = K / 16;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * ng) return;
@@ -111,7 +111,7 @@ __global__ void q8_to_planes_kernel(const uint8_t* __restrict__ blocks, int64_t 
         w[j >> 2] |= c << (8 * (j & 3));
     }
     *reinterpret_cast<uint2*>(dst + r * (K / 2) + g * 8) = make_uint2(w[0], w[1]);
-    dst[scale_offset(rows, K) + scale_index(r, g, K)] = (uint8_t) sb;
+    dst[scale_offset(plane_rows, K) + scale_index(r, g, K)] = (uint8_t) sb;
 }
 }  // namespace
 
@@ -145,18 +145,22 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
     }
 }
 
-void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
-    if (!fits(rows, K) || K % 32 != 0) {
-        basalt::log::error("basalt", "nvfp4p::from_q8: %lld x %lld", (long long) rows, (long long) K);
+void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream, int64_t plane_rows) {
+    if (plane_rows == 0) plane_rows = rows;
+    if (!fits(plane_rows, K) || K % 32 != 0 || rows <= 0 || rows > plane_rows) {
+        basalt::log::error("basalt", "nvfp4p::from_q8: %lld x %lld into planes of %lld rows", (long long) rows, (long long) K,
+                           (long long) plane_rows);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
+    if (plane_rows > rows) cudaMemsetAsync(planes, 0, bytes(plane_rows, K), s);   // the pad rows' codes and scales
     unsigned* amax = reinterpret_cast<unsigned*>(scale);   // the scale's word holds the maximum first
     cudaMemsetAsync(amax, 0, sizeof(unsigned), s);
     q8_amax_kernel<<<1024, 256, 0, s>>>((const uint8_t*) q8_blocks, rows * K, amax);
     q8_gs_kernel<<<1, 1, 0, s>>>(amax, scale);
     const int64_t n = rows * (K / 16);
-    q8_to_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const uint8_t*) q8_blocks, rows, K, scale, (uint8_t*) planes);
+    q8_to_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const uint8_t*) q8_blocks, rows, plane_rows, K, scale,
+                                                                     (uint8_t*) planes);
 }
 
 }  // namespace basalt::kernels::nvfp4p

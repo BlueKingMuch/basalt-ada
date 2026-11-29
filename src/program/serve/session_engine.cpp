@@ -41,7 +41,7 @@ class SessionRuntime final : public Runtime {
 public:
     SessionRuntime(CommonOptions& options, basalt::core::ModelFile& file, std::string& error, basalt::model::Started& started)
         : Runtime(options, file, error, started.model->desc().n_vocab, vocab_), model_(*started.model),
-          sessions_(std::move(started.sessions)) {}
+          sessions_(std::move(started.sessions)), card_h2d_gbps_(std::move(started.card_h2d_gbps)) {}
 
     int init_before_input() override {
         if (sessions_.size() != (size_t) std::max(o.batch, 1)) {   // the start makes one per slot
@@ -129,8 +129,9 @@ public:
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1"
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=%d%s engine=" BASALT_VERSION "\n",
+                    (long long) n_vocab, (long long) o.max_context, o.spec,
+                    lookup_on() ? std::max(1, o.suffix_draft) : 0, slots.c_str());
     }
     bool prompt_window_ready() {
         if (halted() || !batch_on()) return false;
@@ -398,9 +399,14 @@ public:
         return sessions_[0]->expert_map(total, homes, routed);
     }
     std::vector<CardFacts> card_facts() override {
+        auto h2d_of = [&](int d) {
+            for (const auto& [dev, bw] : card_h2d_gbps_)
+                if (dev == d) return bw;
+            return 0.0;
+        };
         std::vector<CardFacts> out;
         for (const basalt::model::ModelSession::CardExperts& c : sessions_[0]->experts_by_card())
-            out.push_back({c.device, c.slots, 0.0, c.bytes, out.empty() ? -1 : 0});
+            out.push_back({c.device, c.slots, h2d_of(c.device), c.bytes, out.empty() ? -1 : 0});
         // every session's KV is on the main card; a second card holds experts only
         int64_t kv = 0;
         for (const auto& s : sessions_) kv = kv < 0 || s->kv_bytes() < 0 ? -1 : kv + s->kv_bytes();
@@ -667,6 +673,7 @@ private:
     std::vector<uint8_t> pool_ready_;   // per slot: whether it runs in this round (0: it waits for the KV pool)
     basalt::model::LoadedModel& model_;
     std::vector<std::unique_ptr<basalt::model::ModelSession>> sessions_;
+    std::vector<std::pair<int, double>> card_h2d_gbps_;
     int active_ = 0;
 };
 

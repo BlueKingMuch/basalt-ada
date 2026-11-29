@@ -133,6 +133,13 @@ int main(int argc, char** argv) {
     K::hc_fused_init();
     K::mid_chain_init();
     if (!K::hc_fused_supported()) { std::printf("mid_chain_parity: no fused hc read on this device\n"); return 77; }
+    {
+        int dev = 0, major = 0, minor = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        if (major < 9 && !(major == 8 && minor == 9)) { std::printf("mid_chain_parity: no mid chain on compute capability %d.%d\n", major, minor); return 77; }
+    }
     std::mt19937 rng(17);
     std::normal_distribution<float> nd(0.f, 1.f);
     Bufs b{};
@@ -328,7 +335,7 @@ int main(int argc, char** argv) {
     const std::vector<std::array<int, 3>> triples = {{14, 14, 14}, {23, 21, 12}, {14, 12, 14}, {13, 14, 14}, {12, 12, 14}, {14, 21, 23},
                                                      {23, 23, 14}, {13, 13, 13}, {12, 21, 21}, {14, 23, 12}, {23, 14, 13}, {13, 23, 14},
                                                      {13, 12, 14}, {13, 13, 14}, {13, 14, 13}, {14, 12, 12}, {14, 13, 12}, {14, 13, 14}, {14, 14, 13}, {14, 23, 13}, {14, 23, 14}, {23, 14, 14},
-                                                     {21, 21, 21}, {8, 8, 8}};
+                                                     {21, 21, 21}, {8, 8, 14}, {8, 8, 8}};
     std::vector<Layer> layers;
     for (const auto& t : triples) layers.push_back(make_layer(t[0], t[1], t[2], (t[0] == 14 && t[1] == 14 && t[2] == 14) || (t[0] == 8 && t[1] == 8 && t[2] == 8)));
     // the device's grid with every triple; then smaller grids (the fewer-SM devices' split: tiles round-robin, several rec
@@ -383,6 +390,113 @@ int main(int argc, char** argv) {
     }
 
     grid = 0;
+    // segmented batch windows (MidChainArgs::segs): vs dec_gdn_rec_seg and vs each segment's own solo mid_chain launch
+    {
+        const size_t gdn_fl = (size_t) S * HV * S + (size_t) C * 3;
+        float* slot_states[4] = {};
+        for (int sl = 0; sl < 4; ++sl) slot_states[sl] = upload(randn(2 * gdn_fl, 0.1f, rng));
+        K::SegRow* d_segs = nullptr;
+        CK(cudaMalloc(&d_segs, TM * sizeof(K::SegRow)));
+        float* boM_orig = zf((size_t) TM * N);
+        CK(cudaMemcpy(boM_orig, b.boM, (size_t) TM * N * 4, cudaMemcpyDeviceToDevice));
+        const std::vector<std::vector<int>> splits = {
+            {1}, {2}, {1, 1}, {2, 1}, {1, 3}, {2, 2}, {1, 1, 2},
+            {3, 5}, {2, 5}, {4, 4}, {2, 3, 3}, {1, 2, 2, 3}, {2, 2, 2, 2}
+        };
+        const int slots_perm[4] = {2, 0, 3, 1};
+        size_t seg_ref_diff = 0, seg_solo_diff = 0;
+        for (const size_t li : {(size_t) 0, (size_t) 1, layers.size() - 2, layers.size() - 1}) {
+            const Layer& w = layers[li];
+            const bool unf = big || w.to != 21;
+            std::vector<bool> use(outs.size() + 2, true);
+            if (unf && !big)
+                for (size_t k = 0; k < outs.size(); ++k) {
+                    const std::string nm = outs[k].name;
+                    use[k] = nm == "mixed1" || nm == "qkv" || nm == "z" || nm == "h" || nm == "gate" || nm == "beta" || nm == "y";
+                }
+            for (const size_t state_off : {(size_t) 0, gdn_fl}) for (int alias = 1; alias >= 0; --alias) {
+                for (const auto& lens : splits) {
+                    int T = 0;
+                    for (int n : lens) T += n;
+                    std::vector<K::SegRow> h_segs((size_t) T);
+                    for (size_t sg = 0, r0 = 0; sg < lens.size(); ++sg) {
+                        const int n = lens[sg], sl = slots_perm[sg % 4];
+                        for (int j = 0; j < n; ++j)
+                            h_segs[r0 + (size_t) j] = K::SegRow{slot_states[sl], (int32_t) r0, j, n, n, sl, (int32_t) (100 * sg + j)};
+                        r0 += (size_t) n;
+                    }
+                    CK(cudaMemcpy(d_segs, h_segs.data(), (size_t) T * sizeof(K::SegRow), cudaMemcpyHostToDevice));
+                    // 1) mid_chain(segs) vs dense_tc_pair + dec_gdn_rec_seg + dense_tc
+                    if (unf) {
+                        CK(cudaMemcpy(b.boM, boM_orig, (size_t) TM * N * 4, cudaMemcpyDeviceToDevice));
+                        reset();
+                        {
+                            K::PdlScope ps(true, false);
+                            K::DecRecArgs ra = w.rec;
+                            ra.yq = alias ? (void*) b.xq1 : (void*) b.yq;
+                            K::hc_fused_read(hcargs(0, T), s);
+                            K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, s);
+                            K::dec_gdn_rec_seg(ra, d_segs, state_off, T, T, s);
+                            K::dense_tc(w.to, w.wo, ra.yq, b.bo2, NO_IN, 2560, T, s);
+                            K::hc_fused_read(hcargs(1, T), s);
+                        }
+                        CK(cudaStreamSynchronize(s));
+                        const auto ref_s = snap(T, alias);
+                        reset();
+                        {
+                            K::PdlScope ps(true, false);
+                            K::hc_fused_read(hcargs(0, T), s);
+                            K::MidChainArgs a = mid_args(w, T, alias);
+                            a.segs = d_segs;
+                            a.state_off = state_off;
+                            a.ord = mid_ord++;
+                            K::PdlScope pm(true, a.ord == 0);
+                            K::mid_chain(a, s);
+                            K::hc_fused_read(hcargs(1, T), s);
+                        }
+                        CK(cudaStreamSynchronize(s));
+                        const auto got_s = snap(T, alias);
+                        for (size_t k = 0; k < ref_s.size(); ++k) {
+                            if (!use[k]) continue;
+                            for (size_t j = 0; j < ref_s[k].size(); ++j) seg_ref_diff += ref_s[k][j] != got_s[k][j];
+                        }
+                        // 2) every segment's rows vs its own standalone solo mid_chain launch (all outputs, incl. bo2 & router)
+                        for (size_t sg = 0, r0 = 0; sg < lens.size(); ++sg) {
+                            const int n = lens[sg], sl = slots_perm[sg % 4];
+                            CK(cudaMemcpy(b.R, b.R0 + r0 * D, (size_t) n * D * 4, cudaMemcpyDeviceToDevice));
+                            CK(cudaMemcpy(b.injB, b.injB0 + r0 * HC, (size_t) n * HC * 4, cudaMemcpyDeviceToDevice));
+                            CK(cudaMemcpy(b.boM, boM_orig + r0 * N, (size_t) n * N * 4, cudaMemcpyDeviceToDevice));
+                            CK(cudaMemcpy(b.bo2, b.boM, (size_t) n * N * 4, cudaMemcpyDeviceToDevice));
+                            CK(cudaMemset(b.mixed1, 0xff, (size_t) TM * N * 4));
+                            CK(cudaMemset(b.xq1, 0, XQ_BYTES));
+                            CK(cudaMemset(b.yq, 0, XQ_BYTES));
+                            Layer w_solo = w;
+                            w_solo.rec.state = slot_states[sl] + state_off;
+                            run(w_solo, n, alias, true, s);
+                            CK(cudaStreamSynchronize(s));
+                            const auto solo_s = snap(n, alias);
+                            for (size_t k = 0; k < outs.size(); ++k) {
+                                const size_t pr = outs[k].per_row;
+                                for (size_t j = 0; j < pr * (size_t) n; ++j)
+                                    seg_solo_diff += solo_s[k][j] != got_s[k][r0 * pr + j];
+                            }
+                            const size_t yq_pr = (size_t) (ZV / 32) * 36;
+                            for (size_t j = 0; j < yq_pr * (size_t) n; ++j)
+                                seg_solo_diff += solo_s[outs.size()][j] != got_s[outs.size()][r0 * yq_pr + j];
+                            r0 += (size_t) n;
+                        }
+                    }
+                }
+            }
+        }
+        CK(cudaMemcpy(b.boM, boM_orig, (size_t) TM * N * 4, cudaMemcpyDeviceToDevice));
+        CK(cudaFree(boM_orig));
+        CK(cudaFree(d_segs));
+        for (int sl = 0; sl < 4; ++sl) CK(cudaFree(slot_states[sl]));
+        std::printf("segmented batch windows (13 splits up to T=%d, 3 triples, 2 state_offs, alias/apart): vs dec_gdn_rec_seg %zu differing bytes, vs per-slot solo mid_chain %zu differing bytes\n",
+                    TM, seg_ref_diff, seg_solo_diff);
+        bad += (int) (seg_ref_diff + seg_solo_diff);
+    }
     // the projections against a double-precision CPU reference (Q6_K, then the Q8_0 triple), from the q8_1 rows the kernels read
     for (const size_t li : {(size_t) 0, layers.size() - 1}) for (const int T : {3, TM}) {
         const Layer& w = layers[li];

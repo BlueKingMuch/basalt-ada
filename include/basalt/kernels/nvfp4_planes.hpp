@@ -34,6 +34,8 @@ BASALT_NVFP4P_HD inline constexpr std::size_t scale_offset(int64_t rows, int64_t
 BASALT_NVFP4P_HD inline constexpr std::size_t bytes(int64_t rows, int64_t K) {
     return (std::size_t) rows * (std::size_t) K / 64 * 36;
 }
+/// The rows of planes that hold a matrix of `rows` rows (rounded up to a whole 128-row scale tile).
+BASALT_NVFP4P_HD inline constexpr int64_t padded_rows(int64_t rows) { return (rows + 127) / 128 * 128; }
 
 BASALT_NVFP4P_HD inline int64_t scale_index(int64_t row, int64_t group, int64_t K) {
     return ((row / 128) * (K / 64) + group / 4) * 512 + (row & 31) * 16 + ((row & 127) >> 5) * 4 + (group & 3);
@@ -44,8 +46,10 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
 /// A Q8_0 matrix (ggml's 34-byte blocks, rows x K) rounded to NVFP4 planes in `planes` (distinct, `bytes` long): a global
 /// scale gs = the matrix's largest |value| / (6 * 448) written to *scale (device FP32, the product's multiplier), per 16
 /// values the UE4M3 scale of their largest |value| / (6 gs), codes value / (scale gs) rounded to E2M1.  For a block
-/// drafter, whose products only shape drafts (every draft is verified exactly).
-void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream);
+/// drafter, whose products only shape drafts (every draft is verified exactly).  With `plane_rows` (a multiple of 128 above
+/// `rows`) the planes are those of a matrix of plane_rows rows (`bytes(plane_rows, K)` long), rows past `rows` zero: any row
+/// count converts, and a product reads its first `rows` rows with the scale plane at scale_offset(plane_rows, K).
+void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream, int64_t plane_rows = 0);
 
 /// The ggml NVFP4 blocks of a plane matrix, for products that read blocks (distinct buffers, `bytes` each).
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream);

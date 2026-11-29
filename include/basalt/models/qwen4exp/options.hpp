@@ -7,6 +7,7 @@
 namespace basalt::models::qwen4exp {
 
 struct Options : CommonOptions {
+    std::string ple_gguf;  ///< optional table override; projections stay in the model
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once, so the SSD stays busy
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -83,6 +84,10 @@ struct Options : CommonOptions {
     /// Names the model's draft layer when it has one (the file); empty means no drafter.
     std::string mtp;
     int64_t mtp_window = 32768;   ///< the draft layer attends to the last N cells (0 = every cell)
+    /// Optional external DFlash 2 .dflash2 sidecar path (`--dflash2 FILE`) and selector (`--drafter auto|dflash2|mtp|none`).
+    std::string dflash2;
+    std::string drafter = "auto";
+    bool use_dflash2 = false;
     /// The share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the pinned arena while the
     /// CPU computes the rest (host-planned verify windows).  Set from the startup link probe.
     double pcie_frac = -1.0;
@@ -105,6 +110,7 @@ struct Options : CommonOptions {
     /// The most experts one adaptive round swaps into the main card's tier; a saturated pipeline (see `kSatBoost`) may
     /// swap `kSatBoost` times as many.
     int adapt_swaps = 96;
+    bool adapt_swaps_set = false;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool
     /// result) goes through the verify windows, S tokens at a time, instead of the batched prompt path (0 = always
     /// the batched path)

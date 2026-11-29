@@ -59,13 +59,19 @@ public:
     }
     // the pack's drafter runs in windows of 8 unless --spec says otherwise (resolve_model_options)
     int planned_spec(const program::CommonOptions& o) const override {
+        const auto& qo = static_cast<const Options&>(o);
+        if (qo.drafter == "none") return 0;
         if (o.spec_given) return o.spec >= 2 ? o.spec : 0;
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;
+        const bool has_df2 = !qo.dflash2.empty() || file.find("dflash2") != nullptr;
+        if (qo.drafter == "dflash2") return has_df2 ? 8 : 0;
         core::ModelSources srcs;
         core::model_sources(file, srcs);
-        return !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() ? 8 : 0;
+        const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+        if (qo.drafter == "mtp") return has_mtp ? 8 : 0;
+        return (has_df2 || has_mtp) ? 8 : 0;
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         return qwen4exp::finish_flags(static_cast<Options&>(o));

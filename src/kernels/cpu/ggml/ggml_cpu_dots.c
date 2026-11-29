@@ -1434,14 +1434,17 @@ static void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
                     iq1s_grid[qs[5] | (((uint16_t)qh[2] << 4) & 0x700)], iq1s_grid[qs[4] | (((uint16_t)qh[2] << 8) & 0x700)]
             );
 
-            const __m256i delta1 = _mm256_set_epi64x(qh[1] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[1] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[0] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[0] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101);
-            const __m256i delta2 = _mm256_set_epi64x(qh[3] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[3] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[2] & 0x80 ? 0xffffffffffffffff : 0x0101010101010101,
-                                                     qh[2] & 0x08 ? 0xffffffffffffffff : 0x0101010101010101);
+            // PSIGNB only needs a nonzero byte with the right sign. Put the two nibble
+            // sign bits in adjacent bytes and replicate each byte over its eight weights.
+            uint32_t high_bits;
+            memcpy(&high_bits, qh, sizeof(high_bits));
+            const __m128i high = _mm_cvtsi32_si128((int) high_bits);
+            const __m128i pairs = _mm_unpacklo_epi8(_mm_slli_epi16(high, 4), high);
+            const __m256i signs = _mm256_or_si256(_mm256_broadcastq_epi64(pairs), mone8);
+            const __m256i delta1 = _mm256_shuffle_epi8(signs, _mm256_set_epi64x(
+                    0x0303030303030303LL, 0x0202020202020202LL, 0x0101010101010101LL, 0));
+            const __m256i delta2 = _mm256_shuffle_epi8(signs, _mm256_set_epi64x(
+                    0x0707070707070707LL, 0x0606060606060606LL, 0x0505050505050505LL, 0x0404040404040404LL));
 #endif
             const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
             const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
@@ -2234,6 +2237,131 @@ static void ggml_vec_dot_mxfp8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, c
     *s = sumf[0][0];
 }
 
+// ---- Strata's S_K rows . Q8_K activations (basalt/ggml/ggml_common.h) ----
+// A 64-value group g of a block adds step_g * d_y * sum((q - half) * a): the codes' products through maddubs (codes of
+// at most 63 against int8 activations: two pair sums stay below 2^15) and half * sum(a) from the Q8_K block's bsums.
+
+// 64 two-bit fields (16 bytes, byte j = values 4j .. 4j+3) -> two vectors of 32 codes in value order
+static inline void sk_crumbs64(const uint8_t * p, __m256i * q0, __m256i * q1) {
+    const __m128i b = _mm_loadu_si128((const __m128i *) p);
+    const __m128i m = _mm_set1_epi8(3);
+    const __m128i v0 = _mm_and_si128(b, m);
+    const __m128i v1 = _mm_and_si128(_mm_srli_epi16(b, 2), m);
+    const __m128i v2 = _mm_and_si128(_mm_srli_epi16(b, 4), m);
+    const __m128i v3 = _mm_and_si128(_mm_srli_epi16(b, 6), m);
+    const __m128i t0 = _mm_unpacklo_epi8(v0, v1), t1 = _mm_unpackhi_epi8(v0, v1);
+    const __m128i t2 = _mm_unpacklo_epi8(v2, v3), t3 = _mm_unpackhi_epi8(v2, v3);
+    *q0 = MM256_SET_M128I(_mm_unpackhi_epi16(t0, t2), _mm_unpacklo_epi16(t0, t2));   // values 0 .. 31
+    *q1 = MM256_SET_M128I(_mm_unpackhi_epi16(t1, t3), _mm_unpacklo_epi16(t1, t3));   // values 32 .. 63
+}
+
+// 64 nibbles (32 bytes, byte j = values 2j, 2j+1) -> two vectors of 32 codes in value order
+static inline void sk_nibbles64(const uint8_t * p, __m256i * q0, __m256i * q1) {
+    const __m256i b = _mm256_loadu_si256((const __m256i *) p);
+    const __m256i m = _mm256_set1_epi8(15);
+    const __m256i lo = _mm256_and_si256(b, m);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(b, 4), m);
+    const __m256i u0 = _mm256_unpacklo_epi8(lo, hi);   // values 0 .. 15 | 32 .. 47
+    const __m256i u1 = _mm256_unpackhi_epi8(lo, hi);   // values 16 .. 31 | 48 .. 63
+    *q0 = _mm256_permute2x128_si256(u0, u1, 0x20);
+    *q1 = _mm256_permute2x128_si256(u0, u1, 0x31);
+}
+
+// group g's 64 codes of an S2_K .. S6_K block (`bits` a constant at every call)
+static inline void sk_codes64(int bits, const uint8_t * blk, int g, __m256i * q0, __m256i * q1) {
+    const uint8_t * p = blk + 6;
+    if (bits <= 3) {
+        sk_crumbs64(p + 16 * g, q0, q1);
+        if (bits == 3) {
+            const __m256i b2 = _mm256_set1_epi8(4);
+            *q0 = _mm256_or_si256(*q0, _mm256_and_si256(bytes_from_bits_32(p + 64 + 8 * g), b2));
+            *q1 = _mm256_or_si256(*q1, _mm256_and_si256(bytes_from_bits_32(p + 64 + 8 * g + 4), b2));
+        }
+        return;
+    }
+    sk_nibbles64(p + 32 * g, q0, q1);
+    if (bits == 5) {
+        const __m256i b4 = _mm256_set1_epi8(16);
+        *q0 = _mm256_or_si256(*q0, _mm256_and_si256(bytes_from_bits_32(p + 128 + 8 * g), b4));
+        *q1 = _mm256_or_si256(*q1, _mm256_and_si256(bytes_from_bits_32(p + 128 + 8 * g + 4), b4));
+    } else if (bits == 6) {
+        __m256i h0, h1;
+        sk_crumbs64(p + 128 + 16 * g, &h0, &h1);
+        *q0 = _mm256_or_si256(*q0, _mm256_slli_epi16(h0, 4));
+        *q1 = _mm256_or_si256(*q1, _mm256_slli_epi16(h1, 4));
+    }
+}
+
+static inline float sk_dot_row(int bits, int n, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy) {
+    const size_t sb = bits == 2 ? sizeof(block_s2_k) : bits == 3 ? sizeof(block_s3_k) : bits == 4 ? sizeof(block_s4_k)
+                    : bits == 5 ? sizeof(block_s5_k) : sizeof(block_s6_k);
+    const uint8_t * x = (const uint8_t *) vx;
+    const block_q8_K * y = (const block_q8_K *) vy;
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc = _mm256_setzero_ps();
+    float bias = 0.0f;
+    for (int i = 0; i < n / QK_SK; ++i, x += sb) {
+        ggml_half dh;
+        memcpy(&dh, x, sizeof(dh));
+        const float D = GGML_CPU_FP16_TO_FP32(dh);
+        for (int g = 0; g < QK_SK / QK_SK_GROUP; ++g) {
+            const float sc = D * ((float) x[2 + g] / 255.0f) * y[i].d;
+            __m256i q0, q1;
+            sk_codes64(bits, x, g, &q0, &q1);
+            const int8_t * a = y[i].qs + QK_SK_GROUP * g;
+            const __m256i p = _mm256_add_epi16(_mm256_maddubs_epi16(q0, _mm256_loadu_si256((const __m256i *) a)),
+                                               _mm256_maddubs_epi16(q1, _mm256_loadu_si256((const __m256i *) (a + 32))));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones)), _mm256_set1_ps(sc), acc);
+            const int16_t * bs = y[i].bsums + 4 * g;
+            bias += sc * (float) ((int) bs[0] + bs[1] + bs[2] + bs[3]);
+        }
+    }
+    return hsum_float_8(acc) - (float) ((1 << bits) - 1) * 0.5f * bias;
+}
+
+#define SK_VEC_DOT(name, bits)                                                                                        \
+    static void name(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,            \
+                     const void * GGML_RESTRICT vy, size_t by, int nrc) {                                            \
+        assert(n % QK_SK == 0);                                                                                       \
+        assert(nrc == 1);                                                                                             \
+        UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);                                                              \
+        *s = sk_dot_row(bits, n, vx, vy);                                                                             \
+    }
+SK_VEC_DOT(ggml_vec_dot_s2_k_q8_K, 2)
+SK_VEC_DOT(ggml_vec_dot_s3_k_q8_K, 3)
+SK_VEC_DOT(ggml_vec_dot_s4_k_q8_K, 4)
+SK_VEC_DOT(ggml_vec_dot_s5_k_q8_K, 5)
+SK_VEC_DOT(ggml_vec_dot_s6_k_q8_K, 6)
+#undef SK_VEC_DOT
+
+static void ggml_vec_dot_s8_k_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx,
+                                   const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK_SK == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    const block_s8_k * GGML_RESTRICT x = (const block_s8_k *) vx;
+    const block_q8_K * GGML_RESTRICT y = (const block_q8_K *) vy;
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < n / QK_SK; ++i) {
+        const float D = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int g = 0; g < QK_SK / QK_SK_GROUP; ++g) {
+            const float sc = D * ((float) x[i].u[g] / 255.0f) * y[i].d;
+            const int8_t * w = x[i].qs + QK_SK_GROUP * g;
+            const int8_t * a = y[i].qs + QK_SK_GROUP * g;
+            // signed codes against Q8_K's -128 .. 127: the sign trick would turn a -128 into -128 again, so the products
+            // run in int16 lanes (madd_epi16, exact); the CPU meets S8_K only off the decode path
+            __m256i s = _mm256_setzero_si256();
+            for (int c = 0; c < QK_SK_GROUP; c += 16) {
+                const __m256i w16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (w + c)));
+                const __m256i a16 = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *) (a + c)));
+                s = _mm256_add_epi32(s, _mm256_madd_epi16(w16, a16));
+            }
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(s), _mm256_set1_ps(sc), acc);
+        }
+    }
+    *s = hsum_float_8(acc);
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_Q2_0]    = {NULL, ggml_vec_dot_q2_0_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_Q5_0]    = {NULL, ggml_vec_dot_q5_0_q8_0, GGML_TYPE_Q8_0, 1},
@@ -2258,6 +2386,12 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_MXFP4]   = {NULL, ggml_vec_dot_mxfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_NVFP4]   = {NULL, ggml_vec_dot_nvfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_MXFP8]   = {NULL, ggml_vec_dot_mxfp8_q8_0, GGML_TYPE_Q8_0, 1},
+    [GGML_TYPE_S2_K]    = {NULL, ggml_vec_dot_s2_k_q8_K, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_S3_K]    = {NULL, ggml_vec_dot_s3_k_q8_K, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_S4_K]    = {NULL, ggml_vec_dot_s4_k_q8_K, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_S5_K]    = {NULL, ggml_vec_dot_s5_k_q8_K, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_S6_K]    = {NULL, ggml_vec_dot_s6_k_q8_K, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_S8_K]    = {NULL, ggml_vec_dot_s8_k_q8_K, GGML_TYPE_Q8_K, 1},
 };
 
 const struct ggml_type_traits_cpu * ggml_get_type_traits_cpu(enum ggml_type type) {

@@ -29,6 +29,11 @@ bool dense_tc_supported(int ggml_type, int n_in, int n_out, const void* weights)
 void dense_tc(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
               void* stream);
 
+/// GDN output projection matching mid_chain's reduction tree (dense_tc_one<TYPE, 24> for non-Q8_0, launch_s<8, 3, 1, 2>
+/// for Q8_0) regardless of SM count, so windows wider than kMidChainMaxT match mid_chain bit for bit.
+void dense_tc_mid_out(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
+                      void* stream);
+
 /// Two projections of one input in one launch (whole 16-row tiles, the first matrix's then the second's; types as
 /// above plus IQ3_S): each output is bitwise the same for every ncols and column.
 bool dense_tc_pair_supported(int type0, int type1, int n_in) noexcept;

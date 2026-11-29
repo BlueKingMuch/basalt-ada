@@ -35,6 +35,8 @@ struct NativeFmt {
     size_t up_off = 0, down_off = 0;    ///< inside the blob
     size_t bytes = 0;                   ///< the whole blob
     size_t tail = 0;                    ///< NVFP4: the blob's last 16 bytes, FP32 {s_gate, s_up, s_down, 0}
+    size_t div = 0;                     ///< S_K (Strata's packs): the blob's last n_ff fp16 values, each hidden value's
+                                        ///< divisor after the SwiGLU (h = swiglu(g, u) / sq); 0 for the other formats
     size_t act_bytes = 0, h_bytes = 0;  ///< quantized activation sizes (n_embd of gu_act, n_ff of d_act)
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
@@ -53,6 +55,9 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst);
 
 /// NVFP4 blobs end in FP32 {s_gate, s_up, s_down, 0}: the scale tail's byte count.
 inline constexpr size_t kNvfp4Tail = 16;
+
+/// Strata's S_K formats (ggml types 102 .. 108): their expert blobs end in n_ff fp16 SwiGLU divisors.
+inline constexpr bool is_sk_type(int t) noexcept { return t >= 102 && t <= 108; }
 
 /// ff[t][r] = swiglu(gate_r . a[t], up_r . a[t]) for rows r in [r0, r1), `nt` tokens, the layer's SwiGLU (swiglu.hpp;
 /// NVFP4: gate and up times s_gate and s_up first).

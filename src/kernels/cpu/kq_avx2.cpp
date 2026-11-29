@@ -25,7 +25,7 @@
 namespace basalt::kernels::cpu {
 namespace {
 
-constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
+constexpr int MAXT = 12;  // the verify window's tokens per group (kVerifyMaxT)
 
 inline float h2f(ggml_half h) {
     uint16_t u;
@@ -144,6 +144,78 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     }
 }
 
+// ---- Q5_0 x Q8_0 (ggml_vec_dot_q5_0_q8_0, __AVX2__)
+constexpr int kQ50MaxBlocks = 128;
+constexpr size_t kQ50PrefetchAhead = 512;
+
+void q5_0_dot(const block_q5_0* x, int nb, const void* const* act, int nt, float* res) {
+    const __m256i m_f0 = _mm256_set1_epi8((char) 0xF0);
+    __m256 acc[MAXT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        const float xd = h2f(x[ib].d);
+        __m256i qx = bytes_from_nibbles_32(x[ib].qs);
+        __m256i bxhi = bytes_from_bits_32(x[ib].qh);
+        bxhi = _mm256_andnot_si256(bxhi, m_f0);
+        qx = _mm256_or_si256(qx, bxhi);
+        const __m256i ax = _mm256_sign_epi8(qx, qx);
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_0* y = (const block_q8_0*) act[t] + ib;
+            const __m256 d = _mm256_set1_ps(xd * h2f(y->d));
+            const __m256i qy = _mm256_loadu_si256((const __m256i*) y->qs);
+            const __m256i sy = _mm256_sign_epi8(qy, qx);
+            const __m256 q = mul_sum_us8_pairs_float(ax, sy);
+            acc[t] = _mm256_fmadd_ps(d, q, acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+template <int R, int NT>
+inline void q5_0_pass(const uint8_t* row0, size_t row_bytes, int nb, const block_q8_0* const* y,
+                      const float (*dy)[kQ50MaxBlocks], float* const* out, int r, const uint8_t*& pf) {
+    const __m256i m_f0 = _mm256_set1_epi8((char) 0xF0);
+    __m256 acc[R][NT];
+    for (int i = 0; i < R; ++i)
+        for (int t = 0; t < NT; ++t) acc[i][t] = _mm256_setzero_ps();
+    for (int ib = 0; ib < nb; ++ib) {
+        for (const uint8_t* lim = row0 + (size_t) (ib + 1) * R * sizeof(block_q5_0) + kQ50PrefetchAhead; pf < lim; pf += 64)
+            _mm_prefetch((const char*) pf, _MM_HINT_T0);
+        __m256i qy[NT];
+        for (int t = 0; t < NT; ++t) qy[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+        for (int i = 0; i < R; ++i) {
+            const block_q5_0* x = (const block_q5_0*) (row0 + (size_t) i * row_bytes) + ib;
+            const float xd = h2f(x->d);
+            __m256i qx = bytes_from_nibbles_32(x->qs);
+            __m256i bxhi = bytes_from_bits_32(x->qh);
+            bxhi = _mm256_andnot_si256(bxhi, m_f0);
+            qx = _mm256_or_si256(qx, bxhi);
+            const __m256i ax = _mm256_sign_epi8(qx, qx);
+            for (int t = 0; t < NT; ++t) {
+                const __m256 d = _mm256_set1_ps(xd * dy[t][ib]);
+                const __m256 q = mul_sum_us8_pairs_float(ax, _mm256_sign_epi8(qy[t], qx));
+                acc[i][t] = _mm256_fmadd_ps(d, q, acc[i][t]);
+            }
+        }
+    }
+    for (int i = 0; i < R; ++i)
+        for (int t = 0; t < NT; ++t) out[t][r + i] = hsum_float_8(acc[i][t]);
+}
+
+template <int R, int NT>
+void q5_0_rows(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    const block_q8_0* y[NT];
+    alignas(32) float dy[NT][kQ50MaxBlocks];
+    for (int t = 0; t < NT; ++t) {
+        y[t] = (const block_q8_0*) act[t];
+        for (int ib = 0; ib < nb; ++ib) dy[t][ib] = h2f(y[t][ib].d);
+    }
+    const uint8_t* pf = (const uint8_t*) ((uintptr_t) (w + (size_t) r0 * row_bytes + kQ50PrefetchAhead) & ~(uintptr_t) 63);
+    int r = r0;
+    for (; r + R <= r1; r += R) q5_0_pass<R, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, out, r, pf);
+    for (; r < r1; ++r) q5_0_pass<1, NT>(w + (size_t) r * row_bytes, row_bytes, nb, y, dy, out, r, pf);
+}
+
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
 void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
     __m256 acc[MAXT];
@@ -191,28 +263,81 @@ void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
+        case 6: q5_0_dot((const block_q5_0*) row, n / QK5_0, act, nt, res); break;
         case 7: q5_1_dot((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: q8_0_dot((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
         default: break;
     }
 }
 
+// ---- Q2_0 x Q8_0 (ggml_vec_dot_q2_0_q8_0, exact per-block int32 and float order)
+inline int hsum_epi32_8(__m256i v) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256(v, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1));
+    return _mm_cvtsi128_si32(s);
+}
+
+inline __m256i q2_0_unpack_32(const uint8_t* qs) {
+    const __m256i w = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) qs));
+    const __m256i lo = _mm256_or_si256(w, _mm256_slli_epi32(w, 6));
+    return _mm256_and_si256(_mm256_or_si256(lo, _mm256_slli_epi32(lo, 12)),
+                            _mm256_set1_epi32(0x03030303));
+}
+
+template <int NT>
+void q2_0_rows(const uint8_t* w, size_t row_bytes, int nb, const void* const* act, float* const* out, int r0, int r1) {
+    const block_q8_0* y[NT];
+    alignas(32) float dy[NT][kQ50MaxBlocks];
+    for (int t = 0; t < NT; ++t) {
+        y[t] = (const block_q8_0*) act[t];
+        for (int ib = 0; ib < 2 * nb; ++ib) dy[t][ib] = h2f(y[t][ib].d);
+    }
+    const __m256i ones_u8 = _mm256_set1_epi8(1);
+    const __m256i ones_16 = _mm256_set1_epi16(1);
+    for (int r = r0; r < r1; ++r) {
+        const block_q2_0* x = (const block_q2_0*) (w + (size_t) r * row_bytes);
+        float sumf[NT] = {};
+        for (int i = 0; i < nb; ++i) {
+            const float d0 = h2f(x[i].d);
+            const __m256i u0 = q2_0_unpack_32(&x[i].qs[0]);
+            const __m256i u1 = q2_0_unpack_32(&x[i].qs[8]);
+            for (int t = 0; t < NT; ++t) {
+                const __m256i qy0 = _mm256_loadu_si256((const __m256i*) y[t][2 * i + 0].qs);
+                const __m256i qy1 = _mm256_loadu_si256((const __m256i*) y[t][2 * i + 1].qs);
+                const __m256i d16_0 = _mm256_sub_epi16(_mm256_maddubs_epi16(u0, qy0), _mm256_maddubs_epi16(ones_u8, qy0));
+                const __m256i d16_1 = _mm256_sub_epi16(_mm256_maddubs_epi16(u1, qy1), _mm256_maddubs_epi16(ones_u8, qy1));
+                const int s0 = hsum_epi32_8(_mm256_madd_epi16(d16_0, ones_16));
+                const int s1 = hsum_epi32_8(_mm256_madd_epi16(d16_1, ones_16));
+                float sumi = 0.0f;
+                sumi += dy[t][2 * i + 0] * s0;
+                sumi += dy[t][2 * i + 1] * s1;
+                sumf[t] += d0 * sumi;
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r] = sumf[t];
+    }
+}
+
 }  // namespace
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 12 || type == 6 || type == 7 || type == 8 || type == 42; }
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    // each row is read once for all `nt` (<= 8) tokens: the router (2.6 MB per layer) streams once per prediction
-    for (int r = 0; r < rows; ++r) {
-        const uint16_t* wr = w + (size_t) r * (size_t) cols;
-        __m256 acc[8];
-        for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
-        for (int c = 0; c + 8 <= cols; c += 8) {
-            const __m256 wf = _mm256_castsi256_ps(
-                _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) (wr + c))), 16));
-            for (int t = 0; t < nt; ++t) acc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x + (size_t) t * cols + c), acc[t]);
+    // each row is read once for up to MAXT tokens: the router (2.6 MB per layer) streams once per prediction
+    for (int t0 = 0; t0 < nt; t0 += MAXT) {
+        const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
+        for (int r = 0; r < rows; ++r) {
+            const uint16_t* wr = w + (size_t) r * (size_t) cols;
+            __m256 acc[MAXT];
+            for (int t = 0; t < m; ++t) acc[t] = _mm256_setzero_ps();
+            for (int c = 0; c + 8 <= cols; c += 8) {
+                const __m256 wf = _mm256_castsi256_ps(
+                    _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) (wr + c))), 16));
+                for (int t = 0; t < m; ++t) acc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x + (size_t) (t0 + t) * cols + c), acc[t]);
+            }
+            for (int t = 0; t < m; ++t) out[(size_t) (t0 + t) * rows + r] = hsum_float_8(acc[t]);   // cols % 8 == 0 (2560)
         }
-        for (int t = 0; t < nt; ++t) out[(size_t) t * rows + r] = hsum_float_8(acc[t]);   // cols % 8 == 0 (2560)
     }
 }
 
@@ -232,6 +357,32 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 
 void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1) {
+    if (type == 6 && n > 0 && n % QK5_0 == 0 && n / QK5_0 <= kQ50MaxBlocks) {
+        const int nb = n / QK5_0;
+        for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            switch (k) {
+                case 1: q5_0_rows<4, 1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+                case 2: q5_0_rows<2, 2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+                case 3: q5_0_rows<2, 3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+                default: q5_0_rows<1, 4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            }
+        }
+        return;
+    }
+    if (type == 42 && n > 0 && n % QK2_0 == 0 && 2 * (n / QK2_0) <= kQ50MaxBlocks) {
+        const int nb = n / QK2_0;
+        for (int t0 = 0; t0 < nt; t0 += 4) {
+            const int k = nt - t0 < 4 ? nt - t0 : 4;
+            switch (k) {
+                case 1: q2_0_rows<1>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+                case 2: q2_0_rows<2>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+                case 3: q2_0_rows<3>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+                default: q2_0_rows<4>(w, row_bytes, nb, act + t0, out + t0, r0, r1); break;
+            }
+        }
+        return;
+    }
     for (int t0 = 0; t0 < nt; t0 += MAXT) {
         const int m = nt - t0 < MAXT ? nt - t0 : MAXT;
         float s[MAXT];

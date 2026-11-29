@@ -20,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string>
@@ -397,6 +398,85 @@ template <class T> void put(std::vector<uint8_t>& b, T v) {
     std::memcpy(b.data() + n, &v, sizeof(T));
 }
 
+// Independent scalar E4M3FN oracle, including signed zeros and the NaN-code policy.
+float fp8_reference(uint8_t code, float scale) {
+    const unsigned exponent = (code >> 3) & 15, mantissa = code & 7;
+    const double magnitude = exponent == 15 && mantissa == 7 ? 0.0
+                           : exponent == 0 ? (double) mantissa / 512.0
+                           : std::ldexp((double) (8 + mantissa), (int) exponent - 10);
+    return std::copysign((float) magnitude, (code & 128) ? -1.0f : 1.0f) * scale;
+}
+
+int fp8_table_check(const std::string& dir) {
+    for (float scale : {1.0f, 0.125f, 1.2345f}) {
+        for (int base = 0; base < 256; base += k::PLE_HEAD_DIM) {
+            uint8_t raw[k::PLE_HEAD_DIM];
+            float got[k::PLE_HEAD_DIM];
+            for (int i = 0; i < k::PLE_HEAD_DIM; ++i) raw[i] = (uint8_t) (base + i);
+            k::fp8_e4m3_dequant_row(raw, scale, got);
+            for (int i = 0; i < k::PLE_HEAD_DIM; ++i) {
+                const float want = fp8_reference(raw[i], scale);
+                CHECK(!std::memcmp(&want, &got[i], sizeof(float)), "FP8 byte %u scale %.8g", raw[i], scale);
+            }
+        }
+    }
+    constexpr uint32_t N = 128;
+    constexpr float scale = 0.125f;
+    const std::string path = dir + "/ple_fp8_selftest.gguf";
+    auto make = [&](const char* marker, bool with_scale, float value) {
+        std::vector<uint8_t> b;
+        auto str = [&](const std::string& text) {
+            put<uint64_t>(b, text.size()); b.insert(b.end(), text.begin(), text.end());
+        };
+        put<uint32_t>(b, 0x46554747u); put<uint32_t>(b, 3); put<uint64_t>(b, 1);
+        put<uint64_t>(b, (marker ? 1 : 0) + (with_scale ? 1 : 0));
+        if (marker) { str("strata.ple.format"); put<uint32_t>(b, 8); str(marker); }
+        if (with_scale) { str("strata.ple.scale"); put<uint32_t>(b, 6); put<float>(b, value); }
+        str("per_layer_token_embd.weight"); put<uint32_t>(b, 2);
+        put<uint64_t>(b, k::PLE_HEAD_DIM); put<uint64_t>(b, N);
+        put<uint32_t>(b, 24); put<uint64_t>(b, 0);
+        b.resize((b.size() + 31) / 32 * 32);
+        for (uint32_t r = 0; r < N; ++r)
+            for (int i = 0; i < k::PLE_HEAD_DIM; ++i) put<uint8_t>(b, (uint8_t) (r * 73 + i));
+        std::ofstream f(path, std::ios::binary);
+        f.write((const char*) b.data(), (std::streamsize) b.size());
+        CHECK((bool) f, "write synthetic FP8 table");
+    };
+    make("f8_e4m3", true, scale);
+    std::string err;
+    for (auto mode : {k::PleIo::Mmap, k::PleIo::Direct}) {
+        k::PleTable table;
+        k::PleIoOptions io; io.mode = mode; io.cache_rows = 256; io.max_inflight = 8;
+        if (!table.open(path, err, io)) { CHECK(false, "FP8 open: %s", err.c_str()); continue; }
+        CHECK(table.rows() == N && std::strcmp(table.format(), "F8_E4M3") == 0, "FP8 metadata");
+        constexpr size_t T = 5;
+        std::vector<uint32_t> rows(T * k::PLE_N_HEADS);
+        for (size_t i = 0; i < rows.size(); ++i) rows[i] = (uint32_t) ((i * 13) % N);
+        rows[0] = 0; rows[1] = N - 1; rows[2] = rows[3];
+        std::vector<float> got(T * k::NG_N_EMBD), want(got.size());
+        for (size_t r = 0; r < rows.size(); ++r)
+            for (int i = 0; i < k::PLE_HEAD_DIM; ++i)
+                want[r * k::PLE_HEAD_DIM + i] = fp8_reference((uint8_t) (rows[r] * 73 + i), scale);
+        CHECK(table.warm_rows(rows.data(), T, err), "FP8 warm: %s", err.c_str());
+        CHECK(table.gather_rows(rows.data(), T, got.data(), err), "FP8 gather: %s", err.c_str());
+        CHECK(!std::memcmp(got.data(), want.data(), want.size() * sizeof(float)), "FP8 gathered rows vs oracle");
+        table.prefetch_rows(rows.data());
+        CHECK(table.issue(rows.data()) && table.collect(got.data(), err), "FP8 issue/collect: %s", err.c_str());
+        CHECK(!std::memcmp(got.data(), want.data(), k::NG_N_EMBD * sizeof(float)), "FP8 split gather vs oracle");
+    }
+    auto reject = [&](const char* marker, bool with_scale, float value) {
+        make(marker, with_scale, value);
+        k::PleTable table; k::PleIoOptions io; io.mode = k::PleIo::Mmap;
+        CHECK(!table.open(path, err, io), "invalid FP8 metadata accepted");
+    };
+    reject(nullptr, true, scale); reject("wrong", true, scale); reject("f8_e4m3", false, scale);
+    for (float bad : {0.0f, -1.0f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+        reject("f8_e4m3", true, bad);
+    std::filesystem::remove(path);
+    std::printf("FP8 PLE decode, metadata and I/O: %s\n", g_fail ? "FAILED" : "OK");
+    return g_fail ? 1 : 0;
+}
+
 // A BF16 PLE row (PLE_HEAD_DIM 16-bit values) decoded the way PleTable does - the bits shifted into an
 // f32 - against a reference that reads the sign, exponent and mantissa fields and builds the value.
 // BF16 is the high half of f32, so every pattern must match exactly, infinities and NaNs included.
@@ -498,10 +578,12 @@ int main(int argc, char** argv) {
     bool direct_first = false;
     bool direct_only = false;
     bool self = false;
+    bool fp8 = false;
     double stress_secs = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
+        else if (a == "--fp8-selftest") fp8 = true;
         else if (a == "--dir" && i + 1 < argc) dir = argv[++i];
         else if (a == "--gguf" && i + 1 < argc) gguf = argv[++i];
         else if (a == "--rows" && i + 1 < argc) rows = std::atoi(argv[++i]);
@@ -510,8 +592,9 @@ int main(int argc, char** argv) {
         else if (a == "--direct-first") direct_first = true;
         else if (a == "--direct-only") direct_only = true;
         else if (a == "--stress" && i + 1 < argc) stress_secs = std::atof(argv[++i]);
-        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F] [--stress SECS]\n"); return 2; }
+        else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --fp8-selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F] [--stress SECS]\n"); return 2; }
     }
+    if (fp8) return fp8_table_check(dir);
     if (self) {
         // ng::ROW_BYTES (90, IQ4_NL, production default), 110 (Q5_0), 120 (Q5_1), 170 (Q8_0), 320 (BF16) and 176
         // (a Q5_K deepseek41 Engram row) through the same generic row_bytes path -- see the comment on selftest().
@@ -524,9 +607,11 @@ int main(int argc, char** argv) {
         const int q8 = q8_decode_check();
         const int q5_1 = q5_1_decode_check();
         const int bf16 = bf16_decode_check();
+        const int fp8_check = fp8_table_check(dir);
         const int warm = warm_rows_check(dir);
         return r90 != 0 ? r90 : r110 != 0 ? r110 : r120 != 0 ? r120 : r170 != 0 ? r170 : r320 != 0 ? r320
-               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : warm;
+               : r176 != 0 ? r176 : q8 != 0 ? q8 : q5_1 != 0 ? q5_1 : bf16 != 0 ? bf16 : fp8_check != 0 ? fp8_check
+               : warm;
     }
     if (!gguf.empty()) return real(gguf, rows, tokens, inflight, direct_first, direct_only, stress_secs);
     std::fprintf(stderr, "nothing to do\n");

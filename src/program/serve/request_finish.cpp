@@ -145,12 +145,14 @@ Flow Request::complete() {
             sl.lp_top = req_logprobs;
                             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
             // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
-            // system prompt, which other requests may share)
-            select_slot_checkpoints(runtime_.checks, runtime_.live,
-                                    [](const int32_t* a, size_t n_ids, const int32_t* b) {
-                                        return basalt::core::conversation_ids_equal(a, n_ids, b);
-                                    },
-                                    sl.checks);
+            // system prompt, which other requests may share); move instead of copying ~109 MiB when handing off.
+            const auto eq = [](const int32_t* a, size_t n_ids, const int32_t* b) {
+                return basalt::core::conversation_ids_equal(a, n_ids, b);
+            };
+            if (in_slot || (runtime_.slot0_solo() && runtime_.admit_slot == 0))
+                move_slot_checkpoints(runtime_.checks, runtime_.live, eq, sl.checks);
+            else
+                select_slot_checkpoints(runtime_.checks, runtime_.live, eq, sl.checks);
             basalt::log::info("basalt batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
                          (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
         }

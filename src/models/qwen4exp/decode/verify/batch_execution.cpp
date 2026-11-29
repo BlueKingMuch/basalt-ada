@@ -29,7 +29,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
                            std::string& err) {
     using namespace basalt::kernels;
     int R = 0;
-    for (int s = 0; s < S && s < 9; ++s) R += lens != nullptr ? lens[s] : 1;
+    for (int s = 0; s < S && s <= max_t_; ++s) R += lens != nullptr ? lens[s] : 1;
     if (S < 1 || S > max_t_ || R < S || R > max_t_) {
         err = "verify: batch rows out of range (init_slots)";
         return false;
@@ -61,7 +61,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];   // (not `rows`: that is the slots of the window's rows)
     int32_t* const pk = h_pos_ + (size_t) max_t_ * g.n_head;
     int32_t* const pi = pk + (size_t) max_t_ * g.n_head_kv;
-    for (int t = 0; t < kQsaSegMaxRows + 8; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
+    for (int t = 0; t < 2 * kQsaSegMaxRows; ++t) h_qseg_[t] = QsaSeg{-1, 0, 0, 0};   // unused until set
     for (int sg = 0, r0 = 0; sg < S; ++sg) {
         const int n = lens != nullptr ? lens[sg] : 1;
         const SessionState& sx = *slots_[(size_t) slots[sg]];
@@ -76,9 +76,10 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             const int64_t pos = pos0[sg] + j;
             h_tok_[t] = tokens[t];
             qsa_step_fill(h_step_ + t * kStepCount, pos, s);
-            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = (int32_t) pos;
-            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) pos;
-            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) pos;
+            const int32_t mpos = (int32_t) ((int64_t) (slots[sg] + 1) * mrope_stride_ + pos);
+            for (int64_t h = 0; h < g.n_head; ++h) h_pos_[t * g.n_head + h] = mpos;
+            for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = mpos;
+            for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = mpos;
             if (do_ple) {
                 ngram_rows(&tokens[t], prev, 1, ss_->ple.consts, ple_rows + t * PLE_N_HEADS);
                 prev[0] = prev[1];
@@ -117,19 +118,29 @@ bool Verifier::dm_stage_places(std::string& err) {
     if (d == nullptr || d->stage_src == nullptr) return true;
     const uint64_t gen = warm_src_->places_generation();
     if (gen == d->stage_gen) return true;
+    const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     const int64_t LE = g.n_layers * g.n_expert;
-    bool changed = false;
+    int64_t lo = LE, hi = 0;
     for (int64_t i = 0; i < LE; ++i) {
         const unsigned long long p = (unsigned long long) warm_src_->device_alias(i / g.n_expert, i % g.n_expert);
         const unsigned long long v = (p & 15ull) == 0 ? p : 0ull;
-        changed = changed || d->stage_host[i] != v;
-        d->stage_host[i] = v;
+        if (d->stage_host[i] != v) {
+            if (lo == LE) lo = i;
+            hi = i + 1;
+            d->stage_host[i] = v;
+        }
     }
     d->stage_gen = gen;
-    if (changed && cudaMemcpyAsync(d->stage_src, d->stage_host, (size_t) LE * 8, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-        err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    // Upload in <=16 KB pieces (matching dm_sync's kSmallCopy) so cs_ passes adaptive swap copies on the copy engine.
+    constexpr size_t kSmallCopy = 16384;
+    const size_t bytes = lo < hi ? (size_t) (hi - lo) * 8 : 0;
+    for (size_t o = 0; o < bytes; o += kSmallCopy) {
+        if (cudaMemcpyAsync((uint8_t*) (d->stage_src + lo) + o, (const uint8_t*) (d->stage_host + lo) + o,
+                            std::min(kSmallCopy, bytes - o), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = std::string("verify: the staged share's addresses: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
     }
     return true;
 }
@@ -217,9 +228,23 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
             raise_flag(h_flagB_, want);
         }
         *flag = want;
+        if (dm && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up between batch doorbells
+            CpuWarm& w = *dm_->warm;
+            warm_pool_->idle_stop();
+            w.layer = (int) (l + 1);
+            w.n_tok = std::min(R, (int) kVerifyMaxT);
+            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
+            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.arrive.store(0, std::memory_order_relaxed);
+            w.ready.store(0, std::memory_order_relaxed);
+            w.n_blobs = 0;
+            warm_pool_->idle_start(&warm_job, &w);
+        }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    if (dm && dm_->warm != nullptr) warm_pool_->idle_stop();
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     const bool dm_ok = !dm || dm_end(err);

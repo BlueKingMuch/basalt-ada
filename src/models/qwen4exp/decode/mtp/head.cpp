@@ -15,28 +15,36 @@ bool draft_proxy(int head_type) { return head_type == 13 || head_type == 14 || h
 }  // namespace
 
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int head_type, int64_t n_vocab) const {
-    uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
+    if (df2_) return df2_->bind_bytes(head_type, n_vocab);
+    const uint64_t logit_cols = (uint64_t) (n_stores_ > 0 ? kMtpBatchMaxS : 1);
+    int64_t logit_vocab = dvocab_ != nullptr ? n_dvocab_ : n_vocab;
+    uint64_t extra = 0;
     if (dhead_ == nullptr && !rows_mapped_) {
         if (!draft_vocab_.empty() && draft_vocab_.exists()) {
             const long size = (long) draft_vocab_.size();
             if (size >= 4 && size % 4 == 0) {
-                const uint64_t xr = (uint64_t) kDraftCtxRows;
-                // a Q6_K head reads the main head's rows; others copy them
-                if (!draft_rows_mapped(head_type)) bytes += (uint64_t) (size / 4 + xr) * head_row_bytes;
-                bytes += (uint64_t) size + xr * 8;
-                std::vector<uint8_t> raw;   // the 2-bit copy of the leading rows (the base rows and the context rows)
-                if (read_file(draft_vocab_, raw) && raw.size() == (size_t) size) {
-                    const int32_t* ids = (const int32_t*) raw.data();
-                    int64_t n_base = size / 4;
-                    for (int64_t i = 1; i < size / 4; ++i)
-                        if (ids[i] < ids[i - 1]) { n_base = i; break; }
-                    bytes += basalt::kernels::q5k_proxy_bytes(n_base + (int64_t) xr) +
-                             basalt::kernels::q5k_proxy_scratch_bytes(n_base + (int64_t) xr);
+                const uint64_t n_raw = (uint64_t) (size / 4);
+                const uint64_t xr = draft_ctx_rows(head_type) ? (uint64_t) kDraftCtxRows : 0;
+                logit_vocab = (int64_t) (n_raw + xr);
+                // a Q6_K or Q8_0 head reads the main head's rows; others copy them
+                if (!draft_rows_mapped(head_type)) extra += (n_raw + xr) * head_row_bytes;
+                extra += (uint64_t) size + xr * 8;
+                if (draft_proxy(head_type)) {
+                    std::vector<uint8_t> raw;   // the 2-bit copy of the leading rows (the base rows and the context rows)
+                    if (read_file(draft_vocab_, raw) && raw.size() == (size_t) size) {
+                        const int32_t* ids = (const int32_t*) raw.data();
+                        int64_t n_base = size / 4;
+                        for (int64_t i = 1; i < size / 4; ++i)
+                            if (ids[i] < ids[i - 1]) { n_base = i; break; }
+                        extra += basalt::kernels::q5k_proxy_bytes(n_base + (int64_t) xr) +
+                                 basalt::kernels::q5k_proxy_scratch_bytes(n_base + (int64_t) xr);
+                    }
                 }
             }
         }
     }
-    return bytes;
+    const uint64_t logits_bytes = head_logits_ ? 0 : logit_cols * (uint64_t) logit_vocab * sizeof(float);
+    return logits_bytes + extra;
 }
 
 namespace {
@@ -58,6 +66,11 @@ void draft_head_hint(int64_t n_tokens, uint64_t bytes) {
 }  // namespace
 
 bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float* window_R, std::string& err) {
+    if (df2_) {
+        const bool ok = df2_->bind(wt, head, err);
+        vram_ = df2_->vram_bytes();
+        return ok;
+    }
     const OnDevice on_device(device_);
     wt_ = &wt;
     head_ = head;
@@ -84,11 +97,6 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
     if (head == nullptr || !head->loaded()) { err = "mtp: the draft layer needs the native head"; return false; }
-    if (head_logits_ == nullptr &&
-        cudaMalloc((void**) &head_logits_, (size_t) max_t_ * (size_t) n_vocab_ * sizeof(float)) != cudaSuccess) {
-        err = "mtp: the draft logits do not fit";
-        return false;
-    }
     // the draft head's token subset, when the model file carries one
     if (dhead_ == nullptr && !rows_mapped_) {
         std::vector<uint8_t> raw;
@@ -182,6 +190,14 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
                 basalt::log::info("basalt mtp", "draft head tiers: %lld base rows, %lld added rows read after an "
                                      "added token", (long long) n_base, (long long) (n_raw - n_base));
             }
+        }
+    }
+    if (head_logits_ == nullptr) {
+        const size_t logit_cols = (size_t) (n_stores_ > 0 ? kMtpBatchMaxS : 1);
+        const size_t logit_vocab = (size_t) (dvocab_ != nullptr ? n_dvocab_ : n_vocab_);
+        if (cudaMalloc((void**) &head_logits_, logit_cols * logit_vocab * sizeof(float)) != cudaSuccess) {
+            err = "mtp: the draft logits do not fit";
+            return false;
         }
     }
     if (diag_ == nullptr && exp_flag("spec_log", 0) != 0) {

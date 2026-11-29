@@ -89,7 +89,8 @@ void workspace_need(const Call& c, std::size_t& partial_floats, std::size_t& tic
 /// Runs the call for rows 0..T-1 of `act` (packed for c.K; T up to kRows for F8, any T for the others, each group of kRows
 /// rows with its own workspace part, so the workspace holds ceil(T / kRows) of workspace_need's).  A call of several
 /// groups may take fewer K slices than one group: its rows' bits are those of any call of as many groups.  F8: K a multiple of
-/// 128, W 16-byte aligned.  NVFP4: W in planes, rows a multiple of 128, K a multiple of 128.
+/// 128, W 16-byte aligned.  NVFP4: W in planes, K a multiple of 128, rows a multiple of 128 or the first rows of planes of
+/// more rows (`scales` given, e.g. planes of padded_rows(rows)).
 void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stream);
 
 }  // namespace basalt::kernels::wgemm

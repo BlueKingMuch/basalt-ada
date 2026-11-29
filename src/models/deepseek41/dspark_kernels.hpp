@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include "basalt/kernels/iq_kernels.hpp"
 
 namespace basalt::models::deepseek41 {
 
@@ -26,6 +27,12 @@ void dspark_moe_gate_up(const void* gate_w, const void* up_w, int n_in, int n_ff
 /// [pairs][n_ff]. With `live_rows` (device, may be null) the pairs of tokens from *live_rows on get zeros.
 void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1, const int32_t* ids, int n_tokens, int k,
                      const int32_t* live_rows, float* d, void* stream);
+
+/// Q2_K route through the existing grouped expert kernels; one independent group per routed pair.
+size_t dspark_expert_plan_bytes(int pairs);
+void dspark_native_experts(const kernels::NativeExpertLayout& layout, const void* experts, const void* x_q8_1,
+                           const int32_t* ids, int n_tokens, int k, const int32_t* live_rows,
+                           void* plan, void* scratch, float* out, void* stream);
 
 /// out[t][i] = sum_k w[t*K + k] * d[(t*K + k)][i] + shared[t][i].
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
@@ -59,6 +66,13 @@ void dspark_markov_gather(const uint16_t* w1, const int32_t* tok, float* out, vo
 /// col[v] = logits[v] + w2[v] . w1p for v < n_vocab (w2 bf16 [n_vocab][256], w1p fp32 [256]).
 void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logits, int n_vocab, float* col,
                         void* stream);
+
+/// Device scratch bytes required by `dspark_markov_bias_argmax`.
+size_t dspark_markov_argmax_workspace_bytes();
+
+/// *out = index of the first largest element of logits[v] + w2[v] . w1p for v < n_vocab.
+void dspark_markov_bias_argmax(const uint16_t* w2, const float* w1p, const float* logits, int n_vocab,
+                               int32_t* out, void* ws, void* stream);
 
 /// *out = sigmoid(w[0..n_hidden) . h + w[n_hidden..n_hidden+256) . w1p).
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream);

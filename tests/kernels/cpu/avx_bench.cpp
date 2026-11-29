@@ -189,6 +189,15 @@ int main(int argc, char** argv) {
         ops.push_back({"Q2_0 down", "avx512", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::q2_0_gguf_rows_multi(b, drow, NFF / 64, ph1, NT, out, r0, r1); }, dbytes});
         ops.push_back({"Q2_0 down", "avx2", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::q2_0_gguf_rows_multi_avx2(b, drow, NFF / 64, ph1, NT, out, r0, r1); }, dbytes});
     }
+    {   // UD-IQ4_XS: IQ4_XS gate/up (17 layers) and Q5_0 down (33 layers, single-token ggml vs multi-token kq256_rows)
+        const size_t row = gu_row(23), up = row * NFF, bytes = 2 * up;
+        ops.push_back({"IQ4_XS gate/up", "avx2", bytes, NFF, [=](const uint8_t* b, int r0, int r1, int) { cpu::iq256_gu_rows(23, b, row, up, NH, pk, NT, ff, r0, r1); }, bytes});
+        const size_t drow = d_row(6), dbytes = drow * NH;
+        const auto* t = ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q5_0);
+        ops.push_back({"Q5_0 down", "avx2", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) {
+            for (int r = r0; r < r1; ++r) for (int k = 0; k < NT; ++k) t->vec_dot(NFF, &out[k][r], 0, b + r * drow, 0, ph0[k], 0, 1); }, dbytes});
+        ops.push_back({"Q5_0 down", "avx2 mt", dbytes, NH, [=](const uint8_t* b, int r0, int r1, int) { cpu::kq256_rows(6, b, drow, NFF, ph0, NT, out, r0, r1); }, dbytes});
+    }
 
     // a CPU without AVX-512 times only the sets it can run
     const bool avx512 = cpu::cpu_avx512_ok();
@@ -230,6 +239,7 @@ int main(int argc, char** argv) {
         if (n.rfind("IQ3_XXS", 0) == 0) type = 18; else if (n.rfind("IQ3_S", 0) == 0) type = 21; else if (n.rfind("IQ2_XXS", 0) == 0) type = 16;
         else if (n.rfind("IQ2_XS", 0) == 0) type = 17; else if (n.rfind("IQ2_S", 0) == 0) type = 22; else if (n.rfind("Q4_K", 0) == 0) type = 12;
         else if (n.rfind("NVFP4", 0) == 0) type = 40; else if (n.rfind("IQ4_NL", 0) == 0) type = 20; else if (n.rfind("Q2_0", 0) == 0) type = 42;
+        else if (n.rfind("IQ4_XS", 0) == 0) type = 23; else if (n.rfind("Q5_0", 0) == 0) type = 6;
         blk = ggml_type_size((ggml_type) type);
         const size_t stride = (op.bytes + 63) & ~size_t(63);
         std::vector<uint8_t> mem(stride * E + 64);

@@ -5,6 +5,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "prep.cuh"
+#include "vq4.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -301,6 +302,11 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
         const float f = which == 0 ? fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) : rsqrtf(ss / (float) kHeadDim + a.eps);
         float scale[2] = {};
         const int64_t cell = p % a.cap;
+        if (which == 1 && a.v_q4) {   // the head's values rotated into their 4-bit row (vq4.cuh)
+            const float vv[4] = {__fmul_rn(val0, f), __fmul_rn(val1, f), __fmul_rn(val2, f), __fmul_rn(val3, f)};
+            vq4::store_row(static_cast<uint8_t*>(a.v_cache) + ((size_t) cell * kKvHeads + w) * kVq4HeadBytes, lane, vv);
+            continue;
+        }
         const size_t row_bytes = (size_t) kv_cache_row_bytes(a.fp8, a.int8, a.nvfp4);
         void* cache = which ? a.v_cache : a.k_cache;
         if (a.nvfp4) {
@@ -309,6 +315,12 @@ __global__ void __launch_bounds__(kThreads) attn_prepare_kernel(AttnPrep a) {
             prep::store_kv_nvfp4(row, val, f, which == 0, lane);
         } else if (a.int8) {
             float val[4] = {val0, val1, val2, val3};
+            if (a.v_q4) {   // --kv i8v4: a full visit's keys, one scale a row, into their block
+                prep::int8_scale_row(val, f, scale);
+                const float kv[4] = {val0 * f, val1 * f, val2 * f, val3 * f};
+                prep::store_i8v4(cache, cell, w, lane, kv, scale[0]);
+                continue;
+            }
             int8_scales(val, f, lane, scale);
             void* row = static_cast<uint8_t*>(cache) + ((size_t) cell * kKvHeads + w) * row_bytes;
 #pragma unroll
@@ -369,6 +381,18 @@ __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __
     const float4 g = *reinterpret_cast<const float4*>(yq + (size_t) r * yq_ld + kOffGate + c4 * 4);
     reinterpret_cast<float4*>(out)[i] =
         make_float4(a.x * sigmoidf_(g.x), a.y * sigmoidf_(g.y), a.z * sigmoidf_(g.z), a.w * sigmoidf_(g.w));
+}
+
+// x H of each head vector (kHeadDim values), a warp a vector and four values a lane (vq4::fwht128)
+__global__ void __launch_bounds__(256) rotate_heads_kernel(float* __restrict__ x, int64_t vectors) {
+    const int64_t v = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (v >= vectors) return;
+    const int lane = threadIdx.x & 31;
+    float4* p = reinterpret_cast<float4*>(x + v * kHeadDim) + lane;
+    const float4 t = *p;
+    float h[4] = {t.x, t.y, t.z, t.w};
+    vq4::fwht128(h, lane);
+    *p = make_float4(h[0], h[1], h[2], h[3]);
 }
 
 constexpr int kPostConvThreads = 192;
@@ -542,7 +566,9 @@ __global__ void __launch_bounds__(32) expert_read_ahead_kernel(const unsigned lo
             const uint64_t i = o / bytes, ro = o - i * bytes;
             const uint64_t take = min(min(o1 - o, bytes - ro), (uint64_t) 32768);
             const char* src = (const char*) blobs[i] + ro;
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // sm_90+; on Ada only the step's last 16 bytes are read ahead
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+#endif
             last = src + take - 16;
             o += take;
         }
@@ -605,7 +631,39 @@ __global__ void softcap_kernel(float* __restrict__ x, int n, int64_t ld, float c
     }
 }
 
+// Block (slot k, part y): part y of the copy src[k]'s blob into slot k (nothing where src[k] is 0), 16 bytes a thread.
+constexpr int kStageParts = 16;
+__global__ void stage_copies_kernel(const unsigned long long* __restrict__ src, uint8_t* __restrict__ dst, uint64_t stride) {
+    const unsigned long long s = src[blockIdx.x];
+    if (s == 0) return;
+    const uint64_t words = stride / 16, per = (words + kStageParts - 1) / kStageParts;
+    const uint64_t w0 = (uint64_t) blockIdx.y * per, w1 = min(words, w0 + per);
+    const uint4* from = reinterpret_cast<const uint4*>(s);
+    uint4* to = reinterpret_cast<uint4*>(dst + (uint64_t) blockIdx.x * stride);
+    for (uint64_t w = w0 + threadIdx.x; w < w1; w += blockDim.x) to[w] = __ldcs(from + w);
+}
+
+// Block k: the first `bytes` of slot k zeroed where src[k] names a card copy.
+__global__ void guard_copies_kernel(const unsigned long long* __restrict__ src, uint8_t* __restrict__ dst, uint64_t stride,
+                                    int bytes) {
+    if (src[blockIdx.x] == 0) return;
+    uint8_t* to = dst + (uint64_t) blockIdx.x * stride;
+    for (int i = threadIdx.x; i < bytes; i += blockDim.x) to[i] = 0;
+}
+
 }  // namespace
+
+void stage_copies(const unsigned long long* src, void* dst, uint64_t stride, int n, void* stream) {
+    if (n <= 0) return;
+    stage_copies_kernel<<<dim3((unsigned) n, kStageParts), 256, 0, (cudaStream_t) stream>>>(src, static_cast<uint8_t*>(dst), stride);
+    check("stage_copies");
+}
+
+void guard_copies(const unsigned long long* src, void* dst, uint64_t stride, int n, int bytes, void* stream) {
+    if (n <= 0 || bytes <= 0) return;
+    guard_copies_kernel<<<(unsigned) n, 64, 0, (cudaStream_t) stream>>>(src, static_cast<uint8_t*>(dst), stride, bytes);
+    check("guard_copies");
+}
 
 void attnres_mix(const MixStates& st, const float* queries, int n_q, int rows, float eps, float* out, int64_t out_stride,
                  void* stream) {
@@ -649,6 +707,13 @@ void attn_gate(const float* attn, const float* yq, int rows, float* out, void* s
     if (n4 <= 0) return;
     attn_gate_kernel<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(attn, yq, yq_ld, n4, out);
     check("attn_gate");
+}
+
+void rotate_heads(float* x, int rows, void* stream) {
+    if (rows <= 0) return;
+    const int64_t vectors = (int64_t) rows * kHeads;
+    rotate_heads_kernel<<<(unsigned) ((vectors + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, vectors);
+    check("rotate_heads");
 }
 
 void post_conv(const float* x, const int32_t* pos, const float* taps, float* ring, const float* add, int rows, float* out,

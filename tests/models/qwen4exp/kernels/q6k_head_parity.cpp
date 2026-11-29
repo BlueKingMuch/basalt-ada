@@ -32,7 +32,7 @@ void ck(cudaError_t e, const char* w) {
 int main(int argc, char** argv) {
     const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
-    const int n_in = 2560, MT = 8, blk = 210, bpr = n_in / 256;
+    const int n_in = 2560, MT = 12, blk = 210, bpr = n_in / 256;
     const size_t wbytes = (size_t) rows * bpr * blk;
     std::mt19937 rng(5);
     std::vector<uint8_t> hw(wbytes);
@@ -455,8 +455,8 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(a.data(), ya, (size_t) nsub * 4, cudaMemcpyDeviceToHost), "ya");
             ck(cudaMemcpy(b.data(), yb, (size_t) nsub * 4, cudaMemcpyDeviceToHost), "yb");
             one_bad += std::memcmp(a.data(), b.data(), (size_t) nsub * 4) != 0;
-            // 2..8 columns: the copy's head over T columns against the row map one column at a time
-            const int T = 2 + tr % 7;
+            // 2..MT columns: the copy's head over T columns against the row map one column at a time
+            const int T = 2 + tr % (MT - 1);
             k::native_mmvq(14, wg, xqm, ya, n_in, nsub, T, s);
             for (int t = 0; t < T; ++t)
                 k::native_q6_k_mmvq_rows(w, d_map, (const char*) xqm + (size_t) t * k::native_q8_1_bytes(n_in, 1),

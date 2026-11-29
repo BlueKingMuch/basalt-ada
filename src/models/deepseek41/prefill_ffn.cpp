@@ -137,6 +137,8 @@ public:
         return true;
     }
 
+    uint64_t device_bytes() const override { return allocated_bytes_ + ctx_.device_bytes(); }
+
     void chunk_layers(const std::vector<int>& tokens) override {
         run_layers_ = (int) tokens.size();
         layer_tokens_ = tokens;
@@ -176,6 +178,7 @@ public:
             }
             by[(size_t) hid[(size_t) e]].push_back(e);
         }
+        if (tier_) tier_->note_prompt_routes(il, hid.data(), T, K);
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
@@ -596,6 +599,10 @@ private:
         const PromptHost& host = m_.prompt_host();
         ring_ = host.ring;
         ring_pieces_ = host.ring_pieces;
+        if (pf_base_.back() > 0 && ring_pieces_ == 0) {
+            ring_ = host.stage[0];
+            ring_pieces_ = kStageExperts;
+        }
         if (pf_base_.back() > 0 && ring_pieces_ < kStageExperts) return false;   // a launch's pieces must fit at once
         if (!ahead_buffers()) return false;
         cudaStreamSynchronize(copy_);
@@ -738,6 +745,7 @@ private:
             }
             by[(size_t) hid[(size_t) e]].push_back(e);
         }
+        if (tier_) tier_->note_prompt_routes(il, hid.data(), T, K);
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
         const std::vector<uint8_t>& away = on_peer_[(size_t) il];
@@ -910,6 +918,7 @@ private:
         void* v = nullptr;
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         dev_.push_back(v);
+        allocated_bytes_ += bytes;
         p = (P*) v;
         return true;
     }
@@ -951,6 +960,7 @@ private:
     int64_t max_rows_ = 0;               // (token, slot) rows one launch handles
     size_t slot_ = 0;
     std::vector<void*> dev_;
+    uint64_t allocated_bytes_ = 0;
     void *xq1_ = nullptr, *xq2_ = nullptr;
     int32_t *ident_ = nullptr, *sbnd_ = nullptr;
     float *gu_ = nullptr, *h_ = nullptr, *rows_ = nullptr;

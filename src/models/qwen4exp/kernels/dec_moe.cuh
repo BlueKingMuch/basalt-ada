@@ -522,7 +522,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         const int bx = it % nx, g = it / nx;
         const int row = bx * GU2_ROWS + 2 * warp;   // rows row, row + 1: both gate or both up
         if (row < 2 * L.n_ff)
-            gu2::pair_gu<TG, TU>((const uint8_t*) s_ptr[g], row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
+            gu2::pair_gu<TG, TU>(global_at<const uint8_t>(s_ptr[g]), row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
                                  s_grid, lane);
     }
 }
@@ -756,7 +756,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     for (int i = 0; it < items; ++i) {
         if (tid == 0) s_next[i & 1] = nwork + (int) atomicAdd(&g_dm_glue1_work[0], 1u);
         const int bx = it % nx, g = it / nx;
-        dm_gu_item<TG, false>((const uint8_t*) s_ptr[g], s_start[g], s_start[g + 1], s_tok, xq, L, bx, gate, up, nullptr,
+        dm_gu_item<TG, false>(global_at<const uint8_t>(s_ptr[g]), s_start[g], s_start[g + 1], s_tok, xq, L, bx, gate, up, nullptr,
                               warp, lane);
         __syncthreads();
         it = s_next[i & 1];
@@ -784,6 +784,7 @@ template<int TG> int dm_glue1_blocks() {
 template<int TD> __host__ __device__ constexpr int dm_down_rows() { return kDown40<TD> ? 32 : TD == 42 ? 16 : 8; }
 
 // The SwiGLU product and its q8_1 blocks for entries [e0, e1) into shared memory (swiglu_q8_1_entries_kernel's values).
+template<int TD>
 __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, const float* __restrict__ up, int e0,
                                              int e1, int n_ff, block_q8_1* s_hq, int tid) {
     const int nv = (e1 - e0) * n_ff;
@@ -791,7 +792,7 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     for (int i = tid; i < nv; i += kDmThreads) {   // n_ff is a multiple of 32: whole warps
         const float g = __ldcg(gate + base + i);   // written by other blocks of this launch
         const float h = __fmul_rn(g / (1.0f + __expf(-g)), __ldcg(up + base + i));
-        q8_1_store(h, s_hq, i);
+        q8_1_store<TD == 6>(h, s_hq, i);
     }
 }
 
@@ -875,13 +876,13 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
-                row_dot_multi<TD, 1, true>(wr, s_hq, off1, 1, nb, lane, s1);
+                row_dot_multi<TD, 1, true, false, 0, DownSplit<TD>>(wr, s_hq, off1, 1, nb, lane, s1);
                 tail_scale<TD>(s1, sc);
                 if (lane == 0) s_out[(e - e0) * ROWS + warp] = s1[0];
             } else if (n == 2) {
                 const int off2[2] = { b, b + 20 };
                 float s2[2];
-                row_dot_multi<TD, 2, true>(wr, s_hq, off2, 2, nb, lane, s2);
+                row_dot_multi<TD, 2, true, false, 0, DownSplit<TD>>(wr, s_hq, off2, 2, nb, lane, s2);
                 tail_scale<TD>(s2, sc);
                 if (lane < 2) s_out[(e - e0 + lane) * ROWS + warp] = s2[lane];
             } else {
@@ -889,7 +890,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
                 float s[GRP_NC];
-                row_dot_multi<TD, GRP_NC>(wr, s_hq, off, n, nb, lane, s);
+                row_dot_multi<TD, GRP_NC, false, false, 0, DownSplit<TD>>(wr, s_hq, off, n, nb, lane, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
@@ -1010,14 +1011,14 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
             const int row = rb * GU2_ROWS + 2 * warp;
             if (g2) {
                 if (row < 2 * L.n_ff)
-                    gu2::pair_gu<TG, TU>((const uint8_t*) sm.gptr[g], row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
+                    gu2::pair_gu<TG, TU>(global_at<const uint8_t>(sm.gptr[g]), row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
                                          gate, up, s_grid, lane);
             } else {
-                dm_gu_item<TG, SG, TU>((const uint8_t*) sm.gptr[g], sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb,
+                dm_gu_item<TG, SG, TU>(global_at<const uint8_t>(sm.gptr[g]), sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb,
                                        gate, up, s_grid, warp, lane);
             }
         } else {
-            dm_gu_item<TG, SG, TU>((const uint8_t*) sm.gptr[g], sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb, gate,
+            dm_gu_item<TG, SG, TU>(global_at<const uint8_t>(sm.gptr[g]), sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb, gate,
                                    up, s_grid, warp, lane);
         }
         __threadfence();
@@ -1042,12 +1043,12 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
             }
             __syncthreads();
             if (sm.stop) return;
-            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+            dm_swiglu_q8<TD>(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
             g_staged = g;
             __syncthreads();
         }
         for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
+            dm_down_item<TD>(global_at<const uint8_t>(sm.gptr[g]) + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
                              sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kDmSpan, sm.gptr[g]);
         __syncthreads();
         constexpr int q = kDmSpan / 4;           // kDmSpan floats per entry, 16 bytes per thread
@@ -1443,11 +1444,11 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
         if (it < na) {
             const int g = it / nga, c = it - g * nga;
             bytes = (uint32_t) (kTmaGuRows * L.gu_row);
-            src = (const uint8_t*) sm.gptr[g] + (size_t) c * bytes;
+            src = global_at<const uint8_t>(sm.gptr[g]) + (size_t) c * bytes;
         } else {
             const int j = it - na, g = j / ndn, c = j - g * ndn;
             bytes = (uint32_t) (kTmaDownRows * L.d_row);
-            src = (const uint8_t*) sm.gptr[g] + L.down_off + (size_t) c * bytes;
+            src = global_at<const uint8_t>(sm.gptr[g]) + L.down_off + (size_t) c * bytes;
         }
         const int st = (base + k) % kTmaStages;
         dm_bulk(sm.stage[st], src, bytes, &sm.bar[st]);
@@ -1484,7 +1485,7 @@ __device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restr
                     __threadfence();
                 }
                 __syncthreads();
-                dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+                dm_swiglu_q8<TD>(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
                 g_staged = g;
                 __syncthreads();
             }
@@ -1606,7 +1607,7 @@ __global__ void __launch_bounds__(256) dm_gu_kernel(const DmPlan* __restrict__ p
     if (row0 >= nrow) return;
     const int nb = (int) (L.n_embd / Fmt<TG>::qk), xb = (int) (L.n_embd / 32);
     const int g = blockIdx.y;
-    const uint8_t* blob = (const uint8_t*) plan->ptr[g];
+    const uint8_t* blob = global_at<const uint8_t>(plan->ptr[g]);
     const uint8_t* rows[NR];
     int rr[NR];
 #pragma unroll

@@ -23,6 +23,8 @@ struct MidChainArgs {
     const void* wo = nullptr;        ///< output projection
     int type_q = 0, type_z = 0, type_o = 0;
     DecRecArgs rec;                  ///< rec.qkv / rec.z are the projections' outputs; rec.yq may alias xq
+    const SegRow* segs = nullptr;    ///< batch window: per-row segment table (null: one sequence at rec.state)
+    size_t state_off = 0;            ///< batch window: layer offset in floats from segs[t].gdn
     float* bo = nullptr;             ///< the output projection's result, row t at bo + t * 2560
     int ord = 0;                     ///< launch ordinal within the graph (0 = the first: it zeroes the hand-off counters first)
     int ctas = 0;                    ///< bench/test: a grid smaller than the device's (0: one CTA per SM, at most 170)

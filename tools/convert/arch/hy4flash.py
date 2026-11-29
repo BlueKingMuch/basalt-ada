@@ -6,8 +6,12 @@ gate and up, Q6_K or Q4_K down) in `experts` for the layers that have them (laye
 in a section of its own so it can be read by row with O_DIRECT. The GGUF's next-n block (the last layer, BF16) is the
 drafter: `mtp/dense` and `mtp/experts`, laid out like the main sections. The vision tower comes as `--mmproj` (the section `vision/mmproj`, read in place by src/models/hy4flash/vision_encoder.cpp);
 the DFly2 drafter comes from the Hugging Face checkpoint later; meta.dfly2 is null until then. The Hugging Face directory
-(`--hf-dir`) supplies the LICENSE text and config.json (meta.hf_config), which carries what the GGUF omits (the MRoPE
-sections, the vision tower's geometry, the DFly2 settings).
+(`--hf-dir`) supplies config.json (meta.hf_config), which carries what the GGUF omits (the MRoPE sections, the vision
+tower's geometry, the DFly2 settings), and the LICENSE text when it has one.
+
+The next-n block is optional: the public checkpoint has none, so most GGUFs of it lack it, and the DFly2 drafter drafts
+either way. With `--engram-strata FILE` the Engram rows stay in Strata's Engram-Q8 file, read in place as in
+strata_hy4.py's packs (meta.engram.external), and the GGUF's table may sit in a shard that holds only its header.
 """
 from __future__ import annotations
 
@@ -29,6 +33,10 @@ ENGRAM_KEYS = (
 )
 # keys not copied to meta.geometry: the Engram ones above and the token map (all stay in gguf_kv)
 NOT_GEOMETRY = frozenset(ENGRAM_KEYS) | {"engram.token_map"}
+# projections the engine multiplies through its quantized GEMV/MMQ kernels (session.cpp gemm), which take no float weights:
+# where a GGUF keeps them in F32, F16 or BF16 (llama.cpp's Hy4-flash conversion does for the indexer), they are rounded to
+# Q8_0 by ggml's reference, the type the port's packs (strata_hy4.py) have them in
+Q8_0_IF_FLOAT = re.compile(r"blk\.\d+\.(indexer\.attn_k|indexer\.attn_q_b|indexer_compressor_gate|indexer_compressor_value)\.weight$")
 
 
 class Hy4Flash(Arch):
@@ -42,7 +50,8 @@ class Hy4Flash(Arch):
     needs_hf_dir = True
     sampling_kv = {}
     engram_type = F8_E4M3_RAW     # the source table's type; the BF16 GGUF's is BF16 (hy4flash_bf16.py rounds it)
-    needs_nextn = True            # the Q4_K_M GGUF keeps llama.cpp's next-n block (the BF16 GGUF has none)
+    needs_nextn = False           # AngelSlim's Q4_K_M GGUF keeps llama.cpp's next-n block; GGUFs of the public checkpoint have none
+    q8_0_if_float = Q8_0_IF_FLOAT
 
     def mtp_layers(self, kv):
         n = int(kv[P + "block_count"])
@@ -56,12 +65,11 @@ class Hy4Flash(Arch):
         return lic
 
     def hf_meta(self, hf_dir: Path) -> dict:
-        """License text and config.json from the Hugging Face directory; `sources` entries for them."""
+        """config.json and, when the directory has it, the license text from the Hugging Face directory."""
         from model_sections import ConvertError
         lic, cfg = hf_dir / "LICENSE", hf_dir / "config.json"
-        for p in (lic, cfg):
-            if not p.is_file():
-                raise ConvertError(f"missing {p} (--hf-dir is a tencent/Hy4-flash directory)")
+        if not cfg.is_file():
+            raise ConvertError(f"missing {cfg} (--hf-dir is a tencent/Hy4-flash directory)")
         conf = json.loads(cfg.read_text(encoding="utf-8"))
         if conf.get("model_type") != "hy_v4_flash":
             raise ConvertError(f"{cfg} is model_type {conf.get('model_type')!r}, not hy_v4_flash")
@@ -70,8 +78,39 @@ class Hy4Flash(Arch):
         if len(secs) != 1:
             raise ConvertError("the config's layer kinds disagree on the MRoPE sections")
         section, interleaved = json.loads(secs.pop())
-        return {"license": {"name": "Tencent Hy License, Version 1.0", "text": lic.read_text(encoding="utf-8")},
-                "hf_config": conf, "rope": {"mrope_section": section, "interleaved": interleaved}}
+        license = {"name": "Tencent Hy License, Version 1.0"}
+        if lic.is_file():
+            license["text"] = lic.read_text(encoding="utf-8")
+        return {"license": license, "hf_config": conf, "rope": {"mrope_section": section, "interleaved": interleaved}}
+
+    def strata_engram(self, kv, own, path: Path) -> dict:
+        """meta.engram for rows left in Strata's Engram-Q8 file: f32 scale + 96 int8 values a row, 40 rows a 4 KiB page,
+        from the file's Section 4 to its end, as strata_hy4.py's packs read them. The row count and the hash constants
+        are the GGUF's; the file carries its own only in a zstd manifest, which is not read here, so that the file
+        indexes its rows by the same constants is the caller's check."""
+        import os
+        import struct
+        from model_sections import ConvertError
+        from strata_hy4 import STRATA_ENGRAM_TYPE
+        t = own[ENGRAM_TENSOR]
+        rows, width = int(t.shape[1]), int(t.shape[0])
+        with open(path, "rb") as f:
+            head = f.read(4096)
+        if head[:8] != b"STRATA\x00\x01":
+            raise ConvertError(f"{path}: not a .strata v1 file")
+        n = struct.unpack_from("<H", head, 14)[0]
+        secs = [struct.unpack_from("<QQ32sIIQ", head, 0x10 + 64 * i)[:5] for i in range(n)]
+        if n < 5 or secs[4][3] != 4:
+            raise ConvertError(f"{path}: no Section 4 (the Engram rows)")
+        off = secs[4][0]
+        length = os.path.getsize(path) - off
+        if width != 96 or off % 4096 or (rows + 39) // 40 * 4096 > length:
+            raise ConvertError(f"{path}: {length} B of rows from {off} do not hold {rows} rows of {width} values, 40 a page")
+        return {"external": str(Path(path).resolve()), "file_offset": off, "section_bytes": length,
+                "type": "STRATA_Q8_PAGE", "type_id": STRATA_ENGRAM_TYPE, "rows": rows, "row_values": width,
+                "row_bytes": 100, "rows_per_page": 40, "page_bytes": 4096,
+                **{k: kv[P + k] for k in ENGRAM_KEYS if P + k in kv},
+                "token_map": "gguf_kv:" + P + "engram.token_map"}
 
     def default_name(self, first_gguf, kv, sections_from=False):
         stem = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", Path(first_gguf).name)

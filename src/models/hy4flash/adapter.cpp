@@ -68,6 +68,19 @@ public:
             o.kv = args.next("--kv");
             return true;
         }
+        // the prices of a short prompt's CPU share on this machine (session.cpp, plan_cpu)
+        if (a == "--prefill-cpu-gbps" || a == "--prefill-cpu-row-us") {
+            const bool rate = a == "--prefill-cpu-gbps";
+            const double v = std::atof(args.next(a.c_str()));
+            if (rate ? !(v > 0.0 && v <= 1000.0) : !(v >= 0.0 && v <= 100000.0)) {
+                basalt::log::error("basalt hy4flash", rate ? "--prefill-cpu-gbps: G must be in (0, 1000] (GB/s of the whole CPU pool)"
+                                                           : "--prefill-cpu-row-us: U must be in [0, 100000] (us a row)");
+                code = 2;
+                return true;
+            }
+            (rate ? o.prefill_cpu_gbps : o.prefill_cpu_row_us) = v;
+            return true;
+        }
         if (a == "--ple-io") {
             o.ple_io = args.next("--ple-io");
             return true;

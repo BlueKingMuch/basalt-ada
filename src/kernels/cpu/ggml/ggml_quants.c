@@ -1676,6 +1676,93 @@ void quantize_row_mxfp8_ref(const float * GGML_RESTRICT x, block_mxfp8 * GGML_RE
     }
 }
 
+// Strata's S_K rows (basalt/ggml/ggml_common.h), value for value as its dequant_sk_row: the step d * (u / 255.0f),
+// then (q - half) * step, or q * step for S8_K.
+static void sk_emit(const uint8_t * GGML_RESTRICT q, float half, ggml_half d, const uint8_t * GGML_RESTRICT u,
+                    float * GGML_RESTRICT y) {
+    const float D = GGML_FP16_TO_FP32(d);
+    for (int g = 0; g < QK_SK / QK_SK_GROUP; ++g) {
+        const float step = D * ((float) u[g] / 255.0f);
+        for (int j = 0; j < QK_SK_GROUP; ++j) y[g * QK_SK_GROUP + j] = ((float) q[g * QK_SK_GROUP + j] - half) * step;
+    }
+}
+
+static void sk_unpack2(const uint8_t * GGML_RESTRICT p, uint8_t * GGML_RESTRICT q) {   // QK_SK / 4 bytes
+    for (int j = 0; j < QK_SK / 4; ++j) {
+        const uint8_t b = p[j];
+        q[4 * j + 0] = b & 3u;
+        q[4 * j + 1] = (b >> 2) & 3u;
+        q[4 * j + 2] = (b >> 4) & 3u;
+        q[4 * j + 3] = b >> 6;
+    }
+}
+
+static void sk_unpack4(const uint8_t * GGML_RESTRICT p, uint8_t * GGML_RESTRICT q) {   // QK_SK / 2 bytes
+    for (int j = 0; j < QK_SK / 2; ++j) {
+        q[2 * j + 0] = p[j] & 15u;
+        q[2 * j + 1] = p[j] >> 4;
+    }
+}
+
+static void sk_add_bits(const uint8_t * GGML_RESTRICT h, int shift, uint8_t * GGML_RESTRICT q) {   // QK_SK / 8 bytes
+    for (int j = 0; j < QK_SK / 8; ++j)
+        for (int b = 0; b < 8; ++b) q[8 * j + b] |= (uint8_t) (((h[j] >> b) & 1u) << shift);
+}
+
+void dequantize_row_s2_k(const block_s2_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    uint8_t q[QK_SK];
+    for (int64_t i = 0; i < k / QK_SK; ++i, y += QK_SK) {
+        sk_unpack2(x[i].qs, q);
+        sk_emit(q, 1.5f, x[i].d, x[i].u, y);
+    }
+}
+
+void dequantize_row_s3_k(const block_s3_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    uint8_t q[QK_SK];
+    for (int64_t i = 0; i < k / QK_SK; ++i, y += QK_SK) {
+        sk_unpack2(x[i].ql, q);
+        sk_add_bits(x[i].qh, 2, q);
+        sk_emit(q, 3.5f, x[i].d, x[i].u, y);
+    }
+}
+
+void dequantize_row_s4_k(const block_s4_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    uint8_t q[QK_SK];
+    for (int64_t i = 0; i < k / QK_SK; ++i, y += QK_SK) {
+        sk_unpack4(x[i].qs, q);
+        sk_emit(q, 7.5f, x[i].d, x[i].u, y);
+    }
+}
+
+void dequantize_row_s5_k(const block_s5_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    uint8_t q[QK_SK];
+    for (int64_t i = 0; i < k / QK_SK; ++i, y += QK_SK) {
+        sk_unpack4(x[i].ql, q);
+        sk_add_bits(x[i].qh, 4, q);
+        sk_emit(q, 15.5f, x[i].d, x[i].u, y);
+    }
+}
+
+void dequantize_row_s6_k(const block_s6_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    uint8_t q[QK_SK], hi[QK_SK];
+    for (int64_t i = 0; i < k / QK_SK; ++i, y += QK_SK) {
+        sk_unpack4(x[i].ql, q);
+        sk_unpack2(x[i].qh, hi);
+        for (int j = 0; j < QK_SK; ++j) q[j] |= (uint8_t) (hi[j] << 4);
+        sk_emit(q, 31.5f, x[i].d, x[i].u, y);
+    }
+}
+
+void dequantize_row_s8_k(const block_s8_k * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    for (int64_t i = 0; i < k / QK_SK; ++i, y += QK_SK) {
+        const float D = GGML_FP16_TO_FP32(x[i].d);
+        for (int g = 0; g < QK_SK / QK_SK_GROUP; ++g) {
+            const float step = D * ((float) x[i].u[g] / 255.0f);
+            for (int j = 0; j < QK_SK_GROUP; ++j) y[g * QK_SK_GROUP + j] = (float) x[i].qs[g * QK_SK_GROUP + j] * step;
+        }
+    }
+}
+
 float ggml_fp16_to_fp32(ggml_fp16_t x) { return GGML_FP16_TO_FP32(x); }
 
 ggml_fp16_t ggml_fp32_to_fp16(float x) { return GGML_FP32_TO_FP16(x); }
@@ -1706,6 +1793,13 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
     TYPE(GGML_TYPE_MXFP4, "mxfp4", QK_MXFP4, block_mxfp4, dequantize_row_mxfp4, quantize_row_mxfp4_ref),
     TYPE(GGML_TYPE_NVFP4, "nvfp4", QK_NVFP4, block_nvfp4, dequantize_row_nvfp4, quantize_row_nvfp4_ref),
     TYPE(GGML_TYPE_MXFP8, "mxfp8", QK_MXFP8, block_mxfp8, dequantize_row_mxfp8, quantize_row_mxfp8_ref),
+    // read only: the packs come quantized from Strata's own pipeline
+    TYPE(GGML_TYPE_S2_K, "s2_k", QK_SK, block_s2_k, dequantize_row_s2_k, NULL),
+    TYPE(GGML_TYPE_S3_K, "s3_k", QK_SK, block_s3_k, dequantize_row_s3_k, NULL),
+    TYPE(GGML_TYPE_S4_K, "s4_k", QK_SK, block_s4_k, dequantize_row_s4_k, NULL),
+    TYPE(GGML_TYPE_S5_K, "s5_k", QK_SK, block_s5_k, dequantize_row_s5_k, NULL),
+    TYPE(GGML_TYPE_S6_K, "s6_k", QK_SK, block_s6_k, dequantize_row_s6_k, NULL),
+    TYPE(GGML_TYPE_S8_K, "s8_k", QK_SK, block_s8_k, dequantize_row_s8_k, NULL),
 #undef TYPE
 };
 

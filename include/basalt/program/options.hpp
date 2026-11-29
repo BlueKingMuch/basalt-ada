@@ -45,6 +45,11 @@ struct CommonOptions {
     /// Multi-GPU: the VRAM a card after the main one leaves free
     int peer_reserve_mib = 600;
     bool no_prompt_skip = false;  ///< --no-prompt-skip: every prompt row through every layer
+    /// --prefill-cpu-gbps G, --prefill-cpu-row-us U: for a model that splits a short prompt's RAM experts between the CPU pool
+    /// and the bus by priced times, the pool's prices on this machine: its reads of expert weights (GB/s, the whole pool) and
+    /// its time per (token, expert) row beyond the read (us).  0 / -1: the model's own
+    double prefill_cpu_gbps = 0;
+    double prefill_cpu_row_us = -1;
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
     /// --rope-scaling, --rope-scale, --yarn-* ...: taken by the models that extend their context (basalt/model/rope_flags.hpp)
     basalt::model::RopeFlags rope;
@@ -109,6 +114,7 @@ struct CommonOptions {
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
     std::string spec_oracle;
+    std::string dspark_file, vision_projector;  // optional DeepSeek auxiliary files
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
     int drafter_device = -1;           ///< --diag-drafter-gpu N: the CUDA device it runs on (-1: the main card)
     bool diag_teacher = false;         ///< --diag-teacher: --spec-oracle's tokens go on whatever the picks

@@ -82,6 +82,7 @@ static mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(const ggml_type type_x) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_MXFP4:
         case GGML_TYPE_NVFP4:
+        case GGML_TYPE_S4_K:   // loaded as Q8_0 (int8 2q - 15, a float scale per 32 values)
             return MMQ_Q8_1_DS_LAYOUT_D4;
         default:
             GGML_ABORT("fatal error");
@@ -352,6 +353,11 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
                 ggml_cuda_mmq_load_tiles_nvfp4<type, J, fallback>,
                 ggml_cuda_mmq_vec_dot_q8_0_16_q8_1_mma<type, J, fallback>,
                 ggml_cuda_mmq_write_back_mma<type, J, fallback>);
+        case GGML_TYPE_S4_K:    // Strata's S4_K in the Q8_0 layout: the Q8_0 dot
+            return ggml_cuda_mmq_util_funcs(
+                ggml_cuda_mmq_load_tiles_s4_K<type, J, fallback>,
+                ggml_cuda_mmq_vec_dot_q8_0_q8_1_mma<type, J, fallback, MMQ_Q8_1_DS_LAYOUT_D4>,
+                ggml_cuda_mmq_write_back_mma<type, J, fallback>);
         default:
             return ggml_cuda_mmq_util_funcs(nullptr, nullptr, nullptr);
     }
@@ -444,15 +450,64 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
+// The packed MoE tiles (Basalt): entry g of `map` names an expert (high 16 bits) and one of its column tiles of J (low
+// 16 bits), the experts' tiles in order, -1 past the last of them; `n` entries, the launch's bound. A launch over the
+// list has as many column tiles as the experts' rows fill instead of n_experts * ceil(ncols_max / J), most of them
+// empty (vLLM's moe_align_block_size packs its blocks the same way).
+static __global__ void mmq_pack_tiles(const int32_t * __restrict__ bounds, const int n_experts, const int J,
+                                      int32_t * __restrict__ map, const int n) {
+    __shared__ int start[1025];
+    if (threadIdx.x == 0) {
+        int acc = 0;
+        for (int z = 0; z < n_experts; ++z) {
+            start[z] = acc;
+            acc += (bounds[z + 1] - bounds[z] + J - 1) / J;
+        }
+        start[n_experts] = acc;
+    }
+    __syncthreads();
+    const int total = start[n_experts];
+    for (int g = threadIdx.x; g < n; g += blockDim.x) {
+        if (g >= total) {
+            map[g] = -1;
+            continue;
+        }
+        int lo = 0, hi = n_experts - 1;   // the last expert whose tiles start at or before g
+        while (lo < hi) {
+            const int mid = (lo + hi + 1) / 2;
+            if (start[mid] <= g) lo = mid;
+            else hi = mid - 1;
+        }
+        map[g] = (lo << 16) | (g - start[lo]);
+    }
+}
+
+// Where weight channel `ch` (an expert) lies (Basalt). With an entry in `x_table` it lies there, `x_table_off` bytes in:
+// experts that are not all one stride apart, read where they are. Without one it lies `stride_channel_x` blocks a channel
+// into x, which `offset_x` takes. The entry's address is taken as a distance from x: a pointer made of the entry alone is
+// in no known address space, and every load of the weights through it a generic one (measured: the Q8_0 products at half
+// their speed, the NVFP4 ones 10 to 25 % slower, a table given or not).
+static __device__ __forceinline__ const char * mmq_channel_x(
+        const char * x, const unsigned long long * __restrict__ x_table, const int64_t x_table_off, const int ch,
+        const int stride_channel_x, int & offset_x) {
+    const unsigned long long at = x_table ? x_table[ch] : 0;
+    if (at) {
+        return x + (int64_t) (at + (unsigned long long) x_table_off - (unsigned long long) x);
+    }
+    offset_x += ch*stride_channel_x;
+    return x;
+}
+
 template <ggml_type type, int J, bool fallback>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
-        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tile_map, float * __restrict__ dst,
+        float * __restrict__ tmp_fixup,
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
-        const uint3 ntx) {
+        const uint3 ntx, const unsigned long long * __restrict__ x_table, const int64_t x_table_off) {
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback).type == GGML_TYPE_COUNT) {
@@ -486,9 +541,17 @@ static __global__ void mul_mat_q(
     if constexpr (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
         const uint2 tmp2 = fast_div_modulo(blockIdx.z, nchannels_y);
         const int wt = tmp2.x;
-        const int zt = tmp2.y;
-        const int jt = blockIdx.y;
+        int zt = tmp2.y;
+        int jt = blockIdx.y;
         const int it = blockIdx.x;
+        if (tile_map) {   // packed MoE tiles: jt is an entry of the list
+            const int e = tile_map[jt];
+            if (e < 0) {
+                return;
+            }
+            zt = e >> 16;
+            jt = e & 0xFFFF;
+        }
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -518,9 +581,7 @@ static __global__ void mul_mat_q(
                     break;
                 }
 
-                if (jt*J + j < col_diff) {
-                    ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
-                }
+                ids_dst_shared[j] = jt*J + j < col_diff ? ids_dst[col_low + jt*J + j] : 0; // the tile's own columns only: the table may end with the last
             }
             __syncthreads();
         }
@@ -531,11 +592,12 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + it*I*stride_row_x;
+        const char * xz = mmq_channel_x(x, x_table, x_table_off, fastdiv(zt, channel_ratio), stride_channel_x, offset_x);
 
         constexpr bool fixup = false;
         mul_mat_q_process_tile<type, J, fallback, fixup>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, 
+            (xz, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, 
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
         return;
@@ -557,14 +619,32 @@ static __global__ void mul_mat_q(
     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
         int tmp = fastdiv(kbc, blocks_per_ne00);
         uint2 tmp2 = fast_div_modulo(tmp, ntx);
-        const int jt = tmp2.y;
+        int jt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nchannels_y);
-        const int zt = tmp2.y;
+        int zt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nsamples_y);
         const int wt = tmp2.y;
-        const int it = tmp2.x;
+        int it = tmp2.x;
+        if (tile_map) {   // packed MoE tiles: an entry of the list, its row tiles in a row (its rows' activations read
+                          // once into L2 for all of them); past the list's end the tile is empty
+            const int t = fastdiv(kbc, blocks_per_ne00);
+            jt = t / (int) nty;
+            it = t - jt * (int) nty;
+            const int e = tile_map[jt];
+            if (e < 0) {
+                kbc += blocks_per_ne00.z;
+                kbc -= fastmodulo(kbc, blocks_per_ne00);
+
+                kb0_start = 0;
+                kb0_stop  = min(blocks_per_ne00.z, uint32_t(kbc_stop - kbc));
+
+                continue;
+            }
+            zt = e >> 16;
+            jt = e & 0xFFFF;
+        }
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -600,9 +680,7 @@ static __global__ void mul_mat_q(
                     break;
                 }
 
-                if (jt*J + j < col_diff) {
-                    ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
-                }
+                ids_dst_shared[j] = jt*J + j < col_diff ? ids_dst[col_low + jt*J + j] : 0; // the tile's own columns only: the table may end with the last
             }
             __syncthreads();
         }
@@ -613,11 +691,12 @@ static __global__ void mul_mat_q(
         const int tile_x_max_i = nrows_x  - it*I - 1;
         const int tile_y_max_j = col_diff - jt*J - 1;
 
-        const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+        int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + it*I*stride_row_x;
+        const char * xz = mmq_channel_x(x, x_table, x_table_off, fastdiv(zt, channel_ratio), stride_channel_x, offset_x);
 
         constexpr bool fixup = false; // All but (potentially) the last iterations write their data to dst rather than the fixup buffer.
         mul_mat_q_process_tile<type, J, fallback, fixup>
-            (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, 
+            (xz, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, 
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 
@@ -634,14 +713,25 @@ static __global__ void mul_mat_q(
 
     int tmp = fastdiv(kbc, blocks_per_ne00);
     uint2 tmp2 = fast_div_modulo(tmp, ntx);
-    const int jt = tmp2.y;
+    int jt = tmp2.y;
     tmp = tmp2.x;
     tmp2 = fast_div_modulo(tmp, nchannels_y);
-    const int zt = tmp2.y;
+    int zt = tmp2.y;
     tmp = tmp2.x;
     tmp2 = fast_div_modulo(tmp, nsamples_y);
     const int wt = tmp2.y;
-    const int it = tmp2.x;
+    int it = tmp2.x;
+    if (tile_map) {   // packed launches tile and never take a fixup; an entry past the list's end is empty
+        const int t = fastdiv(kbc, blocks_per_ne00);
+        jt = t / (int) nty;
+        it = t - jt * (int) nty;
+        const int e = tile_map[jt];
+        if (e < 0) {
+            return;
+        }
+        zt = e >> 16;
+        jt = e & 0xFFFF;
+    }
 
     // Defaults for regular matrix multiplication:
     int col_low    = 0;
@@ -683,11 +773,12 @@ static __global__ void mul_mat_q(
     const int tile_x_max_i = nrows_x  - it*I - 1;
     const int tile_y_max_j = col_diff - jt*J - 1;
 
-    const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
+    int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + it*I*stride_row_x;
+    const char * xz = mmq_channel_x(x, x_table, x_table_off, fastdiv(zt, channel_ratio), stride_channel_x, offset_x);
 
     constexpr bool fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     mul_mat_q_process_tile<type, J, fallback, fixup>
-        (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, 
+        (xz, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, 
          stride_row_x, ncols_y, stride_col_dst,
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 }
@@ -809,9 +900,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 
     for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {
-        if (jt*J + j < col_diff) {
-            ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
-        }
+        ids_dst_shared[j] = jt*J + j < col_diff ? ids_dst[col_low + jt*J + j] : 0; // the tile's own columns only: the table may end with the last
     }
     __syncthreads();
 
@@ -843,6 +932,10 @@ struct mmq_args {
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
+    bool pack_tiles;   // Basalt: a MoE launch over the experts' packed column tiles (mmq_pack_tiles)
+    // Basalt: channel c of x with a non-zero entry here lies at x_table[c] + x_table_off instead of c*stride_channel_x
+    // blocks into x (mmq_channel_x); null: every channel lies in x
+    const unsigned long long * x_table; int64_t x_table_off;
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -874,30 +967,46 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     mul_mat_q_raise_smem<type, J, fallback>(nbytes_shared);
 
-    const int nty  = (args.nrows_x   + config.I - 1) / config.I;
-    const int ntx  = (args.ncols_max + config.J - 1) / config.J;
-    const int ntzw = args.nchannels_y * args.nsamples_y;
-    const dim3 block_nums_xy_tiling(nty, ntx, ntzw);
-
     GGML_ASSERT(args.nchannels_y % args.nchannels_x == 0);
     GGML_ASSERT(args.nsamples_y  % args.nsamples_x  == 0);
-    const int channel_ratio = args.nchannels_y / args.nchannels_x;
+
+    // MoE with one sample (Basalt's experts), when the caller asks for it: the column tiles packed into one list
+    // (mmq_pack_tiles), at most one partial tile per expert beyond what the rows fill, the experts folded into it; such a
+    // launch always tiles (no fixup). A dense product run as one expert (ids the identity) keeps its grid: a few rows'
+    // stream-k splits K over the SMs.
+    ggml_cuda_pool & pool = ctx.pool(id);
+    ggml_cuda_pool_alloc<int32_t> tile_map(pool);
+    const bool packed = args.pack_tiles && args.ids_dst != nullptr && args.nsamples_y == 1 && args.nchannels_x == args.nchannels_y &&
+                        args.nchannels_y > 1 && args.nchannels_y <= 1024;
+    const int nty  = (args.nrows_x   + config.I - 1) / config.I;
+    int       ntx  = (args.ncols_max + config.J - 1) / config.J;
+    int       ntzw = args.nchannels_y * args.nsamples_y;
+    if (packed) {
+        ntx  = (int) std::min<int64_t>((args.ncols_dst + config.J - 1) / config.J + args.nchannels_y, (int64_t) ntx * args.nchannels_y);
+        ntzw = 1;
+        tile_map.alloc(ntx);
+        mmq_pack_tiles<<<1, 256, 0, stream>>>(args.expert_bounds, (int) args.nchannels_y, config.J, tile_map.ptr, ntx);
+    }
+    const dim3 block_nums_xy_tiling(nty, ntx, ntzw);
+
+    const int channel_ratio = packed ? 1 : args.nchannels_y / args.nchannels_x;
     const int sample_ratio  = args.nsamples_y  / args.nsamples_x;
 
     const uint3 blocks_per_ne00_fd = init_fastdiv_values(args.ncols_x / ggml_cuda_type_traits<type>::qk);
     const uint3 ntx_fd             = init_fastdiv_values(ntx);
-    const uint3 nchannels_y_fd     = init_fastdiv_values(args.nchannels_y);
+    const uint3 nchannels_y_fd     = init_fastdiv_values(packed ? 1 : args.nchannels_y);
     const uint3 nsamples_y_fd      = init_fastdiv_values(args.nsamples_y);
     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
+    const int32_t * map = packed ? tile_map.ptr : nullptr;
 
     if (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
         mul_mat_q<type, J, fallback><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, 
+            (args.x, args.y, args.ids_dst, args.expert_bounds, map, args.dst, nullptr,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-             ntx_fd);
+             ntx_fd, args.x_table, args.x_table_off);
         return;
     }
 
@@ -906,13 +1015,12 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const int ntiles_dst = ntx * nty * ntzw;
     const int tiles_nwaves = (ntiles_dst + nsm - 1) / nsm;
     const int tiles_efficiency_percent = 100 * ntiles_dst / (nsm*tiles_nwaves);
-    const dim3 block_nums_stream_k(tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
+    const dim3 block_nums_stream_k(packed || tiles_efficiency_percent >= 90 ? ntiles_dst : nsm, 1, 1);
 
     GGML_ASSERT(ntiles_dst * blocks_per_ne00_fd.z < (1 << 30)); // Assert that variable kbc will not overflow.
 
     const bool fixup_needed = ntiles_dst % block_nums_stream_k.x != 0;
 
-    ggml_cuda_pool & pool = ctx.pool(id);
     ggml_cuda_pool_alloc<float> tmp_fixup(pool);
     if (fixup_needed) {
         tmp_fixup.alloc(block_nums_stream_k.x * config.J*config.I);
@@ -922,11 +1030,11 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
     mul_mat_q<type, J, fallback><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-        (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, 
+        (args.x, args.y, args.ids_dst, args.expert_bounds, map, args.dst, tmp_fixup.ptr,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
-         ntx_fd);
+         ntx_fd, args.x_table, args.x_table_off);
 
     if (!fixup_needed) {
         return;
@@ -1083,3 +1191,4 @@ MMQ_INSTANCES(extern, GGML_TYPE_IQ4_NL);
 MMQ_INSTANCES(extern, GGML_TYPE_MXFP4);
 MMQ_INSTANCES(extern, GGML_TYPE_IQ4_XS);
 MMQ_INSTANCES(extern, GGML_TYPE_NVFP4);
+MMQ_INSTANCES(extern, GGML_TYPE_S4_K);

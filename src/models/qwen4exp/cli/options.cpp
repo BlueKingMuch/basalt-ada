@@ -157,6 +157,8 @@ bool normalize_speculation_options(Options& o) {
         o.spec = 1;   // one-token windows; the verifier is still sized for 2 or more tokens
         o.suffix_draft = 0;
         o.mtp.clear();
+        o.dflash2.clear();
+        o.use_dflash2 = false;
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.

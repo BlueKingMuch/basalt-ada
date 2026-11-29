@@ -103,7 +103,7 @@ struct Bufs {
           *qabs = nullptr, *qcur = nullptr, *olat = nullptr, *vout = nullptr, *gate = nullptr, *ik = nullptr, *ikn = nullptr,
           *ivt = nullptr, *igt = nullptr, *iq = nullptr, *iw = nullptr, *gu = nullptr, *h = nullptr, *rlog = nullptr, *rw = nullptr,
           *xlat = nullptr, *lat_out = nullptr, *moe_out = nullptr, *sh = nullptr, *erows = nullptr, *ekv = nullptr, *evalid = nullptr,
-          *pair_rows = nullptr, *h_e = nullptr, *h_evalid = nullptr;
+          *pair_rows = nullptr, *h_e = nullptr, *h_erows = nullptr, *h_evalid = nullptr;
     uint8_t *eraw = nullptr, *h_eraw = nullptr;
     int32_t *icells = nullptr, *meta_d = nullptr, *meta_h = nullptr, *ids = nullptr, *pair_map = nullptr, *pair_ident = nullptr,
             *mmq_ident = nullptr;
@@ -401,14 +401,16 @@ public:
         b.gu = f(gu_n); b.h = f(h_n);
         b.rlog = f((int64_t) R * g_.n_expert); b.rw = f((int64_t) R * 16); b.ids = (int32_t*) f((int64_t) R * 16);
         b.xlat = f((int64_t) R * g_.n_latent); b.lat_out = f((int64_t) R * g_.n_latent); b.moe_out = b.xn; b.sh = b.cur;
+        const bool engram_scaled = m_.pack().engram.present && m_.pack().engram.scaled_rows;
         const int64_t eraw_row = m_.pack().engram.present ? (int64_t) m_.pack().engram.n_cols() * m_.pack().engram.row_values : 0;
         b.erows = f((int64_t) A * g_.n_embd); b.ekv = f((int64_t) A * 5 * E); b.evalid = f(A);
-        b.eraw = eraw_row > 0 ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
+        b.eraw = (eraw_row > 0 && !engram_scaled) ? (uint8_t*) f(((int64_t) A * eraw_row + 3) / 4) : nullptr;
         b.pair_rows = f((int64_t) R * g_.n_used * g_.n_latent);
         b.pair_map = (int32_t*) f((int64_t) R * g_.n_used); // the identity maps are the ids of MMQ products: a tile reads the ids of its 128 columns, past the last row of the product
         b.pair_ident = (int32_t*) f((int64_t) R * g_.n_used + kMmqTile);
         b.mmq_ident = (int32_t*) f(A + kMmqTile);
-        b.h_eraw = eraw_row > 0 ? (uint8_t*) pin(((int64_t) R * eraw_row + 3) / 4) : nullptr;
+        b.h_eraw = (eraw_row > 0 && !engram_scaled) ? (uint8_t*) pin(((int64_t) R * eraw_row + 3) / 4) : nullptr;
+        b.h_erows = engram_scaled ? pin((int64_t) R * eraw_row) : nullptr;
         b.h_e = pin((int64_t) R * E); b.h_evalid = pin(R);
         if (count) {
             f((int64_t) (std::max(basalt::prefill::mmq::q8_bytes(A, 16384), basalt::prefill::mmq::q8_bytes((int64_t) A * max_heads_, std::max(g_.kv_lora, g_.qk_dim))) + 3) / 4);
@@ -448,7 +450,7 @@ public:
         icells_ = b.icells; meta_d_ = b.meta_d; meta_h_ = b.meta_h; gu_ = b.gu; h_ = b.h; rlog_ = b.rlog; rw_ = b.rw; ids_ = b.ids;
         xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid; eraw_ = b.eraw;
         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
-        h_eraw_ = b.h_eraw; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
+        h_eraw_ = b.h_eraw; h_erows_ = b.h_erows; h_e_ = b.h_e; h_evalid_ = b.h_evalid;
     }
 
     // A prompt of `total` rows and the row buffers of a chunk (up to kMaxChunk rows). A short prompt (below kRingRows: an agent
@@ -464,6 +466,7 @@ public:
         }
         cudaStreamSynchronize(stream_);
         n_peer_rows_ = n_cpu_rows_ = n_stage_dev_ = n_stage_bus_ = n_stage_peer_ = n_cpu_exp_ = 0;
+        n_cpu_bytes_ = 0;
         t_cpu_run_ms_ = 0;
         t_cpu_wait_ms_ = t_peer_wait_ms_ = t_gpu_wait_ms_ = 0;
         t_pre_ms_ = t_moe_ms_ = t_build_ms_ = t_issue_ms_ = t_att_ms_ = t_ffn_ms_ = 0;
@@ -568,8 +571,9 @@ public:
                           "expert rows on the second card %lld, on the CPU %lld",
                           t_pre_ms_, t_moe_ms_, t_build_ms_, t_issue_ms_, t_eng_ms_, t_eng_read_ms_, t_eng_norm_ms_,
                           t_att_ms_, t_ffn_ms_, t_ring_ms_.load(), (long long) n_peer_rows_, (long long) n_cpu_rows_);
-        basalt::log::info("basalt hy4flash", "prompt experts: staged from the card %lld, from RAM over the bus %lld, from the second card %lld, on the CPU %lld (its thread %.0f ms, waited for %.0f ms), second card's share waited for %.0f ms, the stream after the launches %.0f ms",
-                          (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
+        basalt::log::info("basalt hy4flash", "prompt experts: staged from the card %lld, from RAM over the bus %lld, from the second card %lld, on the CPU %lld (%.3f GB, %lld rows, its thread %.0f ms, waited for %.0f ms), second card's share waited for %.0f ms, the stream after the launches %.0f ms",
+                          (long long) n_stage_dev_, (long long) n_stage_bus_, (long long) n_stage_peer_, (long long) n_cpu_exp_, n_cpu_bytes_ / 1e9, (long long) n_cpu_rows_,
+                          t_cpu_run_ms_.load(), t_cpu_wait_ms_, t_peer_wait_ms_, t_gpu_wait_ms_);
         use(sc_->dec);
         ring_close();
         big_.release();
@@ -755,7 +759,14 @@ public:
         }
         if (!open_prompt(std::max(r.total_tokens, r.n_tokens), err)) return {model::Status::Error, "hy4flash: " + err};
         if (tier_) { turn_h0_ = tier_->hits(); turn_l0_ = tier_->lookups(); }
-        const int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
+        int chunk = m_.diag_rows() > 0 ? std::min(rows_, m_.diag_rows()) : rows_;
+        // A part longer than a chunk goes in chunks of equal size: a chunk of kRingRows rows or more stages every expert of
+        // every layer however few rows it has, so a short last chunk paid a whole pass over the bus for its few rows.
+        if (r.n_tokens > chunk && m_.diag_rows() <= 0) {
+            const int n = (r.n_tokens + chunk - 1) / chunk;
+            const int even = (r.n_tokens + n - 1) / n;
+            if (even >= kRingRows) chunk = even;
+        }
         struct NextDrain {
             Session* s;
             ~NextDrain() {
@@ -1268,6 +1279,14 @@ private:
         else
             bk::copy_from_mapped(dst, src, n, stream_);
     }
+    // n floats from device memory to device memory. A prompt chunk moves them with a kernel for the same reason: a driver copy on
+    // this stream waits behind the next layer's expert copies, and the layer's kernels wait behind it. A window copies as before.
+    void move_f32(float* dst, const float* src, int64_t n) {
+        if (rows_ <= kMaxWindow || n % 4 || (uintptr_t) src % 16 || (uintptr_t) dst % 16)
+            cudaMemcpyAsync(dst, src, (size_t) n * 4, cudaMemcpyDeviceToDevice, stream_);
+        else
+            bk::copy_from_mapped(dst, src, n, stream_);
+    }
 
     // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
     void gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
@@ -1323,6 +1342,7 @@ private:
             p.ids = heads_ids_;
             p.total_rows = (int64_t) H * R;
             p.max_rows = R;
+            p.pack = true;
             p.dst = y;
             p.ld_dst = rows;
             mmq_.run(p, stream_);
@@ -1582,8 +1602,8 @@ private:
             const int n1 = (int) std::min<int64_t>(sg.rows, kRawRing - s0);
             const size_t at = (size_t) sg.row0 * D;
             for (auto [src, dst] : {std::pair<const float*, float*>{ivt_ + at, c.ival_[(size_t) l]}, {igt_ + at, c.igate_[(size_t) l]}}) {
-                cudaMemcpyAsync(dst + (size_t) s0 * D, src, (size_t) n1 * D * 4, cudaMemcpyDeviceToDevice, stream_);
-                if (n1 < sg.rows) cudaMemcpyAsync(dst, src + (size_t) n1 * D, (size_t) (sg.rows - n1) * D * 4, cudaMemcpyDeviceToDevice, stream_);
+                move_f32(dst + (size_t) s0 * D, src, (int64_t) n1 * D);
+                if (n1 < sg.rows) move_f32(dst, src + (size_t) n1 * D, (int64_t) (sg.rows - n1) * D);
             }
             const int64_t p0 = sg.pos0, last = p0 + sg.rows - 1;
             const int64_t g0 = p0 >= 3 ? (p0 - 3 + P - 1) / P : 0, g1 = last >= 3 ? (last - 3) / P : -1;
@@ -1775,7 +1795,16 @@ private:
             ring_copied_[i] = ring_done_[i] = nullptr;
         }
     }
-    // The main card's experts of tier layer `tl` packed into its slot, on the copy stream once the layer that used the slot is done.
+    // A blob the card holds already goes to its staging place through a kernel on the main stream: there it runs after the
+    // launches that last read the place and before the ones that read it next, with no event. The driver's device to device
+    // copy took about 160 us a blob (17 GB/s on an RTX 4080 SUPER under WDDM) and held the copy stream, so the bus copies
+    // queued behind it waited.
+    void stage_from_card(uint8_t* dst, const uint8_t* src, size_t bytes) {
+        if ((((uintptr_t) dst | (uintptr_t) src | bytes) & 15) == 0) bk::copy_from_mapped((float*) dst, (const float*) src, (int64_t) (bytes / 4), stream_);
+        else cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream_);
+    }
+    // All the experts of tier layer `tl` into its slot: the ones in RAM on the copy stream once the layer that used the slot is
+    // done, the ones on the card on the main stream (see stage_from_card).
     bool ring_copy(int tl) {
         const int slot = tl & 1;
         const ExpertLayer& el = m_.pack().experts[(size_t) (tl + g_.n_dense)];
@@ -1817,7 +1846,7 @@ private:
                 p += n;
                 continue;
             }
-            if (src.dev) cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
+            if (src.dev) stage_from_card(dst, src.dev, el.blob_bytes);
             else if (src.peer) cudaMemcpyPeerAsync(dst, m_.device(), src.peer, tier_->peer_for(tl)->device(), el.blob_bytes, copy_);
             else return false;
             pos[(size_t) e] = p;
@@ -1860,18 +1889,27 @@ private:
     // A short chunk's experts the CPU computes: their jobs, (token, slot) pairs in row order, and the thread that runs them.
     static constexpr int kCpuRows = 8;          // a RAM expert with this few rows in a short chunk may go to the CPU
     static constexpr int kCpuMaxRows = 1024;    // the most rows the CPU takes of a layer
-    // The split's prices (prefill::cpu_take): the CPU's expert-weight read rate per pool worker, and the share of its link's
-    // rate at which the main card stages and runs RAM experts.
+    // The split's prices (prefill::cpu_take), measured on an RTX 5090 (x8 PCIe 5) with 15 pool workers over short turns: the CPU reads
+    // about 2.67 GB/s of expert weights a worker; the main card stages and runs RAM experts at 0.85 of its link's rate. The CPU's two
+    // are the machine's (its memory and its cores): --prefill-cpu-gbps and --prefill-cpu-row-us set them for the whole pool.
     static constexpr double kCpuWorkerBytesPerMs = 2.67e6, kCpuMsPerRow = 0.006, kCardLinkShare = 0.85;
     double link_bytes_ = -1;   // the main card's link (NVML), read once
     prefill::CpuBusRates cpu_rates() {
         if (link_bytes_ < 0) link_bytes_ = core::device_rates(m_.device()).link_bytes;
         prefill::CpuBusRates r;
-        r.cpu_bytes_per_ms = kCpuWorkerBytesPerMs * tier_->pool()->workers();
-        r.cpu_ms_per_row = kCpuMsPerRow;
+        r.cpu_bytes_per_ms = m_.prefill_cpu_gbps() > 0 ? m_.prefill_cpu_gbps() * 1e6 : kCpuWorkerBytesPerMs * tier_->pool()->workers();
+        r.cpu_ms_per_row = m_.prefill_cpu_row_us() >= 0 ? m_.prefill_cpu_row_us() / 1e3 : kCpuMsPerRow;
         r.card_bytes_per_ms = link_bytes_ / 1000.0 * kCardLinkShare;
+        if (!rates_said_) {
+            rates_said_ = true;
+            basalt::log::info("basalt hy4flash", "prompt split: the CPU pool priced at %.2f GB/s and %.1f us a row (%s), the card at %.2f GB/s",
+                              r.cpu_bytes_per_ms / 1e6, r.cpu_ms_per_row * 1e3,
+                              m_.prefill_cpu_gbps() > 0 || m_.prefill_cpu_row_us() >= 0 ? "--prefill-cpu-gbps / --prefill-cpu-row-us" : "the defaults",
+                              r.card_bytes_per_ms / 1e6);
+        }
         return r;
     }
+    bool rates_said_ = false;
     struct CpuShare {
         std::vector<kernels::cpu::ExpertJobMulti> jobs;
         std::vector<int32_t> pair, act_tokens;
@@ -1958,6 +1996,7 @@ private:
             return false;
         }
         n_cpu_exp_ += (int64_t) s.jobs.size();
+        n_cpu_bytes_ += (double) s.jobs.size() * (double) m_.pack().experts[(size_t) (tl + g_.n_dense)].blob_bytes;
         s.th = std::thread([this, tl, &s, L, tc = now_ms()] {
             const kernels::cpu::NativeFmt& f = tier_->fmt(tl);
             for (size_t i = 0; i < s.act_tokens.size(); ++i)
@@ -1982,11 +2021,11 @@ private:
         sl.down_off = lay.down_off;
         const int F = g_.n_ff_exp;
         const float limit = g_.clamp_exp[(size_t) l];
-        const bool fp4 = el.gu_type == kTypeNvfp4;
-        const size_t stride = stride_, tail = (size_t) el.blob_bytes - 16;
+        const bool fp4 = el.gu_type == kTypeNvfp4, div = lay.div != 0;   // NVFP4's scales or the S_K divisors
+        const size_t stride = stride_, tail = div ? lay.bytes - lay.div : (size_t) el.blob_bytes - 16;
         sl.act = [=](const float* gu, float* h, const prefill::PeerShare::Launch& x, void* stream) {
-            const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n};
-            swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 ? &t : nullptr);
+            const ExpertTails t{x.stage + stride * (size_t) x.q0, stride, tail, x.bounds, x.n, div};
+            swiglu_split_clamped(gu, h, x.rows, F, limit, stream, fp4 || div ? &t : nullptr);
         };
         return sl;
     }
@@ -2052,13 +2091,14 @@ private:
     }
     std::vector<std::vector<uint8_t>> away_;
     int64_t n_stage_dev_ = 0, n_stage_bus_ = 0, n_stage_peer_ = 0, n_cpu_exp_ = 0;   // a prompt's staged experts by source, its CPU experts
+    double n_cpu_bytes_ = 0;                                                         // and their weights' bytes
     std::atomic<double> t_cpu_run_ms_{0};
     double t_cpu_wait_ms_ = 0, t_peer_wait_ms_ = 0, t_gpu_wait_ms_ = 0;
     int64_t n_peer_rows_ = 0, n_cpu_rows_ = 0;   // a prompt's expert rows the second card and the CPU computed   // [tier layer] the experts the second card computes in this chunk (ringed)
 
     void issue_engram_layer(size_t e) {
         const EngramInfo& en = m_.pack().engram;
-        const int n_cols = en.n_cols(), W = en.row_values;
+        const int n_cols = en.n_cols(), RB = (int) en.row_bytes;   // raw bytes a row (Strata's rows carry their scale)
         Prefetch& p = pf_[e];
         p.valid.assign((size_t) pf_R_, 1.f);
         p.at.assign((size_t) pf_R_, -1);
@@ -2073,7 +2113,7 @@ private:
             p.at[(size_t) t] = (int) i;
         }
         if (pf_own_.empty()) return;
-        p.raw.resize(pf_own_.size() * n_cols * W);
+        p.raw.resize(pf_own_.size() * n_cols * RB);
         p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
         p.issued = true;
     }
@@ -2081,7 +2121,7 @@ private:
     void prefetch_next_chunk_engram() {
         const EngramInfo& en = m_.pack().engram;
         if (en.layers.empty() || next_chunk_R_ <= 0 || !next_chunk_toks_) return;
-        const int n_cols = en.n_cols(), W = en.row_values, R = next_chunk_R_;
+        const int n_cols = en.n_cols(), RB = (int) en.row_bytes, R = next_chunk_R_;
         const int64_t pos0 = next_chunk_pos0_;
         const int32_t* toks = next_chunk_toks_;
         Prefetch& p = next_pf_;
@@ -2096,7 +2136,7 @@ private:
             engram_ids(en, 0, toks[t], p1, p2, pos, false, ids.data() + (size_t) t * n_cols, p.valid[(size_t) t]);
             p.at[(size_t) t] = t;
         }
-        p.raw.resize((size_t) R * n_cols * W);
+        p.raw.resize((size_t) R * n_cols * RB);
         p.tk = m_.engram_reader().issue(ids.data(), ids.size(), p.raw.data());
         p.issued = true;
         next_pf_pos0_ = pos0;
@@ -2157,7 +2197,7 @@ private:
     void issue_early(int64_t pos, int32_t tok, int32_t p1, int32_t p2) {
         const EngramInfo& en = m_.pack().engram;
         if (en.layers.empty() || early_.size() >= (size_t) kMaxWindow) return;
-        const int n_cols = en.n_cols(), W = en.row_values, ne = (int) en.layers.size();
+        const int n_cols = en.n_cols(), RB = (int) en.row_bytes, ne = (int) en.layers.size();
         EarlyRow r;
         r.pos = pos;
         r.tok = tok;
@@ -2165,7 +2205,7 @@ private:
         r.p2 = p2;
         std::vector<uint32_t> ids((size_t) ne * n_cols);
         for (int e = 0; e < ne; ++e) engram_ids(en, e, tok, p1, p2, pos, false, ids.data() + (size_t) e * n_cols, r.valid);
-        r.raw.resize((size_t) ne * n_cols * W);
+        r.raw.resize((size_t) ne * n_cols * RB);
         r.tk = m_.engram_reader().issue(ids.data(), ids.size(), r.raw.data());
         early_.push_back(std::move(r));
     }
@@ -2211,16 +2251,16 @@ private:
             Lap wait{time_prompt ? &t_eng_read_ms_ : nullptr, time_prompt ? now_ms() : 0};
             return m_.engram_reader().collect(ticket, err);
         };
-        const int n_cols = en.n_cols(), W = en.row_values;
-        const size_t row_bytes = (size_t) n_cols * W;
-        // Each step writes its own slice of h_eraw_ / h_evalid_, so only the first step of an Engram layer waits on the
+        const int n_cols = en.n_cols(), W = en.row_values, RB = (int) en.row_bytes;
+        const size_t raw_tok_bytes = (size_t) n_cols * RB;
+        const bool scaled = en.scaled_rows;   // Strata's rows: an f32 scale, then W int8 values (else W E4M3 codes)
+        // Each step writes its own slice of h_eraw_ / h_erows_ / h_evalid_, so only the first step of an Engram layer waits on the
         // previous Engram layer's upload (which ran several layers earlier and has already landed).
         if (off == 0 && eng_ev_) cudaEventSynchronize(eng_ev_);
         Prefetch* pf = (size_t) e < pf_.size() ? &pf_[(size_t) e] : nullptr;
         std::vector<uint8_t> own_raw;
         const uint8_t* raw = nullptr;
         float* h_val = h_evalid_ + off;
-        uint8_t* h_dst = h_eraw_ + (size_t) off * row_bytes;
         bool all_pf = pf != nullptr;
         if (pf) {
             if (pf->issued && !pf->collected) {
@@ -2248,34 +2288,74 @@ private:
                 engram_ids(en, e, tokens[t], p1, p2, pos, false, ids.data() + (size_t) t * n_cols, valid);
                 h_val[t] = valid;
             }
-            own_raw.resize((size_t) R * row_bytes);
+            own_raw.resize((size_t) R * raw_tok_bytes);
             ngram::PleReader& rd = m_.engram_reader();
             const ngram::PleReader::Ticket tk = rd.issue(ids.data(), ids.size(), own_raw.data());
             if (!collect(tk)) return false;
             raw = own_raw.data();
         }
-        // Pack the raw E4M3 rows into pinned staging (1/4 the bytes of fp32) and run E4M3 dequant + RMSNorm on the GPU.
         const double norm_start = time_prompt ? now_ms() : 0;
-        if (!pf) {
-            std::memcpy(h_dst, raw, (size_t) R * row_bytes);
-        } else if (all_pf && R > 0) {
-            std::memcpy(h_dst, pf->raw.data() + (size_t) pf->at[(size_t) off] * row_bytes, (size_t) R * row_bytes);
-        } else {
-            for (int t = 0; t < R; ++t) {
-                const int k = early_of_[(size_t) (off + t)];
-                const uint8_t* src = k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * row_bytes
-                                            : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * row_bytes;
-                std::memcpy(h_dst + (size_t) t * row_bytes, src, row_bytes);
+        if (scaled) {
+            if (lookup_host_.empty()) lookup_host_.resize((size_t) n_cols * W * en.layers.size());
+            float* nrm = lookup_host_.data() + (size_t) e * n_cols * W;
+            if (lookup_loaded_.empty()) lookup_loaded_.assign(en.layers.size(), false);
+            if (!lookup_loaded_[(size_t) e]) {
+                basalt::core::device_copy(nrm, T(l, "engram_lookup_norm.weight")->ptr, (size_t) n_cols * W * 4, cudaMemcpyDeviceToHost);
+                lookup_loaded_[(size_t) e] = true;
             }
+            const auto rows_of = [&](int t) -> const uint8_t* {
+                if (!pf) return raw + (size_t) t * raw_tok_bytes;
+                const int k = early_of_[(size_t) (off + t)];
+                return k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * raw_tok_bytes
+                              : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * raw_tok_bytes;
+            };
+            float* h_dst_f = h_erows_ + (size_t) off * n_cols * W;
+            for (int t = 0; t < R; ++t) {
+                const float valid = h_val[t];
+                const uint8_t* trow = rows_of(t);
+                for (int c = 0; c < n_cols; ++c) {
+                    float* row = h_dst_f + ((size_t) t * n_cols + c) * W;
+                    const uint8_t* src = trow + (size_t) c * RB;
+                    float s;
+                    std::memcpy(&s, src, 4);
+                    float ss = 0.f;
+                    for (int d = 0; d < W; ++d) {
+                        row[d] = (float) (int8_t) src[4 + d] * s;
+                        ss += row[d] * row[d];
+                    }
+                    const float r = 1.0f / std::sqrt(ss / (float) W + 1.1920929e-07f);
+                    for (int d = 0; d < W; ++d) row[d] = row[d] * r * nrm[(size_t) c * W + d] * valid;
+                }
+            }
+            if (time_prompt) t_eng_norm_ms_ += now_ms() - norm_start;
+            put_f32(erows_, h_dst_f, (int64_t) R * n_cols * W);
+            put_f32(evalid_, h_val, R);
+            if (!eng_ev_) cudaEventCreateWithFlags(&eng_ev_, cudaEventDisableTiming);
+            cudaEventRecord(eng_ev_, stream_);
+        } else {
+            // Pack the raw E4M3 rows into pinned staging (1/4 the bytes of fp32) and run E4M3 dequant + RMSNorm on the GPU.
+            uint8_t* h_dst = h_eraw_ + (size_t) off * raw_tok_bytes;
+            if (!pf) {
+                std::memcpy(h_dst, raw, (size_t) R * raw_tok_bytes);
+            } else if (all_pf && R > 0) {
+                std::memcpy(h_dst, pf->raw.data() + (size_t) pf->at[(size_t) off] * raw_tok_bytes, (size_t) R * raw_tok_bytes);
+            } else {
+                for (int t = 0; t < R; ++t) {
+                    const int k = early_of_[(size_t) (off + t)];
+                    const uint8_t* src = k >= 0 ? early_[(size_t) k].raw.data() + (size_t) e * raw_tok_bytes
+                                                : pf->raw.data() + (size_t) pf->at[(size_t) (off + t)] * raw_tok_bytes;
+                    std::memcpy(h_dst + (size_t) t * raw_tok_bytes, src, raw_tok_bytes);
+                }
+            }
+            if (time_prompt) t_eng_norm_ms_ += now_ms() - norm_start;
+            const size_t copy_bytes = (size_t) R * raw_tok_bytes;
+            if (copy_bytes % 4 == 0) put_f32((float*) eraw_, (const float*) h_dst, (int64_t) (copy_bytes / 4));
+            else cudaMemcpyAsync(eraw_, h_dst, copy_bytes, cudaMemcpyHostToDevice, stream_);
+            put_f32(evalid_, h_val, R);
+            if (!eng_ev_) cudaEventCreateWithFlags(&eng_ev_, cudaEventDisableTiming);
+            cudaEventRecord(eng_ev_, stream_);
+            engram_norm_e4m3(eraw_, F(l, "engram_lookup_norm.weight"), evalid_, R, n_cols, W, erows_, stream_);
         }
-        if (time_prompt) t_eng_norm_ms_ += now_ms() - norm_start;
-        const size_t copy_bytes = (size_t) R * row_bytes;
-        if (copy_bytes % 4 == 0) put_f32((float*) eraw_, (const float*) h_dst, (int64_t) (copy_bytes / 4));
-        else cudaMemcpyAsync(eraw_, h_dst, copy_bytes, cudaMemcpyHostToDevice, stream_);
-        put_f32(evalid_, h_val, R);
-        if (!eng_ev_) cudaEventCreateWithFlags(&eng_ev_, cudaEventDisableTiming);
-        cudaEventRecord(eng_ev_, stream_);
-        engram_norm_e4m3(eraw_, F(l, "engram_lookup_norm.weight"), evalid_, R, n_cols, W, erows_, stream_);
         gemm(T(l, "engram_kv.weight"), erows_, ekv_, n_cols * W, 5 * g_.n_embd, R);
         EngramArgs a;
         a.n_embd = g_.n_embd;
@@ -2581,9 +2661,14 @@ private:
         const size_t n_pairs = (size_t) R * K;
         hid_.resize(n_pairs);
         const double t0 = now_ms();
+        // the routed ids come back through the mapped staging, by a kernel behind everything queued (which has read what was
+        // staged there): a driver copy would wait behind the next layer's expert copies, and this layer's experts behind it
+        const bool mapped = stage_d_ && hid_.size() <= kStageInts && hid_.size() % 4 == 0 && (uintptr_t) ids_ % 16 == 0;
+        if (mapped) bk::copy_from_mapped((float*) stage_d_, (const float*) ids_, (int64_t) hid_.size(), st);
         cudaStreamSynchronize(st);
         stage_at_ = 0;   // the stream has drained: what was staged is read
-        basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
+        if (mapped) std::memcpy(hid_.data(), stage_h_, hid_.size() * 4);
+        else basalt::core::device_copy(hid_.data(), ids_, hid_.size() * 4, cudaMemcpyDeviceToHost);
         const double t1 = now_ms();
         t_pre_ms_ += t1 - t0;
         const int NE = g_.n_expert;
@@ -2679,13 +2764,17 @@ private:
             p.ids = pair_ident_;
             p.total_rows = rows;
             p.max_rows = max_rows;
+            p.pack = true;
             p.dst = gu_;
             p.ld_dst = p.w_rows;
             mmq_.run(p, st);
-            // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out
+            // an NVFP4 blob's per-expert scales (its last 16 bytes), which the MMQ products leave out, or an S_K blob's
+            // SwiGLU divisors (its last n_ff fp16 values)
             ExpertTails tails;
             if (el.gu_type == kTypeNvfp4) tails = ExpertTails{blobs, stride_, (size_t) el.blob_bytes - 16, B.bounds, nb};
-            swiglu_split_clamped(gu_, h_, rows, F, g_.clamp_exp[(size_t) l], st, el.gu_type == kTypeNvfp4 ? &tails : nullptr);
+            else if (lay.div) tails = ExpertTails{blobs, stride_, lay.bytes - lay.div, B.bounds, nb, true};
+            swiglu_split_clamped(gu_, h_, rows, F, g_.clamp_exp[(size_t) l], st,
+                                 el.gu_type == kTypeNvfp4 || lay.div ? &tails : nullptr);
             mmq::quantize(h_, nullptr, xq2_, el.d_type, F, F, rows, st);
             mmq::Product d;
             d.w = blobs + lay.down_off;
@@ -2699,6 +2788,7 @@ private:
             d.ids = pair_ident_ + pos;
             d.total_rows = rows;
             d.max_rows = max_rows;
+            d.pack = true;
             d.dst = pair_rows_;
             d.ld_dst = L;
             mmq_.run(d, st);
@@ -2770,7 +2860,7 @@ private:
                 uint8_t* dst = B.blobs + stride_ * (size_t) q;
                 const core::ExpertTier::Source src = tier_->locate(tl, e);
                 if (src.dev) {
-                    cudaMemcpyAsync(dst, src.dev, el.blob_bytes, cudaMemcpyDeviceToDevice, copy_);
+                    stage_from_card(dst, src.dev, el.blob_bytes);
                     ++n_stage_dev_;
                 } else if (src.pinned) {
                     cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
@@ -3403,7 +3493,7 @@ private:
     void* xq_n_ = nullptr;   // quant_n
     void *q8_ = nullptr, *ex_xq_ = nullptr, *ex_scr_ = nullptr, *ex_plan_ = nullptr, *ex_plan2_ = nullptr;
     float* ex_rows_ = nullptr;
-    float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_evalid_ = nullptr;
+    float *h_x_ = nullptr, *d_x_ = nullptr, *h_rows_ = nullptr, *d_rows_ = nullptr, *h_e_ = nullptr, *h_erows_ = nullptr, *h_evalid_ = nullptr;
     uint8_t *eraw_ = nullptr, *h_eraw_ = nullptr;
     std::vector<int32_t> hid_, by_off_, by_cur_, by_pairs_, map_h_, tok_buf_, bounds_buf_;
     const float** rowptr_d_ = nullptr;
@@ -3439,6 +3529,8 @@ private:
         core::ExpertTier::Use use[kLookupK];
     } pend_;
     std::shared_ptr<core::ExpertTier> tier_;
+    std::vector<float> lookup_host_;
+    std::vector<bool> lookup_loaded_;
     std::vector<uint8_t*> cache_;   // a sparse layer's rows in the --kv format, a window layer's fp16
     std::vector<float*> ival_, igate_;
     std::vector<uint16_t*> ipool_;   // fp16 pooled keys

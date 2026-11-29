@@ -50,11 +50,15 @@ is slow (2.8 tok/s with 172.8 GiB of experts on the SSD, 121 GiB of RAM, 400 W +
 - **Context:** `--max-context` from 1,024 up to the pack's 1,048,576, default 8,192. Caches grow with position (a short chat maps
   a few MiB, a 1M context about 0.97 GiB) into the memory the tier leaves free. A value past the maximum, or whose caches need more
   than half the free memory, is refused; a quarter or more gives a warning.
-- **VRAM:** the tier is sized once, at the start, and its size does not change while serving: a prompt borrows slots inside that
-  total and gives the same number back. `--expert-cache` is a count per all layers (divided by the layer count): honoured exactly,
-  or the start is refused with one line (what fits, the free VRAM, the reserve); `auto` takes what fits. `--vram-reserve-mib` or
-  `POST /v1/vram` sets what stays free and plans the size again once, from the free memory then. The caches, prompts and images
-  take the tier's copies first (homes stay) and halve their chunks to fit above the reserve.
+- **VRAM:** the startup plan sets the expert slots that fit beside a short prompt. With `--expert-cache auto`, decode opens
+  extra copies from the free VRAM after the first window, in rows of one slot per layer down to the reserve; the last row
+  holds one slot of each of the first layers its memory allows. Whatever needs memory takes copies back, the last row
+  first and the slots planned at startup (one block) only when no row is left: a prompt as many as its workspaces need (a
+  short one at its own length, a long one for the fewest passes the card allows), an image as many as its encoder needs,
+  the caches' growth one row at a time. A prompt's workspaces go back when it ends; the planned block reopens and refills
+  from routing order, the rows start empty and fill as experts are used. An explicit expert count (divided by the layer
+  count) is honoured exactly at startup or refused with the number that fits. `--vram-reserve-mib` or `POST /v1/vram` sets
+  the reserve and replans the startup-size slots. The tier keeps experts with a home on the GPU through prompts.
   `--vision dynamic` has no card memory at rest: a request's pictures borrow the encoder's weights and work buffers from the tier's copies
   beside the homes (all the copies when those do not hold them), and the tier takes them back and refills them when the pictures are read.
   The homes keep 1.5 GiB free beside them when the pack carries a projector, with vision on or off, so the plan is the same either way.
@@ -77,10 +81,12 @@ modes it runs.
 
 ## Long prompts
 
-- Chunks are 16,384 tokens, halved down to 256 to fit memory.
-- A read of more than 2,048 tokens gives back the copies the main card holds beside the short-prompt workspaces; from 4,096 tokens,
-  a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills from routing
-  order; if the card can no longer hold them, that is an error, not a smaller tier.
+- A read of more than 2,048 tokens takes the fewest passes the free memory allows, with its tokens split evenly over them; a
+  pass holds at most 32,768 tokens (16,384 with a peer card). Each pass reads every expert it routes to once. A shorter read
+  works in chunks of 1,024 tokens, halved to fit memory.
+- A read of more than 2,048 tokens gives back the copies its workspaces need (with a peer card, all of them); from 4,096
+  tokens, a main card without homes gives back all its slots. Afterwards the same number of slots reopens, empty, and refills
+  from routing order; if the card can no longer hold them, that is an error, not a smaller tier.
 - With a peer card, each layer of a chunk splits its experts: the card holding that layer computes its own and a share of the
   RAM ones, read over its own PCIe link, while the main card computes the rest; the share is priced from each card's link and SM
   clock. Each peer card's prompt buffers come out of its own memory before its slots are sized.
@@ -95,7 +101,11 @@ On when the pack has the DSpark drafter. One block pass drafts up to 5 tokens an
 window takes the drafts that pay: of the windows of 1 to 6 rows, the one with the most expected tokens per millisecond, from those
 chances (calibrated by how often drafts of that chance were accepted) and the round times this machine measured for each window
 size (`include/basalt/spec/draft_policy.hpp`). The block drafts at most one token more than the last window used, and at least 2.
-`--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off. Each
+`--spec N` caps the window (default 6: the last accepted token plus the whole block; at most 8). `--spec 0` turns it off.
+`--suffix-draft N` (default 3, `0` = off) also offers the tokens that followed an earlier repeat of the last N or more tokens of
+the context (prompt lookup); the window takes them when its first token is the drafter's and they promise more tokens per
+millisecond. Every row is drawn on its own and compared with its draft, so lookup changes which drafts a window verifies, not
+how its tokens are drawn. Each
 drafter stage keeps its 32 most routed experts (`--draft-experts`, default 32; 64, 96, 128 or 0 for all), ranked by
 `data/profiles/deepseek41-40x384-dspark.prof`. The start line:
 

@@ -48,8 +48,11 @@ struct EngramInfo {
     bool present = false;
     uint64_t file_offset = 0;      ///< absolute offset of row 0
     uint64_t rows = 0;
-    uint32_t row_bytes = 96;       ///< F8_E4M3 values, one byte each
+    uint32_t row_bytes = 96;       ///< F8_E4M3 values, one byte each (Strata's rows: 4 + row_values)
     int row_values = 96;
+    std::string path;              ///< the file the rows are in; empty: the pack (Strata's packs keep them in their Engram file)
+    uint32_t rows_per_page = 0;    ///< Strata's rows: whole rows in 4 KiB pages, the page's rest unused; 0: rows end to end
+    bool scaled_rows = false;      ///< Strata's rows: an f32 scale, then row_values int8 values (else E4M3 codes)
     std::vector<int> layers;
     int n_gram = 3, n_head = 8, pad_token_id = 0;
     std::vector<uint64_t> mult, primes, offsets;

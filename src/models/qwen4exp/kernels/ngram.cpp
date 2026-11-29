@@ -103,13 +103,35 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
 }
 
 // ---------------------------------------------------------------------------------------------------
-enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 };
+namespace {
+struct Fp8Table {
+    float v[256];
+    Fp8Table() {
+        for (int x = 0; x < 256; ++x) {
+            const int sign = x >> 7, exponent = (x >> 3) & 15, mantissa = x & 7;
+            float f;
+            if (exponent == 15 && mantissa == 7) f = 0.0f;
+            else if (exponent == 0) f = std::ldexp((float) mantissa / 8.0f, -6);
+            else f = std::ldexp(1.0f + (float) mantissa / 8.0f, exponent - 7);
+            v[x] = sign ? -f : f;
+        }
+    }
+};
+const Fp8Table kFp8;
+}  // namespace
+
+void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out160) {
+    for (int j = 0; j < PLE_HEAD_DIM; ++j) out160[j] = kFp8.v[row[j]] * scale;
+}
+
+enum class PleFormat { IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, F8_E4M3 };
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
     PleFormat fmt = PleFormat::IQ4_NL;
+    float scale = 1.0f;
     mutable std::atomic<uint64_t> bytes_read{0};
     // Direct mode: the mapping above is released after the header parse and every row comes
     // from an SSD read into `raw` (see PleReader).
@@ -132,6 +154,7 @@ struct PleTable::Impl {
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const {
         switch (fmt) {
+        case PleFormat::F8_E4M3: fp8_e4m3_dequant_row(row, scale, out160); break;
         case PleFormat::Q5_0:
             for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) basalt::dequantize_q5_0(row + (size_t) b * 22, out160 + b * 32);
             break;
@@ -183,18 +206,32 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    // IQ4_NL, Q5_0, Q5_1, Q8_0 or BF16 rows
+    // IQ4_NL, Q5_0, Q5_1, Q8_0, BF16, or marked FP8 (I8) rows
     if (std::strcmp(t->type_name(), "IQ4_NL") == 0) impl_->fmt = PleFormat::IQ4_NL;
     else if (std::strcmp(t->type_name(), "Q5_0") == 0) impl_->fmt = PleFormat::Q5_0;
     else if (std::strcmp(t->type_name(), "Q5_1") == 0) impl_->fmt = PleFormat::Q5_1;
     else if (std::strcmp(t->type_name(), "Q8_0") == 0) impl_->fmt = PleFormat::Q8_0;
     else if (std::strcmp(t->type_name(), "BF16") == 0) impl_->fmt = PleFormat::BF16;
-    else {
-        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q5_0, Q5_1, Q8_0 or BF16";
+    else if (std::strcmp(t->type_name(), "I8") == 0) {
+        const MetaValue* f = impl_->file->get("strata.ple.format");
+        const MetaValue* s = impl_->file->get("strata.ple.scale");
+        const bool scalar = s && (s->type == MetaType::F32 || s->type == MetaType::F64);
+        const float scale = scalar ? (float) s->num() : 0.0f;
+        if (!f || f->type != MetaType::STRING || f->s != "f8_e4m3" ||
+            !std::isfinite(scale) || !(scale > 0.0f)) {
+            err = "I8 PLE requires strata.ple.format = f8_e4m3 and a finite positive floating-point strata.ple.scale";
+            close();
+            return false;
+        }
+        impl_->fmt = PleFormat::F8_E4M3;
+        impl_->scale = scale;
+    } else {
+        err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not IQ4_NL, Q5_0, Q5_1, Q8_0, BF16 or marked FP8 (I8)";
         close();
         return false;
     }
-    impl_->rb = impl_->fmt == PleFormat::Q8_0 ? PLE_ROW_BYTES_Q8_0
+    impl_->rb = impl_->fmt == PleFormat::F8_E4M3 ? PLE_ROW_BYTES_FP8
+              : impl_->fmt == PleFormat::Q8_0 ? PLE_ROW_BYTES_Q8_0
               : impl_->fmt == PleFormat::Q5_0 ? PLE_ROW_BYTES_Q5_0
               : impl_->fmt == PleFormat::Q5_1 ? PLE_ROW_BYTES_Q5_1
               : impl_->fmt == PleFormat::BF16 ? PLE_ROW_BYTES_BF16 : PLE_ROW_BYTES;
@@ -313,12 +350,13 @@ void PleTable::close() {
     impl_->n_rows = 0;
     impl_->rb = PLE_ROW_BYTES;
     impl_->fmt = PleFormat::IQ4_NL;
+    impl_->scale = 1.0f;
 }
 
 bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
 bool PleTable::locked() const { return impl_->locked; }
 const char* PleTable::format() const {
-    return impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
+    return impl_->fmt == PleFormat::F8_E4M3 ? "F8_E4M3" : impl_->fmt == PleFormat::Q8_0 ? "Q8_0" : impl_->fmt == PleFormat::Q5_0 ? "Q5_0"
            : impl_->fmt == PleFormat::Q5_1 ? "Q5_1"
            : impl_->fmt == PleFormat::BF16 ? "BF16" : "IQ4_NL";
 }

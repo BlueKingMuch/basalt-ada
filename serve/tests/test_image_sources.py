@@ -23,6 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import build_parser, model_settings, parse_settings  # noqa: E402
 from serve.engine import image_source  # noqa: E402
+from serve.engine.errors import EngineError  # noqa: E402
 from serve.engine.image_source import (ImageRefused, ImageSources, file_url_path, image_sources_of,  # noqa: E402
                                        is_public_address, load_image, parse_url_host, windows_path_refused)
 from serve.engine.mock import MockEngine  # noqa: E402
@@ -1477,6 +1478,15 @@ class WaitingImages(ImageServer):
         self.start()
         self.vision.encode = mock.Mock(side_effect=ValueError("the image could not be read"))
         self.assertEqual(self.post("/v1/chat/completions", openai_body(DATA))[0], 400)
+        self.assertEqual(self.svc.images_waiting, 0)
+
+    def test_work_files_the_encoder_could_not_write_are_a_500_with_their_text(self):
+        # not a connection dropped without an answer, which a client only retries
+        self.start()
+        self.vision.encode = mock.Mock(side_effect=EngineError("the image encoder's work files: No space left on device"))
+        status, body = self.post("/v1/chat/completions", openai_body(DATA))
+        self.assertEqual(status, 500, body)
+        self.assertIn("work files", body)
         self.assertEqual(self.svc.images_waiting, 0)
 
 

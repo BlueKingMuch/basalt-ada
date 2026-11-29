@@ -68,7 +68,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
     if (!en.layers.empty()) {
         const size_t cols = (size_t) en.hash.n_cols();
         take(engram_rows, (size_t) prefillp::kEngramRows * cols * en.row_values);
-        engram_layer = (size_t) prefillp::kMaxChunk * cols * en.row_bytes;
+        engram_layer = (size_t) prefillp::kWideChunk * cols * en.row_bytes;
         for (std::vector<uint8_t>& r : engram_raw) take(r, engram_layer * en.layers.size());
     }
     // a picture's decode and patch rows grow in its slot's vectors while it is read and are freed with images_done: standing

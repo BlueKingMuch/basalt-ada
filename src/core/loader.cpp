@@ -703,7 +703,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                           ? cudaErrorInvalidDevice
                                           : cudaMemcpyAsync((uint8_t*) it.dev + out_off, src, (size_t) out_len,
                                                             cudaMemcpyHostToDevice, ds->stream);
-                if (e != cudaSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + ": " + cudaGetErrorString(e)); break; }
+                if (e != cudaSuccess) { fail(std::string("copy to device ") + std::to_string(it.device) + " file=" + std::to_string(it.file) + " offset=" + std::to_string(it.off) + " bytes=" + std::to_string(it.bytes) + " slice=" + std::to_string(out_off) + "+" + std::to_string(out_len) + ": " + cudaGetErrorString(e)); break; }
                 (void) cudaEventRecord(ds->ev[s], ds->stream);
                 pending[s] = true;
                 pending_dev[s] = it.device;

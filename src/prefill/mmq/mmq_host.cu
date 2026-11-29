@@ -1,6 +1,7 @@
 // The host side of the MMQ kernels: error reporting, the properties of each device and the cache of scratch buffers
 // that the stream-k fixup of a launch takes from, and the explicit load of a kernel.
 #include "mmq_common.cuh"
+#include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/core/on_device.hpp"
 
@@ -72,7 +73,12 @@ struct CachingPool : ggml_cuda_pool {
     explicit CachingPool(int dev) : device(dev) {}
     struct Buf { void * p; size_t size; bool used; };
     std::vector<Buf> bufs;
-    std::mutex mu;
+    mutable std::mutex mu;
+    size_t owned_bytes = 0;
+    size_t device_bytes() const {
+        std::lock_guard<std::mutex> lk(mu);
+        return owned_bytes;
+    }
     void * alloc(size_t size, size_t * actual_size) override {
         std::lock_guard<std::mutex> lk(mu);
         for (auto & b : bufs)
@@ -81,6 +87,7 @@ struct CachingPool : ggml_cuda_pool {
         void * p = nullptr;
         CUDA_CHECK(cudaMalloc(&p, size));
         bufs.push_back({p, size, true});
+        owned_bytes += size;
         *actual_size = size;
         return p;
     }
@@ -101,3 +108,11 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(i
 }
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {}
+
+uint64_t basalt::prefill::mmq::Context::device_bytes() const {
+    const auto& ctx = *(const ggml_backend_cuda_context*) ctx_;
+    uint64_t bytes = 0;
+    for (const auto& pool : ctx.pools)
+        if (pool) bytes += static_cast<const CachingPool*>(pool.get())->device_bytes();
+    return bytes;
+}

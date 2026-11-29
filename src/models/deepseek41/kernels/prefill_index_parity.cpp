@@ -313,7 +313,7 @@ void bench() {
 
 }  // namespace
 
-int main() {
+int main(int argc,char** argv) {
     Verdict v;
     test_gemm(v);
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
@@ -323,7 +323,9 @@ int main() {
         test_indexer(v);
     }
     g_fmt = CacheFormat::Fp8;
-    bench();
+    bool no_bench=false;
+    for(int i=1;i<argc;++i) no_bench=no_bench || !std::strcmp(argv[i],"--no-bench");
+    if(!no_bench) bench();
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

@@ -56,6 +56,10 @@ struct LayerWeights {
     const int32_t* slot_map = nullptr;       ///< device [n_expert]: each expert's slot in `experts`; null: the expert's own
     const int32_t* slot_full = nullptr;      ///< gpu-mode peer: slot_map with the second card's experts in their slots too (slot_map has -1 for them)
     const uint8_t* spill_host = nullptr;     ///< the RAM experts' blobs in slot order (pinned), null without a spill
+    /// device [n_expert], by slot: a RAM slot's paid card copy (0: none, and every kept slot's entry; publish_copy keeps
+    /// it). A chunk's fp16 products read a slot there instead of in `experts` (prefill/moe_f16 Product::table), and the
+    /// staging leaves such a slot out (InklingModel::stage, in_place).
+    unsigned long long* slot_copy = nullptr;
     const float* msg_query = nullptr;        ///< core layers: [kStreams][n_embd]
     const uint16_t* ctrl_down[kStreams] = {};   ///< BF16 [gate_rank][2 n_embd]
     const uint16_t* ctrl_gf[kStreams] = {};     ///< BF16 [2 n_embd][gate_rank]: the gain rows, then the forget rows
@@ -94,11 +98,20 @@ public:
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
     bool cache_fp8() const { return fp8_; }
+    /// --kv k8v4: the full-attention visits' values as rotated 4-bit rows (kernels.hpp), their keys E4M3 (cache_fp8 holds);
+    /// --kv i8v4: the same values, the keys INT8 with one scale a row (cache_int8 holds)
+    bool cache_v_q4() const { return v_q4_; }
+    bool cache_int8() const { return int8_; }
+    bool cache_nvfp4() const { return nvfp4_; }
     /// Card `card`'s KV pool: the full visits' cells of every session on it (the drafter's full layers on the main card).
     core::KvPool& kv_pool(int card) { return kv_pool_[card]; }
     const core::KvPool& kv_pool(int card) const { return kv_pool_[card]; }
-    bool cache_int8() const { return int8_; }
-    bool cache_nvfp4() const { return nvfp4_; }
+    /// The main card is Blackwell (compute capability 12): the block-scaled FP4 and MXFP8 tensor cores and TMA are there.
+    bool blackwell() const { return blackwell_; }
+    /// Whether the projections and head lie on the card as Q8_0 planes (wgemm::q8_planes: decode windows and Ada prompts
+    /// read them with native_q8_planes_mmvq; Blackwell prompt chunks with prefill::q8). When false (BASALT_INKLING_DENSE_PLANES=0
+    /// on non-Blackwell), they stay as the pack's Q8_0 blocks (native_q8_0_mmvq in a window, MMQ in a chunk).
+    bool dense_planes() const { return dense_planes_; }
     /// [vision] The image encoder: staged with --vision, else it refuses pictures. One per model; ENC runs between requests
     /// and windows, so nothing reads the experts while it holds their memory (lend_room).
     ImageEncoder& encoder() const { return vis_; }
@@ -144,6 +157,7 @@ public:
     int rebalance(int max_swaps);
     int64_t promoted() const { return (int64_t) copy_slots_.size(); }
     int64_t card_copies() const { return promoted() + loaned(); }
+    uint64_t card_copy_bytes() const;
     /// One line on the copies after a placement event (paid and loaned counts, free VRAM, the paid range's backing).
     void log_copy_change(const char* event, int64_t before, uint64_t to_map = 0, bool always = false, bool warning = false) const;
     /// Advances when an address a session saved from the blob tables (the decode read-ahead's) may no longer hold that expert.
@@ -197,7 +211,9 @@ public:
     /// holds one, from RAM otherwise, a run of adjacent slots with no copy in one copy (spill.hpp stage_plan). `want`
     /// [slot]: only the slots set (null: every one). `with_peer`: the second card's experts' slots too, from their card
     /// copies (all_copied). False when a copy could not be queued.
-    bool stage(int l, const uint8_t* want, void* stream, bool with_peer) const;
+    /// `in_place`: the products read a slot that has a paid card copy there (slot_copy), so it is left out like a slot
+    /// the chunk does not want (its head guarded where the slot before it is read).
+    bool stage(int l, const uint8_t* want, void* stream, bool with_peer, bool in_place = false) const;
     /// Every expert of layer l that left the card has a copy on it again (the elastic spill): the layer runs on the main card alone.
     bool all_copied(int l) const { return !layer_copies_.empty() && layers_[(size_t) l].n_spill > 0 && layer_copies_[(size_t) l] >= layers_[(size_t) l].n_spill; }
     /// A prompt chunk sends layer l's rows to the second card: it holds experts of the layer that the main card has no copy of.
@@ -277,7 +293,9 @@ private:
     model::LoadRequest flags_;
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to
-    bool fp8_ = false, int8_ = false, nvfp4_ = false;
+    bool fp8_ = false, int8_ = false, v_q4_ = false, nvfp4_ = false;
+    bool blackwell_ = false;                 ///< the main card is compute capability 12 (blackwell())
+    bool dense_planes_ = false;              ///< w.proj, w.out, and head use Q8_0 planes (on Blackwell, and on Ada unless BASALT_INKLING_DENSE_PLANES=0)
     int64_t ctx_ = kDefaultContext;
     core::KvPool kv_pool_[2];
     mutable ImageEncoder vis_;   // [vision]
@@ -377,8 +395,9 @@ std::unique_ptr<model::ModelSession> make_session(InklingModel& model, std::stri
 /// on card `card` of a split at `cut` (0: one card, every visit): the sliding-window visits' rings and its fixed buffers.
 uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, bool nvfp4 = false, int cut = 0, int card = 0);
 /// The KV pool bytes of card `card` the full visits' caches of one session take at `positions` positions, the drafter aside,
-/// each cache's allocation granules of `gran` bytes counted whole.
-uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0);
+/// each cache's allocation granules of `gran` bytes counted whole. `v_q4` accounts for k8v4/i8v4 asymmetric K/V sizes.
+uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut = 0, int card = 0,
+                    bool v_q4 = false);
 /// The device bytes every session shares once on a card: the forward's scratch, the prompt path, the drafter's tap (the
 /// first card's) and, on the card that draws (`head`), the sampler's list for a request without a top-k limit.
 uint64_t shared_bytes(const Geometry& g, bool drafter, bool head);

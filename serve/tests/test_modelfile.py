@@ -192,6 +192,18 @@ class Vision(Tmp):
             modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
 
 
+class DeepseekProjector(Tmp):
+    def test_external_projector_with_deepseek_dynamic_vision(self):
+        meta={**META, "gguf_kv": {**META["gguf_kv"], "general.architecture":"deepseek41"}}
+        path=self.build(meta=meta)
+        words=("--vision-projector", str(self.dir / "projector.gguf"))
+        cfg=modelfile.model_config(modelfile.ModelSpec(path,vision="dynamic",engine_words=words),str(self.engine_bin))
+        self.assertEqual(cfg["vision"]["mode"],"dynamic")
+        self.assertEqual(cfg["args"][-1],"--vision")
+        with self.assertRaisesRegex(ValueError,"projector"):
+            modelfile.model_config(modelfile.ModelSpec(path,vision="dynamic"),str(self.engine_bin))
+
+
 class Cli(Tmp):
     def run_main(self, *argv):
         from serve import server

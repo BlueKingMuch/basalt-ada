@@ -377,6 +377,8 @@ private:
     std::optional<basalt::spec::SuffixDrafter> sfx;
     std::optional<basalt::spec::DraftPolicy> policy;
     bool mrope_identity{};
+    std::vector<uint8_t> slot_mrope_id{};
+    bool sync_slot_mrope(int slot, std::string& e);
     std::vector<float> img_rows{};
     std::vector<const float*> row_ptr{};
     std::vector<std::pair<int32_t, int32_t>> vram_evicted{};   // (residency index, slot) the shrinks took

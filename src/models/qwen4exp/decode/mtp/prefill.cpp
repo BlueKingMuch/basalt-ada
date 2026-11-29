@@ -5,6 +5,7 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 void MtpDrafter::kv_restore(int64_t upto) {
+    if (df2_) { df2_->kv_restore(upto); return; }
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
     // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
@@ -29,6 +30,7 @@ void MtpDrafter::kv_restore(int64_t upto) {
 }
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (df2_) { (void) R_rows; (void) next_tokens; return df2_->prefill_ver_rows((int) n, cell0, err); }
     if (!use_main(err)) return false;
     return prefill_cur(R_rows, next_tokens, n, cell0, err);
 }
@@ -59,6 +61,7 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
         int32_t* tk = rec.data();
         int32_t* stp = tk + n;
         int32_t* ps = stp + 4 * n;
+        const int64_t moff = slot_mrope_off(cur_);
         for (int64_t i = 0; i < n; ++i) {
             const int64_t cell = cell0 + i;
             tk[i] = next_tokens[i];
@@ -66,7 +69,8 @@ bool MtpDrafter::prefill_cur(const float* R_rows, const int32_t* next_tokens, in
             stp[i * 4 + 1] = (int32_t) (cell + 1);
             stp[i * 4 + 2] = (int32_t) ((cell + 1) / 4);
             stp[i * 4 + 3] = (int32_t) (cell + 1);
-            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
+            const int32_t mcell = (int32_t) (moff + cell);
+            for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = mcell;
         }
         if (cudaMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";

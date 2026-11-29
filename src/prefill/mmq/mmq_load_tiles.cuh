@@ -125,6 +125,60 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
     }
 }
 
+// Strata's S4_K (134-byte blocks of 256 values: d (fp16), u[4], then 128 bytes whose byte j holds values 2j (low nibble)
+// and 2j + 1; value (q - 7.5) d u[g] / 255 for group g of 64) in the Q8_0 layout: int8 2q - 15 per value and the float
+// scale d u[g] / 510 per 32 values, the same products without a minimum term.  Basalt's loader.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_s4_K(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    constexpr int bs          = (int) sizeof(block_s4_k);
+
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_tile + 2*MMQ_TILE_NE_K);
+
+    // a row's 32 ints of codes, one a thread: int t holds values 8t .. 8t + 7 (low nibbles the even ones)
+    constexpr int threads_per_row = 32;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_s4_k * bxi = (const block_s4_k *) (x + (int64_t) (kbx0 + i*stride) * bs);
+        const int w  = get_int_b2(bxi->qs, txi);
+        const int lo = w & 0x0F0F0F0F, hi = (w >> 4) & 0x0F0F0F0F;
+
+        x_qs[i*sram_stride + 2*txi + 0] = __vsubss4(__byte_perm(lo, hi, 0x5140) << 1, 0x0F0F0F0F);   // values 8t .. 8t + 3
+        x_qs[i*sram_stride + 2*txi + 1] = __vsubss4(__byte_perm(lo, hi, 0x7362) << 1, 0x0F0F0F0F);   // 8t + 4 .. 8t + 7
+    }
+
+    constexpr int blocks_per_tile_x_row = 2*MMQ_TILE_NE_K / QI8_0;   // 8 scales, one per 32 values
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_s4_k * bxi = (const block_s4_k *) (x + (int64_t) (kbx0 + i*stride) * bs);
+
+        // the CPU's step d * (u / 255) (rounded division, the file builds with fast math), halved for 2q - 15
+        x_df[i*sram_stride + kbxd] = 0.5f * (__half2float(bxi->d) * __fdiv_rn((float) bxi->u[kbxd / 2], 255.0f));
+    }
+}
+
 // IQ1_S: eight grid values per call from the 11-bit index, one 3-bit scale and one grid shift per 32 values; the shift
 // term rides in the half2 (scale, scale*delta) the q8_1 x q8_1 dot reads.
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_iq1_s(

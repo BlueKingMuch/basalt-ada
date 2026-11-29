@@ -34,6 +34,8 @@ void weighted_sum_tokens(const float* rows, const int32_t* map, const float* w, 
 class PrefillFfn {
 public:
     virtual ~PrefillFfn() = default;
+    /// Bytes owned by this workspace, including lazily allocated device scratch.
+    virtual uint64_t device_bytes() const = 0;
     /// out[t] = sum_k weights[t][k] * expert(ids[t][k])(x[t]) for T tokens (x, out: [T][n_embd] device; ids, weights:
     /// [T][k] device). Each expert the chunk routes to is staged once, from the ops' expert tier when it has one.
     virtual bool routed(int layer, int n_tokens, const float* x, const int32_t* ids, const float* weights, float* out,

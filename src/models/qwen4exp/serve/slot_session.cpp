@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/slot_session.cpp - a batch slot as a session of the shared batch driver: its windows on the
 // verifier, its kept rows committed at once, its drafts from the drafter's store of the slot.
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
 
@@ -23,6 +24,7 @@ void sort_small(int* v, int n, Less less) {
 
 void QfnSlotSession::reset() {
     cum_ = basalt::core::DraftCumAdapt{};
+    cum_.df2 = rt_.mtp.is_dflash2();
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -94,7 +96,10 @@ Result QfnSlotSession::decode_kept(basalt::model::ModelSession* const* sessions,
         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
         nk[i] = s.kept_ = kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
-        if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
+        if (Tw > 1 && s.own_) {
+            s.cum_.df2 = rt.mtp.is_dflash2();
+            s.cum_.observe(s.dp_, Tw - 1, a);
+        }
         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
         rt.bt_slotwin += 1;
         rt.bt_tokens += kept[i];
@@ -145,28 +150,82 @@ Result QfnSlotSession::draft_batch(basalt::model::ModelSession* const* peers, co
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
     if (Rw == nullptr) return {Status::Error, err};
     const int64_t HCN = (int64_t) rt.g.hc * rt.g.n_embd;
-    for (int ci = 0; ci < count; ++ci) {
-        QfnSlotSession& s = *ss[ord[ci]];
-        const float* rows = Rw + (size_t) s.r0_ * HCN;
-        int32_t picks[MR] = {};
-        for (int r = 0; r < s.rows_; ++r) picks[r] = rt.win_out[s.r0_ + r];
-        if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
-        rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
-        s.n_dr_ = 0;
-        if (ci < nfull) {
-            rt.mtp.set_cum_th(s.cum_.th());
-            int nd = 0;
-            if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
-                return {Status::Error, err};
-            s.n_dr_ = nd;
-            s.since_draft_ = 0;
-        } else {
-            ++s.since_draft_;
-            if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
+    int32_t picks_buf[MR][MR] = {};
+    auto fill_picks = [&](int ci, const QfnSlotSession& s) {
+        for (int r = 0; r < s.rows_ && r < MR; ++r) picks_buf[ci][r] = rt.win_out[s.r0_ + r];
+        if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks_buf[ci][s.kept_ - 1] = anchors[ord[ci]];
+    };
+    if (count >= 1 && rt.mtp.batch_seg_ok()) {
+        basalt::core::MtpSeqReq reqs[MR] = {};
+        const int want = std::max(0, std::min(rt.S_mtp - 1, basalt::core::kMtpChainMax - 1));
+        for (int ci = 0; ci < count; ++ci) {
+            QfnSlotSession& s = *ss[ord[ci]];
+            fill_picks(ci, s);
+            s.cum_.df2 = rt.mtp.is_dflash2();
+            s.n_dr_ = 0;
+            basalt::core::MtpSeqReq& rq = reqs[ci];
+            rq.id = s.b_;
+            rq.R_rows = Rw + (size_t) s.r0_ * HCN;
+            rq.row0 = s.r0_;
+            rq.tokens = picks_buf[ci];
+            rq.p = s.pos0_;
+            rq.ple_ss = rt.bslot_ss[0][(size_t) s.b_].get();
+            if (ci < nfull && want > 0) {
+                rq.T = s.rows_;
+                rq.a = s.kept_ - 1;
+                if (rt.mtp.is_dflash2()) {
+                    if (count >= 4) {
+                        rq.want_drafts = std::min(want, 4);
+                    } else if (count >= 2) {
+                        rq.want_drafts =
+                            (s.cum_.th() < basalt::core::draft_cum_base() * 0.88f) ? want : std::min(want, 4);
+                    } else {
+                        rq.want_drafts = want;
+                    }
+                } else {
+                    rq.want_drafts = want;
+                }
+                rq.cum_th = s.cum_.th();
+                rq.drafts = s.dr_;
+                rq.probs = s.dp_;
+                rq.n_drafts = &s.n_dr_;
+                s.since_draft_ = 0;
+            } else {
+                rq.T = s.kept_;
+                rq.a = s.kept_ - 1;
+                rq.want_drafts = 0;
+                ++s.since_draft_;
+            }
         }
+        if (!rt.mtp.draft_seqs(reqs, count, err)) return {Status::Error, err};
+    } else {
+        for (int ci = 0; ci < count; ++ci) {
+            QfnSlotSession& s = *ss[ord[ci]];
+            fill_picks(ci, s);
+            s.cum_.df2 = rt.mtp.is_dflash2();
+            const float* rows = Rw + (size_t) s.r0_ * HCN;
+            const int32_t* picks = picks_buf[ci];
+            rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
+            if (rt.mtp.is_dflash2() && rt.mtp.dflash2())
+                rt.mtp.dflash2()->set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
+            s.n_dr_ = 0;
+            if (ci < nfull) {
+                rt.mtp.set_cum_th(s.cum_.th());
+                if (rt.mtp.is_dflash2() && rt.mtp.dflash2()) rt.mtp.dflash2()->set_cum_th(s.cum_.th());
+                int nd = 0;
+                if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
+                    return {Status::Error, err};
+                s.n_dr_ = nd;
+                s.since_draft_ = 0;
+            } else {
+                ++s.since_draft_;
+                if (!rt.mtp.defer_rows(s.b_, rows, picks, s.kept_, s.pos0_, err)) return {Status::Error, err};
+            }
+        }
+        rt.mtp.set_ple_session(rt.rsp);
+        if (rt.mtp.is_dflash2() && rt.mtp.dflash2()) rt.mtp.dflash2()->set_ple_session(rt.rsp);
+        if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
     }
-    rt.mtp.set_ple_session(rt.rsp);
-    if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
     rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
     if (!rt.commit_settle(err)) return {Status::Error, err};
     return {};
@@ -183,7 +242,11 @@ Result QfnSlotSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, c
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSlotSession::own_window(const float* chance, int n) const {
     int T = 1;
-    while (T < rt_.S_mtp && T - 1 < n && basalt::core::draft_keep(chance, T - 1, cum_.th())) ++T;
+    const bool is_df2 = cum_.df2 || rt_.mtp.is_dflash2();
+    while (T < rt_.S_mtp && T - 1 < n &&
+           (is_df2 ? basalt::core::draft_keep_df2(chance, T - 1, cum_.th())
+                   : basalt::core::draft_keep(chance, T - 1, cum_.th())))
+        ++T;
     return T;
 }
 

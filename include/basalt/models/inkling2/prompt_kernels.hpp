@@ -28,7 +28,16 @@ struct AttnPromptArgs {
     int64_t chunk_cap = 0;
     bool fp8 = false;                  ///< unit-scale E4M3 codes instead of fp16
     bool int8 = false;                 ///< symmetric INT8 codes with two per-row FP16 scales
+    bool v_q4 = false;                 ///< with fp8 or int8 (i8v4's key blocks): values as rotated 4-bit rows (kernels.hpp); the output stays rotated
     bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels
+    bool qk_fp8 = false;               ///< with fp8, a full layer: Q K^T of the keys farther than kExtent - 1 from every row of
+                                       ///< a block on the E4M3 tensor cores, each query row scaled by a power of two and rounded
+                                       ///< to E4M3 (not the fp16 rounding below; opt-in)
+    bool qk_int8 = false;              ///< with int8, a full layer: Q K^T of those keys on the INT8 tensor cores, each query row
+                                       ///< rounded to INT8 with a scale a group of 64 dims (the keys' groups; opt-in)
+    bool lazy_max = false;             ///< the far tiles move a row's running maximum (and rescale O) only when a row of the
+                                       ///< warp passes it by more than 2^8, as FlashAttention-4 does
+    bool far_overlap = false;          ///< E4M3 caches convert the next far tile inside the current one's halves (same bits)
     int window = 0;                    ///< > 0: keys at distance < window only
     float scale = 0.08838834764831845f;
 };
@@ -64,6 +73,20 @@ void rms_norm_q8_planes_prompt(const float* x, const float* w, int rows, float e
 
 /// Fused attention sigmoid gate + Q8 planes quantization of [rows][kHeads * kHeadDim] directly into prefill::q8's layout.
 void attn_gate_q8_planes_prompt(const float* attn, const float* yq, int64_t yq_ld, int rows, void* act, void* stream);
+
+/// Fused RMSNorm + MMQ Q8_1 quantization (D4 layout) for kWidth-wide rows directly into xq: the planes' fusion above for
+/// a card whose projections are Q8_0 blocks.
+void rms_norm_q8_1_prompt(const float* x, const float* w, int rows, float eps, void* xq, void* stream);
+
+/// Fused attention sigmoid gate + MMQ Q8_1 quantization (D4 layout) for kHeads * kHeadDim-wide rows directly into xq.
+void attn_gate_q8_1_prompt(const float* attn, const float* yq, int64_t yq_ld, int rows, void* xq, void* stream);
+
+/// rms_norm_q8_1_prompt's norm (the same sums) with the normed rows as fp16 [rows][kWidth] instead: the input of the
+/// projections on the fp16 tensor cores (prefill/moe_f16).
+void rms_norm_f16_prompt(const float* x, const float* w, int rows, float eps, uint16_t* xh, void* stream);
+
+/// attn_gate_q8_1_prompt's gated rows as fp16 [rows][kHeads * kHeadDim] instead.
+void attn_gate_f16_prompt(const float* attn, const float* yq, int64_t yq_ld, int rows, uint16_t* xh, void* stream);
 
 /// Deterministic vectorized weighted sum of k fp16 expert outputs per row into fp32 y[rows][kWidth].
 void moe_combine_f16(const uint16_t* out, const float* w, int rows, int k, float* y, void* stream, const int32_t* ids = nullptr);

@@ -152,6 +152,16 @@ class Hardware(unittest.TestCase):
         self.assertNotIn("cpu_cores", hw)
         bare = hardware_view({"gpus": [{"index": 0}], "ram_used": 1, "ram_cached": None}, {}, {}, {}, [])
         self.assertEqual((bare["cpu_ccd"], bare["ram_parts"], bare["gpus"][0]["expert_slots"]), (None, None, None))
+        # Clamp oversized expert/kv counts so segments never exceed mem_used
+        clamped = hardware_view(
+            {"gpus": [{"index": 0, "mem_used": 10 << 30}], "ram_used": 20 << 30, "ram_cached": 5 << 30},
+            {"gpus": [{"index": 0, "bus": "0000:07:00.0"}]},
+            {"ram_experts_mib": 40 << 10},
+            {"0:7:0.0": {"expert_slots": 99, "h2d_gbps": 13.1, "experts": 12 << 30, "kv": 2 << 30}},
+            [],
+        )
+        self.assertEqual(clamped["gpus"][0]["vram_parts"], {"experts": 10 << 30, "kv": 0, "other": 0})
+        self.assertEqual(clamped["ram_parts"], {"experts": 20 << 30, "page_cache": 5 << 30, "other": 0})
 
 
 class Served(unittest.TestCase):

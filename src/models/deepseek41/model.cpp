@@ -20,6 +20,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace basalt::models::deepseek41 {
 
@@ -30,8 +32,18 @@ DsModel::~DsModel() {
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
 
-bool DsModel::load(const std::string& path, core::LoadPlan& plan, bool ple_ram, std::string& err) {
+bool DsModel::load(const std::string& path, core::LoadPlan& plan, bool ple_ram, std::string& err,
+                   const std::string& dspark, const std::string& projector) {
     if (!open_pack(path, pack_, err)) return false;
+    for (const auto& item : {std::pair{&dspark, &pack_.dspark}, std::pair{&projector, &pack_.vision}}) {
+        if (item.first->empty()) continue;
+        uint64_t bytes = 0;
+        if (!platform::file_size(*item.first, bytes) || bytes < 24) {
+            err = "cannot read auxiliary GGUF " + *item.first;
+            return false;
+        }
+        *item.second = core::FileRange{*item.first, 0, bytes};
+    }
     path_ = path;
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
@@ -100,14 +112,16 @@ bool DsModel::load(const std::string& path, core::LoadPlan& plan, bool ple_ram, 
                  (double) total / (1024.0 * 1024.0 * 1024.0));
 
     if (pack_.engram.present) {
-        engram_ = std::make_unique<ngram::PleReader>();
+        engram_ = std::make_unique<EngramReader>();
         const EngramInfo& e = pack_.engram;
         // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
         // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
-        if (ple_ram) {
+        if (ple_ram && e.external_fp8.empty()) {
             if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false)) return false;
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return false;
+        } else {
+            if (ple_ram && !e.external_fp8.empty())
+                basalt::log::warn("basalt deepseek41", "--ple-io ram is not used for external FP8 Engram tables; reading direct");
+            if (!engram_->open(path, e.file_offset, e.rows, e.row_bytes, e.external_fp8, err, 256, 1 << 20)) return false;
         }
     }
     return true;
@@ -162,6 +176,28 @@ core::ExpertTierSpec DsModel::tier_spec() const {
     s.expert_profile = tiers_.expert_profile;
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
+    // The decode fills the card down to the reserve with copies, a row at a time.
+    s.decode_rows = true;
+    // A bus copy reaches the card after about 0.95 ms on the machine this was measured on (RTX 4080 SUPER, PCIe 4), a CPU
+    // expert takes about 0.45 ms: the CPU takes one miss first, so two misses stay off the bus.
+    // BASALT_DEEPSEEK_CPU_EXTRA=n sets that count (0: the even split).
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_CPU_EXTRA"); v && *v) s.cpu_first = std::max(0, std::atoi(v));
+    else s.cpu_first = 1;
+    // Windows of 2..8 rows copy the experts with the most rows first, breaking ties toward earlier window rows.
+    s.fetch_by_rows = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
+    s.victim_half_life = 256;
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_VICTIM_HALF_LIFE"); v && *v)
+        s.victim_half_life = std::max(0, std::atoi(v));
+    s.admit_margin = 2;
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_ADMIT_MARGIN"); v && *v)
+        s.admit_margin = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_CLAIMS_PER_ROW"); v && *v)
+        s.claims_per_row = std::max(0, std::atoi(v));
+    s.home_guard = 0;
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_HOME_GUARD"); v && *v)
+        s.home_guard = std::max(0, std::atoi(v));
+    // BASALT_DEEPSEEK_PROMPT_SEED=1: after a prompt the copies are seeded from its last chunk's routes.
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_PROMPT_SEED")) s.prompt_seed = std::strcmp(v, "1") == 0;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers
     s.host.open = [this](std::string& err) {
@@ -266,7 +302,8 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     if (!req.ple_io.empty() && req.ple_io != "direct" && req.ple_io != "ram")
         return {model::Status::Error, "deepseek41: --ple-io " + req.ple_io + ": direct or ram"};
     std::string err;
-    if (!load(req.paths.front(), reads, req.ple_io == "ram", err)) return {model::Status::Error, "deepseek41: " + err};
+    if (!load(req.paths.front(), reads, req.ple_io == "ram", err, req.dspark_file, req.vision_projector))
+        return {model::Status::Error, "deepseek41: " + err};
     CacheFormat fmt = CacheFormat::Fp8;
     if (!req.kv.empty() && !ctxp::cache_format(req.kv, fmt)) return {model::Status::Error, "deepseek41: --kv " + req.kv + ": fp8 or fp16"};
     set_cache_format(fmt);

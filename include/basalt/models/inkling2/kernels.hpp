@@ -38,6 +38,37 @@ constexpr int kMaxPairs = 8 * kBatchRows;   ///< routed (row, expert) pairs of a
 constexpr int kConvRing = kDecodeRows + kConv - 1;   ///< positions a convolution ring keeps: a window's rows and the 3 before it
 constexpr int kMaxStreams = 4;      ///< loop controllers one call runs side by side
 
+/// `--kv k8v4`: a full-attention visit's values as 4-bit codes after the orthonormal 128-point Walsh-Hadamard rotation H
+/// of each head (its keys stay unit-scale E4M3). A head's row takes kVq4HeadBytes: four fp16 scales d (one a block of 32
+/// rotated values, d = the block's value of largest magnitude / -8 as ggml's q4_0), then 64 bytes of codes, values 2i and
+/// 2i + 1 in byte i (low nibble first), x = (code - 8) d. The attention mixes rotated values; its output is rotated back
+/// with H (its own inverse) before the gate.
+constexpr int kVq4Block = 32;
+constexpr int kVq4HeadBytes = (kHeadDim / kVq4Block) * 2 + kHeadDim / 2;   // 72
+constexpr float kHadamard128 = 0.08838834764831845f;                       // 1 / sqrt(128)
+
+/// `--kv i8v4`: a full-attention visit's keys as INT8 codes with one fp16 scale a (position, head) row, the row's largest
+/// magnitude over 127 rounded to fp16, a code the value over it rounded to nearest even (its values as k8v4's). The cache
+/// goes in blocks of kI8v4Block positions: a block's codes, [position][kKvHeads][kHeadDim] (every row 128 aligned bytes),
+/// then its scales, [kKvHeads][position] (a head's scales of the block one run).
+constexpr int kI8v4Block = 64;
+constexpr int64_t kI8v4Codes = (int64_t) kI8v4Block * kKvHeads * kHeadDim;             ///< a block's code bytes
+constexpr int64_t kI8v4BlockBytes = kI8v4Codes + (int64_t) kKvHeads * kI8v4Block * 2;   ///< 66,560: 1,040 a position
+/// The bytes of an i8v4 key cache of `cells` positions (whole blocks).
+constexpr int64_t i8v4_key_bytes(int64_t cells) { return (cells + kI8v4Block - 1) / kI8v4Block * kI8v4BlockBytes; }
+#if defined(__CUDACC__)
+#define INKLING2_HD __host__ __device__
+#else
+#define INKLING2_HD
+#endif
+/// Byte offsets into an i8v4 key cache: cell c's code row of head g, and its scale.
+INKLING2_HD constexpr int64_t i8v4_row(int64_t c, int g) {
+    return c / kI8v4Block * kI8v4BlockBytes + (c % kI8v4Block * kKvHeads + g) * kHeadDim;
+}
+INKLING2_HD constexpr int64_t i8v4_scale(int64_t c, int g) {
+    return c / kI8v4Block * kI8v4BlockBytes + kI8v4Codes + ((int64_t) g * kI8v4Block + c % kI8v4Block) * 2;
+}
+
 /// A layer's fused projection rows, in this order: q, r, gate, sink (read from the query input), k and the key
 /// convolution's per-token taps (from the key input), v and its taps (from the value input). A sliding-window layer has no
 /// taps (its rows are zero). The outputs land in three row-major arrays: yq [rows][kProjQ], yk and yv [rows][kProjKV].
@@ -117,6 +148,7 @@ struct AttnPrep {
     int64_t cap = 0;
     bool fp8 = false;                  ///< unit-scale E4M3 codes (keys are clipped and values normed, so they fit)
     bool int8 = false;                 ///< symmetric INT8 codes with two per-row FP16 scales
+    bool v_q4 = false;                 ///< values as rotated 4-bit rows, [cap][kKvHeads][kVq4HeadBytes] (keys E4M3; with int8 i8v4's blocks)
     bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels; keys (and queries) Hadamard-rotated
     float* q = nullptr;                ///< out: the clipped (and scaled) queries [rows][kHeads][kHeadDim]
     float* r = nullptr;                ///< out: the relative states [rows][kHeads][kRel]
@@ -140,7 +172,8 @@ struct AttnArgs {
     int64_t cap = 0;                   ///< the cache's cells (a ring when window is set)
     bool fp8 = false;
     bool int8 = false;
-    bool nvfp4 = false;
+    bool v_q4 = false;                 ///< values as rotated 4-bit rows (keys E4M3, with int8 i8v4's blocks): the output is rotated back before the gate
+    bool nvfp4 = false;                ///< E2M1 codes with an E4M3 scale per 16 channels; keys (and queries) Hadamard-rotated
     int window = 0;                    ///< > 0: keys at distance < window only (the cache is then a ring of cap >= window + rows)
     float scale = 0.08838834764831845f;
     const float* gate = nullptr;       ///< set: the output is gated by sigmoid(gate[r * gate_ld + h * kHeadDim + d])
@@ -192,6 +225,10 @@ void attention_decode_int8_test_set_slices(int slices);
 
 /// out[r] = attn[r] * sigmoid(yq[r][kOffGate..]), the attention output gated by its own row's gate projection.
 void attn_gate(const float* attn, const float* yq, int rows, float* out, void* stream, int64_t yq_ld = kProjQ);
+
+/// x[r][h] = x[r][h] H for every head of rows [rows][kHeads][kHeadDim], in place: the attention output over rotated 4-bit
+/// values back in the values' own basis (kv k8v4).
+void rotate_heads(float* x, int rows, void* stream);
 
 // ---- the sublayers' output convolutions --------------------------------------------------------------------------------
 
@@ -255,6 +292,13 @@ void heat_fold(const int32_t* ids, const int32_t* layer, int visits, int row_str
 /// Requests into L2 the first `bytes` of each of the *n blobs (moe_plan's record of a visit), 32 blocks each keeping one
 /// 128 KiB step in flight: run on a side stream while the glue before the experts runs; reads only.
 void expert_read_ahead(const unsigned long long* blobs, const int32_t* n, uint64_t bytes, void* stream);
+/// A spilled layer's RAM slots 0..n-1 from their card copies in one launch: slot k (at dst + k * stride, `stride` a multiple
+/// of 16) takes the `stride` bytes at src[k], device addresses; a slot whose src is 0 keeps what it holds.
+void stage_copies(const unsigned long long* src, void* dst, uint64_t stride, int n, void* stream);
+/// The slots among them that are read at their card copies instead (src[k] not 0): the first `bytes` of each zeroed. A
+/// product over the slot before one reads past its last matrix into them and multiplies what it finds by zero
+/// activations, and what an unstaged slot holds is whatever was staged there last.
+void guard_copies(const unsigned long long* src, void* dst, uint64_t stride, int n, int bytes, void* stream);
 /// Requests into L2 the first `bytes` of the blobs of the distinct experts among ids[0..n) (blobs[e]: expert e's device
 /// address, 0 when it is not on the card: skipped; a guess at a visit's experts), by 16-byte loads over every block: run on a side stream while the attention and the glue
 /// before the experts run. Reads only; `sink` (4 bytes) is written on a 2^-32 chance so the loads are kept.
@@ -289,6 +333,7 @@ struct MixNorm {
     int64_t kv_cap = 0;
     int kv_window = 0;
     int kv_cell = 0;                   ///< bytes of a cell (every key/value head)
+    int kv_vcell = 0;                  ///< bytes of a value cell when they differ (rotated 4-bit values), else 0
     /// set with kv_pos: the convolution rings' entries of the three positions before the window (the attention's key and
     /// value rings, [kConvRing][1024], and the attention output's, [kConvRing][kWidth]) into L2 the same way, whatever
     /// the context
@@ -346,6 +391,7 @@ struct PostAttn {
     const float* query = nullptr;
     const float* norm = nullptr;
     float eps = 1e-6f;
+    void* q8 = nullptr;
     void* xh = nullptr;
     bool xh_bf16 = false;              ///< expert_input's type for the layer
     float* norm_out = nullptr;

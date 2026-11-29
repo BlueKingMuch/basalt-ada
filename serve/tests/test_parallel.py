@@ -177,11 +177,12 @@ while True:
         pairs = " ".join(f"{match(b, pids)}:{len(held_slot.get(b, []))}" for b in range(fit))
         print(f"PMATCH {line.split()[1]} {pairs}".rstrip(), flush=True)
         continue
-    if line.startswith(("GEN ", "BGEN ", "SGEN ")):
+    if line.startswith(("GEN ", "BGEN ", "SGEN ", "GENI ", "BGENI ", "SGENI ")):
         f = line.split()
-        slot = int(f[1]) if f[0] in ("BGEN", "SGEN") else None
+        base_cmd = f[0][:-1] if f[0].endswith("I") else f[0]
+        slot = int(f[1]) if base_cmd in ("BGEN", "SGEN") else None
         max_new = int(f[2] if slot is not None else f[1])
-        bslot = slot if f[0] == "BGEN" else None      # SGEN: a solo run on that slot's own state
+        bslot = slot if base_cmd == "BGEN" else None     # SGEN/SGENI: a solo run on that slot's own state
         ids = f[-1].split(",")
         if f[-1].startswith("#"):                 # a held prompt, then the ids this run adds after it
             hh, _, more = f[-1][1:].partition("+")
@@ -1154,6 +1155,42 @@ class ParallelService(unittest.TestCase):
             self.chat("long " * 1100)
         self.assertEqual(cm.exception.code, 400)
         self.assertIn("(1024)", cm.exception.read().decode())
+
+    def test_vision_and_text_concurrent_batch_use_bgeni_and_bgen(self):
+        self.start(4, multi=1)
+
+        def run_gen(ids, max_new=64, embeddings=None, out=None):
+            toks = [t for t in self.engine.generate_batched(ids, max_new, {}, threading.Event(), embeddings=embeddings) if isinstance(t, int)]
+            if out is not None:
+                out.append(bytes(t for t in toks if t < 256).decode())
+
+        # Case 1: Active text slot + overlapping vision request -> BGENI admitted concurrently
+        res1, res2 = [], []
+        th = threading.Thread(target=lambda: res1.append(self.chat("blocker LONGREPLY", max_tokens=200)["choices"][0]["message"]["content"]))
+        th.start()
+        time.sleep(0.05)
+        run_gen([65, 66, 259, 260, 261], max_new=32, embeddings="fake_emb_a", out=res2)
+        th.join(30)
+        self.assertEqual(res1, ["ok, " + "la " * 15 + "done."])
+        self.assertEqual(res2, ["ok, done."])
+
+        # Case 2: Active vision slot + overlapping text request -> BGEN admitted concurrently
+        res3, res4 = [], []
+        long_img_ids = list(b"LONGREPLY ") + [259, 260, 261]
+        th2 = threading.Thread(target=lambda: run_gen(long_img_ids, max_new=200, embeddings="fake_emb_b", out=res3))
+        th2.start()
+        time.sleep(0.05)
+        res4.append(self.chat("concurrent text", max_tokens=32)["choices"][0]["message"]["content"])
+        th2.join(30)
+        self.assertEqual(res3, ["ok, " + "la " * 15 + "done."])
+        self.assertEqual(res4, ["ok, done."])
+
+        entries = [line.split() for line in self.log.read_text().splitlines()]
+        cmds = [e[0] for e in entries]
+        self.assertIn("BGENI", cmds)
+        self.assertIn("BGEN", cmds)
+        self.assertTrue(any(e[0] == "BGENI" and int(e[3]) >= 1 for e in entries))
+        self.assertTrue(any(e[0] == "BGEN" and int(e[3]) >= 1 for e in entries))
 
 
 class SessionAffinity(PickSlot):

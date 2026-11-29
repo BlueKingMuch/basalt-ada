@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstring>
 
 namespace basalt::models::deepseek41 {
@@ -135,6 +136,33 @@ __global__ void k_argmax(const float* x, int n, int* out, ArgmaxWs* ws) {
     if (threadIdx.x == 0) *out = bi == 0x7fffffff ? 0 : bi;
 }
 
+__global__ void k_engram_dequant_ext_fp8(const uint8_t* __restrict__ raw, float* __restrict__ out, size_t n_rows) {
+    __shared__ uint8_t s_scales[8];
+    for (size_t row = blockIdx.x; row < n_rows; row += gridDim.x) {
+        const uint8_t* row_ptr = raw + row * 264;
+        if (threadIdx.x < 8) s_scales[threadIdx.x] = row_ptr[256 + threadIdx.x];
+        __syncthreads();
+        const uint32_t code = row_ptr[threadIdx.x];
+        const int scale = s_scales[threadIdx.x >> 5];
+        const uint32_t mag = code & 127u;
+        float val = 0.f;
+        if (mag != 127u && scale != 255) {
+            const uint32_t exp = mag >> 3;
+            const uint32_t man = mag & 7u;
+            const float step = exp ? __uint_as_float((117u + exp) << 23) : 0x1p-9f;
+            val = static_cast<float>(exp ? 8u + man : man) * step;
+            if (code & 128u) val = -val;
+            if (scale >= 10 && scale <= 246) {
+                val *= __uint_as_float(static_cast<uint32_t>(scale) << 23);
+            } else {
+                val = ldexpf(val, scale - 127);
+            }
+        }
+        out[row * 256 + threadIdx.x] = val;
+        __syncthreads();
+    }
+}
+
 }  // namespace
 
 size_t argmax_workspace_bytes() { return sizeof(ArgmaxWs); }
@@ -189,6 +217,79 @@ void add_inplace(float* out, const float* a, int n, void* stream) { add(out, a, 
 
 void add(const float* a, const float* b, float* out, int n, void* stream) {
     k_add<<<(n + 255) / 256, 256, 0, (cudaStream_t) stream>>>(a, b, out, n);
+}
+
+void engram_dequant_ext_fp8(const uint8_t* raw, float* out, size_t n_rows, void* stream) {
+    if (n_rows == 0) return;
+    const unsigned int blocks = static_cast<unsigned int>(std::min<size_t>(n_rows, 1048576));
+    k_engram_dequant_ext_fp8<<<blocks, 256, 0, (cudaStream_t) stream>>>(raw, out, n_rows);
+}
+
+__global__ void k_vram_window_plan(const int32_t* __restrict__ ids, const uint64_t* __restrict__ res_ptr, int n_ids, int K,
+                                   int n_expert, unsigned long long* __restrict__ grp_ptr,
+                                   int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
+                                   int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
+    constexpr int kCap = 48;
+    __shared__ int32_t s_id[kCap];
+    __shared__ uint64_t s_ptr[kCap];
+    const int tid = threadIdx.x;
+    if (tid < n_ids && tid < kCap) {
+        const int32_t e = ids[tid];
+        s_id[tid] = e;
+        s_ptr[tid] = (e >= 0 && e < n_expert) ? res_ptr[e] : 0ull;
+    }
+    __syncthreads();
+    if (tid != 0) return;
+
+    const int n = n_ids < kCap ? n_ids : kCap;
+    int ng = 0;
+    int32_t uniq_id[kCap];
+    unsigned long long uniq_ptr[kCap];
+    int32_t grp_cnt[kCap];
+    int16_t grp_of[kCap];
+    for (int r = 0; r < n; ++r) {
+        const uint64_t p = s_ptr[r];
+        if (p == 0ull) {
+            grp_of[r] = -1;
+            continue;
+        }
+        const int32_t e = s_id[r];
+        int g = 0;
+        while (g < ng && uniq_id[g] != e) ++g;
+        if (g == ng) {
+            uniq_id[ng] = e;
+            uniq_ptr[ng] = p;
+            grp_cnt[ng] = 0;
+            ++ng;
+        }
+        grp_of[r] = (int16_t) g;
+        ++grp_cnt[g];
+    }
+    int32_t write_pos[kCap];
+    int offset = 0;
+    for (int g = 0; g < ng; ++g) {
+        grp_ptr[g] = uniq_ptr[g];
+        grp_start[g] = offset;
+        write_pos[g] = offset;
+        offset += grp_cnt[g];
+    }
+    grp_start[ng] = offset;
+    n_groups[0] = ng;
+    for (int r = 0; r < n; ++r) {
+        const int g = grp_of[r];
+        if (g < 0) continue;
+        const int pos = write_pos[g]++;
+        ent_dst[pos] = r;
+        ent_tok[pos] = r / K;
+    }
+}
+
+void vram_window_plan(const int32_t* ids, const uint64_t* res_ptr, int n_ids, int K, int n_expert,
+                      unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
+                      int32_t* ent_tok, void* stream) {
+    if (n_ids <= 0 || K <= 0) return;
+    k_vram_window_plan<<<1, 64, 0, (cudaStream_t) stream>>>(ids, res_ptr, n_ids, K, n_expert, grp_ptr, grp_start, n_groups,
+                                                             ent_dst, ent_tok);
 }
 
 }  // namespace basalt::models::deepseek41

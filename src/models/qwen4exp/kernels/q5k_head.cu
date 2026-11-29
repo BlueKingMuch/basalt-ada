@@ -371,7 +371,7 @@ void launch_nc(const void* w, const void* x, float* y, int n_in, int n_out, cuda
 }  // namespace
 
 bool q5k_head_supported(int n_in, int ncols) {
-    return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 8 &&
+    return n_in > 0 && n_in % QK == 0 && n_in / QK <= 64 && ncols >= 1 && ncols <= 12 &&
            (size_t) ncols * (n_in / Q8K) * XS * sizeof(int4) <= 96 * 1024;
 }
 
@@ -430,7 +430,11 @@ void q5k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
         case 5: launch_nc<5>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 6: launch_nc<6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: launch_nc<7>(weights, x_q8_1, y, n_in, n_out, s); break;
-        default: launch_nc<8>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 8: launch_nc<8>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 9: launch_nc<9>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 10: launch_nc<10>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 11: launch_nc<11>(weights, x_q8_1, y, n_in, n_out, s); break;
+        default: launch_nc<12>(weights, x_q8_1, y, n_in, n_out, s); break;
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

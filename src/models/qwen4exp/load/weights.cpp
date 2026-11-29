@@ -1,6 +1,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/platform/file.hpp"
 #include "context.hpp"
 
 namespace basalt::models::qwen4exp::generate {
@@ -38,11 +39,21 @@ int weights(Context& context) {
     uint64_t dense_bytes = 0, mtp_bytes = 0, head_bytes = 0;
     std::set<std::string> index_names;
     for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
+    auto df2_range = [&]() -> basalt::core::FileRange {
+        if (!o.dflash2.empty()) {
+            uint64_t sz = 0;
+            if (basalt::platform::file_size(o.dflash2, sz)) return basalt::core::FileRange(o.dflash2, 0, sz);
+            return basalt::core::FileRange(o.dflash2, 0, 0);
+        }
+        return context.model_file->range("dflash2");
+    };
     const bool planned =
         basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
         basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
         (o.mtp.empty() || o.spec < 2 ||
-         basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err));
+         (o.use_dflash2
+              ? basalt::core::MtpDrafter::plan_dflash2_bytes(df2_range(), std::max(0, (int) o.batch), mtp_bytes, err)
+              : basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err)));
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
@@ -123,16 +134,22 @@ int weights(Context& context) {
     basalt::core::layer_set_fused_gr(!o.gpu_stages && !o.stage_timing);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (basalt/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
+    // With --batch, allocate (1 + batch) slices of `cells` each: slice 0 is the active request / prefill / solo view,
+    // and slices 1..batch hold each batch slot's own M-RoPE positions so concurrent slots do not collide.
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
     if (o.vision) {
         const int64_t cells = o.max_context + 64;
+        const size_t slices = (size_t) (1 + std::max(o.batch, 0));
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                cudaSuccess) {
+        const size_t slice_bytes = mrope_host.size() * sizeof(int32_t);
+        bool ok = cudaMalloc(&d_mrope, slices * slice_bytes) == cudaSuccess;
+        for (size_t s = 0; ok && s < slices; ++s)
+            ok = basalt::core::device_copy(d_mrope + s * mrope_host.size(), mrope_host.data(), slice_bytes,
+                                           cudaMemcpyHostToDevice) == cudaSuccess;
+        if (!ok) {
             basalt::log::error("basalt generate", "cannot allocate the image position table");
             return 1;
         }

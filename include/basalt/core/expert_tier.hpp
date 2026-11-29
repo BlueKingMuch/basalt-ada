@@ -86,6 +86,9 @@ struct ExpertTierSpec {
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
     /// over hundreds of tokens keeps its slot through a run of experts that come once.
     int victim_half_life = 0;
+    /// Extra lookup-count guard protecting main-card home slots (`homes_.main > 0`) against eviction into RAM, reflecting
+    /// the 2x PCIe cost (D2H eviction + H2D fill) compared to a copy slot (H2D only); 0: treat homes and copies equally.
+    int home_guard = 0;
     /// The main card's copies per layer in these proportions (one weight per layer; core::policy::layer_slots spreads the
     /// same total), for a model whose layers miss at different rates. Empty: every layer the same, the way the first model
     /// ran them. Main card homes are always the same in every layer.
@@ -96,6 +99,19 @@ struct ExpertTierSpec {
     /// Bytes of each segment the base arena of copies is mapped in, so a prompt or the caches can borrow part of it
     /// (ExpertTier::lend) and the rest keep their experts; 0: one allocation, which only lend_all gives up.
     uint64_t lend_segment = 0;
+    /// Decode copies in the VRAM a first decode window leaves: ExpertTier::grow_decode opens rows of one empty slot per
+    /// layer down to the free floor once a window has loaded its kernels and mapped its cache pages, and a prompt, an image
+    /// or the caches take them back, the last first (release_row, release_next). Off: the size planned at the start stays.
+    bool decode_rows = false;
+    /// Misses of a layer the CPU takes before the rest splits between it and the bus (core::policy::bus_count); 0: the even
+    /// split. It pays where a bus copy reaches the card later than the CPU finishes an expert.
+    int cpu_first = 0;
+    /// Window widths (bit w: a window of w rows) whose bus copies go to the experts with the most rows first, one copy
+    /// then serving several rows; 0: the lookup's order.
+    uint32_t fetch_by_rows = 0;
+    /// The copies beside the base arena are seeded after a prompt from its last chunk's routes (note_prompt_routes), the
+    /// profile's order among equals. Off: what the prompt took off the card comes back first, then the profile's order.
+    bool prompt_seed = false;
     /// The prompt path's host buffers, which are allocated before the RAM tier is sized beside them. Each is optional.
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
@@ -169,6 +185,29 @@ public:
     /// shrink or lend took off the card (most recently used first) and then the profile's ranked ones.
     void shrink();
     void grow();
+    /// Bytes of the copies open beside the base arena (decode rows and planned copies): what a prompt can take back
+    /// without the base arena.
+    uint64_t copy_bytes() const { return row_bytes_ + (uint64_t) ext_per_layer_ * one_each_; }
+    /// The main card holds homes (which stay through prompts), not only copies.
+    bool main_homes() const { return homes_.main > 0; }
+    /// With ExpertTierSpec::decode_rows and an auto-sized tier: opens empty copy slots in the memory left after a decode
+    /// window, in rows of one slot per layer down to the free floor, the last of the memory as one slot of each of the
+    /// first layers it holds. The regular bus copies and promotions fill them. Call after a decode window; it plans once
+    /// until a row goes back.
+    void grow_decode();
+    /// Returns every decode row; the slots planned at the start stay. False when none was open.
+    bool release_decode();
+    /// Returns the last decode row (something else needs the memory): false when none is open.
+    bool release_row();
+    /// Returns the next copies memory is needed from: the last decode row, and when none is open the planned copies.
+    /// False when neither is.
+    bool release_next();
+    /// The server's low-memory state: the copies go back whole (lend_all) and no decode row opens until it ends, when the
+    /// slots come back (reclaim, grow).
+    bool set_low_memory(bool low, std::string& err);
+    /// With ExpertTierSpec::prompt_seed: a prompt chunk routed `tokens` rows of `used` experts each through `layer`
+    /// (`ids`, row after row); its last 128 rows are what the next seeding of the copies goes by.
+    void note_prompt_routes(int layer, const int32_t* ids, int tokens, int used);
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,
@@ -207,7 +246,10 @@ public:
     /// Row i of `rows` (n_embd floats each) gets expert i's output. Started here, it runs on the pool's workers while
     /// the caller launches the GPUs' shares; finish_cpu joins it. `lk` and `rows` stay as they are until then.
     /// `reading` picks the experts being read instead of the others: they start once finish_cpu and await_reads returned.
-    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false);
+    /// `activation_ready` (optional): the caller's flag that `x` is already quantized for the CPU, shared only between the
+    /// calls of this same layer and token; the first call that runs sets it and the next reuses the activation.
+    void start_cpu(int layer, const float* x, const Lookup& lk, float* rows, bool reading = false,
+                   bool* activation_ready = nullptr);
     /// The same over a window: `x` holds a row per token and each expert i runs over the rows `use[i]` names, into those
     /// rows of `rows`.
     void start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading = false);
@@ -221,6 +263,14 @@ public:
     /// go out whole and land.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
+    /// Prepares `layer` before its router/head runs so resident slot pointers in `dev_res_ptrs(layer)` are settled.
+    void pre_layer(int layer, int pieces) { pump(layer, pieces); }
+    /// Device-accessible array [n_expert] of resident device blob pointers (0 when not in main VRAM) for `layer`.
+    const uint64_t* dev_res_ptrs(int layer) const {
+        return d_res_ptr_ ? d_res_ptr_ + (size_t) layer * n_expert_ : nullptr;
+    }
+    /// Lookup for a layer whose pending copies were already landed by pre_layer().
+    bool lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
     /// `layer`'s queued copies (promotions, second card moves) go out whole once `ev` (an event of any card) is reached:
     /// a model whose windows read the places from tables of their own, which keep the experts where they were until
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
@@ -230,12 +280,15 @@ public:
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
-    /// makes `main` wait for them.
-    int fetch(int layer, Lookup& lk, const Use* use = nullptr);
+    /// makes `main` wait for them. `use` and `width` (a window's rows per expert and its row count): with
+    /// ExpertTierSpec::fetch_by_rows naming that width and no second card, the experts with the most rows go first.
+    int fetch(int layer, Lookup& lk, const Use* use = nullptr, int width = -1);
     void await_fetch(cudaStream_t main);
     /// Queues the pinned misses the CPU computed that missed before within kPromoteWindow tokens for a copy into the
     /// VRAM tier (side stream, off the token path, in pieces).
     void promote(int layer, const Lookup& lk);
+    /// Queues the pinned misses of a window that satisfy the early-row / multi-row filter (min_tok <= 1 || nt >= 2).
+    void promote_window(int layer, const Lookup& lk, const Use* use);
 
     /// The copies under way land: every expert is in its place. A prompt reads the places, so it comes first.
     void settle();
@@ -274,7 +327,7 @@ public:
     const kernels::cpu::NativeFmt& fmt(int layer) const { return fmt_[(size_t) layer]; }
 
     /// The VRAM slots open now, every layer's.
-    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_; }
+    int64_t slots() const { return live_base() + (int64_t) n_layers_ * ext_per_layer_ + row_slots_; }
     /// The experts the GPUs hold now: the main card's (the caller's device) and each second card's slots and the VRAM their
     /// slots take; and the slots' sum, what the engine reports as its expert slots.
     struct CardSlots { int device = 0; int64_t slots = 0; uint64_t bytes = 0; };
@@ -379,7 +432,16 @@ private:
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
-    uint64_t slot_total() const { return (uint64_t) (base_slots() + (int64_t) n_layers_ * ext_per_layer_); }   ///< slot numbers in use
+    /// The first slot number of the decode rows: they are numbered after the base arena and the planned copies.
+    int64_t rows_begin() const { return base_slots() + (int64_t) n_layers_ * ext_per_layer_; }
+    uint64_t slot_total() const { return (uint64_t) (rows_begin() + row_slots_); }   ///< slot numbers in use
+    /// Opens a row of empty copies from the free VRAM above `keep`: a slot of every layer, or with `layers` < 0 one of
+    /// each of the first layers the memory holds. False when it does not fit.
+    bool open_row(int layers, uint64_t keep);
+    /// Closes the last row (settled before): its experts are no longer in VRAM.
+    void close_top_row();
+    /// Tells the server the slots the GPUs hold now.
+    void publish_slots() const;
     /// Copies (layer, e) from `src` into the least recently used free slot of the layer; the slot, or -1. With `homes_too`
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
@@ -392,8 +454,10 @@ private:
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
+    void promote_entry(int layer, int e, const uint8_t* host, bool check_use, bool again);
 
     const ExpertTierSpec s_;
+    int home_guard_ = 0;
     core::ExpertCache cache_;
     int n_layers_ = 0, n_expert_ = 0;
     int64_t per_layer_ = 0;                 ///< VRAM slots per layer in the base arena (their mean, with layer_weights)
@@ -416,6 +480,20 @@ private:
     void keep_hottest(const std::vector<int64_t>& keep);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
+    /// Decode copies in the spare VRAM (ExpertTierSpec::decode_rows): one slot of each of layers [0, layers), a full row
+    /// every layer's.
+    struct Row {
+        core::ExpertCache cache;
+        int layers = 0;
+        uint64_t bytes = 0;
+    };
+    std::vector<std::unique_ptr<Row>> rows_; ///< opened after a decode window, closed last first
+    std::vector<int64_t> row_first_;        ///< [row] its first slot; slot row_first_[r] + l is layer l's
+    int64_t row_slots_ = 0;                 ///< the rows' slots
+    uint64_t row_bytes_ = 0;                ///< the rows' bytes
+    bool decode_plan_pending_ = true;       ///< grow_decode has rows to plan (the start, or a row went back)
+    bool low_memory_ = false;               ///< set_low_memory: no decode row opens
+    std::vector<uint16_t> prompt_hits_;     ///< [layer * n_expert + e] routes of the last prompt chunk's last rows (prompt_seed)
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)
@@ -483,8 +561,14 @@ private:
     cudaEvent_t held_ev_ = nullptr;          ///< behind the last publish's copies
     unsigned long long* route_counts_ = nullptr;
     float* zero_row_ = nullptr;
+    uint64_t* h_res_ptr_ = nullptr;          ///< [n_layers * n_expert] mapped resident device pointers (0 if not resident)
+    uint64_t* d_res_ptr_ = nullptr;          ///< device alias of h_res_ptr_
+    void set_res(size_t idx, int32_t slot);
+    void sync_res_ptrs();
 
     core::ExpertMapTally map_;              ///< the expert map's sample, counted from the first expert_map()
+    int64_t fetches_by_rows_[kMaxWindow + 1] = {};   ///< [width] layer fetches ordered by row count
+    int64_t reused_activations_ = 0;        ///< start_cpu calls that found the activation quantized
     int64_t hits_ = 0, cpu_ = 0, ram_hits_ = 0, promoted_ = 0, fetched_ = 0, dropped_ = 0, peer_hits_ = 0, file_hits_ = 0;
 };
 

@@ -234,7 +234,7 @@ endif()
 if(BUILD_TESTING)
   add_executable(hy4flash_kernels_parity src/models/hy4flash/kernels/kernels_parity.cpp)
   target_include_directories(hy4flash_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels mmq kernels ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(hy4flash_kernels_parity PRIVATE hy4flash_kernels mmq kernels core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME hy4flash_kernels_parity COMMAND hy4flash_kernels_parity)
   add_executable(hy4flash_context_policy_test src/models/hy4flash/context_policy_test.cpp)
   target_include_directories(hy4flash_context_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -286,12 +286,18 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/dflash2.cu
   src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu)
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-# the routed experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
+# the routed experts on tensor cores (sm_120a converts E2M1 in hardware; Ada sm_89 uses e2m1x8_f16x2_soft)
 add_library(inkling2_experts STATIC src/models/inkling2/kernels/experts.cu)
-set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(NOT BASALT_MAIN_ADA)
+  set_target_properties(inkling2_experts PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+endif()
 target_include_directories(inkling2_experts PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(inkling2_experts PUBLIC ${_gpu_runtime_target})
 target_link_libraries(inkling2_kernels PUBLIC inkling2_experts ${_gpu_runtime_target})
+# Fast math for Inkling's prompt path only (prompts and image rows over 16 rows; drafts are verified on the decode
+# path, which stays exact). Changes the bits.
+set_source_files_properties(src/models/inkling2/kernels/attn_prompt.cu src/models/inkling2/kernels/prompt_ops.cu
+    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp
   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/session.cpp src/models/inkling2/walk.cpp
   src/models/inkling2/prompt.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp
@@ -382,7 +388,7 @@ endif()
 
 if(BASALT_MODEL_DEEPSEEK41)
 add_library(model_deepseek41 STATIC src/models/deepseek41/adapter.cpp src/models/deepseek41/tokenizer/pretok_joyai.cpp src/models/deepseek41/pack.cpp
-  src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
+  src/models/deepseek41/engram_reader.cpp src/models/deepseek41/model.cpp src/models/deepseek41/session.cpp src/models/deepseek41/layer_ops.cpp
   src/models/deepseek41/ops_kernels.cpp src/models/deepseek41/prompt_host.cpp src/models/deepseek41/ops.cu
   src/models/deepseek41/prefill.cpp src/models/deepseek41/prefill_ffn.cpp src/models/deepseek41/prefill_ffn.cu src/models/deepseek41/attn_batch.cpp src/models/deepseek41/attn_dense.cu
   src/models/deepseek41/dspark.cpp src/models/deepseek41/dspark_kernels.cu)
@@ -447,6 +453,10 @@ if(BUILD_TESTING)
   target_include_directories(ds41_dspark_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_link_libraries(ds41_dspark_parity PRIVATE model_deepseek41 ${_gpu_runtime_target})
   basalt_gpu_test(NAME ds41_dspark_parity COMMAND ds41_dspark_parity)
+  add_executable(ds41_dspark_q2_parity src/models/deepseek41/dspark_q2_parity.cpp)
+  target_include_directories(ds41_dspark_q2_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_dspark_q2_parity PRIVATE model_deepseek41 kernels_cpu ${_gpu_runtime_target})
+  basalt_gpu_test(NAME ds41_dspark_q2_parity COMMAND ds41_dspark_q2_parity)
   # the layer loop's copy kernels across the bus against the source bytes (GPU)
   add_executable(ds41_ops_parity src/models/deepseek41/ops_parity.cpp)
   target_include_directories(ds41_ops_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -513,10 +523,27 @@ if(BUILD_TESTING)
   basalt_embed_manifest(context_policy_test)
   basalt_cpu_test(NAME context_policy_test COMMAND context_policy_test)
   # the Engram table rows (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) against the formats' definitions (no GPU)
+  add_executable(ds41_pack_check src/models/deepseek41/pack_check.cpp src/models/deepseek41/pack.cpp
+    src/models/deepseek41/engram_reader.cpp src/ngram/ple_reader.cpp src/models/deepseek41/kernels/engram_hash.cpp)
+  target_include_directories(ds41_pack_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(ds41_pack_check PRIVATE model_file)
+  basalt_embed_manifest(ds41_pack_check)
+
+  add_executable(engram_external_test src/models/deepseek41/engram_external_test.cpp
+    src/models/deepseek41/engram_reader.cpp src/ngram/ple_reader.cpp)
+  target_include_directories(engram_external_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(engram_external_test PRIVATE platform)
+  basalt_embed_manifest(engram_external_test)
+  basalt_cpu_test(NAME engram_external_test COMMAND engram_external_test)
+
   add_executable(engram_rows_test src/models/deepseek41/engram_rows_test.cpp)
   target_include_directories(engram_rows_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
   basalt_embed_manifest(engram_rows_test)
   basalt_cpu_test(NAME engram_rows_test COMMAND engram_rows_test)
+  add_executable(engram_fp8_bits_test tests/models/deepseek41/engram_fp8_bits_test.cpp)
+  target_include_directories(engram_fp8_bits_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  basalt_cpu_test(NAME engram_fp8_bits_test COMMAND engram_fp8_bits_test)
+
   # DeepSeek pack metadata, tensor table, experts.layout and Engram bounds validation (no GPU)
   add_executable(ds41_pack_test src/models/deepseek41/pack_test.cpp src/models/deepseek41/pack.cpp)
   target_include_directories(ds41_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -622,6 +649,7 @@ if(PEER_ADA)
     src/prefill/mmq/instances/mmq_q4_k.cu
     src/prefill/mmq/instances/mmq_q5_k.cu
     src/prefill/mmq/instances/mmq_q6_k.cu
+    src/prefill/mmq/instances/mmq_s4_k.cu
     src/kernels/cuda/iq_kernels.cu
     src/kernels/cuda/quantize_act.cu
     src/kernels/cuda/wait_abort.cu
@@ -1268,6 +1296,7 @@ add_executable(dense_tc_parity tests/models/qwen4exp/kernels/dense_tc_parity.cpp
 target_include_directories(dense_tc_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(dense_tc_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME dense_tc_parity COMMAND dense_tc_parity)
+set_property(TEST dense_tc_parity PROPERTY ENVIRONMENT "BASALT_ADA_DENSE_TC=1")
 set_tests_properties(dense_tc_parity PROPERTIES SKIP_RETURN_CODE 77)
 # the DEC_COMMIT launches against the commit graph's per-layer calls, bitwise (synthetic, GPU; --bench)
 add_executable(dec_commit_parity tests/models/qwen4exp/kernels/dec_commit_parity.cpp)
@@ -1281,8 +1310,10 @@ endif()
 # (GPU, synthetic, no model; --bench adds timings)
 add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
 target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(iq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(iq_multi_parity PRIVATE kernels ggml_quants ${_gpu_runtime_target})
 basalt_gpu_test(NAME iq_multi_parity COMMAND iq_multi_parity)
+basalt_gpu_test(NAME iq_multi_parity_q5_0 COMMAND iq_multi_parity --q5_0)
+basalt_cpu_test(NAME iq_multi_parity_q5_0_host_ref COMMAND iq_multi_parity --q5_0-host-ref)
 if(BASALT_MODEL_QWEN4EXP)
 # the prompt path's chunked DeltaNet recurrence against the token-serial kernel before it and a double-precision
 # CPU reference, output and state (GPU, synthetic, no model; --bench adds timings)
@@ -1359,6 +1390,12 @@ add_executable(s2_gemv_q8_parity tests/models/qwen4exp/kernels/s2_gemv_q8_parity
 target_include_directories(s2_gemv_q8_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(s2_gemv_q8_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME s2_gemv_q8_parity COMMAND s2_gemv_q8_parity --selftest)
+
+add_executable(qwen4exp_dflash2_parity tests/models/qwen4exp/kernels/dflash2_parity.cpp)
+target_include_directories(qwen4exp_dflash2_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(qwen4exp_dflash2_parity PRIVATE model_qwen4exp_kernels kernels window_gemm ${_gpu_runtime_target})
+basalt_gpu_test(NAME qwen4exp_dflash2_parity COMMAND qwen4exp_dflash2_parity)
+set_tests_properties(qwen4exp_dflash2_parity PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 
 add_executable(sampler_parity tests/kernels/sampler_parity.cpp)
@@ -1937,6 +1974,7 @@ target_sources(kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels
                                          src/kernels/cpu/nvfp4_avx2_dpbusd.cpp
                                          src/kernels/cpu/mxfp4_avx2.cpp src/kernels/cpu/mxfp4_avx2_vnni.cpp
                                          src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/iq_avx2_vnni.cpp
+                                         src/kernels/cpu/iq_exact_avx2.cpp
                                          src/kernels/cpu/kq_avx2.cpp
                                          src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/ggml/ggml_cpu_dispatch.cpp
                                          $<TARGET_OBJECTS:ggml_dots_avx2> $<TARGET_OBJECTS:ggml_dots_avx512>)
@@ -1950,6 +1988,28 @@ endif()
 set_source_files_properties(src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
                             "${_isa_avx512_flags}")
 set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+set_source_files_properties(src/kernels/cpu/iq_exact_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+# The single-row dot uses a fixed instruction sequence with separate unwind metadata.
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  enable_language(ASM_MASM)
+  add_library(iq2_nt1_asm OBJECT src/kernels/cpu/iq2_nt1_leaf.asm src/kernels/cpu/iq2_nt1_unwind.asm)
+  target_sources(kernels_cpu PRIVATE src/kernels/cpu/iq2_nt1.cpp)
+  set_source_files_properties(src/kernels/cpu/iq2_nt1.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
+  set_property(SOURCE src/kernels/cpu/iq_avx2.cpp APPEND PROPERTY
+               COMPILE_DEFINITIONS iq256_gu_rows=iq256_gu_rows_production)
+  # Direct objects keep the unwind tables even though they export no called function.
+  target_link_libraries(kernels_cpu PUBLIC "$<TARGET_OBJECTS:iq2_nt1_asm>")
+  if(BUILD_TESTING)
+    add_executable(iq2_nt1_dispatch_test src/kernels/cpu/iq2_nt1_dispatch_test.cpp)
+    target_link_libraries(iq2_nt1_dispatch_test PRIVATE kernels_cpu platform)
+    basalt_cpu_test(NAME iq2_nt1_dispatch_test COMMAND iq2_nt1_dispatch_test)
+    set_property(TEST iq2_nt1_dispatch_test PROPERTY SKIP_RETURN_CODE 77)
+    set_property(TEST iq2_nt1_dispatch_test PROPERTY ENVIRONMENT "BASALT_TEST_IQ2_NT1=1")
+    add_executable(iq2_nt1_unwind_test tests/platform/iq2_unwind.cpp)
+    target_link_libraries(iq2_nt1_unwind_test PRIVATE "$<TARGET_OBJECTS:iq2_nt1_asm>")
+    basalt_cpu_test(NAME iq2_nt1_unwind_test COMMAND iq2_nt1_unwind_test)
+  endif()
+endif()
 # the same rows with the AVX-VNNI instructions and BMI2 (pdep for the grid indices), called only behind cpu_avxvnni_ok()
 set_source_files_properties(src/kernels/cpu/iq_avx2_vnni.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avxvnni_flags}")
 set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "${_isa_avx2_flags}")
@@ -1973,13 +2033,18 @@ if(BUILD_TESTING)
   add_executable(router_dot_parity tests/kernels/cpu/router_dot_parity.cpp)
   target_link_libraries(router_dot_parity PRIVATE kernels_cpu)
   basalt_gpu_test(NAME router_dot_parity COMMAND router_dot_parity)
+  # Strata's S_K formats: sizes, dequantize_row against the layout, each instruction set's row dot against a reference
+  add_executable(sk_format_test tests/kernels/cpu/sk_format_test.cpp)
+  target_link_libraries(sk_format_test PRIVATE kernels_cpu)
+  add_test(NAME sk_format_test COMMAND sk_format_test)
 endif()
 # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the
 # activation quantizer; mmq_host.cu holds its few host symbols
-set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
+set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs mxfp4 q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4 s4_k)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 add_library(mmq STATIC src/prefill/moe_mmq.cu
-            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
+            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu
+            src/prefill/moe_f16.cu)   # NVFP4 experts on the fp16 tensor cores (a card without FP4 MMA)
 # q8_0: the drafter's matrices
 foreach(_t IN LISTS _mmq_types)
   target_sources(mmq PRIVATE src/prefill/mmq/instances/mmq_${_t}.cu)
@@ -2027,10 +2092,15 @@ if(BUILD_TESTING)
   basalt_gpu_test(NAME bf16_chunk_test COMMAND bf16_chunk_test)
   set_tests_properties(bf16_chunk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
-# a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions)
+# a decode window's products against FP8 and NVFP4 matrices (the NVFP4 codes convert with sm_120a instructions; an Ada
+# build converts them in software to the same bits, narrow_bf16.cuh)
 add_library(window_gemm STATIC src/kernels/cuda/window_gemm.cu src/kernels/cuda/window_gemm_f8.cu
                                src/kernels/cuda/window_gemm_nvfp4.cu)
-set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(BASALT_MAIN_ADA)   # an Ada main card runs these products (cmake/target_arch.cmake)
+  set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES 89-real)
+else()
+  set_target_properties(window_gemm PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+endif()
 target_include_directories(window_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(window_gemm PUBLIC core ${_gpu_runtime_target})
 add_library(prefill_fp4 STATIC src/prefill/moe_fp4.cu src/prefill/fp4_dense.cu)
@@ -2181,12 +2251,13 @@ if(BUILD_TESTING)
   add_executable(dec_moe_parity tests/models/qwen4exp/kernels/dec_moe_parity.cpp)
   target_include_directories(dec_moe_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
+  basalt_gpu_test(NAME dec_moe_parity_q5_0 COMMAND dec_moe_parity --q5_0)
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   endif()
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
-  foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0)
+  foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0 iq3_xxs/q5_0 iq4_xs/q5_0 iq3_xxs/iq4_nl)
     string(REPLACE "/" "_" _name "${_pair}")
     basalt_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
     set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
@@ -2289,6 +2360,10 @@ if(BUILD_TESTING)
   add_executable(iq_avx2_test tests/kernels/cpu/iq_avx2_test.cpp)
   target_link_libraries(iq_avx2_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME iq_avx2_test COMMAND iq_avx2_test)
+  # the exact AVX2 rows of limited-SwiGLU layers: every word against ggml's single-token AVX2 dot
+  add_executable(iq_exact_avx2_test tests/kernels/cpu/iq_exact_avx2_test.cpp)
+  target_link_libraries(iq_exact_avx2_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME iq_exact_avx2_test COMMAND iq_exact_avx2_test)
   # the AVX-512 i-quant rows: frozen output hashes, token-count independence and a double reference
   add_executable(iq_avx512_test tests/kernels/cpu/iq_avx512_test.cpp)
   target_link_libraries(iq_avx512_test PRIVATE kernels_cpu platform)
@@ -2298,6 +2373,10 @@ if(BUILD_TESTING)
   # DirectFile has a Linux backend and a Windows backend, and this test covers those two; macOS is not a platform
   # the engine builds for.
   if((UNIX AND NOT APPLE) OR WIN32)
+    add_executable(shared_pread_test tests/platform/shared_pread_test.cpp)
+    target_link_libraries(shared_pread_test PRIVATE platform Threads::Threads)
+    basalt_embed_manifest(shared_pread_test)
+    basalt_cpu_test(NAME shared_pread_test COMMAND shared_pread_test ${CMAKE_CURRENT_BINARY_DIR}/shared-pread-fixture.bin)
     add_executable(direct_file_async_test tests/platform/direct_file_async.cpp)
     target_include_directories(direct_file_async_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_compile_definitions(direct_file_async_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")

@@ -124,19 +124,86 @@ double h2d(uint16_t h) {
     return (double) __half2float(__half(r));
 }
 uint16_t f2h(float f) { return __half_raw(__float2half(f)).x; }
+
+// --kv k8v4's value rows on the host (kernels.hpp): x H (the orthonormal 128-point Walsh-Hadamard transform, its own
+// inverse), ggml's q4_0 rounding per block of 32, four fp16 scales then two codes a byte (low nibble first)
+void fwht128(double* x) {
+    for (int h = 1; h < kHeadDim; h <<= 1)
+        for (int i = 0; i < kHeadDim; i += 2 * h)
+            for (int j = i; j < i + h; ++j) {
+                const double a = x[j], b = x[j + h];
+                x[j] = a + b;
+                x[j + h] = a - b;
+            }
+    for (int i = 0; i < kHeadDim; ++i) x[i] *= 0.08838834764831845;
+}
+void vq4_encode(const float* v, uint8_t* row) {
+    double r[kHeadDim];
+    for (int i = 0; i < kHeadDim; ++i) r[i] = v[i];
+    fwht128(r);
+    std::memset(row, 0, kVq4HeadBytes);
+    for (int blk = 0; blk < kHeadDim / kVq4Block; ++blk) {
+        float amax = 0.f, mval = 0.f;
+        for (int j = 0; j < kVq4Block; ++j) {
+            const float x = (float) r[kVq4Block * blk + j], a = std::fabs(x);
+            if (a > amax || (a == amax && x > mval)) {
+                amax = a;
+                mval = x;
+            }
+        }
+        const float d = mval / -8.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+        const uint16_t dh = f2h(d);
+        std::memcpy(row + 2 * blk, &dh, 2);
+        for (int j = 0; j < kVq4Block; ++j) {
+            const int c = std::min(15, std::max(0, (int) std::trunc(std::fma((float) r[kVq4Block * blk + j], id, 8.5f))));
+            row[8 + (kVq4Block * blk + j) / 2] |= (uint8_t) (c << (4 * (j & 1)));
+        }
+    }
+}
+// a row's values in their own basis
+void vq4_decode(const uint8_t* row, double* v) {
+    for (int i = 0; i < kHeadDim; ++i) {
+        uint16_t dh;
+        std::memcpy(&dh, row + 2 * (i / kVq4Block), 2);
+        const int c = (row[8 + i / 2] >> (4 * (i & 1))) & 15;
+        v[i] = (c - 8) * h2d(dh);
+    }
+    fwht128(v);
+}
 double tanhd(double x) { return std::tanh(x); }
 double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
 // The cache formats: fp16, E4M3 codes (fp8), INT8 codes with an fp16 scale per 64 channels (int8), NVFP4 E2M1 codes with
-// an E4M3 scale per 16 channels (nvfp4).
-enum Kv { kF16, kE4M3, kI8, kNvfp4 };
+// an E4M3 scale per 16 channels (nvfp4), k8v4: E4M3 keys with a full cache's values as rotated 4-bit rows (kernels.hpp),
+// and i8v4: INT8 keys with one scale a row (in both slots) beside those values. kAllKv are the formats of every cache; a
+// window ring under k8v4 is E4M3 (under i8v4 INT8), so kK8V4 and kI8V4 run over full caches only.
+enum Kv { kF16, kE4M3, kI8, kNvfp4, kK8V4, kI8V4 };
 const Kv kAllKv[] = {kF16, kE4M3, kI8, kNvfp4};
-size_t kv_bytes(Kv kv) { return (size_t) kv_cache_row_bytes(kv == kE4M3, kv == kI8, kv == kNvfp4); }
-const char* kv_tag(Kv kv) { return kv == kE4M3 ? ", E4M3" : kv == kI8 ? ", INT8" : kv == kNvfp4 ? ", NVFP4" : ""; }
-void kv_set(Kv kv, AttnPrep& a) { a.fp8 = kv == kE4M3; a.int8 = kv == kI8; a.nvfp4 = kv == kNvfp4; }
-void kv_set(Kv kv, AttnArgs& a) { a.fp8 = kv == kE4M3; a.int8 = kv == kI8; a.nvfp4 = kv == kNvfp4; }
+bool kv_v4(Kv kv) { return kv == kK8V4 || kv == kI8V4; }
+size_t kv_bytes(Kv kv) {
+    return (size_t) kv_cache_row_bytes(kv == kE4M3 || kv == kK8V4, kv == kI8 || kv == kI8V4, kv == kNvfp4);
+}
+size_t kv_vbytes(Kv kv) { return kv_v4(kv) ? (size_t) kVq4HeadBytes : kv_bytes(kv); }
+const char* kv_tag(Kv kv) {
+    return kv == kE4M3 ? ", E4M3" : kv == kI8 ? ", INT8" : kv == kNvfp4 ? ", NVFP4" : kv == kK8V4 ? ", k8v4" : kv == kI8V4 ? ", i8v4" : "";
+}
+const char* kv_name(Kv kv) {
+    return kv == kE4M3 ? "E4M3" : kv == kI8 ? "INT8" : kv == kNvfp4 ? "NVFP4" : kv == kK8V4 ? "k8v4" : kv == kI8V4 ? "i8v4" : "fp16";
+}
+void kv_set(Kv kv, AttnPrep& a) {
+    a.fp8 = kv == kE4M3 || kv == kK8V4;
+    a.int8 = kv == kI8 || kv == kI8V4;
+    a.nvfp4 = kv == kNvfp4;
+    a.v_q4 = kv_v4(kv);
+}
+void kv_set(Kv kv, AttnArgs& a) {
+    a.fp8 = kv == kE4M3 || kv == kK8V4;
+    a.int8 = kv == kI8 || kv == kI8V4;
+    a.nvfp4 = kv == kNvfp4;
+    a.v_q4 = kv_v4(kv);
+}
 // The first padding byte of a row (INT8: past its two fp16 scales; NVFP4: past its eight E4M3 scales); 0: no padding.
-size_t kv_pad_start(Kv kv) { return kv == kI8 ? kHeadDim + 4 : kv == kNvfp4 ? kHeadDim / 2 + kHeadDim / 16 : 0; }
+size_t kv_pad_start(Kv kv) { return (kv == kI8 || kv == kI8V4) ? kHeadDim + 4 : kv == kNvfp4 ? kHeadDim / 2 + kHeadDim / 16 : 0; }
 // Host copies of kv_fp4.cuh's conversions: the nearest E4M3/E2M1 codes and their values, and the normalized 128-point
 // transform the nvfp4 keys and queries are turned by (prep.cuh's butterfly sequence, in fp64).
 uint32_t e4m3_code(float v) { return (uint32_t) __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3); }
@@ -185,7 +252,8 @@ void hadamard128_ref(double* x) {
     for (int d = 0; d < 128; ++d) x[d] = v[d] * inv;
 }
 // One head row of kHeadDim values `x` written in format kv to `row` (kv_bytes(kv) bytes); `got` takes the values the row
-// holds. INT8: each 64 channels' scale the fp16 rounding of their max |x| / 127, codes x / scale rounded to nearest even.
+// holds. INT8: each 64 channels' scale the fp16 rounding of their max |x| / 127 (i8v4: the row's, in both slots), codes
+// x / scale rounded to nearest even.
 void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
     if (kv == kNvfp4) {
         for (int grp = 0; grp < 8; ++grp) {
@@ -204,10 +272,12 @@ void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
         }
         return;
     }
-    if (kv == kI8) {
+    if (kv == kI8 || kv == kI8V4) {
+        const int gw = kv == kI8V4 ? kHeadDim : 64;   // the channels a scale covers
         for (int grp = 0; grp < 2; ++grp) {
+            const int g0 = gw == kHeadDim ? 0 : grp * 64;
             float m = 0.f;
-            for (int d = grp * 64; d < grp * 64 + 64; ++d) m = std::max(m, std::fabs(x[d]));
+            for (int d = g0; d < g0 + gw; ++d) m = std::max(m, std::fabs(x[d]));
             const uint16_t sh = f2h(m / 127.f);
             const float sc = (float) h2d(sh);
             std::memcpy(row + kHeadDim + 2 * grp, &sh, 2);
@@ -219,7 +289,7 @@ void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
         }
     } else {
         for (int d = 0; d < kHeadDim; ++d) {
-            if (kv == kE4M3) {
+            if (kv == kE4M3 || kv == kK8V4) {
                 const __nv_fp8_e4m3 q(x[d]);
                 row[d] = q.__x;
                 got[d] = (double) (float) q;
@@ -230,6 +300,28 @@ void put_row(Kv kv, const float* x, uint8_t* row, double* got) {
             }
         }
     }
+}
+// i8v4's key caches go in blocks (kernels.hpp): put_row's rows (kKvHeads a cell) as those blocks.
+std::vector<uint8_t> i8v4_pack(const std::vector<uint8_t>& rows, int64_t cells) {
+    std::vector<uint8_t> out((size_t) i8v4_key_bytes(cells), 0);
+    for (int64_t c = 0; c < cells; ++c)
+        for (int g = 0; g < kKvHeads; ++g) {
+            const uint8_t* r = &rows[((size_t) c * kKvHeads + g) * kKvInt8RowBytes];
+            std::memcpy(&out[(size_t) i8v4_row(c, g)], r, kHeadDim);
+            std::memcpy(&out[(size_t) i8v4_scale(c, g)], r + kHeadDim, 2);
+        }
+    return out;
+}
+// A key cache of `cells` cells from put_row's rows in format kv (i8v4: its blocks), and its bytes.
+std::vector<uint8_t> key_cache(Kv kv, const std::vector<uint8_t>& rows, int64_t cells) { return kv == kI8V4 ? i8v4_pack(rows, cells) : rows; }
+size_t key_cache_bytes(Kv kv, int64_t cells) {
+    return kv == kI8V4 ? (size_t) i8v4_key_bytes(cells) : (size_t) cells * kKvHeads * kv_bytes(kv);
+}
+// ... and a value row (kv_vbytes(kv) bytes): k8v4's (i8v4's) rotated 4-bit row, else as a key row.
+void put_vrow(Kv kv, const float* x, uint8_t* row, double* got) {
+    if (!kv_v4(kv)) return put_row(kv, x, row, got);
+    vq4_encode(x, row);
+    vq4_decode(row, got);
 }
 // `rows` head rows of N(0, s) values in format kv; `vals` (when set) the values they hold, kHeadDim a row.
 std::vector<uint8_t> kv_rows(Kv kv, size_t rows, float s, std::vector<double>* vals = nullptr) {
@@ -242,6 +334,13 @@ std::vector<uint8_t> kv_rows(Kv kv, size_t rows, float s, std::vector<double>* v
     }
     return b;
 }
+// `rows` value rows of N(0, s) values in format kv.
+std::vector<uint8_t> kv_vrows(Kv kv, size_t rows, float s) {
+    if (!kv_v4(kv)) return kv_rows(kv, rows, s);
+    std::vector<uint8_t> b(rows * kVq4HeadBytes, 0);
+    for (size_t i = 0; i < rows; ++i) vq4_encode(randn(kHeadDim, s).data(), &b[i * kVq4HeadBytes]);
+    return b;
+}
 // The values row `i` of a cache in format kv holds.
 void get_row(Kv kv, const uint8_t* rows, size_t i, double* out) {
     const uint8_t* r = rows + i * kv_bytes(kv);
@@ -249,7 +348,7 @@ void get_row(Kv kv, const uint8_t* rows, size_t i, double* out) {
         if (kv == kNvfp4) {
             const uint32_t q = d % 2 == 0 ? r[d / 2] & 15u : r[d / 2] >> 4;
             out[d] = e2m1_value(q) * e4m3_value(r[kHeadDim / 2 + d / 16]);
-        } else if (kv == kI8) {
+        } else if (kv == kI8 || kv == kI8V4) {
             uint16_t sh;
             std::memcpy(&sh, r + kHeadDim + 2 * (d / 64), 2);
             out[d] = (double) (int8_t) r[d] * h2d(sh);
@@ -572,10 +671,12 @@ void test_prepare() {
 
 void test_attention() {
     // a window ring, a full cache, a full cache of E4M3 codes, a full cache and a window ring of INT8 codes, a full cache
-    // and a window ring of NVFP4 codes
-    for (int mode = 0; mode < 7; ++mode) {
+    // a window ring, a full cache, a full cache of E4M3 codes, a full cache and a window ring of INT8 codes,
+    // a full cache and a window ring of NVFP4 codes, a full cache in k8v4, and one in i8v4
+    for (int mode = 0; mode < 9; ++mode) {
         const bool window = mode == 0 || mode == 4 || mode == 6;
-        const Kv kv = mode == 2 ? kE4M3 : mode == 3 || mode == 4 ? kI8 : mode >= 5 ? kNvfp4 : kF16;
+        const Kv kv = mode == 2 ? kE4M3 : mode == 3 || mode == 4 ? kI8 : mode == 5 || mode == 6 ? kNvfp4
+                                        : mode == 7 ? kK8V4 : mode == 8 ? kI8V4 : kF16;
         const int R = 4;
         const int p0 = window ? 2900 : 2995;
         const int64_t cap = window ? kExtent + 8 : 3000;
@@ -586,14 +687,14 @@ void test_attention() {
         {
             const size_t rows = (size_t) kKvHeads * cap;
             kb.assign(rows * kv_bytes(kv), 0);
-            vb.assign(rows * kv_bytes(kv), 0);
+            vb.assign(rows * kv_vbytes(kv), 0);
             kd.resize(rows * kHeadDim);
             vd.resize(rows * kHeadDim);
             const std::vector<float> ksrc = fixed_values(rows * kHeadDim, 0.6f, 0x21a48d3bu);
             const std::vector<float> vsrc = fixed_values(rows * kHeadDim, 1.0f, 0x7b51c2e9u);
             for (size_t i = 0; i < rows; ++i) {
                 put_row(kv, &ksrc[i * kHeadDim], &kb[i * kv_bytes(kv)], &kd[i * kHeadDim]);
-                put_row(kv, &vsrc[i * kHeadDim], &vb[i * kv_bytes(kv)], &vd[i * kHeadDim]);
+                put_vrow(kv, &vsrc[i * kHeadDim], &vb[i * kv_vbytes(kv)], &vd[i * kHeadDim]);
             }
         }
         const std::vector<float> q = fixed_values((size_t) R * kHeads * kHeadDim, 0.8f, 0x44b13a97u);
@@ -601,7 +702,7 @@ void test_attention() {
         const std::vector<float> sink = fixed_values((size_t) R * kHeads, 2.0f, 0xd650a317u);
         const std::vector<float> table = fixed_values((size_t) kRel * kExtent, 0.3f, 0x94ce725bu);
         const std::vector<float> gate = fixed_values((size_t) R * kProjQ, 1.5f, 0xa17e4c03u);
-        void* dk = dev(kb);
+        void* dk = dev(key_cache(kv, kb, cap));
         void* dv = dev(vb);
         float *dq = dev(q), *drs = dev(rs), *dsink = dev(sink), *dt = dev(table), *out = zeros<float>((size_t) R * kHeads * kHeadDim);
         float* dgate = dev(gate);
@@ -643,12 +744,18 @@ void test_attention() {
         std::snprintf(tag, sizeof tag, "attention (%s%s)", window ? "window ring" : "full, 3k keys", kv_tag(kv));
         report(tag, got, ref, 2e-3);
         const uint64_t hash = print_hash("output", bytes_of(got));
-        // Frozen outputs from the FP16/FP8 kernels on the fixed attention fixture.
+        // Frozen outputs from the FP16/FP8 kernels on the fixed attention fixture, recorded on compute capability 12 (the
+        // tensor cores' sums are their architecture's: another card is held to the reference above)
         static constexpr uint64_t kBaseHashes[] = {0x72538aec1379b868ull, 0x59167d639fa4a77bull, 0x3460547e2a0576d1ull};
-        if (mode < 3) {
+        int cc_dev = 0, cc_major = 0;
+        const bool frozen_card = cudaGetDevice(&cc_dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev) == cudaSuccess && cc_major == 12;
+        if (mode < 3 && frozen_card) {
             const bool baseline = hash == kBaseHashes[mode];
             std::printf("  previous FP16/FP8 baseline %s\n", baseline ? "matches" : "FAIL");
             failures += !baseline;
+        } else if (mode < 3) {
+            std::printf("  previous FP16/FP8 baseline not compared on this card\n");
         }
         // row 2 alone, and under a launch bound of a million keys
         AttnArgs one = a;
@@ -680,7 +787,7 @@ void test_attention() {
         const double us = time_us([&] { attention_decode(one, 1, max_keys, scr, out1, nullptr); });
         const double keys = window ? kExtent : p0 + 3;
         std::printf("  %.1f us a call (1 row, %.0f keys: %.0f GB/s of K and V)\n", us, keys,
-                    keys * kKvHeads * kv_bytes(kv) * 2 / us / 1e3);
+                    keys * kKvHeads * (kv_bytes(kv) + kv_vbytes(kv)) / us / 1e3);
         if (mode == 1) {   // a short context: the latency a decode token sees early on
             std::vector<int> p1 = {40};
             int* dp1 = dev(p1);
@@ -688,6 +795,73 @@ void test_attention() {
             s1.pos = dp1;
             std::printf("  %.1f us a call (1 row, 41 keys)\n", time_us([&] { attention_decode(s1, 1, 1024, scr, out1, nullptr); }));
         }
+    }
+}
+
+// A decode window's rows over a full cache read each key tile together (attention_decode's groups of up to 4 rows): each
+// row bitwise as a call of its own, for windows of 2 to 8 rows, across a span boundary (8,192 keys, the rows then run one
+// at a time), in fp16, E4M3, INT8, k8v4 and i8v4; and the time of a 3-row window against three one-row calls at 100K keys.
+void test_attention_rows() {
+    const int64_t cap = 110000;
+    for (const Kv kv : {kF16, kE4M3, kI8, kK8V4, kI8V4}) {
+        const size_t cells = (size_t) kKvHeads * cap;
+        void* dk = dev(key_cache(kv, kv_rows(kv, cells, 0.6f), cap));
+        void* dv = dev(kv_vrows(kv, cells, 1.0f));
+        const int RM = 8;
+        const std::vector<float> q = randn((size_t) RM * kHeads * kHeadDim, 0.8f), rs = randn((size_t) RM * kHeads * kRel, 1.0f);
+        const std::vector<float> sink = randn((size_t) RM * kHeads, 2.0f), table = randn((size_t) kRel * kExtent, 0.3f);
+        float *dq = dev(q), *drs = dev(rs), *dsink = dev(sink), *dt = dev(table);
+        void* scr = zeros<uint8_t>(attention_decode_scratch(RM, cap));
+        float *out = zeros<float>((size_t) RM * kHeads * kHeadDim), *out1 = zeros<float>((size_t) kHeads * kHeadDim);
+        int* dpos = zeros<int>(RM);
+        bool all = true;
+        struct Case { int p0, R; };
+        for (const Case c : {Case{100, 3}, Case{5000, 2}, Case{5000, 4}, Case{5000, 5}, Case{5000, 8}, Case{8189, 8},
+                             Case{16380, 6}, Case{100000, 3}}) {
+            std::vector<int> pos(c.R);
+            for (int r = 0; r < c.R; ++r) pos[r] = c.p0 + r;
+            cudaMemcpy(dpos, pos.data(), pos.size() * 4, cudaMemcpyHostToDevice);
+            AttnArgs a;
+            a.q = dq; a.r = drs; a.sink = dsink; a.rel_table = dt; a.pos = dpos; a.k_cache = dk; a.v_cache = dv; a.cap = cap;
+            kv_set(kv, a);
+            const int64_t max_keys = c.p0 + c.R;
+            attention_decode(a, c.R, max_keys, scr, out, nullptr);
+            const std::vector<float> got = host(out, (size_t) c.R * kHeads * kHeadDim);
+            for (int r = 0; r < c.R; ++r) {
+                AttnArgs one = a;
+                one.q = dq + (size_t) r * kHeads * kHeadDim; one.r = drs + (size_t) r * kHeads * kRel; one.sink = dsink + (size_t) r * kHeads;
+                one.pos = dpos + r;
+                attention_decode(one, 1, max_keys, scr, out1, nullptr);
+                const std::vector<float> g1 = host(out1, (size_t) kHeads * kHeadDim);
+                all = all && !std::memcmp(g1.data(), &got[(size_t) r * kHeads * kHeadDim], g1.size() * 4);
+            }
+            if (c.p0 == 100000) {   // the window against its rows one call each, after a second of load (the card's clocks
+                                    // ramp up), each twice, alternately
+                AttnArgs one = a;
+                const auto rows1 = [&] {
+                    for (int r = 0; r < c.R; ++r) {
+                        one.q = dq + (size_t) r * kHeads * kHeadDim; one.r = drs + (size_t) r * kHeads * kRel;
+                        one.sink = dsink + (size_t) r * kHeads; one.pos = dpos + r;
+                        attention_decode(one, 1, max_keys, scr, out1, nullptr);
+                    }
+                };
+                const auto window = [&] { attention_decode(a, c.R, max_keys, scr, out, nullptr); };
+                const auto t_start = std::chrono::steady_clock::now();
+                while (std::chrono::steady_clock::now() - t_start < std::chrono::seconds(1)) {
+                    rows1();
+                    cudaDeviceSynchronize();
+                }
+                const double tw = time_us(window), t1 = time_us(rows1), tw2 = time_us(window), t12 = time_us(rows1);
+                std::printf("  %s, 100K keys, 3 rows: one window %.1f / %.1f us, three one-row calls %.1f / %.1f us\n",
+                            kv_name(kv), tw, tw2, t1, t12);
+            }
+        }
+        char tag[64];
+        std::snprintf(tag, sizeof tag, "attention rows together (%s)", kv_name(kv));
+        std::printf("%-34s %s\n", tag, all ? "bitwise = a call a row" : "FAIL");
+        failures += !all;
+        cudaFree(dk); cudaFree(dv); cudaFree(dq); cudaFree(drs); cudaFree(dsink); cudaFree(dt); cudaFree(scr); cudaFree(out);
+        cudaFree(out1); cudaFree(dpos);
     }
 }
 
@@ -1069,8 +1243,16 @@ void test_controllers() {
 }
 
 void test_decode_prepare() {
+    // every cache format over a window ring and a full cache, then k8v4 and i8v4 over a full cache
+    struct Case { Kv kv; bool full; };
+    std::vector<Case> cases;
     for (const Kv kv : kAllKv)
-    for (bool full : {false, true}) {
+        for (bool full : {false, true}) cases.push_back({kv, full});
+    cases.push_back({kK8V4, true});
+    cases.push_back({kI8V4, true});
+    for (const Case cs : cases) {
+        const Kv kv = cs.kv;
+        const bool full = cs.full;
         const int R = 4, p0 = full ? 9000 : 1;
         const int64_t cap = full ? 9100 : kExtent + 8;
         std::vector<int> pos(R);
@@ -1087,11 +1269,11 @@ void test_decode_prepare() {
         a.pos = dpos; a.full = full; a.k_conv = dev(kc); a.v_conv = dev(vc); a.q_scale = dev(qs); a.r_scale = dev(rs);
         a.cap = cap;
         kv_set(kv, a);
-        const size_t kvb = (size_t) kKvHeads * cap * kv_bytes(kv);
+        const size_t kvb = key_cache_bytes(kv, cap), vvb = (size_t) kKvHeads * cap * kv_vbytes(kv);
         AttnPrep b = a;
         for (AttnPrep* x : {&a, &b}) {
             x->k_ring = dev(kr); x->v_ring = dev(vr);
-            x->k_cache = poisoned(kvb); x->v_cache = poisoned(kvb);
+            x->k_cache = poisoned(kvb); x->v_cache = poisoned(vvb);
             x->q = zeros<float>((size_t) R * kHeads * kHeadDim); x->r = zeros<float>((size_t) R * kHeads * kRel); x->sink = zeros<float>((size_t) R * kHeads);
         }
         decode_prepare(a, R, nullptr);
@@ -1099,8 +1281,9 @@ void test_decode_prepare() {
         cudaDeviceSynchronize();
         char tag[64];
         std::snprintf(tag, sizeof tag, "decode_prepare (%s%s)", full ? "full" : "window", kv_tag(kv));
+        const std::vector<uint8_t> av = host((uint8_t*) a.v_cache, vvb);
         bool same = !std::memcmp(host((uint8_t*) a.k_cache, kvb).data(), host((uint8_t*) b.k_cache, kvb).data(), kvb) &&
-                    !std::memcmp(host((uint8_t*) a.v_cache, kvb).data(), host((uint8_t*) b.v_cache, kvb).data(), kvb) &&
+                    !std::memcmp(av.data(), host((uint8_t*) b.v_cache, vvb).data(), vvb) &&
                     host(a.q, (size_t) R * kHeads * kHeadDim) == host(b.q, (size_t) R * kHeads * kHeadDim) &&
                     host(a.r, (size_t) R * kHeads * kRel) == host(b.r, (size_t) R * kHeads * kRel) &&
                     host(a.sink, (size_t) R * kHeads) == host(b.sink, (size_t) R * kHeads) &&
@@ -1108,6 +1291,59 @@ void test_decode_prepare() {
                     host(a.v_ring, (size_t) kConvRing * 1024) == host(b.v_ring, (size_t) kConvRing * 1024);
         std::printf("%-34s %s\n", tag, same ? "bitwise = attn_prepare" : "FAIL");
         failures += !same;
+        if (kv_v4(kv)) {   // the rows' values back from their 4-bit rows (the 4-bit rounding, rotated back), and i8v4's
+                           // keys from their blocks, against an fp16 run's over the same inputs
+            AttnPrep f = a;
+            kv_set(kF16, f);
+            const size_t fb = (size_t) kKvHeads * cap * kv_bytes(kF16);
+            f.k_ring = dev(kr); f.v_ring = dev(vr);
+            f.k_cache = poisoned(fb); f.v_cache = poisoned(fb);
+            f.q = zeros<float>((size_t) R * kHeads * kHeadDim); f.r = zeros<float>((size_t) R * kHeads * kRel); f.sink = zeros<float>((size_t) R * kHeads);
+            decode_prepare(f, R, nullptr);
+            const std::vector<uint8_t> v16 = host((uint8_t*) f.v_cache, fb), k16 = host((uint8_t*) f.k_cache, fb);
+            const std::vector<uint8_t> ak = host((uint8_t*) a.k_cache, kvb);
+            double se = 0, sr = 0, ke = 0, kr2 = 0;
+            bool top = true;   // i8v4: each row's largest code +-127
+            for (int r = 0; r < R; ++r)
+                for (int h = 0; h < kKvHeads; ++h) {
+                    const int64_t cell = pos[r] % cap;
+                    const size_t row = (size_t) cell * kKvHeads + h;
+                    double v[kHeadDim];
+                    vq4_decode(&av[row * kVq4HeadBytes], v);
+                    for (int i = 0; i < kHeadDim; ++i) {
+                        uint16_t hv;
+                        std::memcpy(&hv, &v16[(row * kHeadDim + i) * 2], 2);
+                        const double ref = h2d(hv);
+                        se += (v[i] - ref) * (v[i] - ref);
+                        sr += ref * ref;
+                    }
+                    if (kv != kI8V4) continue;
+                    uint16_t sh;
+                    std::memcpy(&sh, &ak[(size_t) i8v4_scale(cell, h)], 2);
+                    int big = 0;
+                    for (int i = 0; i < kHeadDim; ++i) {
+                        const int q = (int) (int8_t) ak[(size_t) i8v4_row(cell, h) + i];
+                        big = std::max(big, std::abs(q));
+                        uint16_t kh;
+                        std::memcpy(&kh, &k16[(row * kHeadDim + i) * 2], 2);
+                        const double ref = h2d(kh);
+                        ke += (q * h2d(sh) - ref) * (q * h2d(sh) - ref);
+                        kr2 += ref * ref;
+                    }
+                    top = top && big == 127;
+                }
+            const double rel = std::sqrt(se / sr);
+            const bool ok = rel < 0.12;
+            std::printf("  its values rotated back vs fp16    rms rel %.4f  %s\n", rel, ok ? "ok" : "FAIL");
+            failures += !ok;
+            if (kv == kI8V4) {
+                const double krel = std::sqrt(ke / kr2);
+                const bool kok = top && krel < 0.02;
+                std::printf("  its keys vs fp16 (a scale a row)   rms rel %.4f, largest codes +-127 %s  %s\n", krel, top ? "yes" : "no",
+                            kok ? "ok" : "FAIL");
+                failures += !kok;
+            }
+        }
         if (!full) std::printf("  %.1f us a call (1 row%s)\n", time_us([&] { decode_prepare(a, 1, nullptr); }), kv_tag(kv));
     }
 }
@@ -2120,7 +2356,8 @@ void time_cpu_handoff() {
 
 // A batch window (several conversations' rows in one call, docs/architecture/batching.md) against each conversation's own call:
 // the attention's q8_1 output, caches and rings, post_attn's outputs and rings, bitwise. Three segments
-// of 3, 1 and 2 rows (one at position 1, one past the window ring's wrap), over a window ring and a full cache, fp16 and E4M3.
+// of 3, 1 and 2 rows (one at position 1, one past the window ring's wrap), over a window ring and a full cache, fp16 and E4M3,
+// and a full cache with k8v4 values (each conversation's rows then read its key tiles together, attention_decode's groups).
 void test_batch_window() {
     struct Seg { int p0, T; };
     const Seg segs[3] = {{300, 3}, {1, 1}, {2900, 2}};
@@ -2133,15 +2370,24 @@ void test_batch_window() {
         for (int t = 0; t < segs[i].T; ++t) pos[row0[i] + t] = segs[i].p0 + t;
     int* dpos = dev(pos);
     const size_t q8_row = (size_t) kHeads * kHeadDim / 32 * 36;
+    struct KvCase { Kv kv; bool window; };
+    std::vector<KvCase> kv_cases;   // every cache format over a window ring and a full cache, then k8v4 and i8v4 over a full one
     for (const Kv kv : kAllKv)
-        for (bool window : {true, false}) {
+        for (bool window : {true, false}) kv_cases.push_back({kv, window});
+    kv_cases.push_back({kK8V4, false});
+    kv_cases.push_back({kI8V4, false});
+    for (const KvCase kc_ : kv_cases) {
+        const Kv kv = kc_.kv;
+        const bool window = kc_.window;
+        {
             const int64_t cap = window ? kExtent + 8 : 4096;
-            const size_t kvb = (size_t) kKvHeads * cap * kv_bytes(kv), ringb = (size_t) kConvRing * 1024;
+            const size_t kvb = key_cache_bytes(kv, cap), vvb = (size_t) kKvHeads * cap * kv_vbytes(kv);
+            const size_t ringb = (size_t) kConvRing * 1024;
             std::vector<std::vector<uint8_t>> kc(S), vc(S);
             std::vector<std::vector<float>> kr(S), vr(S);
             for (int i = 0; i < S; ++i) {
-                kc[i] = kv_rows(kv, (size_t) kKvHeads * cap, 0.6f);
-                vc[i] = kv_rows(kv, (size_t) kKvHeads * cap, 1.0f);
+                kc[i] = key_cache(kv, kv_rows(kv, (size_t) kKvHeads * cap, 0.6f), cap);
+                vc[i] = kv_vrows(kv, (size_t) kKvHeads * cap, 1.0f);
                 kr[i] = randn(ringb, 2.0f);
                 vr[i] = randn(ringb, 0.6f);
             }
@@ -2202,7 +2448,7 @@ void test_batch_window() {
                 const std::vector<uint8_t> q8s = host((uint8_t*) as[i].q8, (size_t) segs[i].T * q8_row);
                 same = same && !std::memcmp(q8s.data(), q8b.data() + (size_t) row0[i] * q8_row, q8s.size()) &&
                        host((uint8_t*) ps[i].k_cache, kvb) == host((uint8_t*) pb.seg.c[i].k, kvb) &&
-                       host((uint8_t*) ps[i].v_cache, kvb) == host((uint8_t*) pb.seg.c[i].v, kvb) &&
+                       host((uint8_t*) ps[i].v_cache, vvb) == host((uint8_t*) pb.seg.c[i].v, vvb) &&
                        host(ps[i].k_ring, ringb) == host(pb.seg.c[i].k_ring, ringb) && host(ps[i].v_ring, ringb) == host(pb.seg.c[i].v_ring, ringb);
             }
             char tag[96];
@@ -2211,6 +2457,7 @@ void test_batch_window() {
             failures += !same;
             print_hash("q8_1 output", q8b);
         }
+    }
     // post_attn: each conversation's ring and its own rows before it
     const int nb = 2;
     const std::vector<float> o = randn((size_t) R * E, 0.4f), taps = randn((size_t) E * kConv, 0.3f), hid = randn((size_t) R * E, 1.0f),
@@ -2395,33 +2642,40 @@ void test_router_select_plan() {
 }  // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("no GPU\n");
         return 77;
     }
-    test_mix();
-    test_ctrl();
-    test_prepare();
-    test_attention();
-    test_post_conv();
-    test_experts();
-    test_softcap();
-    test_mix_norm();
-    test_controllers();
-    test_decode_prepare();
-    test_attention_window();
-    test_post_attn();
-    test_expert_prefetch();
-    test_cpu_merge();
-    test_cpu_ring();
-    test_cpu_abort();
-    test_cpu_rows_reuse();
-    time_cpu_handoff();
-    test_heat_fold();
-    test_batch_window();
-    test_attention_window_boundary();
-    test_router_select_plan();
+    try {
+        test_mix();
+        test_ctrl();
+        test_prepare();
+        test_attention();
+        test_attention_rows();
+        test_post_conv();
+        test_experts();
+        test_softcap();
+        test_mix_norm();
+        test_controllers();
+        test_decode_prepare();
+        test_attention_window();
+        test_post_attn();
+        test_expert_prefetch();
+        test_cpu_merge();
+        test_cpu_ring();
+        test_cpu_abort();
+        test_cpu_rows_reuse();
+        time_cpu_handoff();
+        test_heat_fold();
+        test_batch_window();
+        test_attention_window_boundary();
+        test_router_select_plan();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "inkling2_kernels_parity EXCEPTION: %s\n", e.what());
+        return 1;
+    }
     std::printf("inkling2_kernels_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

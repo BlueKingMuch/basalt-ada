@@ -109,6 +109,13 @@ void ExpertPool::diag(std::FILE* f) const {
 
 ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     : affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
+    if (const char* setting = std::getenv("BASALT_TEST_POOL_SPIN_US")) {
+        char* end = nullptr;
+        const long us = std::strtol(setting, &end, 10);
+        if (end != setting && *end == '\0' && us >= 0 && us <= spin_before_sleep_.count())
+            spin_before_sleep_ = std::chrono::microseconds(us);
+        basalt::log::info("basalt expert pool", "idle spin %lld us", (long long) spin_before_sleep_.count());
+    }
     n_ = n_workers;
     if (n_ < 1) n_ = 1;
     active_.store(n_);

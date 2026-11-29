@@ -216,6 +216,7 @@ bool QfnRuntime::commit_settle(std::string& e) {
 int QfnRuntime::init_batch() {
     bs = std::vector<BSlot>((size_t) std::max(o.batch, 0));
     slot_sampling.assign(bs.size(), basalt::kernels::SamplerParams{});
+    slot_mrope_id.assign(bs.size(), 1);
     slot_ss.clear();
     for (int b = 0; b < (int) bs.size(); ++b) slot_ss.push_back(std::make_unique<QfnSlotSession>(*this, b));
     kv_wait.assign(bs.size(), 0);

@@ -44,6 +44,10 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode);
 /// The descriptor's handle is one the OS opened, so a read through it needs no second handle: see `pread`.
 int open_fd_utf8(const std::string& path);
 
+/// Opens a read-only, buffered descriptor for independent positional reads on one persistent handle.
+/// Windows uses an overlapped handle internally. pread waits for its own read to complete. Linux uses an ordinary fd.
+int open_shared_pread_utf8(const std::string& path);
+
 /// Closes a descriptor, from `open_fd_utf8` or any other open.
 void close_fd(int fd);
 
@@ -79,7 +83,7 @@ std::string temp_dir();
 /// duration of it: a handle opened without overlapped I/O serializes the reads issued through it, so threads sharing
 /// one descriptor would take turns, and a handle the call kept would keep the file open after its descriptor was
 /// closed. When the file cannot be reopened the shared descriptor is used, which still reads correctly, only in
-/// turn. Unbuffered descriptors instead share an overlapped handle, with an event and absolute offset per read.
+/// turn. Shared buffered and unbuffered positional descriptors use one overlapped handle with an event and offset per read.
 /// A descriptor this process has already closed is not a value to hand here: finding a descriptor's handle is what
 /// Windows does first, and the CRT stops the process for a number it knows is closed. `fd` < 0 says -1 instead.
 /// `dst` has to hold everything `n` asks for: on Windows that is up to the 1 GiB the cap gives, so a caller asking

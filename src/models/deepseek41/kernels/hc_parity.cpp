@@ -129,9 +129,11 @@ bool load_weights(const std::string& dir, int L, const char* kind, Weights& w) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool no_bench = false;
     std::string fixture;
     for (int i = 1; i < argc; ++i)
-        if (!std::strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];
+        if (!std::strcmp(argv[i], "--no-bench")) no_bench = true;
+        else if (!std::strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];
     Verdict v;
     HcArgs a;
 
@@ -189,6 +191,37 @@ int main(int argc, char** argv) {
     std::printf("window/position independence: %s\n", bitwise ? "bitwise identical" : "DIFFERS");
     v.expect(bitwise, "output depends on window width or position");
 
+    // ---- compact prompt residual: exact in-place hc_post, including guards and repeated application.
+    // Reuses the prior compact-parity proof and crosses the 2048-row Engram piece boundary.
+    {
+        bool exact = true;
+        for (const int T : {1, 2, 7, 8, 19, 257, 2049}) {
+            auto initial = randn((size_t)(T + 2) * FLAT, 171, 0.5f);
+            auto alpha_h = randn((size_t)T * kHcCoef, 172, 0.5f);
+            auto layer_h = randn((size_t)T * D, 173, 0.5f);
+            // Different rows and coefficients exercise distinct finite scales, not identical token replicas.
+            for (size_t i = 0; i < alpha_h.size(); ++i)
+                alpha_h[i] = std::ldexp(alpha_h[i], int((i / kHcCoef) % 5) - 2);
+            Dev<float> alpha(alpha_h), layer(layer_h);
+            Dev<float> x(initial), inplace(initial), reference(initial), tmp(initial);
+            hc_post(layer.p, x.p + FLAT, alpha.p, kHcCoef, T, D, tmp.p + FLAT, nullptr);
+            hc_post(layer.p, tmp.p + FLAT, alpha.p, kHcCoef, T, D, reference.p + FLAT, nullptr);
+            hc_post_inplace(layer.p, inplace.p + FLAT, alpha.p, kHcCoef, T, D, nullptr);
+            const auto first = inplace.down(), expected_first = tmp.down();
+            exact &= std::memcmp(first.data(), expected_first.data(), first.size() * sizeof(float)) == 0;
+            hc_post_inplace(layer.p, inplace.p + FLAT, alpha.p, kHcCoef, T, D, nullptr);
+            const auto second = inplace.down(), expected_second = reference.down();
+            exact &= std::memcmp(second.data(), expected_second.data(), second.size() * sizeof(float)) == 0;
+            exact &= std::memcmp(first.data(), initial.data(), FLAT * sizeof(float)) == 0 &&
+                std::memcmp(first.data() + (size_t)(T + 1) * FLAT, initial.data() + (size_t)(T + 1) * FLAT, FLAT * sizeof(float)) == 0 &&
+                std::memcmp(second.data(), initial.data(), FLAT * sizeof(float)) == 0 &&
+                std::memcmp(second.data() + (size_t)(T + 1) * FLAT, initial.data() + (size_t)(T + 1) * FLAT, FLAT * sizeof(float)) == 0;
+        }
+        std::printf("hc_post in-place: seven widths, varied row scales, guards and two passes: %s\n",
+                    exact ? "bitwise identical" : "DIFFERS");
+        v.expect(exact, "in-place hc_post differs or modifies a guard row");
+    }
+
     // ---- the kernel it replaces, token by token: one 68-token call takes hc_partial_tok_kernel for the first 64
     // tokens and hc_partial_kernel for the 4-token tail, a one-token call takes hc_partial_kernel alone
     {
@@ -227,7 +260,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- microbench (68 crosses the width where the token-blocked partials start, 64)
-    for (int T : {1, 4, 68, 71}) {
+    if (!no_bench) for (int T : {1, 4, 68, 71}) {
         std::vector<float> xs(x_h.begin(), x_h.begin() + (size_t) T * FLAT), fs(f_h.begin(), f_h.begin() + (size_t) T * D);
         Dev<float> dx(xs), df(fs), ws(hc_mixes_workspace_floats(T)), dc((size_t) T * 24), o1((size_t) T * D), o2((size_t) T * FLAT);
         char name[64];

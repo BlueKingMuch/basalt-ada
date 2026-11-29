@@ -63,6 +63,7 @@ Out run(const Dev<float>& gate, const Dev<float>& bias, const std::vector<float>
 }  // namespace
 
 int main(int argc, char** argv) {
+    rng_options(argc,argv);
     std::string fixture;
     for (int i = 1; i < argc; ++i)
         if (!std::strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];

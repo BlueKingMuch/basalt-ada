@@ -176,6 +176,15 @@ void QfnRuntime::apply_pending(bool wait, bool exchanges) {
 
 void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
     swaps.clear();
+    int n_act_slots = 0;
+    for (const BSlot& sl : bs)
+        if (sl.active) ++n_act_slots;
+    const float min_gain = n_act_slots >= 2 ? 2.5f : 1.5f;
+    const int32_t prof_cap = (int32_t) xcache.slots();
+    auto vict_score = [&](int64_t l, int32_t e, float u) {
+        const size_t idx = (size_t) (l * g.n_expert + e);
+        return u + (idx < prof_rank.size() && prof_rank[idx] < prof_cap ? 0.5f : 0.0f);
+    };
     if (across) {
         // one ranking over every layer: a layer that routes more experts than its slots hold takes the slots of
         // the least-routed experts of any layer, so the slots follow the request's layers; with every layer's
@@ -189,7 +198,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
             const int32_t* r = host_res.data() + l * g.n_expert;
             for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
                 const int32_t rk = prof_rank[(size_t) (l * g.n_expert + e)];
-                if (r[e] >= 0) vict.push_back({u[e], rk, (int32_t) l, e});
+                if (r[e] >= 0) vict.push_back({vict_score(l, e, u[e]), rk, (int32_t) l, e});
                 else if (u[e] >= 1.5f)
                     cand.push_back({peer.valid() && peer.has(l, e) ? u[e] - promote_margin : u[e], rk, (int32_t) l, e});
             }
@@ -204,7 +213,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
             return a.u != b.u ? a.u < b.u : key(a) > key(b);
         });
         for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].u < vict[i].u + 1.5f) break;
+            if (cand[i].u < vict[i].u + min_gain) break;
             swaps.push_back({cand[i].u - vict[i].u, cand[i].layer, cand[i].e, vict[i].e, vict[i].layer});
         }
         std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
@@ -231,7 +240,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
                 if (u[e] >= 2.0f)
                     cand.emplace_back(on_peer ? u[e] - margin : u[e], e);
             }
-            else vict.emplace_back(u[e], e);
+            else vict.emplace_back(vict_score(l, e, u[e]), e);
         }
         if (cand.empty() || vict.empty()) continue;
         std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -239,7 +248,7 @@ void QfnRuntime::rank_swaps(std::vector<Swap>& swaps, bool across) {
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                           [](auto& a, auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].first < vict[i].first + 1.5f) break;
+            if (cand[i].first < vict[i].first + min_gain) break;
             swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
         }
     }
@@ -369,7 +378,10 @@ void QfnRuntime::xq_settle() {
     xq_spare_released.clear();
     for (const auto& [l, e] : xq_released) srcp->release(l, e);
     xq_released.clear();
+    std::string perr;
+    if (!ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
     res_upload();
+    ver.dm_fence(adapt_stream);
     xq_unsettled = false;
 }
 
@@ -380,17 +392,32 @@ bool QfnRuntime::xq_round(std::vector<Swap>* ranked) {
     if (ranked != nullptr) swaps.swap(*ranked);
     else rank_swaps(swaps, xq_across);
     const size_t n_ranked = swaps.size();
-    // the base share goes first, then the peer takes its own from the rest, then a saturated pipeline's extra
-    // swaps take what the peer left: a large round never takes the peer's candidates
-    const size_t base = (size_t) o.adapt_swaps;
-    const size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
-    xq_saturated = n_ranked >= base * (size_t) kSatRatio;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    int n_act_slots = 0;
+    for (const BSlot& sl : bs)
+        if (sl.active) ++n_act_slots;
+    size_t base = (size_t) std::max(0, o.adapt_swaps);
+    size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
+    if (!o.adapt_swaps_set && main_link_gbps > 0.0 && main_link_gbps < 22.0 && !multi_gpu && base > 0 && n_act_slots >= 2) {
+        double avg_mb = 0.0;
+        for (int64_t l = 0; l < g.n_layers; ++l) avg_mb += (double) lay.blob_bytes(l);
+        avg_mb /= std::max<double>((double) g.n_layers, 1.0) * 1e6;
+        // Multi-slot batch shares PCIe with staged share: keep steady-state rounds within ~3 ms (~16 swaps on 13.1 GB/s)
+        // to avoid GPU-reach stalls, while still scaling up when heavy misses saturate the tier.
+        const size_t steady = (size_t) std::clamp(
+            (int) std::lround(main_link_gbps * 3.0 / std::max(avg_mb, 0.5)), 8, o.adapt_swaps);
+        base = n_ranked >= (size_t) o.adapt_swaps ? (size_t) o.adapt_swaps : steady;
+        xq_saturated = n_ranked >= base * (size_t) kSatRatio;
+        cap = xq_saturated ? std::min<size_t>((size_t) o.adapt_swaps * 2, base * 2) : base;
+    } else {
+        xq_saturated = n_ranked >= base * (size_t) kSatRatio;
+        cap = xq_saturated ? base * (size_t) kSatBoost : base;
+    }
     if (swaps.size() > cap) swaps.resize(cap);
     // a round with base share to spare spends it on experts routed about once lately
     if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
     xq.clear();
     size_t n_noplace = 0;
-    const auto& lay = basalt::kernels::cpu::expert_layout();
     std::set<size_t> taken;   // the round's victims
     for (const Swap& s : swaps) taken.insert((size_t) s.lout * g.n_expert + s.out);
     auto plan = [&](Swap s) -> bool {
@@ -563,7 +590,11 @@ bool QfnRuntime::xq_advance(bool wait) {
                     }
                 }
                 cudaEventRecord(adapt_ev, adapt_stream);
+#if defined(_WIN32)
+                if (basalt::core::diagnostics().zero_doorbell) (void) cudaStreamQuery(adapt_stream);
+#else
                 (void) cudaStreamQuery(adapt_stream);
+#endif
             };
             // a copy from pageable RAM holds the calling thread until the copy runs, and a window launched ahead of it
             // waits for that thread to serve its rings: such a round's copies are queued here, before the window
@@ -573,7 +604,11 @@ bool QfnRuntime::xq_advance(bool wait) {
                 copies();
         } else {
             cudaEventRecord(adapt_ev, adapt_stream);
+#if defined(_WIN32)
+            if (basalt::core::diagnostics().zero_doorbell) (void) cudaStreamQuery(adapt_stream);
+#else
             (void) cudaStreamQuery(adapt_stream);
+#endif
         }
         xq_stage = 2;
         return true;

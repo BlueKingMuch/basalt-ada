@@ -37,6 +37,7 @@ struct Hc8Gr {
     float* rs[MT];
     float* inj_out[MT];
     float* mixed[MT];
+    float* tap_mean[MT];
     const float* w_norm;
     const int8_t* qd;
     const uint16_t* sd;
@@ -226,15 +227,19 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
         if (t < p.T && lane == t) {
             const float* src = src_of(p, t);
             float m = 0.0f;
+            float mr = 0.0f;
 #pragma unroll
             for (int c = 0; c < MAX_HC; ++c) {
                 if (c < p.hc) {
                     const size_t i = (size_t) c * p.n + d;
-                    const float xn = src[i] * p.w_norm[i] * p.rs[t][c];
+                    const float sv = src[i];
+                    const float xn = sv * p.w_norm[i] * p.rs[t][c];
                     m = fmaf(xn, 1.0f / (1.0f + expf(-part[c][t])), m);
+                    mr += sv;
                 }
             }
             p.mixed[t][d] = m / (float) p.hc;
+            if (p.tap_mean[t] != nullptr) p.tap_mean[t][d] = mr / (float) p.hc;
         }
     }
 }
@@ -273,6 +278,7 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
         }
         p.R[t] = x.R; p.R_out[t] = x.R_out; p.bo[t] = x.bo_prev; p.inj_prev[t] = x.inj_prev;
         p.lo[t] = x.lo; p.rs[t] = x.rs; p.inj_out[t] = x.inject_out; p.mixed[t] = x.mixed;
+        p.tap_mean[t] = x.tap_mean;
     }
     p.w_norm = a[0].w_norm;
     p.qd = vd.q; p.sd = vd.s; p.sd_row = vd.srow;

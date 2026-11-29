@@ -179,11 +179,12 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
         d.type = t.type;
         d.bytes = t.bytes;
         d.shape = t.shape;
-        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike
-        const bool head_q8 = name == "output.weight";
+        // the output head: the pack's BF16 rows rounded to Q8_0 as they load, read by the target and the drafts alike; a
+        // pack whose head is Q8_0 already (the Strata packs', tools/convert/strata_hy4.py) loads it as it is
+        const bool head_q8 = name == "output.weight" && t.type != kTypeQ8_0;
+        if (name == "output.weight" && (t.shape.size() != 2 || t.shape[0] % 32 != 0 || (t.type != kTypeBF16 && t.type != kTypeQ8_0)))
+            return {model::Status::Error, "hy4flash: output.weight is not BF16 or Q8_0 rows of whole Q8_0 blocks"};
         if (head_q8) {
-            if (t.type != kTypeBF16 || t.shape.size() != 2 || t.shape[0] % 32 != 0)
-                return {model::Status::Error, "hy4flash: output.weight is not BF16 rows of whole Q8_0 blocks"};
             d.type = kTypeQ8_0;
             d.bytes = t.shape[0] * t.shape[1] / 32 * 34;
         }
@@ -215,6 +216,8 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     fp8_ = req.kv == "fp8";
     f32_ = req.kv == "f32";
     diag_rows_ = req.diag_rows;
+    prefill_cpu_gbps_ = req.prefill_cpu_gbps;
+    prefill_cpu_row_us_ = req.prefill_cpu_row_us;
     // DFLY HOOK: the drafter's weights, with the dense ones so the context is sized after them (no pack drafter, or --spec 0: none)
     spec_ = req.spec;
     if (req.draft)
@@ -243,13 +246,18 @@ model::Result Hy4Model::plan(const model::LoadRequest& req, core::LoadPlan& read
     if (pack_.engram.present) {
         engram_ = std::make_unique<ngram::PleReader>();
         const EngramInfo& e = pack_.engram;
+        const std::string& engram_path = e.path.empty() ? path : e.path;
         // Map now so tier_spec() reserves its RAM; lock/touch in attach() after the expert tier's reads finish so
         // buffered expert reads cannot evict unlocked Engram pages from the OS page cache.
-        if (req.ple_io == "ram") {
-            if (!engram_->open_ram(path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
+        if (req.ple_io == "ram" && e.rows_per_page == 0) {
+            if (!engram_->open_ram(engram_path, e.file_offset, e.rows, err, e.row_bytes, /*lock=*/false))
                 return {model::Status::Error, "hy4flash: " + err};
-        } else if (!engram_->open(path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes)) {
-            return {model::Status::Error, "hy4flash: " + err};
+        } else {
+            if (req.ple_io == "ram" && e.rows_per_page > 0)
+                basalt::log::warn("basalt hy4flash", "--ple-io ram is not supported with paged Strata Engram tables; reading direct");
+            if (!engram_->open(engram_path, e.file_offset, e.rows, 256, 1 << 20, err, e.row_bytes, e.rows_per_page))
+                return {model::Status::Error, "hy4flash: " + err};
+            if (!e.path.empty()) basalt::log::info("basalt hy4flash", "Engram rows read in place from %s", e.path.c_str());
         }
     }
     // the sessions first, then the expert tier, sized from what they leave and opened by the first session; its reads are

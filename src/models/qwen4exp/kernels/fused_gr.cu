@@ -110,6 +110,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_kernel(FusedGrArgs a) {
 __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     __shared__ __align__(16) float lo[LR];
     __shared__ float g[HC][UP_COLS];
+    __shared__ float rp[HC][UP_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UP_COLS;
     for (int k = t; k < LR; k += THREADS) lo[k] = a.lo[k];
@@ -127,6 +128,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
                 rv = fmaf(a.bo_prev[d0 + dd], 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC), rv);
                 a.R_out[i] = rv;                       // this block owns column d0+dd of every stream
             }
+            rp[c][dd] = rv;
             const float x = rv * a.w_norm[i] * a.rs[c];
             g[c][dd] = x * sigmoidf_(acc);
         }
@@ -134,9 +136,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_kernel(FusedGrArgs a) {
     __syncthreads();
     if (t < UP_COLS) {
         float s = 0.0f;
+        float sr = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[c][t];
+        for (int c = 0; c < HC; ++c) {
+            s += g[c][t];
+            sr += rp[c][t];
+        }
         a.mixed[d0 + t] = s / (float) HC;
+        if (a.tap_mean != nullptr) a.tap_mean[d0 + t] = sr / (float) HC;
     }
 }
 
@@ -263,6 +270,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     pdl_wait();
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
     __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+    __shared__ float rp[kFusedGrMaxT][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;
@@ -298,6 +306,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
                 rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
                 m.a[lane].R_out[i] = rv;
             }
+            rp[lane][c][dd] = rv;
             const float x = rv * wn * rsc;
             g[lane][c][dd] = x * sigmoidf_(mine);
         }
@@ -306,9 +315,14 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
         const int k = i / UPM_COLS, col = i - k * UPM_COLS;
         float s = 0.0f;
+        float sr = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        for (int c = 0; c < HC; ++c) {
+            s += g[k][c][col];
+            sr += rp[k][c][col];
+        }
         m.a[k].mixed[d0 + col] = s / (float) HC;
+        if (m.a[k].tap_mean != nullptr) m.a[k].tap_mean[d0 + col] = sr / (float) HC;
     }
 }
 

@@ -2,6 +2,7 @@
 // column / entry, against the older kernels that decode it again per column.  Synthetic blocks, no model.
 //
 //     build/iq_multi_parity            the checks (a ctest; needs the GPU)
+//     build/iq_multi_parity --q5_0 [--bench]  only Q5_0 and its mixed expert pairs
 //     build/iq_multi_parity --bench    the checks, then old/new timings of both paths
 //
 // (1) iq_mmvq, every format it takes, ncols 1..8 and 11 (the > 8 split): the new output must be BITWISE equal to
@@ -10,9 +11,9 @@
 //     guard, not the contract.
 // (2) native_expert_grouped, every gate/up format with the down formats: groups of 0..11 entries (more than a pass
 //     of GRP_NC), unused grid rows (cap_groups > groups), scattered destinations; bitwise, new vs old, the rows it
-//     must not write included.  The UD file's down formats (MXFP4, IQ3_S) at its real 5120 x 2304 also run
-//     against a double reference of the whole expert: dequantized weights, the kernel's own q8_1-rounded
-//     activations, SwiGLU and its q8_1 rounding redone on the host.
+//     must not write included, or for corrected Q5_0 down with one-entry groups.  The UD file's down formats (MXFP4,
+//     IQ3_S) at its real 5120 x 2304 also run against a double reference of the whole expert: dequantized weights,
+//     the kernel's own q8_1-rounded activations, SwiGLU and its q8_1 rounding redone on the host.
 // (3) iq_mmvq's IQ3_S columns on the tensor-core kernel (MMVQ_MMA, turned on here where the device has it)
 //     against the old kernel, bitwise; with MMVQ_MMA=1 in the environment (1) takes it as well.
 //
@@ -25,6 +26,7 @@
 //
 // Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
 // are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
+#include "basalt/ggml/ggml.h"
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -78,12 +80,13 @@ const char* name_of(int t) {
         case 39: return "MXFP4";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 6: return "Q5_0";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 7 || t == 8 || t == 39 ? 32 : t == 42 || t == 40 ? 64 : 256; }
+int block_values(int t) { return t == 20 || t == 6 || t == 7 || t == 8 || t == 39 ? 32 : t == 42 || t == 40 ? 64 : 256; }
 // A UE4M3 sub-block scale byte.  Profile 0: exponent 1..4 (small blocks).  Profile 1: exponent 6..14, block values in
 // the hundreds as the packs' are (their tails are 1e-5..1e-4).  Profile 2: profile 1 with the odd bytes mixed in: 0x7F
 // (the NaN code, decoded as 0), the sign bit set (ignored), zero and subnormals.
@@ -206,6 +209,70 @@ std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, size_t n) {
     return v;
 }
 
+// Independent Q5_0 decoding: fp16 scale, 32 high bits, 16 packed nibble pairs.
+std::vector<float> dequant_q5_0(const uint8_t* w, size_t n) {
+    std::vector<float> out(n);
+    for (size_t b = 0; b < n / 32; ++b) {
+        const uint8_t* q = w + b * 22;
+        uint16_t dh; uint32_t qh;
+        std::memcpy(&dh, q, 2); std::memcpy(&qh, q + 2, 4);
+        const float d = k::f32_from_f16(dh);
+        for (int i = 0; i < 32; ++i) {
+            const int lo = (q[6 + i % 16] >> (i < 16 ? 0 : 4)) & 15;
+            out[b * 32 + i] = d * (lo + (int) (((qh >> i) & 1u) << 4) - 16);
+        }
+    }
+    return out;
+}
+
+int check_q5_host_ref() {
+    constexpr int nb = 4096;
+    std::mt19937 rng(605);
+    std::vector<uint8_t> w(nb * 22);
+    for (auto& b : w) b = (uint8_t) rng();
+    for (int b = 0; b < nb; ++b) {
+        uint8_t* q = w.data() + b * 22;
+        const uint16_t dh = (uint16_t) ((rng() & 0x8000) | (rng() % 0x7c00));
+        std::memcpy(q, &dh, 2);
+        if (b < 32) {   // all five-bit values at each position, including the nibble/high-bit boundaries
+            uint32_t high = 0;
+            std::memset(q + 6, 0, 16);
+            for (int i = 0; i < 32; ++i) {
+                const unsigned v = (unsigned) ((b + i) % 32);
+                high |= (v >> 4) << i;
+                q[6 + i % 16] |= (uint8_t) ((v & 15u) << (i < 16 ? 0 : 4));
+            }
+            std::memcpy(q + 2, &high, 4);
+        }
+    }
+    const auto own = dequant_q5_0(w.data(), nb * 32);
+    std::vector<float> ggml(own.size());
+    ggml_get_type_traits(GGML_TYPE_Q5_0)->to_float(w.data(), ggml.data(), (int64_t) ggml.size());
+    size_t different = 0, correction_bad = 0;
+    for (size_t i = 0; i < own.size(); ++i) different += std::memcmp(&own[i], &ggml[i], 4) != 0;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* q = w.data() + b * 22;
+        uint16_t dh; uint32_t high;
+        std::memcpy(&dh, q, 2); std::memcpy(&high, q + 2, 4);
+        const double d5 = k::f32_from_f16(dh), d8 = k::f32_from_f16((uint16_t) (1 + rng() % 0x4000));
+        const double s8 = k::f32_from_f16((uint16_t) ((rng() & 0x8000) | (rng() % 0x6000)));
+        int dot = 0, sum = 0;
+        double decoded = 0;
+        for (int i = 0; i < 32; ++i) {
+            const int act = (int) (rng() % 255) - 127;
+            const int v = ((q[6 + i % 16] >> (i < 16 ? 0 : 4)) & 15) + (int) (((high >> i) & 1u) << 4);
+            dot += v * act; sum += act;
+            decoded += (double) own[(size_t) b * 32 + i] * (d8 * act);
+        }
+        const double direct = d5 * (dot * d8 - 16.0 * s8);
+        const double corrected = decoded + 16.0 * d5 * (sum * d8 - s8);
+        correction_bad += std::fabs(direct - corrected) > 1e-12 * std::max(1.0, std::fabs(direct));
+    }
+    std::printf("Q5_0 host reference: %zu/%zu dequant values differ from ggml; %zu/%d stored-sum identities fail\n",
+                different, own.size(), correction_bad, nb);
+    return different || correction_bad ? 1 : 0;
+}
+
 // ------------------------------------------------------------------------------------------------ (1) iq_mmvq
 void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     const auto w = random_rows(t, n_out, n_in, rng);
@@ -213,9 +280,13 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
     // the double reference's weights: the GPU dequantizer (iq_parity checks it against gguf-py)
     float* dwf = dalloc<float>((size_t) n_out * n_in);
-    k::iq_dequant_f32(t, dw, (int64_t) n_out * n_in, dwf, s);
     std::vector<float> wf((size_t) n_out * n_in);
-    ck(cudaMemcpy(wf.data(), dwf, wf.size() * 4, cudaMemcpyDeviceToHost), "wf");
+    if (t == 6) {
+        wf = dequant_q5_0(w.data(), wf.size());
+    } else {
+        k::iq_dequant_f32(t, dw, (int64_t) n_out * n_in, dwf, s);
+        ck(cudaMemcpy(wf.data(), dwf, wf.size() * 4, cudaMemcpyDeviceToHost), "wf");
+    }
     const int max_cols = 11;
     const auto x = random_x((size_t) max_cols * n_in, rng);
     float* dx = dalloc<float>(x.size());
@@ -231,7 +302,7 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     std::vector<float> y_old((size_t) max_cols * n_out), y_new(y_old.size());
     const int cols[] = {1, 2, 3, 4, 5, 6, 7, 8, 11};
     int bad = 0;
-    double worst = 0.0;
+    double worst = 0.0, worst_abs = 0.0, worst_point_rel = 0.0, full_abs = 0.0, full_rel = 0.0;
     for (int nc : cols) {
         ck(cudaMemset(dy_old, 0xFF, y_old.size() * 4), "memset");
         ck(cudaMemset(dy_new, 0xFF, y_new.size() * 4), "memset");
@@ -250,14 +321,34 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
             for (int r = 0; r < n_out; ++r) {
                 double acc = 0;
                 for (int i = 0; i < n_in; ++i) acc += (double) wf[(size_t) r * n_in + i] * xd[(size_t) c * n_in + i];
+                double full = 0.0;
+                if (t == 6) {
+                    for (int i = 0; i < n_in; ++i)
+                        full += (double) wf[(size_t) r * n_in + i] * x[(size_t) c * n_in + i];
+                    // Q5_0 subtracts the stored sum of the original activation block, not the sum of Q8 codes.
+                    for (int b = 0; b < n_in / 32; ++b) {
+                        uint16_t dh, sh;
+                        std::memcpy(&dh, w.data() + ((size_t) r * (n_in / 32) + b) * 22, 2);
+                        std::memcpy(&sh, xq.data() + ((size_t) c * (n_in / 32) + b) * 36 + 2, 2);
+                        double sum = 0.0;
+                        for (int i = 0; i < 32; ++i) sum += xd[(size_t) c * n_in + b * 32 + i];
+                        acc += 16.0 * k::f32_from_f16(dh) * (sum - k::f32_from_f16(sh));
+                    }
+                }
                 const float g = y_new[(size_t) c * n_out + r];
                 finite = finite && std::isfinite(g);
                 num += std::fabs(g - acc);
                 den += std::fabs(acc);
+                if (t == 6) {
+                    worst_abs = std::max(worst_abs, std::fabs(g - acc));
+                    worst_point_rel = std::max(worst_point_rel, std::fabs(g - acc) / std::max(1e-30, std::fabs(acc)));
+                    full_abs = std::max(full_abs, std::fabs(g - full));
+                    full_rel = std::max(full_rel, std::fabs(g - full) / std::max(1e-30, std::fabs(full)));
+                }
             }
         const double rel = num / (den + 1e-30);
         worst = std::max(worst, rel);
-        if (diff != 0 || !finite || !(rel < 1e-2)) {
+        if (diff != 0 || !finite || !(rel < (t == 6 ? 1e-5 : 1e-2))) {
             std::printf("  %-8s %5d x %5d  ncols %2d: %zu outputs differ from the old kernel, ref rel %.2e%s  FAIL\n",
                         name_of(t), n_out, n_in, nc, diff, rel, finite ? "" : ", non-finite");
             ++bad;
@@ -265,6 +356,30 @@ void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
     }
     std::printf("%-8s type %2d  %5d x %5d  iq_mmvq ncols 1..8, 11: %s (ref rel <= %.2e)\n", name_of(t), t, n_out, n_in,
                 bad ? "FAIL" : "bitwise equal to the old kernel", worst);
+    if (t == 6) {
+        std::printf("  Q5_0 FP64 stored-sum reference: max abs %.3e, max point rel %.3e; "
+                    "full FP32 activations: max abs %.3e, max point rel %.3e (information)\n",
+                    worst_abs, worst_point_rel, full_abs, full_rel);
+        size_t shifted_diff = 0;
+        const size_t row = (size_t) (n_in / 32) * 36;
+        std::vector<uint8_t> perm(xq.size());
+        for (int nc = 1; nc <= 8; ++nc) {
+            for (int shift = 0; shift < 8; ++shift) {
+                for (int c = 0; c < nc; ++c)
+                    std::memcpy(perm.data() + c * row, xq.data() + ((c + shift) % 8) * row, row);
+                ck(cudaMemcpy(dxq, perm.data(), nc * row, cudaMemcpyHostToDevice), "permuted activations");
+                k::iq_mmvq(t, dw, dxq, dy_new, n_in, n_out, nc, s);
+                ck(cudaStreamSynchronize(s), "position check");
+                ck(cudaMemcpy(y_new.data(), dy_new, (size_t) nc * n_out * 4, cudaMemcpyDeviceToHost), "positions");
+                for (int c = 0; c < nc; ++c)
+                    for (int r = 0; r < n_out; ++r)
+                        shifted_diff += std::memcmp(&y_new[(size_t) c * n_out + r],
+                                                   &y_old[(size_t) ((c + shift) % 8) * n_out + r], 4) != 0;
+            }
+        }
+        std::printf("  Q5_0 positions / widths 1..8: %zu differing values\n", shifted_diff);
+        bad += shifted_diff != 0;
+    }
     g_fail += bad;
     cudaFree(dw); cudaFree(dwf); cudaFree(dx); cudaFree(dxq); cudaFree(dy_old); cudaFree(dy_new);
 }
@@ -376,8 +491,10 @@ struct Grouped {
             blobs.push_back(db);
             ptr.push_back((unsigned long long) db);
         }
-        dptr = dalloc<unsigned long long>(cap_groups);
-        dstart = dalloc<int32_t>(cap_groups + 1);
+        // The Q5_0 grouping check also routes one group per entry, with the same experts and destinations.
+        const int group_slots = dt == 6 ? std::max(cap_groups, n_ent) : cap_groups;
+        dptr = dalloc<unsigned long long>(group_slots);
+        dstart = dalloc<int32_t>(group_slots + 1);
         dn = dalloc<int32_t>(1);
         ddst = dalloc<int32_t>(cap_ent);
         dtok = dalloc<int32_t>(cap_ent);
@@ -401,6 +518,19 @@ struct Grouped {
         cudaFree(dptr); cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
         cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout);
     }
+    void split_into_single_entry_groups() {
+        std::vector<int32_t> start(n_groups + 1);
+        ck(cudaMemcpy(start.data(), dstart, start.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "group starts");
+        std::vector<unsigned long long> ptr(n_ent);
+        for (int g = 0; g < n_groups; ++g)
+            std::fill(ptr.begin() + start[g], ptr.begin() + start[g + 1], (unsigned long long) blobs[g]);
+        n_groups = cap_groups = n_ent;
+        start.resize(n_ent + 1);
+        std::iota(start.begin(), start.end(), 0);
+        ck(cudaMemcpy(dptr, ptr.data(), ptr.size() * sizeof(ptr[0]), cudaMemcpyHostToDevice), "single-entry experts");
+        ck(cudaMemcpy(dstart, start.data(), start.size() * sizeof(start[0]), cudaMemcpyHostToDevice), "single-entry starts");
+        ck(cudaMemcpy(dn, &n_groups, sizeof(n_groups), cudaMemcpyHostToDevice), "single-entry group count");
+    }
     void run(bool old, cudaStream_t s) {
         k::iq_set_old_kernels(old);
         k::quantize_q8_1_rows(dx, n_tok, L.n_embd, dxq, s);
@@ -419,9 +549,20 @@ struct Grouped {
 };
 
 void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
-    // 0..11 entries per group: one pass, a partial pass, two passes and three passes of GRP_NC = 4
-    Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
-    const auto a = G.result(true, s), b = G.result(false, s);
+    // Empty groups, partial tiles and groups spanning more than one tile.
+    const std::vector<int> counts = dt == 6 ? std::vector<int>{1, 3, 4, 5, 0, 8, 2, 11, 1, 6, 7}
+                                             : std::vector<int>{1, 3, 4, 5, 0, 8, 2, 11, 1};
+    Grouped G(gu, dt, H, FF, counts, 8, rng);
+    const int tested_groups = G.n_groups;
+    std::vector<float> a, b;
+    if (dt == 6) {
+        b = G.result(false, s);
+        G.split_into_single_entry_groups();
+        a = G.result(false, s);
+    } else {
+        a = G.result(true, s);
+        b = G.result(false, s);
+    }
     size_t diff = 0, written = 0;
     bool finite = true;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -430,12 +571,48 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
     }
     const bool ok = diff == 0 && finite;
     std::printf("%-8s/%-7s %5lld x %4lld  native_expert_grouped, %d groups, %d entries: %s\n", name_of(gu),
-                name_of(dt), (long long) H, (long long) FF, G.n_groups, G.n_ent,
-                ok ? "bitwise equal to the old kernels" : "FAIL");
+                name_of(dt), (long long) H, (long long) FF, tested_groups, G.n_ent,
+                ok ? (dt == 6 ? "bitwise equal to single-entry groups" : "bitwise equal to the old kernels") : "FAIL");
     if (!ok) {
         std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
         ++g_fail;
     }
+}
+
+// Place each original activation in every slot of each window, for a single fixed expert.
+void check_q5_group_positions(int gu, cudaStream_t s, std::mt19937& rng) {
+    constexpr int H = 2560, width_max = 8;
+    Grouped G(gu, 6, H, 640, {width_max}, width_max, rng);
+    std::vector<float> inputs(width_max * H), permuted(width_max * H), solo(width_max * H);
+    ck(cudaMemcpy(inputs.data(), G.dx, inputs.size() * sizeof(float), cudaMemcpyDeviceToHost), "original inputs");
+    int32_t ids[width_max];
+    std::iota(ids, ids + width_max, 0);
+    ck(cudaMemcpy(G.dtok, ids, sizeof(ids), cudaMemcpyHostToDevice), "position inputs");
+    ck(cudaMemcpy(G.ddst, ids, sizeof(ids), cudaMemcpyHostToDevice), "position outputs");
+    size_t different = 0, nonfinite = 0;
+    for (int width = 1; width <= width_max; ++width) {
+        const int32_t starts[2] = {0, width};
+        ck(cudaMemcpy(G.dstart, starts, sizeof(starts), cudaMemcpyHostToDevice), "window group");
+        G.n_tok = G.cap_ent = width;
+        for (int shift = 0; shift < width_max; ++shift) {
+            for (int col = 0; col < width; ++col)
+                std::copy_n(inputs.data() + ((col + shift) % width_max) * H, H, permuted.data() + col * H);
+            ck(cudaMemcpy(G.dx, permuted.data(), (size_t) width * H * sizeof(float), cudaMemcpyHostToDevice), "window inputs");
+            const auto output = G.result(false, s);
+            if (width == 1) std::copy_n(output.data(), H, solo.data() + shift * H);
+            for (int col = 0; col < width; ++col) {
+                const float* ref = solo.data() + ((col + shift) % width_max) * H;
+                for (int row = 0; row < H; ++row) {
+                    const float& value = output[(size_t) col * H + row];
+                    different += std::memcmp(&value, ref + row, sizeof(float)) != 0;
+                    nonfinite += !std::isfinite(value);
+                }
+            }
+        }
+    }
+    std::printf("%s/Q5_0 grouped positions and widths 1..8: %zu differing, %zu non-finite values\n",
+                name_of(gu), different, nonfinite);
+    if (different || nonfinite) ++g_fail;
 }
 
 // A double-precision reference of the whole grouped expert, for the down formats the real files carry (MXFP4,
@@ -563,10 +740,11 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
     return ms / it;
 }
 
-void bench(cudaStream_t s, std::mt19937& rng) {
+void bench(cudaStream_t s, std::mt19937& rng, bool q5_only = false) {
     std::printf("\n--bench: microseconds per call, old (per-column decode) / new (decode once), idle GPU assumed\n");
-    const int n_in = 2560, n_out = 8192, it = 200;
-    for (int t : {16, 17, 18, 21, 22, 29, 12, 13, 7, 8}) {
+    const int n_in = q5_only ? 640 : 2560, n_out = q5_only ? 2560 : 8192, it = 200;
+    for (int t : {16, 17, 18, 21, 22, 29, 12, 13, 6, 7, 8}) {
+        if ((t == 6) != q5_only) continue;
         const auto w = random_rows(t, n_out, n_in, rng);
         uint8_t* dw = dalloc<uint8_t>(w.size());
         ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
@@ -589,7 +767,7 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         k::iq_set_old_kernels(false);
         cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
     }
-    if (k::iq_mmvq_mma_available()) {   // the dense gate's shape: decode-once dp4a / tensor-core
+    if (!q5_only && k::iq_mmvq_mma_available()) {   // the dense gate's shape: decode-once dp4a / tensor-core
         const bool env = k::iq_mmvq_mma();
         const int gi = 2560, go = 6144;
         const auto w = random_rows(21, go, gi, rng);
@@ -617,7 +795,8 @@ void bench(cudaStream_t s, std::mt19937& rng) {
     // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
     // (GB/s: the 16 experts' bytes once per call, at the new kernel's time)
     for (auto [gu, dt] : {std::pair<int, int>{16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42}, {29, 42}, {40, 40},
-                          {12, 7}, {12, 8}, {13, 8}, {8, 8}, {21, 8}, {23, 8}}) {   // NVFP4, Q4_K_XL and Q8_0 pairs
+                          {12, 7}, {12, 8}, {13, 8}, {8, 8}, {21, 8}, {23, 8}, {16, 6}, {22, 6}, {18, 6}, {23, 6}}) {   // NVFP4, Q4_K_XL, Q8_0 and Q5_0 pairs
+        if ((dt == 6) != q5_only) continue;
         std::printf("%-8s/%-5s grouped, 16 groups of m entries:", name_of(gu), name_of(dt));
         std::string gbs;
         for (int m : {1, 2, 3, 4, 8}) {
@@ -718,10 +897,30 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+    const std::string mode = argc > 1 ? argv[1] : "";
+    const bool q5_only = mode == "--q5_0";
+    const bool do_bench = mode == "--bench" || (q5_only && argc > 2 && std::string(argv[2]) == "--bench");
+    if (mode == "--q5_0-host-ref") return check_q5_host_ref();
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
+    if (q5_only) {
+        check_mmvq(6, 640, 2560, s, rng);
+        check_mmvq(6, 2560, 67, s, rng);
+        check_grouped(16, 6, 2560, 640, s, rng);
+        check_grouped(22, 6, 2560, 640, s, rng);
+        check_grouped(18, 6, 2560, 640, s, rng);
+        check_grouped(23, 6, 2560, 640, s, rng);
+        for (int gu : {16, 22, 18, 23}) check_grouped(gu, 6, 1024, 512, s, rng);
+        check_q5_group_positions(16, s, rng);
+        check_q5_group_positions(22, s, rng);
+        check_q5_group_positions(18, s, rng);
+        check_q5_group_positions(23, s, rng);
+        if (do_bench) bench(s, rng, true);
+        std::printf("iq_multi_parity --q5_0: %d failures\n", g_fail);
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 39, 40, 12, 13, 7, 8}) {
         check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
         check_mmvq(t, 1024, 5, s, rng);

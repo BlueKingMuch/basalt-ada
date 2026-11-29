@@ -52,6 +52,12 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 
+// Fused shared-expert gate + up MMVQ, clamped SwiGLU (if clamp_limit > 0), and Q8_1 quantization.
+// Supports GGML types 13 (Q5_K), 14 (Q6_K), 8 (Q8_0), n_ff >= 32 (multiple of 32), ncols in 1..8, and staged
+// x_q8_1 fitting within 96 KB dynamic shared memory; returns false without launching if unsupported.
+bool native_gated_shexp_q8_1(int type, const void* w_gate, const void* w_up, const void* x_q8_1, void* out_q8_1,
+                             int n_in, int n_ff, int ncols, float clamp_limit, void* stream);
+
 // Up to three row ranges of one Q8_0 matrix in one launch, each with its own input and output: segment i is rows
 // [row0[i], row0[i] + n_out[i]) of `weights` times x[i] (ncols columns), written to y[i] as native_q8_0_mmvq(that range,
 // x[i], y[i], n_in, n_out[i], ncols) writes it, the same bits. Shapes whose own calls would take different kernels run

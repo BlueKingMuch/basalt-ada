@@ -8,6 +8,9 @@
 // stages V in shared memory, then sums four output channels. For deep INT8 reads, a block instead shares its slice's K/V tiles
 // across consecutive rows of the same conversation. Both paths merge a row's slices with its sink, gate the heads and round to
 // the output projection's q8_1 blocks.
+// A full `--kv k8v4` or `--kv i8v4` visit (rotated 4-bit values) computes its slices on the tensor cores in a kernel of
+// its own (attn_q4_mma_kernel, below; k8v4 on a card with clusters keeps the split kernel), merged by a combine kernel
+// that also turns the values back out of their rotation.
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -15,6 +18,7 @@
 #include "basalt/models/inkling2/kernels.hpp"
 #include "attn_mma.cuh"
 #include "prep.cuh"
+#include "vq4.cuh"
 #include "slices.hpp"
 
 #include <cooperative_groups.h>
@@ -23,11 +27,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace basalt::models::inkling2 {
@@ -222,9 +229,12 @@ __device__ __forceinline__ uint4 fp8x8_to_f16x8(uint2 u) {
     return *reinterpret_cast<const uint4*>(h);
 }
 
-template <bool FP8, bool INT8, bool SkipDeep = false, bool NVFP4 = false>
+// V4: the values as rotated 4-bit rows beside E4M3 keys (--kv k8v4 where its tensor-core kernel does not run).
+template <bool FP8, bool INT8, bool SkipDeep = false, bool V4 = false, bool NVFP4 = false>
 __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, int z, float* __restrict__ part_ml,
                                                                  float* __restrict__ part_acc) {
+    static_assert(!V4 || FP8, "rotated 4-bit values come with E4M3 keys");
+    static_assert(!(V4 && NVFP4), "V4 and NVFP4 are distinct KV formats");
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
     const int r = blockIdx.x, g = blockIdx.y, s = blockIdx.z;
@@ -241,27 +251,34 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     const int s_lo = lo + s * span, s_hi = min(p + 1, s_lo + span);
     constexpr int kRowBytes = NVFP4 ? kKvNvfp4RowBytes : FP8 ? kHeadDim : INT8 ? kKvInt8RowBytes : kHeadDim * 2;
     constexpr int kLoads = NVFP4 ? kHeadDim / 32 : (FP8 || INT8) ? kHeadDim / 16 : kHeadDim / 8;
+    constexpr int kVRowBytes = V4 ? kVq4HeadBytes : kRowBytes;
+    constexpr int kQLoads = V4 ? kVq4HeadBytes / 8 : 1;   // uint2 loads of a 4-bit value row
     const bk::WindowSegs& at = seg_table(a.seg);
     const SegCaches& sc = a.seg.c[bk::seg_of(at, r)];   // a batch window's row: its conversation's caches
     const uint8_t* kbase = static_cast<const uint8_t*>(at.n > 0 ? sc.k : a.k_cache) + (size_t) g * kRowBytes;
-    const uint8_t* vbase = static_cast<const uint8_t*>(at.n > 0 ? sc.v : a.v_cache) + (size_t) g * kRowBytes;
+    const uint8_t* vbase = static_cast<const uint8_t*>(at.n > 0 ? sc.v : a.v_cache) + (size_t) g * kVRowBytes;
     const bool cap_pow2 = a.cap > 0 && (a.cap & (a.cap - 1)) == 0;
     uint32_t* vrow = sm.v[w][lane];
-    constexpr int kVRegs = (NVFP4 || FP8 || INT8) ? kLoads : 1;
-    const auto load_k_and_v = [&](int t0, uint4 (&kr)[kLoads], uint4 (&vr)[kVRegs], float (&ks)[2], float (&vs)[2],
-                                  uint2& ks4, uint2& vs4) {
+    constexpr int kVRegs = (NVFP4 || FP8 || INT8) && !V4 ? kLoads : 1;
+    const auto load_k_and_v = [&](int t0, uint4 (&kr)[kLoads], uint4 (&vr)[kVRegs], uint2 (&vq)[kQLoads], float (&ks)[2],
+                                  float (&vs)[2], uint2& ks4, uint2& vs4) {
         const int key = t0 + lane;
         const bool valid = key < s_hi;
         ks[0] = ks[1] = vs[0] = vs[1] = 1.f;
         ks4 = make_uint2(0, 0);
         vs4 = make_uint2(0, 0);
-        const size_t cell = valid ? (size_t) wrap_cap(key, a.cap, cap_pow2) * kKvHeads * kRowBytes : 0;
+        const size_t at_key = valid ? (size_t) wrap_cap(key, a.cap, cap_pow2) * kKvHeads : 0;
+        const size_t cell = at_key * kRowBytes;
         const uint4* kp = reinterpret_cast<const uint4*>(kbase + cell);
         const uint4* vp = reinterpret_cast<const uint4*>(vbase + cell);
         if (valid) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) kr[i] = __ldg(kp + i);
-            if constexpr (!FP8 && !INT8 && !NVFP4) {
+            if constexpr (V4) {
+                const uint2* qp = reinterpret_cast<const uint2*>(vbase + at_key * kVRowBytes);
+#pragma unroll
+                for (int i = 0; i < kQLoads; ++i) vq[i] = __ldg(qp + i);
+            } else if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vp + i, true);
                 asm volatile("cp.async.commit_group;" ::: "memory");
@@ -279,7 +296,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         } else {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) kr[i] = make_uint4(0, 0, 0, 0);
-            if constexpr (!FP8 && !INT8 && !NVFP4) {
+            if constexpr (V4) {
+#pragma unroll
+                for (int i = 0; i < kQLoads; ++i) vq[i] = make_uint2(0, 0);
+            } else if constexpr (!FP8 && !INT8 && !NVFP4) {
 #pragma unroll
                 for (int i = 0; i < kLoads; ++i) attn_cp16(vrow + 4 * i, vbase, false);
                 asm volatile("cp.async.commit_group;" ::: "memory");
@@ -292,9 +312,10 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     const int t_first = s_lo + w * kTile;
     uint4 kr[kLoads];
     uint4 vr[kVRegs];
+    uint2 vq[kQLoads];
     float ks[2], vs[2];
     uint2 ks4 = make_uint2(0, 0), vs4 = make_uint2(0, 0);
-    if (t_first < s_hi) load_k_and_v(t_first, kr, vr, ks, vs, ks4, vs4);
+    if (t_first < s_hi) load_k_and_v(t_first, kr, vr, vq, ks, vs, ks4, vs4);
     for (int i = threadIdx.x; i < kGroup * kHeadDim; i += blockDim.x)
         sm.q[i / kHeadDim][i % kHeadDim] = a.q[((size_t) r * kHeads + g * kGroup) * kHeadDim + i];
     for (int i = threadIdx.x; i < kGroup * kRel; i += blockDim.x)
@@ -311,7 +332,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
     for (int t0 = t_first; t0 < s_hi; t0 += kUnit) {
         const int key = t0 + lane;
         const bool valid = key < s_hi;
-        if (t0 != t_first) load_k_and_v(t0, kr, vr, ks, vs, ks4, vs4);
+        if (t0 != t_first) load_k_and_v(t0, kr, vr, vq, ks, vs, ks4, vs4);
         float sc[kGroup] = {0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < kLoads; ++i) {
@@ -352,8 +373,27 @@ __global__ void __launch_bounds__(kWarps * 32, 2) attn_split_kernel(AttnArgs a, 
         }
 #pragma unroll
         for (int h = 0; h < kGroup; ++h) sc[h] = valid ? sc[h] * a.scale + b_acc[h] : -INFINITY;
-        // NVFP4, INT8 and FP8 convert V into sm.v[w][lane]; FP16 V is already streaming via cp.async
-        if constexpr (NVFP4) {
+        // NVFP4, 4-bit, INT8 and FP8 values convert into sm.v[w][lane] as fp16 pairs; FP16 V is already streaming via cp.async
+        if constexpr (V4) {
+#pragma unroll
+            for (int bk4 = 0; bk4 < kHeadDim / kVq4Block; ++bk4) {
+                const uint32_t dw = bk4 < 2 ? vq[0].x : vq[0].y;
+                const float d = __half2float(__ushort_as_half((unsigned short) (dw >> (16 * (bk4 & 1)))));
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {   // the block's 32 codes in two uint2 words of 16
+                    const uint2 c = vq[1 + 2 * bk4 + i];
+#pragma unroll
+                    for (int jj = 0; jj < 8; ++jj) {   // value pairs 16 (2 bk4 + i) + 2 jj, + 1
+                        const uint32_t word = jj < 4 ? c.x : c.y;
+                        const int sh = 8 * (jj & 3);
+                        const float v0 = (float) ((int) ((word >> sh) & 15u) - 8) * d;
+                        const float v1 = (float) ((int) ((word >> (sh + 4)) & 15u) - 8) * d;
+                        const __half2 hv = __floats2half2_rn(v0, v1);
+                        vrow[8 * (2 * bk4 + i) + jj] = *reinterpret_cast<const uint32_t*>(&hv);
+                    }
+                }
+            }
+        } else if constexpr (NVFP4) {
 #pragma unroll
             for (int i = 0; i < kLoads; ++i) {
                 unsigned s0_h2, s1_h2;
@@ -1431,6 +1471,59 @@ __global__ void __launch_bounds__(32) attn_combine_kernel(AttnArgs a, int z, int
     }
 }
 
+// A full 4-bit visit's merge (--kv k8v4, i8v4): a block per (row, head), a thread a channel. The row's slices merge with
+// the sink in attn_combine_kernel's order, then the head turns back out of the values' rotation (o H over its 128
+// channels, vq4.cuh's butterfly) before the gate and the fp32 and/or q8_1 stores (a warp a block of 32 channels).
+__global__ void __launch_bounds__(kHeadDim) attn_combine_q4_kernel(AttnArgs a, int z, const float* __restrict__ part_ml,
+                                                                   const float* __restrict__ part_acc, float* __restrict__ out) {
+    __shared__ float xs[kHeadDim];
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
+    int p, lo, n;
+    row_keys(a, r, p, lo, n);
+    const int span = span_of(n, kMaxSplits), splits = (n + span - 1) / span;
+    const size_t base = ((size_t) r * kHeads + h) * z;
+    const float t = a.sink[(size_t) r * kHeads + h];
+    float mm = t;
+    for (int s = 0; s < splits; ++s) mm = fmaxf(mm, part_ml[(base + s) * 2]);
+    float ll = expf(t - mm), aa = 0.f;
+    for (int s = 0; s < splits; ++s) {
+        const float f = expf(part_ml[(base + s) * 2] - mm);
+        ll = fmaf(part_ml[(base + s) * 2 + 1], f, ll);
+        aa = fmaf(part_acc[(base + s) * kHeadDim + d], f, aa);
+    }
+    float o = aa / ll;
+    const int ln = d & 31;
+#pragma unroll
+    for (int hb = 1; hb < 32; hb <<= 1) {
+        const float pv = __shfl_xor_sync(0xffffffffu, o, hb);
+        o = (ln & hb) ? pv - o : o + pv;
+    }
+    xs[d] = o;
+    __syncthreads();
+#pragma unroll
+    for (int hb = 32; hb < kHeadDim; hb <<= 1) {
+        const float pv = xs[d ^ hb];
+        __syncthreads();
+        o = (d & hb) ? pv - o : o + pv;
+        xs[d] = o;
+        __syncthreads();
+    }
+    o = __fmul_rn(o, kHadamard128);
+    const int c = h * kHeadDim + d;
+    if (a.gate) o *= 1.f / (1.f + expf(-a.gate[(size_t) r * a.gate_ld + c]));
+    if (out) out[(size_t) r * kHeads * kHeadDim + c] = o;
+    if (a.q8) {
+        const float amax = warp_max(fabsf(o));
+        const float sum = warp_sum(o);
+        const float dq = bk::q8_1_finite(amax / 127.0f);
+        Q81& b = reinterpret_cast<Q81*>(a.q8)[(size_t) r * (kHeads * kHeadDim / 32) + c / 32];
+        b.qs[c % 32] = bk::q8_1_quant(o, dq, amax);
+        if ((c & 31) == 0) b.ds = bk::q8_1_ds(dq, sum);
+    }
+}
+
 // ---- the fused window attention ----------------------------------------------------------------------------------------
 //
 // A window of up to kFusedRows rows whose keys split in at most kClusterSplits slices of kUnit keys (every sliding-window
@@ -1458,7 +1551,12 @@ struct FusedSmem {
 };
 
 template <bool FP8, bool INT8, int ROWS, bool NVFP4 = false>
-__global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
+__global__ void
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+__cluster_dims__(1, 1, kClusterSplits)
+#endif
+__launch_bounds__(kWarps * 32) attn_fused_kernel(AttnPrep pa, AttnArgs a) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900   // clusters are sm_90+: an Ada card takes the three kernels instead
     namespace cg = cooperative_groups;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     FusedSmem<ROWS>& fs = *reinterpret_cast<FusedSmem<ROWS>*>(smem_raw);
@@ -1773,10 +1871,390 @@ __global__ void __cluster_dims__(1, 1, kClusterSplits) __launch_bounds__(kWarps 
     // here is a GPU-scope fence that waits for the q8_1 stores to be acknowledged); the merging blocks' remote loads
     // are complete, their values are in the stores above
     asm volatile("barrier.cluster.arrive.relaxed.aligned;\n\tbarrier.cluster.wait.aligned;" ::: "memory");
+#else
+    asm volatile("trap;");
+#endif
 }
 
 int launch_splits(int64_t max_keys, int slices) {
     return (int) std::min<int64_t>(slices, std::max<int64_t>(kWindowMmaSplits, (max_keys + 63) / 64));
+}
+
+// Whether the card launches thread-block clusters (sm_90+); an Ada card's windows take the three kernels, the same
+// arithmetic in the same order as the fused kernel.
+bool cluster_launch() {
+    static const bool ok = [] {
+        int dev = 0, v = 0;
+        return cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&v, cudaDevAttrClusterLaunch, dev) == cudaSuccess &&
+               v != 0;
+    }();
+    return ok;
+}
+
+// ---- a full 4-bit cache on the tensor cores -----------------------------------------------------------------------------
+//
+// `--kv k8v4` on a card without clusters (measured on Ada): a full visit on mma m16n8k16 in place of the split kernels' fp32
+// lanes (BASALT_INKLING_ATTN_MMA=0 keeps those, to compare); `--kv i8v4` on every card (no split kernel takes INT8 keys
+// beside 4-bit values). A first kernel writes each row's relative bias over the last
+// kExtent positions. A block is one warp: (group of up to kQ4Rows rows of one segment, key/value head g, slice s); its
+// (row, head) pairs m = j kGroup + h are the columns of NT n-tiles of 8. Every row keeps the slices span_of gives it (the
+// merge reads them). The warp walks the 16-key chunks, at multiples of 16, that its rows' slice s covers together, each
+// loaded straight into the mma fragments (with its bias, at the end of the keys) while the chunk before is computed:
+// - S^T = K (q scale log2 e)^T: keys the rows of A (E4M3 or INT8 codes, exact in fp16; an INT8 key's scores then times
+//   its row scale), the queries rounded to fp16 in B, a k step's 16 channels the ones a lane loaded (the same permutation
+//   in A and B); then each pair's own keys and the relative bias of the last kExtent positions;
+// - an online softmax per pair in base 2 (its max over the chunk by shuffles, its sum a lane's part until the end);
+// - O^T += V^T P^T: the values (code - 8) d rounded to fp16 as the split kernels round them (a lane's 16 channels of a key
+//   are its 8 code bytes), P in fp16, transposed to B with movmatrix.
+// A pair's arithmetic is its own (an mma column never meets another) and its chunks sit at fixed positions, a chunk
+// outside its keys leaving its state exactly as it is: a row's bits do not depend on the other rows of its window.
+constexpr int kQ4Rows = 8, kQ4Keys = 16;   // a block's rows (a lane a pair), a chunk's keys
+static_assert(kQ4Rows * kGroup <= 32, "a lane a pair");
+static_assert(kUnit % kQ4Keys == 0, "slices start at whole chunks");
+constexpr int kVq4RowStride = kKvHeads * kVq4HeadBytes;   // bytes between two positions' 4-bit value rows
+constexpr float kQ4Log2e = 1.4426950408889634f, kQ4Ln2 = 0.6931471805599453f;
+
+__device__ __forceinline__ void mma_16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0,
+                                          uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+__device__ __forceinline__ uint32_t movmatrix_t(uint32_t x) {
+    uint32_t y;
+    asm volatile("movmatrix.sync.aligned.m8n8.trans.b16 %0, %1;\n" : "=r"(y) : "r"(x));
+    return y;
+}
+__device__ __forceinline__ float ex2_approx(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;\n" : "=f"(y) : "f"(x));
+    return y;
+}
+__device__ __forceinline__ uint32_t h2_bits(__half2 h) { return *reinterpret_cast<const uint32_t*>(&h); }
+// the two E4M3 codes in w's low 16 bits as fp16 (exact)
+__device__ __forceinline__ uint32_t e4m3x2_h2(uint32_t w) {
+    const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w & 0xFFFFu), __NV_E4M3);
+    return (uint32_t) h.x | ((uint32_t) h.y << 16);
+}
+// two INT8 codes as fp16 (exact), xs the codes with their sign bits flipped (code + 128 a byte): bytes 0 and 1 (HI: 2 and
+// 3) under 1024's exponent, less 1152
+template <bool HI>
+__device__ __forceinline__ uint32_t i8x2_h2(uint32_t xs) {
+    const uint32_t h = __byte_perm(xs, 0x64u, HI ? 0x4342u : 0x4140u);
+    return h2_bits(__hsub2(*reinterpret_cast<const __half2*>(&h), __half2half2(__ushort_as_half(0x6480u))));
+}
+// two 4-bit codes (bits 0-3 and 16-19 of x) as fp16 values (code - 8) d: the code under 1024's exponent less 1032 (exact),
+// times the fp16 scale pair (one rounding, the fp32 product's)
+__device__ __forceinline__ uint32_t q4x2_h2(uint32_t x, uint32_t d) {
+    const uint32_t h = (x & 0x000F000Fu) | 0x64006400u;
+    const __half2 v = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&h), __half2half2(__ushort_as_half(0x6408u))),
+                              *reinterpret_cast<const __half2*>(&d));
+    return h2_bits(v);
+}
+// k step ks's channels at the k positions 2 cq, 2 cq + 1 (then + 2, + 3 at 2 cq + 8, 2 cq + 9): the 16 bytes a lane loads
+// from a key row's first half for ks < 4, from its second half after
+__device__ __forceinline__ int mma_kch(int ks, int cq) { return (ks >> 2) * 64 + 16 * cq + 4 * (ks & 3); }
+__device__ __forceinline__ uint32_t word_of(const uint4& u, int i) { return i == 0 ? u.x : i == 1 ? u.y : i == 2 ? u.z : u.w; }
+
+// one chunk's cache words in a lane's fragment order (lane = 4 gq + cq), and the bias of its scores (a chunk at the
+// end of a row's keys)
+template <int NT>
+struct Q4Chunk {
+    uint4 k[4];      // key c0 + gq: [0] channels 16 cq .., [1] 64 + 16 cq ..; key c0 + gq + 8: [2], [3]
+    uint2 v[4];      // the value codes, bytes 8 gq .. 8 gq + 7 (channels 16 gq ..), of keys c0 + 2 cq, + 1, + 8, + 9
+    uint32_t d[2];   // their scales d[gq / 2] as fp16 pairs: keys (2 cq, 2 cq + 1), (2 cq + 8, 2 cq + 9)
+    uint32_t kscale; // INT8 keys: the row scales of keys c0 + gq (low half) and c0 + gq + 8, fp16
+    float b[NT][4];  // the scores' bias, as the scores' fragment (pairs 8 j + 2 cq + e, keys c0 + gq + 8 kr at 2 kr + e)
+};
+
+// The relative bias of a full visit's last kExtent positions, each (row, head) once, in base 2:
+// btab[r][h][d] = sum over t of (r[t] log2 e) table[t][d], t in order (the tensor-core kernel's chunks read it).
+__global__ void __launch_bounds__(256) attn_q4_bias_kernel(AttnArgs a, float* __restrict__ btab) {
+    __shared__ float rr[kRel];
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    const int r = (int) blockIdx.x, h = (int) blockIdx.y;
+    if (threadIdx.x < kRel) rr[threadIdx.x] = a.r[((size_t) r * kHeads + h) * kRel + threadIdx.x] * kQ4Log2e;
+    __syncthreads();
+    for (int d = (int) threadIdx.x; d < kExtent; d += (int) blockDim.x) {
+        float b = 0.f;
+#pragma unroll
+        for (int t = 0; t < kRel; ++t) b = fmaf(rr[t], a.rel_table[t * kExtent + d], b);
+        btab[((size_t) r * kHeads + h) * kExtent + d] = b;
+    }
+}
+
+// Group b of a call's rows: segment b / per_seg's rows from its (b % per_seg) kQ4Rows-th on, r0 .. r0 + cnt - 1 (cnt 0
+// past them). A conversation's rows share its caches, another's do not; the segments are the window's table, on the device
+// for a batch window (seg_table).
+__device__ __forceinline__ void q4_group(const AttnArgs& a, int rows, int per_seg, int b, int& r0, int& cnt) {
+    const bk::WindowSegs& at = seg_table(a.seg);
+    const int k = b / per_seg, j = b % per_seg;
+    r0 = rows;
+    cnt = 0;
+    if (k >= (at.n > 0 ? at.n : 1)) return;
+    const int first = at.n > 0 ? at.row0[k] : 0, end = at.n > 0 && k + 1 < at.n ? at.row0[k + 1] : rows;
+    r0 = first + j * kQ4Rows;
+    cnt = max(0, min(end - r0, kQ4Rows));
+}
+
+// INT8 (--kv i8v4): the keys as INT8 codes (exact in fp16) in i8v4's blocks (kernels.hpp), the scores the codes' sums
+// times their rows' scales
+template <int NT, bool INT8>
+__global__ void __launch_bounds__(32) attn_q4_mma_kernel(AttnArgs a, int rows, int per_seg, int z, float* __restrict__ part_ml,
+                                                         float* __restrict__ part_acc, const float* btab) {
+    constexpr int kKeyRowStride = kKvHeads * kHeadDim;   // bytes between two positions' E4M3 key rows
+    __shared__ uint2 qf[NT][8][32];      // the queries' B fragments, each lane's own
+    __shared__ int prow[32], plo[32], phi[32], ppos[32], pbias[32];
+    const int lane = (int) threadIdx.x, gq = lane >> 2, cq = lane & 3;
+    const int g = (int) blockIdx.y, s = (int) blockIdx.z;
+    bk::pdl_wait();
+    bk::pdl_launch_dependents();
+    int r0, cnt;
+    q4_group(a, rows, per_seg, (int) blockIdx.x, r0, cnt);
+    if (cnt <= 0) return;
+    const int M = cnt * kGroup;
+    // lane m: pair m's row, position and keys of slice s (none: the row has no slice s, or the lane no pair)
+    int my_row = r0, my_pos = 0, my_lo = 0, my_hi = 0;
+    if (lane < M) {
+        int lo, n;
+        my_row = r0 + lane / kGroup;
+        row_keys(a, my_row, my_pos, lo, n);
+        const int span = span_of(n, kMaxSplits);
+        if (s * span < n) {
+            my_lo = lo + s * span;
+            my_hi = min(my_pos + 1, my_lo + span);
+        }
+    }
+    prow[lane] = my_row;
+    plo[lane] = my_lo;
+    phi[lane] = my_hi;
+    ppos[lane] = my_pos;
+    pbias[lane] = lane < M ? ((my_row * kHeads + g * kGroup + lane % kGroup) * kExtent) : 0;   // the pair's bias row
+    const bool live = my_hi > my_lo;
+    // the keys of all pairs, and the chunks that need no mask and no bias: inside every live pair's keys, past the bias
+    int lo_all = live ? my_lo : INT_MAX, hi_all = live ? my_hi : 0;
+    int lo_max = live ? my_lo : 0, hi_min = live ? my_hi : INT_MAX, pos_min = live ? my_pos : INT_MAX;
+#pragma unroll
+    for (int o = 16; o; o >>= 1) {
+        lo_all = min(lo_all, __shfl_xor_sync(0xffffffffu, lo_all, o));
+        hi_all = max(hi_all, __shfl_xor_sync(0xffffffffu, hi_all, o));
+        lo_max = max(lo_max, __shfl_xor_sync(0xffffffffu, lo_max, o));
+        hi_min = min(hi_min, __shfl_xor_sync(0xffffffffu, hi_min, o));
+        pos_min = min(pos_min, __shfl_xor_sync(0xffffffffu, pos_min, o));
+    }
+    if (hi_all <= lo_all) return;   // no row of the group has a slice s
+    const float qscale = a.scale * kQ4Log2e;
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+        const int m = 8 * j + gq;
+        const float* qrow = a.q + ((size_t) (r0 + m / kGroup) * kHeads + g * kGroup + m % kGroup) * kHeadDim;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const float4 q4 = m < M ? *reinterpret_cast<const float4*>(qrow + mma_kch(ks, cq)) : make_float4(0.f, 0.f, 0.f, 0.f);
+            qf[j][ks][lane] = make_uint2(h2_bits(__floats2half2_rn(q4.x * qscale, q4.y * qscale)),
+                                         h2_bits(__floats2half2_rn(q4.z * qscale, q4.w * qscale)));
+        }
+    }
+    __syncwarp();
+    const bk::WindowSegs& at = seg_table(a.seg);
+    const SegCaches& sc = a.seg.c[bk::seg_of(at, r0)];
+    const uint8_t* kbase = static_cast<const uint8_t*>(at.n > 0 ? sc.k : a.k_cache);
+    const uint8_t* kb = kbase + (size_t) g * kHeadDim + 16 * cq;
+    const uint8_t* vb = static_cast<const uint8_t*>(at.n > 0 ? sc.v : a.v_cache) + (size_t) g * kVq4HeadBytes;
+    const bool ring = (int64_t) hi_all > a.cap;
+    // a chunk's keys past the group's read the last one (their scores are masked, their weights exact zeros)
+    const auto cell = [&](int key) -> size_t {
+        key = min(key, hi_all - 1);
+        return ring ? (size_t) (key % a.cap) : (size_t) key;
+    };
+    const auto biased = [&](int c0) { return c0 + kQ4Keys - 1 + kExtent > pos_min; };   // a key of the chunk within reach
+    const auto load = [&](Q4Chunk<NT>& c, int c0) {
+        if (biased(c0)) {   // the bias rows (at a clamped distance), with the chunk's words
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int m = 8 * j + 2 * cq + e;
+#pragma unroll
+                    for (int kr = 0; kr < 2; ++kr)
+                        c.b[j][2 * kr + e] = btab[pbias[m] + min(max(ppos[m] - (c0 + gq + 8 * kr), 0), kExtent - 1)];
+                }
+        }
+        const uint8_t *k0, *k8;
+        if constexpr (INT8) {   // the codes' rows and their scales in their blocks
+            const int64_t ca = (int64_t) cell(c0 + gq), cb = (int64_t) cell(c0 + gq + 8);
+            k0 = kbase + i8v4_row(ca, g) + 16 * cq;
+            k8 = kbase + i8v4_row(cb, g) + 16 * cq;
+            c.kscale = (uint32_t) *reinterpret_cast<const unsigned short*>(kbase + i8v4_scale(ca, g)) |
+                       ((uint32_t) *reinterpret_cast<const unsigned short*>(kbase + i8v4_scale(cb, g)) << 16);
+        } else {
+            k0 = kb + cell(c0 + gq) * kKeyRowStride;
+            k8 = kb + cell(c0 + gq + 8) * kKeyRowStride;
+        }
+        c.k[0] = *reinterpret_cast<const uint4*>(k0);
+        c.k[1] = *reinterpret_cast<const uint4*>(k0 + 64);
+        c.k[2] = *reinterpret_cast<const uint4*>(k8);
+        c.k[3] = *reinterpret_cast<const uint4*>(k8 + 64);
+        uint32_t dd[4];
+#pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const uint8_t* vr = vb + cell(c0 + 2 * cq + (t & 1) + 8 * (t >> 1)) * kVq4RowStride;
+            c.v[t] = *reinterpret_cast<const uint2*>(vr + 8 + 8 * gq);
+            dd[t] = *reinterpret_cast<const unsigned short*>(vr + 2 * (gq >> 1));
+        }
+        c.d[0] = dd[0] | (dd[1] << 16);
+        c.d[1] = dd[2] | (dd[3] << 16);
+    };
+    float acc[NT][8][4], mx[NT][2], ls[NT][2];
+#pragma unroll
+    for (int j = 0; j < NT; ++j) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) acc[j][i][0] = acc[j][i][1] = acc[j][i][2] = acc[j][i][3] = 0.f;
+        mx[j][0] = mx[j][1] = -INFINITY;
+        ls[j][0] = ls[j][1] = 0.f;
+    }
+    const int c_first = lo_all & ~(kQ4Keys - 1);
+    Q4Chunk<NT> cur, nxt;
+    load(cur, c_first);
+    for (int c0 = c_first; c0 < hi_all; c0 += kQ4Keys) {
+        if (c0 + kQ4Keys < hi_all) load(nxt, c0 + kQ4Keys);   // in flight while this chunk is computed
+        // S^T = K Q^T: rows keys c0 + gq (c0 + gq + 8), columns the pairs 8 j + 2 cq, + 1
+        float sv[NT][4];
+#pragma unroll
+        for (int j = 0; j < NT; ++j) sv[j][0] = sv[j][1] = sv[j][2] = sv[j][3] = 0.f;
+#pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            const uint32_t xa = word_of(cur.k[ks >> 2], ks & 3), xb = word_of(cur.k[2 + (ks >> 2)], ks & 3);
+            uint32_t a0, a1, a2, a3;
+            if constexpr (INT8) {
+                const uint32_t ya = xa ^ 0x80808080u, yb = xb ^ 0x80808080u;
+                a0 = i8x2_h2<false>(ya), a1 = i8x2_h2<false>(yb), a2 = i8x2_h2<true>(ya), a3 = i8x2_h2<true>(yb);
+            } else {
+                a0 = e4m3x2_h2(xa), a1 = e4m3x2_h2(xb), a2 = e4m3x2_h2(xa >> 16), a3 = e4m3x2_h2(xb >> 16);
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                const uint2 b = qf[j][ks][lane];
+                mma_16816(sv[j], a0, a1, a2, a3, b.x, b.y);
+            }
+        }
+        if constexpr (INT8) {   // a key's scores its codes' sums times its row scale
+            const __half2 k2 = *reinterpret_cast<const __half2*>(&cur.kscale);
+            const float s0 = __low2float(k2), s8 = __high2float(k2);
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                sv[j][0] *= s0;
+                sv[j][1] *= s0;
+                sv[j][2] *= s8;
+                sv[j][3] *= s8;
+            }
+        }
+        const bool masks = !(c0 >= lo_max && c0 + kQ4Keys <= hi_min), bias = biased(c0);
+        if (masks || bias) {
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int m = 8 * j + 2 * cq + e, lo = plo[m], hi = phi[m], p = ppos[m];
+#pragma unroll
+                    for (int kr = 0; kr < 2; ++kr) {
+                        const int key = c0 + gq + 8 * kr;
+                        float& v = sv[j][2 * kr + e];
+                        v = key < lo || key >= hi ? -INFINITY : bias && p - key < kExtent ? v + cur.b[j][2 * kr + e] : v;
+                    }
+                }
+        }
+        // the online softmax: each pair's max over the chunk, its weights in fp16 (transposed to B), the correction
+        float corr[NT][2];
+        uint32_t pb[NT][2];
+        bool moved = false;
+#pragma unroll
+        for (int j = 0; j < NT; ++j) {
+            float pw[4];
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const float v0 = sv[j][e], v1 = sv[j][2 + e];
+                float t = fmaxf(v0, v1);
+                t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, 4));
+                t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, 8));
+                t = fmaxf(t, __shfl_xor_sync(0xffffffffu, t, 16));
+                const float mn = fmaxf(mx[j][e], t);
+                const bool up = mn != mx[j][e];
+                corr[j][e] = up ? ex2_approx(mx[j][e] - mn) : 1.f;
+                pw[e] = v0 == -INFINITY ? 0.f : ex2_approx(v0 - mn);
+                pw[2 + e] = v1 == -INFINITY ? 0.f : ex2_approx(v1 - mn);
+                ls[j][e] = fmaf(ls[j][e], corr[j][e], pw[e] + pw[2 + e]);
+                mx[j][e] = mn;
+                moved = moved || up;
+            }
+            pb[j][0] = movmatrix_t(h2_bits(__floats2half2_rn(pw[0], pw[1])));   // keys c0 .. c0 + 7
+            pb[j][1] = movmatrix_t(h2_bits(__floats2half2_rn(pw[2], pw[3])));   // keys c0 + 8 .. c0 + 15
+        }
+        if (__any_sync(0xffffffffu, moved)) {   // a correction of 1 leaves a sum as it is
+#pragma unroll
+            for (int j = 0; j < NT; ++j)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    acc[j][i][0] *= corr[j][0];
+                    acc[j][i][1] *= corr[j][1];
+                    acc[j][i][2] *= corr[j][0];
+                    acc[j][i][3] *= corr[j][1];
+                }
+        }
+        // O^T += V^T P^T: m-tile i's rows are channels 16 gq + 2 i (low nibbles of code byte i) and 16 gq + 2 i + 1 (high)
+#pragma unroll
+        for (int i2 = 0; i2 < 4; ++i2) {
+            const uint32_t sel = (i2 & 1) ? 0x7632u : 0x5410u;
+            const uint32_t x01 = __byte_perm(i2 < 2 ? cur.v[0].x : cur.v[0].y, i2 < 2 ? cur.v[1].x : cur.v[1].y, sel);
+            const uint32_t x23 = __byte_perm(i2 < 2 ? cur.v[2].x : cur.v[2].y, i2 < 2 ? cur.v[3].x : cur.v[3].y, sel);
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int sh = 8 * h, i = 2 * i2 + h;
+                const uint32_t a0 = q4x2_h2(x01 >> sh, cur.d[0]), a1 = q4x2_h2(x01 >> (sh + 4), cur.d[0]);
+                const uint32_t a2 = q4x2_h2(x23 >> sh, cur.d[1]), a3 = q4x2_h2(x23 >> (sh + 4), cur.d[1]);
+#pragma unroll
+                for (int j = 0; j < NT; ++j) mma_16816(acc[j][i], a0, a1, a2, a3, pb[j][0], pb[j][1]);
+            }
+        }
+        cur = nxt;
+    }
+    // the partials of the pairs that have keys in slice s, in the split kernels' places (lane gq's 16 channels)
+#pragma unroll
+    for (int j = 0; j < NT; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            float l = ls[j][e];
+            l += __shfl_xor_sync(0xffffffffu, l, 4);
+            l += __shfl_xor_sync(0xffffffffu, l, 8);
+            l += __shfl_xor_sync(0xffffffffu, l, 16);
+            const int m = 8 * j + 2 * cq + e;
+            if (m >= M || phi[m] <= plo[m]) continue;
+            const size_t slot = ((size_t) prow[m] * kHeads + g * kGroup + m % kGroup) * z + s;
+            if (gq == 0) {
+                part_ml[slot * 2] = mx[j][e] * kQ4Ln2;
+                part_ml[slot * 2 + 1] = l;
+            }
+            float* o = part_acc + slot * kHeadDim + 16 * gq;
+#pragma unroll
+            for (int i = 0; i < 8; i += 2)
+                *reinterpret_cast<float4*>(o + 2 * i) = make_float4(acc[j][i][e], acc[j][i][2 + e], acc[j][i + 1][e], acc[j][i + 1][2 + e]);
+        }
+}
+
+// A full k8v4 visit on the tensor cores: a card without clusters (Ada; one with clusters keeps the split kernels, not
+// measured there), unless BASALT_INKLING_ATTN_MMA=0.
+bool attn_mma_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_ATTN_MMA");
+        return !(e != nullptr && e[0] == '0') && !cluster_launch();
+    }();
+    return on;
+}
+
+// The slices a row of at most max_keys keys can have (span_of): the 4-bit tensor-core kernel's launch.
+int q4_splits(int64_t max_keys) {
+    return (int) std::min<int64_t>(kMaxSplits, std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit));
 }
 
 }  // namespace
@@ -1789,7 +2267,8 @@ int opt_in_device() {
 
 size_t attention_decode_scratch(int rows, int64_t max_keys) {
     const size_t slots = (size_t) rows * kHeads * (size_t) launch_splits(max_keys, kMaxSplits);   // any card's count
-    return slots * (2 + kHeadDim) * sizeof(float);
+    const size_t bias = (size_t) rows * kHeads * kExtent;   // a 4-bit visit's bias rows (attn_q4_mma_kernel)
+    return (slots * (2 + kHeadDim) + bias) * sizeof(float);
 }
 
 namespace {
@@ -2060,6 +2539,66 @@ void launch_mma(const AttnArgs& a, int rows, int min_keys, int64_t max_keys, int
 
 void attention_decode_int8_init() { (void) mma_device(opt_in_device()); }
 
+// The most rows a segment of a batch window with its table on the device can hold: a captured graph replays its launches
+// over any split of the same conversations' rows (model/batch_driver.hpp's key: the conversations and the row count), a
+// conversation's window holds at most kDecodeRows rows and every other conversation at least one.
+static int replay_seg_rows(const AttnArgs& a, int rows) {
+    return a.seg.n_segs > 0 ? std::min(kDecodeRows, std::max(1, rows - (a.seg.n_segs - 1))) : std::min(rows, kDecodeRows);
+}
+
+// A full 4-bit visit (--kv k8v4 or i8v4) on the tensor cores: i8v4 always (no split kernel takes INT8 keys beside 4-bit
+// values), k8v4 on a card without clusters unless BASALT_INKLING_ATTN_MMA=0 (else the split kernel, a row a block). A
+// row's bits are the same alone and in a wider window (a 4-bit visit never takes the fused window kernel). The merge turns
+// the values back out of their rotation.
+static void launch_attention_q4(const AttnArgs& a, int rows, int64_t max_keys, int z, float* part_ml, float* part_acc,
+                                float* out, cudaStream_t s) {
+    if (!a.fp8 && !a.int8) throw std::runtime_error("inkling2 attention_decode: 4-bit values come with E4M3 or INT8 keys");
+    if (a.window == 0 && (a.int8 || attn_mma_on())) {
+        static bool said = false;
+        if (!said) {
+            said = true;
+            basalt::log::info("basalt", a.int8 ? "inkling2: full-attention visits on the tensor cores (i8v4)"
+                                               : "inkling2: full-attention visits on the tensor cores (k8v4; BASALT_INKLING_ATTN_MMA=0 keeps fp32)");
+        }
+        // the segments and their most rows as the launch knows them. A batch window's table on the device is one a
+        // captured graph replays over any split of the same conversations' rows (its key holds them and the row count,
+        // not the split), so the launch covers the widest segment a split can have (replay_seg_rows)
+        int nseg = 1, seg_rows = rows;
+        if (a.seg.at.n > 0) {
+            nseg = a.seg.at.n;
+            seg_rows = 0;
+            for (int k = 0; k < nseg; ++k) seg_rows = std::max(seg_rows, (k + 1 < nseg ? a.seg.at.row0[k + 1] : rows) - a.seg.at.row0[k]);
+        } else if (a.seg.at_d != nullptr) {
+            nseg = a.seg.n_segs > 0 ? a.seg.n_segs : std::min(rows, (int) bk::kWindowSegsMax);
+            seg_rows = replay_seg_rows(a, rows);
+        }
+        const int per_seg = (seg_rows + kQ4Rows - 1) / kQ4Rows;
+        const int nt = (std::min(seg_rows, kQ4Rows) * kGroup + 7) / 8;
+        float* btab = part_acc + (size_t) rows * kHeads * z * kHeadDim;
+        bk::launch_pdl(attn_q4_bias_kernel, dim3((unsigned) rows, kHeads), dim3(256), 0, s, a, btab);
+        check("attention_decode/bias");
+        const dim3 grid((unsigned) (nseg * per_seg), kKvHeads, (unsigned) q4_splits(max_keys));
+        const float* bt = btab;
+        const auto go = [&](auto i8) {
+            constexpr bool I8 = decltype(i8)::value;
+            if (nt <= 1) bk::launch_pdl(attn_q4_mma_kernel<1, I8>, grid, dim3(32), 0, s, a, rows, per_seg, z, part_ml, part_acc, bt);
+            else if (nt == 2) bk::launch_pdl(attn_q4_mma_kernel<2, I8>, grid, dim3(32), 0, s, a, rows, per_seg, z, part_ml, part_acc, bt);
+            else bk::launch_pdl(attn_q4_mma_kernel<3, I8>, grid, dim3(32), 0, s, a, rows, per_seg, z, part_ml, part_acc, bt);
+        };
+        if (a.int8) go(std::true_type{});
+        else go(std::false_type{});
+        check("attention_decode/mma");
+    } else {
+        if (a.int8) throw std::runtime_error("inkling2 attention_decode: INT8 keys beside 4-bit values take a full visit");
+        const dim3 grid((unsigned) rows, kKvHeads, (unsigned) z);
+        bk::launch_pdl(attn_split_kernel<true, false, false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
+        check("attention_decode");
+    }
+    bk::launch_pdl(attn_combine_q4_kernel, dim3((unsigned) rows, kHeads), dim3(kHeadDim), 0, s, a, z, (const float*) part_ml,
+                   (const float*) part_acc, out);
+    check("attention_decode/combine");
+}
+
 // Only full-cache INT8 has an MMA reader. Its cutoff is a property of the row, not the padded launch bound.
 static bool mma_decode(const AttnArgs& a, int rows, int64_t max_keys) {
     const int limit = (a.seg.at.n > 0 || a.seg.at_d != nullptr) ? kBatchRows : kDecodeRows;
@@ -2072,7 +2611,7 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
                                     int shard_count = 0) {
     if (rows <= 0) return true;
     cudaStream_t s = (cudaStream_t) stream;
-    const int z = launch_splits(max_keys, a.int8 ? mma_device(opt_in_device()).slices : kMaxSplits);
+    const int z = launch_splits(max_keys, (a.int8 && !a.v_q4) ? mma_device(opt_in_device()).slices : kMaxSplits);
     float* part_ml = static_cast<float*>(scratch);
     float* part_acc = part_ml + (size_t) rows * kHeads * z * 2;
     static bool attr[kOptInDevices] = {};   // the opt-in is per device: a layer split launches these on two cards
@@ -2082,9 +2621,13 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
         cudaFuncSetAttribute(attn_split_kernel<true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         cudaFuncSetAttribute(attn_split_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         cudaFuncSetAttribute(attn_split_kernel<false, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_split_kernel<false, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_split_kernel<true, false, false, true, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_split_kernel<false, false, false, false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
         set = true;
-
+    }
+    if (a.v_q4) {
+        launch_attention_q4(a, rows, max_keys, z, part_ml, part_acc, out, s);
+        return true;
     }
     const bool seg_mode = a.seg.at.n > 0 || a.seg.at_d != nullptr;
     const bool use_mma = !a.int8;
@@ -2104,8 +2647,11 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
         }
         static int sms_of[kOptInDevices] = {};
         if (!sms_of[dev]) cudaDeviceGetAttribute(&sms_of[dev], cudaDevAttrMultiProcessorCount, dev);
-        const int bm = max_seg_rows * kGroup > 16 ? 32 : 16;
-        const int tiles_per_seg = (max_seg_rows * kGroup + bm - 1) / bm;
+        const int bm = max_seg_rows * kGroup > 16 ? 32 : 16;   // the graph key holds this choice
+        // ... but not the split: a replay can bring a wider segment than this launch's (replay_seg_rows); tiles past a
+        // segment's rows return at once
+        const int tile_rows = a.seg.at_d != nullptr && a.seg.at.n == 0 ? std::max(max_seg_rows, replay_seg_rows(a, rows)) : max_seg_rows;
+        const int tiles_per_seg = (tile_rows * kGroup + bm - 1) / bm;
         const int slots64 = sms_of[dev] * (bm == 16 ? 3 : 2);
         const int64_t act_splits = std::min<int64_t>(mma_z, std::max<int64_t>(1, (max_keys + 63) / 64));
         const bool half_kv = (a.window == 0) && ((int64_t) (nseg * tiles_per_seg) * kKvHeads * act_splits > slots64) &&
@@ -2158,7 +2704,7 @@ static bool launch_attention_decode(const AttnArgs& a, int rows, int64_t max_key
                 if (forced && forced->resident == 0) return false;
                 launch_mma<2>(a, rows, mma_min_keys, max_keys, z, part_ml, part_acc, s, device, forced, info, shards, shard_count);
             }
-        } else if (a.nvfp4) bk::launch_pdl(attn_split_kernel<false, false, false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
+        } else if (a.nvfp4) bk::launch_pdl(attn_split_kernel<false, false, false, false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
         else if (a.int8) bk::launch_pdl(attn_split_kernel<false, true>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
         else if (a.fp8) bk::launch_pdl(attn_split_kernel<true, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
         else bk::launch_pdl(attn_split_kernel<false, false>, grid, dim3(kWarps * 32), sizeof(Smem), s, a, z, part_ml, part_acc);
@@ -2205,7 +2751,7 @@ void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t m
     if (rows <= 0) return;
     const int fused_splits = (int) std::max<int64_t>(1, (max_keys + kUnit - 1) / kUnit);
     if (!a.int8 || rows > kFusedRows || fused_splits > kClusterSplits || a.q8 == nullptr || a.seg.at.n > 0 ||
-        a.seg.at_d != nullptr || mma_decode(a, rows, max_keys)) {
+        a.seg.at_d != nullptr || mma_decode(a, rows, max_keys) || !cluster_launch() || a.v_q4) {
         decode_prepare(pa, rows, stream);
         attention_decode(a, rows, max_keys, scratch, nullptr, stream);
         return;

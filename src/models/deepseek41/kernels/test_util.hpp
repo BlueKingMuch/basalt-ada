@@ -86,11 +86,38 @@ bool read_vec(const std::string& path, std::vector<T>& v) {
     return true;
 }
 
+// Frozen hashes need the same input bytes across standard libraries. Optional raw fixtures record or replay them.
+inline std::string rng_fixture_dir;
+inline bool rng_record = false;
+inline void rng_options(int argc, char** argv) {
+    for (int i=1;i<argc;++i) {
+        if ((!std::strcmp(argv[i], "--record-rng") || !std::strcmp(argv[i], "--rng-fixtures")) && i+1<argc) {
+            rng_record = !std::strcmp(argv[i], "--record-rng");
+            rng_fixture_dir = argv[++i];
+        }
+    }
+}
 inline std::vector<float> randn(size_t n, uint32_t seed, float sigma = 1.f, float mean = 0.f) {
+    std::string path;
+    if (!rng_fixture_dir.empty()) {
+        uint32_t sb, mb; std::memcpy(&sb,&sigma,4); std::memcpy(&mb,&mean,4);
+        path=rng_fixture_dir+"/"+std::to_string(n)+"_"+std::to_string(seed)+"_"+std::to_string(sb)+"_"+std::to_string(mb)+".bin";
+        if (!rng_record) {
+            std::vector<float> values;
+            if (!read_vec(path,values) || values.size()!=n) {
+                std::printf("invalid RNG fixture: %s\n",path.c_str()); std::exit(2);
+            }
+            return values;
+        }
+    }
     std::mt19937 g(seed);
     std::normal_distribution<float> d(mean, sigma);
     std::vector<float> v(n);
     for (auto& x : v) x = d(g);
+    if (rng_record && !path.empty()) {
+        std::ofstream out(path,std::ios::binary); out.write((const char*)v.data(),v.size()*sizeof(float));
+        if (!out) { std::printf("cannot record RNG fixture\n"); std::exit(2); }
+    }
     return v;
 }
 

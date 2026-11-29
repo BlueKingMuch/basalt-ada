@@ -59,7 +59,8 @@ int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int
     if (dev1 < 0 || dev1 == dev0) return 0;
     if (hs_two_stage(type, n_vocab, n_embd, max_t, dev0, dev1)) {
         const int64_t r1 = n_vocab - hs_plan_two((int) n_vocab, dev0, dev1);
-        return r1 * (int64_t) row_bytes + (int64_t) hs_two_input_bytes((int) n_embd, max_t) + (int64_t) max_t * r1 * 4 +
+        const int t2 = std::min(max_t, 8);
+        return r1 * (int64_t) row_bytes + (int64_t) hs_two_input_bytes((int) n_embd, t2) + (int64_t) t2 * r1 * 4 +
                (int64_t) basalt::kernels::q80p_vhead_scratch_bytes();
     }
     const int rows = hs_plan(row_bytes, type, (int) n_vocab, (int) n_embd, max_t, dev0, dev1);
@@ -75,13 +76,13 @@ void Verifier::hs_init() {
     const size_t rb = head_->row_bytes();
     if (head_->planes() && head_keep_d_ != nullptr && le_ >= g_->n_layers &&
         hs_two_stage(head_->type(), V, N, T, device_, dm_->pdev)) {   // the two-stage head's split
-        const int rows = hs_plan_two(V, device_, dm_->pdev), r1 = V - rows;
-        const size_t xk = hs_two_input_bytes(N, T), lb = basalt::kernels::q80p_vhead_list_bytes(8, r1);
+        const int rows = hs_plan_two(V, device_, dm_->pdev), r1 = V - rows, T2 = std::min(T, 8);
+        const size_t xk = hs_two_input_bytes(N, T2), lb = basalt::kernels::q80p_vhead_list_bytes(8, r1);
         bool ok;
         {
             const OnDevice on(dm_->pdev);
             ok = cudaMalloc(&hs_w_, (size_t) r1 * rb) == cudaSuccess && cudaMalloc(&hs_xq_, xk) == cudaSuccess &&
-                 cudaMalloc((void**) &hs_y_, (size_t) T * r1 * 4) == cudaSuccess &&
+                 cudaMalloc((void**) &hs_y_, (size_t) T2 * r1 * 4) == cudaSuccess &&
                  cudaMalloc(&hs_scr_, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess &&
                  cudaMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
             ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
@@ -95,7 +96,7 @@ void Verifier::hs_init() {
                  cudaEventCreateWithFlags(&hs_post_, cudaEventDisableTiming) == cudaSuccess &&
                  cudaStreamCreateWithFlags(&hs_cs_, cudaStreamNonBlocking) == cudaSuccess &&
                  mapped(basalt::kernels::q80p_vhead_link_bytes(), &hs_link_, &d) &&
-                 mapped(basalt::kernels::q80p_vhead_input_bytes(N, T), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
+                 mapped(basalt::kernels::q80p_vhead_input_bytes(N, T2), &hs_input_, &d) && mapped(lb, &hs_list_, &d);
         }
         if (!ok) {
             cudaGetLastError();
@@ -111,10 +112,10 @@ void Verifier::hs_init() {
         {   // one pass of the peer's part at load (window 0, list length 0, met at once by the zeroed link): its first
             // launches on the persistent window's stream are not paid by a request
             const OnDevice on(dm_->pdev);
-            basalt::kernels::q80p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T, hs_scr_, dm_->ps);
-            basalt::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
+            basalt::kernels::q80p_vhead_fetch(hs_input_, hs_link_, hs_xq_, hs_k_, N, T2, hs_scr_, dm_->ps);
+            basalt::kernels::q80p_vhead(hs_w_, hs_xq_, hs_y_, N, r1, T2, hs_k_, hs_scr_, dm_->ps, -1, nullptr,
                                         (const unsigned*) hs_link_);
-            basalt::kernels::q80p_vhead_list(hs_y_, r1, T, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
+            basalt::kernels::q80p_vhead_list(hs_y_, r1, T2, hs_k_, hs_scr_, hs_list_, hs_link_, dm_->ps);
             if (cudaStreamSynchronize(dm_->ps) != cudaSuccess) {
                 cudaGetLastError();
                 hs_free();
@@ -184,7 +185,7 @@ void Verifier::hs_free() {
 }
 
 bool Verifier::hs_launch(int T, std::string& err) {
-    if (!hs_two_ || !head_screened_ || dm_ == nullptr || dm_->ps == nullptr) return true;
+    if (!hs_two_ || !head_screened_ || T > 8 || dm_ == nullptr || dm_->ps == nullptr) return true;
     if (++hs_seq_ == 0) hs_seq_ = 1;   // never 0: the link starts zeroed
     *(volatile uint32_t*) hs_link_ = hs_seq_;
     std::atomic_thread_fence(std::memory_order_seq_cst);

@@ -62,4 +62,10 @@ size_t argmax_workspace_bytes();
 /// out[i] = sum_k w[k] * rows[k][i] for k < n_rows.
 void weighted_sum_rows(const float* rows, const float* w, int n_rows, int n, float* out, void* stream);
 
+/// Builds a deterministic WindowPlan in VRAM directly from router ids [n_ids] and the layer's mapped resident-pointer
+/// table res_ptr[n_expert] (0 when non-resident), avoiding a host round-trip for resident VRAM hits.
+void vram_window_plan(const int32_t* ids, const uint64_t* res_ptr, int n_ids, int K, int n_expert,
+                      unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
+                      int32_t* ent_tok, void* stream);
+
 }  // namespace basalt::models::deepseek41

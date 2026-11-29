@@ -5,6 +5,7 @@
 #include "basalt/core/model_file.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 
+#include "models/deepseek41/engram_reader.hpp"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -51,6 +52,7 @@ struct EngramInfo {
     int row_values = 256;
     std::vector<int> layers;       ///< model layers with an Engram
     EngramHashParams hash;
+    std::vector<ExternalEngramTable> external_fp8;
 };
 
 struct Pack {

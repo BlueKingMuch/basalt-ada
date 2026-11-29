@@ -173,6 +173,7 @@ class _Nvml:
         out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
+        out["pcie_width_max"] = self._uint("nvmlDeviceGetMaxPcieLinkWidth")
         rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))                 # NVML_PCIE_UTIL_RX_BYTES, KB/s
         tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
@@ -194,6 +195,78 @@ def gpu_reader(index=0):
 
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
+def _win_cpu_name():
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+            val, _ = winreg.QueryValueEx(key, "ProcessorNameString")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    except OSError:
+        pass
+    return None
+
+
+def _win_cached_bytes():
+    """Standby + system file cache bytes on Windows via psapi.GetPerformanceInfo; None when unavailable."""
+    if sys.platform != "win32":
+        return None
+    try:
+        class _PerfInfo(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_ulong),
+                ("CommitTotal", ctypes.c_size_t),
+                ("CommitLimit", ctypes.c_size_t),
+                ("CommitPeak", ctypes.c_size_t),
+                ("PhysicalTotal", ctypes.c_size_t),
+                ("PhysicalAvailable", ctypes.c_size_t),
+                ("SystemCache", ctypes.c_size_t),
+                ("KernelTotal", ctypes.c_size_t),
+                ("KernelPaged", ctypes.c_size_t),
+                ("KernelNonpaged", ctypes.c_size_t),
+                ("PageSize", ctypes.c_size_t),
+                ("HandleCount", ctypes.c_ulong),
+                ("ProcessCount", ctypes.c_ulong),
+                ("ThreadCount", ctypes.c_ulong),
+            ]
+
+        pi = _PerfInfo(cb=ctypes.sizeof(_PerfInfo))
+        if ctypes.windll.psapi.GetPerformanceInfo(ctypes.byref(pi), pi.cb):
+            return int(pi.SystemCache) * int(pi.PageSize)
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None
+
+
+def _win_mem_bytes():
+    """(used, total) physical memory bytes via kernel32.GlobalMemoryStatusEx; (None, None) when unavailable."""
+    if sys.platform != "win32":
+        return None, None
+    try:
+        class _MemStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+
+        st = _MemStatusEx(dwLength=ctypes.sizeof(_MemStatusEx))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            total = int(st.ullTotalPhys)
+            return max(0, total - int(st.ullAvailPhys)), total
+    except (AttributeError, OSError, ValueError):
+        pass
+    return None, None
+
+
 def _cpu_name():
     if os.path.exists("/proc/cpuinfo"):
         try:
@@ -203,7 +276,7 @@ def _cpu_name():
                         return line.split(":", 1)[1].strip()
         except OSError:
             pass
-    return platform.processor() or None
+    return _win_cpu_name() or platform.processor() or None
 
 
 class _CpuRamFallback:
@@ -212,13 +285,29 @@ class _CpuRamFallback:
     def __init__(self):
         self.prev = self._times()
 
+    @staticmethod
+    def _win_times():
+        if sys.platform != "win32":
+            return None
+        try:
+            class _FileTime(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", ctypes.c_ulong), ("dwHighDateTime", ctypes.c_ulong)]
+
+            idle, kern, user = _FileTime(), _FileTime(), _FileTime()
+            if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+                to_int = lambda ft: (int(ft.dwHighDateTime) << 32) | int(ft.dwLowDateTime)
+                return to_int(idle), to_int(kern) + to_int(user)
+        except (AttributeError, OSError, ValueError):
+            pass
+        return None
+
     def _times(self):
         try:
             with open("/proc/stat", encoding="ascii", errors="replace") as fp:
                 f = [int(x) for x in fp.readline().split()[1:]]
             return f[3] + f[4], sum(f)
         except (OSError, ValueError, IndexError):
-            return None
+            return self._win_times()
 
     def cpu(self):
         cur = self._times()
@@ -236,12 +325,12 @@ class _CpuRamFallback:
             avail = int(info["MemAvailable"].split()[0]) * 1024
             return total - avail, total
         except (OSError, KeyError, ValueError, IndexError):
-            return None, None
+            return _win_mem_bytes()
 
 
 # ------------------------------------------------------------------------------------------------ the sampler
 GPU_KEYS = ("util", "mem_used", "mem_total", "temp", "power", "power_limit", "pcie_gen", "pcie_gen_max", "pcie_width",
-            "pcie_rx_mb", "pcie_tx_mb", "sm_clock", "mem_clock", "throttle")
+            "pcie_width_max", "pcie_rx_mb", "pcie_tx_mb", "sm_clock", "mem_clock", "throttle")
 SERIES = ("tok_s", "prefill_tok_s_mean", "disk_read_mb")      # series kept as history
 GPU_SERIES = ("util", "power", "temp")         # per-card series kept as history
 
@@ -322,12 +411,20 @@ class Telemetry:
                 s["cpu_cores"] = self.ps.cpu_percent(interval=None, percpu=True)    # by logical processor
                 vm = self.ps.virtual_memory()
                 s["ram_used"], s["ram_total"] = vm.total - vm.available, vm.total
-                s["ram_cached"] = getattr(vm, "cached", None)                         # the page cache (Linux)
+                cached = getattr(vm, "cached", None)                                  # the page cache (Linux)
+                if cached is None and sys.platform == "win32" and not hasattr(vm, "cached"):
+                    cached = _win_cached_bytes()
+                if isinstance(cached, int) and isinstance(s["ram_total"], int) and isinstance(s["ram_used"], int):
+                    cached = min(cached, max(0, s["ram_total"] - s["ram_used"]))
+                s["ram_cached"] = cached
             except (OSError, RuntimeError):
                 pass
         else:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
+            cached = _win_cached_bytes()
+            if isinstance(cached, int) and isinstance(s["ram_total"], int) and isinstance(s["ram_used"], int):
+                s["ram_cached"] = min(cached, max(0, s["ram_total"] - s["ram_used"]))
         s["disk_read_mb"] = self._disk()
         if self.extra:
             try:

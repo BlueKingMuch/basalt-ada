@@ -178,15 +178,17 @@ void l2_read_ahead(const L2Ranges& r, uint32_t* mark, uint32_t value, void* stre
 /// then the up rows').
 /// The per-expert FP32 scales an NVFP4 blob ends with ({s_gate, s_up, s_down, 0} at blob + tail_off), for the rows of n experts
 /// staged `stride` bytes apart from `blobs`: expert q's rows are [bounds[q], bounds[q + 1]) (device). MMQ's NVFP4 products
-/// leave these scales out (DeepSeek's prompt path applies them the same way).
+/// leave these scales out (DeepSeek's prompt path applies them the same way). `div`: the tail is instead the n_ff fp16
+/// SwiGLU divisors of Strata's S_K experts (kernels::NativeExpertLayout::div).
 struct ExpertTails {
     const uint8_t* blobs = nullptr;
     size_t stride = 0, tail_off = 0;
     const int32_t* bounds = nullptr;
     int n = 0;
+    bool div = false;
 };
 /// With `tails`, gate and up are first times row r's expert's s_gate and s_up (before the clamp), and h times its s_down, so
-/// the down product's output carries s_down.
+/// the down product's output carries s_down; with `tails->div`, h[r][k] is divided by the expert's k-th divisor instead.
 void swiglu_split_clamped(const float* gu, float* h, int64_t rows, int n_ff, float limit, void* stream,
                           const ExpertTails* tails = nullptr);
 /// out[t][i] = sum_k w[t * K + k] * rows[map[t * K + k]][i] for k < K, in that order.

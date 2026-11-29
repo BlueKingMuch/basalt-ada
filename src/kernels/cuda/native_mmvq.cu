@@ -38,6 +38,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <string>
@@ -998,7 +999,8 @@ __global__ void native_small_q80_seg_kernel(const Q80Block* __restrict__ w, SegA
 // row) value is accumulated over kbx in the same order, summed across warps in the same order and reduced with
 // the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
 // column (checked by mmvq_multi_parity). The ncols = 1 kernels are untouched.
-constexpr int MAX_NCOLS = 8;
+constexpr int MAX_NCOLS = 12;
+constexpr int kMvMaxCols = 8;
 
 // Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
 // unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
@@ -1293,6 +1295,23 @@ __device__ __forceinline__ Q6Words q6_words(const Q6KBlock* __restrict__ b, int 
     return {r.vl, r.vh, {r.scales[0], r.scales[4]}, r.d};
 }
 
+__device__ __forceinline__ void q6_stage_blocks(const Q81Block* __restrict__ x, float4* __restrict__ xs, int nb,
+                                                int ncols, int tid, int stride) {
+    const int x_stride = nb * 8;
+    for (int i = tid; i < nb * ncols * WARP; i += stride) {
+        const int L = i & 31;
+        const int j = (i >> 5) % ncols;
+        const int kbx = i / (WARP * ncols);
+        const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * 8 + 4 * (L / 16) + (L % 16) / 8;
+        const unsigned ds0 = __ldg(reinterpret_cast<const unsigned*>(&xb[0].ds));
+        const unsigned ds2 = __ldg(reinterpret_cast<const unsigned*>(&xb[2].ds));
+        xs[i] = make_float4(__int_as_float(__ldg(reinterpret_cast<const int*>(xb[0].qs) + (L % 8))),
+                            __int_as_float(__ldg(reinterpret_cast<const int*>(xb[2].qs) + (L % 8))),
+                            __low2float(*reinterpret_cast<const half2*>(&ds0)),
+                            __low2float(*reinterpret_cast<const half2*>(&ds2)));
+    }
+}
+
 // Stage: block `block` of `n_blocks` stages the columns in `xs` and its warps take rows block * kStagedWarps + warp,
 // then n_blocks * kStagedWarps further on, kStagedRowsPerWarp of them at a time: all their NB blocks' words are read
 // before the first dot, and each row's sums are the ones above in the same order.
@@ -1301,14 +1320,7 @@ __device__ __forceinline__ void q6_k_staged_rows(const Q6KBlock* __restrict__ w,
                                                  float* __restrict__ y, int n_out, float4* xs, int block,
                                                  int n_blocks) {
     const int lane = int(threadIdx.x), warp = int(threadIdx.y);
-    const int x_stride = NB * 256 / Q8K;
-    for (int i = warp * WARP + lane; i < NB * NCOLS * WARP; i += kStagedWarps * WARP) {
-        const int L = i % WARP, j = (i / WARP) % NCOLS, kbx = i / (WARP * NCOLS);
-        const Q81Block* xb = x + std::size_t(j) * x_stride + kbx * 8 + 4 * (L / 16) + (L % 16) / 8;
-        xs[i] = make_float4(__int_as_float(reinterpret_cast<const int*>(xb[0].qs)[L % 8]),
-                            __int_as_float(reinterpret_cast<const int*>(xb[2].qs)[L % 8]), __low2float(xb[0].ds),
-                            __low2float(xb[2].ds));
-    }
+    q6_stage_blocks(x, xs, NB, NCOLS, warp * WARP + lane, kStagedWarps * WARP);
     __syncthreads();
     const int step = n_blocks * kStagedWarps;
     for (int row0 = block * kStagedWarps + warp; row0 < n_out; row0 += kStagedRowsPerWarp * step) {
@@ -1404,7 +1416,498 @@ bool launch_q6_k_staged(const void* weights, const void* x_q8_1, float* y, int n
     }
 }
 
+// ---------------------------------------------------------------- Q5_K wave & tiled shared-activation multi-row (exact)
+// Pre-decoded Q5_K weight half plus bank-free 64-byte/block int4 activation staging (q5_xslot swaps block bits 0..1
+// so half-warp strides b and b+2 land on disjoint halves of the 32 shared-memory banks with zero padding).
+struct Q5W {
+    int v[2][2];
+    int sc[2], m[2];
+    float2 dm;
+    int bq8_offset;
+};
+
+__device__ __forceinline__ int q5_xslot(int b) {
+    return ((b & ~3) | ((b & 1) << 1) | ((b >> 1) & 1)) * 4;
+}
+
+__device__ __forceinline__ Q5W q5_load_w5(const Q5KBlock* __restrict__ bq5, int iqs) {
+    Q5W r;
+    r.bq8_offset = 2 * ((iqs / 2) / 4);
+    const int pos = (iqs / 2) % 4;
+    const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * r.bq8_offset + 4 * pos);
+    const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * pos);
+    int vl[2], vh[2];
+    vl[0] = __ldg(ql);
+    vl[1] = __ldg(ql + 4);
+    vh[0] = __ldg(qh) >> r.bq8_offset;
+    vh[1] = __ldg(qh + 4) >> r.bq8_offset;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int vl0i = (vl[0] >> (4 * i)) & 0x0f0f0f0f;
+        const int vl1i = (vl[1] >> (4 * i)) & 0x0f0f0f0f;
+        const int vh0i = ((vh[0] >> i) << 4) & 0x10101010;
+        const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
+        r.v[i][0] = vl0i | vh0i;
+        r.v[i][1] = vl1i | vh1i;
+    }
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
+    const int j = r.bq8_offset / 2;
+    const int jm = j & 1;
+    const uint32_t s0 = __ldg(scales + jm);
+    const uint32_t s2 = __ldg(scales + jm + 2);
+    const uint32_t s4 = __ldg(scales + jm + 4);
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    uint16_t aux[2];
+    aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+    aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+    const uint32_t scm = pack_scale_min(aux);
+    r.sc[0] = packed_byte(scm, 0);
+    r.sc[1] = packed_byte(scm, 1);
+    r.m[0] = packed_byte(scm, 2);
+    r.m[1] = packed_byte(scm, 3);
+    const unsigned dmb = __ldg(reinterpret_cast<const unsigned*>(&bq5->dm));
+    r.dm = __half22float2(*reinterpret_cast<const half2*>(&dmb));
+    return r;
+}
+
+__device__ __forceinline__ float q5_apply_e(const Q5W& r, const int4 (&e)[2]) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float d8 = __int_as_float(e[i].w);
+        const int dot1 = DP4A(r.v[i][0], e[i].x, DP4A(r.v[i][1], e[i].y, 0));
+        const int dot2 = e[i].z;
+        sumf_d += d8 * (dot1 * r.sc[i]);
+        sumf_m += d8 * (dot2 * r.m[i]);
+    }
+    return r.dm.x * sumf_d - r.dm.y * sumf_m;
+}
+
+__device__ __forceinline__ float q5_apply_xe(const Q5W& r, const int4* __restrict__ xc, int kby, int pos) {
+    int4 e[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        e[i] = xc[q5_xslot(kby + r.bq8_offset + i) + pos];
+    }
+    return q5_apply_e(r, e);
+}
+
+__device__ __forceinline__ void q5_stage_q8_block_elems(const Q81Block* __restrict__ x_base, int4* __restrict__ dst,
+                                                        int total_elems, int tid, int stride) {
+    for (int i = tid; i < total_elems; i += stride) {
+        const int blk_idx = i >> 2;
+        const int pos = i & 3;
+        const Q81Block* blk = x_base + blk_idx;
+        const int* q8 = reinterpret_cast<const int*>(blk->qs) + pos;
+        const int u0 = __ldg(q8);
+        const int u1 = __ldg(q8 + 4);
+        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+        const float d8 = __low2float(*reinterpret_cast<const half2*>(&dsb));
+        dst[q5_xslot(blk_idx) + pos] =
+            make_int4(u0, u1, DP4A(0x01010101, u0, DP4A(0x01010101, u1, 0)), __float_as_int(d8));
+    }
+}
+
+constexpr int kQ5WaveWarps = 8;
+constexpr int kQ5WaveRowsPerSm = 16;
+
+// One resident wave: stages all columns once into dynamic shared memory, then walks rows at grid stride.
+template<int NCOLS, int BPR>
+__launch_bounds__(kQ5WaveWarps * WARP)
+__global__ void native_q5_k_wave_kernel(const Q5KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    extern __shared__ __align__(16) int4 xe[];
+    pdl_wait();
+    const int x_stride = n_in / Q8K;
+    const int tid = int(threadIdx.x);
+    q5_stage_q8_block_elems(x, xe, NCOLS * x_stride * 4, tid, kQ5WaveWarps * WARP);
+    __syncthreads();
+    const int4* xc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) xc[j] = xe + std::size_t(j) * x_stride * 4;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int bpr = BPR > 0 ? BPR : (n_in / QK);
+    const int pos = lane & 3;
+    const int kqs = 2 * (lane & 15);
+    for (int row = int(blockIdx.x) * kQ5WaveWarps + warp; row < n_out; row += int(gridDim.x) * kQ5WaveWarps) {
+        float p[4][NCOLS];
+#pragma unroll
+        for (int v = 0; v < 4; ++v)
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) p[v][j] = 0.0f;
+        const Q5KBlock* wr = w + std::size_t(row) * bpr;
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int vtid = lane + WARP * v;
+            if constexpr (BPR > 0) {
+#pragma unroll
+                for (int kbx = vtid / 16; kbx < BPR; kbx += 8) {
+                    const Q5W wv = q5_load_w5(wr + kbx, kqs);
+                    const int kby = kbx * 8;
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) p[v][j] += q5_apply_xe(wv, xc[j], kby, pos);
+                }
+            } else {
+                for (int kbx = vtid / 16; kbx < bpr; kbx += 8) {
+                    const Q5W wv = q5_load_w5(wr + kbx, kqs);
+                    const int kby = kbx * 8;
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) p[v][j] += q5_apply_xe(wv, xc[j], kby, pos);
+                }
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float t = p[0][j];
+#pragma unroll
+            for (int v = 1; v < 4; ++v) t += p[v][j];
+            t = warp_sum(t);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = t;
+        }
+    }
+}
+
+template<int NCOLS, int BPR>
+void launch_q5_k_wave_impl(const Q5KBlock* w, const Q81Block* x, float* y, int n_in, int n_out, size_t smem,
+                           cudaStream_t s) {
+    static std::atomic<int> grid_max[64][65];
+    static std::atomic<size_t> smem_set[64];
+    static std::mutex mu;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
+    const int bpr = n_in / QK;
+    const int key = (bpr >= 1 && bpr <= 64) ? bpr : 0;
+    int gm = grid_max[dev][key].load(std::memory_order_acquire);
+    if (gm == 0) {
+        std::lock_guard<std::mutex> lk(mu);
+        gm = grid_max[dev][key].load(std::memory_order_relaxed);
+        if (gm == 0) {
+            if (smem > smem_set[dev].load(std::memory_order_relaxed)) {
+                if (smem > 48 * 1024) {
+                    if (cudaFuncSetAttribute(native_q5_k_wave_kernel<NCOLS, BPR>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+                        throw std::runtime_error("native MMVQ: Q5_K wave shared-memory opt-in failed");
+                    }
+                }
+                smem_set[dev].store(smem, std::memory_order_relaxed);
+            }
+            int sms = 0, per_sm = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, native_q5_k_wave_kernel<NCOLS, BPR>,
+                                                          kQ5WaveWarps * WARP, smem);
+            gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
+            grid_max[dev][key].store(gm, std::memory_order_release);
+        }
+    }
+    const long long want = ((long long) n_out + kQ5WaveWarps - 1) / kQ5WaveWarps;
+    const unsigned grid = (unsigned) (want < gm ? want : gm);
+    launch_pdl(native_q5_k_wave_kernel<NCOLS, BPR>, dim3(grid), dim3(kQ5WaveWarps * WARP), smem, s, w, x, y, n_in,
+               n_out);
+}
+
+template<int NCOLS>
+bool launch_q5_k_wave(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const int sms = device_sms();
+    if (sms == 0 || n_out < kQ5WaveRowsPerSm * sms || n_in % QK != 0 || n_in / QK > 64) return false;
+    const size_t smem = size_t(NCOLS) * size_t(n_in / Q8K) * 4 * sizeof(int4);
+    if (smem > 96 * 1024) return false;
+    const auto* w = static_cast<const Q5KBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int bpr = n_in / QK;
+    if (bpr == 10) launch_q5_k_wave_impl<NCOLS, 10>(w, x, y, n_in, n_out, smem, s);
+    else if (bpr == 20) launch_q5_k_wave_impl<NCOLS, 20>(w, x, y, n_in, n_out, smem, s);
+    else launch_q5_k_wave_impl<NCOLS, 0>(w, x, y, n_in, n_out, smem, s);
+    return true;
+}
+
+// Tiled K=4 fallback when full activation staging exceeds 96 KB (e.g. K=8192 or wide multi-column).
+constexpr int kQ5TiledWarps = 8;
+constexpr int kQ5TiledBlockK = 4;
+constexpr int kQ5TiledRowsPerSm = 16;
+
+template<int NCOLS, int ROWS_PER_WARP>
+__launch_bounds__(kQ5TiledWarps * WARP, 2)
+__global__ void native_q5_k_tiled_kernel(const Q5KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y_out, int n_in, int n_out) {
+    __shared__ __align__(16) int4 xs[NCOLS * kQ5TiledBlockK * 8 * 4];
+    pdl_wait();
+    const int warp = int(threadIdx.y);
+    const int lane = int(threadIdx.x);
+    const int tid = warp * WARP + lane;
+    const int nb = n_in / QK;
+    const int x_stride = n_in / Q8K;
+    const int pos = lane & 3;
+    const int kqs = 2 * (lane & 15);
+    const int y_hi = lane >= 16 ? 1 : 0;
+    const int row_base = (int(blockIdx.x) * kQ5TiledWarps + warp) * ROWS_PER_WARP;
+
+    float acc[ROWS_PER_WARP][NCOLS][4];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+#pragma unroll
+            for (int v = 0; v < 4; ++v) acc[r][j][v] = 0.0f;
+
+    for (int kbx0 = 0; kbx0 < nb; kbx0 += kQ5TiledBlockK) {
+        const int cnt = min(kQ5TiledBlockK, nb - kbx0);
+        const int n_q8 = cnt * 8;
+        const int total_elems = NCOLS * n_q8 * 4;
+        for (int i = tid; i < total_elems; i += kQ5TiledWarps * WARP) {
+            const int blk = i >> 2;
+            const int p = i & 3;
+            const int j = blk / n_q8;
+            const int q8_i = blk - j * n_q8;
+            const Q81Block* xb = x + std::size_t(j) * x_stride + kbx0 * 8 + q8_i;
+            const int* q8 = reinterpret_cast<const int*>(xb->qs) + p;
+            const int u0 = __ldg(q8);
+            const int u1 = __ldg(q8 + 4);
+            const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&xb->ds));
+            const float d8 = __low2float(*reinterpret_cast<const half2*>(&dsb));
+            xs[j * (kQ5TiledBlockK * 8 * 4) + q5_xslot(q8_i) + p] =
+                make_int4(u0, u1, DP4A(0x01010101, u0, DP4A(0x01010101, u1, 0)), __float_as_int(d8));
+        }
+        __syncthreads();
+
+        const int v_off = (kbx0 >> 1) & 2;
+#pragma unroll
+        for (int y = 0; y < 2; ++y) {
+            const int k_local = 2 * y + y_hi;
+            if (kbx0 + k_local < nb) {
+                Q5W wv[ROWS_PER_WARP];
+#pragma unroll
+                for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                    if (row_base + r < n_out) {
+                        wv[r] = q5_load_w5(w + std::size_t(row_base + r) * nb + kbx0 + k_local, kqs);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const int4* xc = &xs[j * (kQ5TiledBlockK * 8 * 4)];
+                    const int kby = k_local * 8;
+#pragma unroll
+                    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+                        if (row_base + r < n_out) {
+                            acc[r][j][v_off + y] += q5_apply_xe(wv[r], xc, kby, pos);
+                        }
+                    }
+                }
+            }
+        }
+        if (kbx0 + kQ5TiledBlockK < nb) __syncthreads();
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_WARP; ++r) {
+        const int row = row_base + r;
+        if (row >= n_out) break;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float t = acc[r][j][0];
+#pragma unroll
+            for (int v = 1; v < 4; ++v) t += acc[r][j][v];
+            t = warp_sum(t);
+            if (lane == 0) y_out[std::size_t(j) * n_out + row] = t;
+        }
+    }
+}
+
+template<int NCOLS>
+bool launch_q5_k_tiled(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const int sms = device_sms();
+    if (sms == 0 || n_out < kQ5TiledRowsPerSm * sms || n_in % QK != 0) return false;
+    constexpr int kRowsPerWarp = NCOLS <= 8 ? 2 : 1;
+    constexpr int kRowsPerBlock = kQ5TiledWarps * kRowsPerWarp;
+    const dim3 grid(unsigned((n_out + kRowsPerBlock - 1) / kRowsPerBlock)), threads(WARP, kQ5TiledWarps);
+    const auto* w = static_cast<const Q5KBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    launch_pdl(native_q5_k_tiled_kernel<NCOLS, kRowsPerWarp>, grid, threads, 0, s, w, x, y, n_in, n_out);
+    return true;
+}
+
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s);
+
+// Shared dynamic-SMEM opt-in + per-(device, 4KB bucket) occupancy cache for persistent 1-wave kernels.
+template<typename Kernel>
+bool prepare_dyn_smem_wave(Kernel kernel, int threads, size_t smem, int& out_gm,
+                           std::atomic<int> (&grid_max)[64][25], std::atomic<size_t> (&smem_set)[64],
+                           std::mutex& mu) {
+    if (smem > 96 * 1024) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    const size_t smem_ceil = (smem + 4095) & ~size_t(4095);
+    const int bucket = int(smem_ceil >> 12);   // 0..24 for smem <= 96 KB
+    int gm = grid_max[dev][bucket].load(std::memory_order_acquire);
+    if (gm == 0 || smem_ceil > smem_set[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (smem_ceil > smem_set[dev].load(std::memory_order_relaxed)) {
+            if (smem_ceil > 48 * 1024) {
+                if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem_ceil) !=
+                    cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+            }
+            smem_set[dev].store(smem_ceil, std::memory_order_release);
+        }
+        gm = grid_max[dev][bucket].load(std::memory_order_relaxed);
+        if (gm == 0) {
+            int sms = 0, per_sm = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, kernel, threads, smem_ceil) != cudaSuccess) {
+                (void) cudaGetLastError();
+                per_sm = 1;
+            }
+            gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
+            grid_max[dev][bucket].store(gm, std::memory_order_release);
+        }
+    }
+    out_gm = gm;
+    return true;
+}
+
+// ---------------------------------------------------------------- Q8_0 persistent 1-wave (exact)
+// Bank-conflict-free Q8_1 staging: qs words padded by 1 int per 4 blocks (33 ints/4 blocks) so the 8 blocks read in
+// parallel by a warp (k=0..3 even banks, k=4..7 odd banks) never collide, followed by per-block float scales.
+constexpr int kQ8WaveWarps = 8;
+constexpr int kQ8WaveRowsPerSm = 16;
+
+__host__ __device__ __forceinline__ int q8_col_qs_words(int nb) {
+    return ((nb + 3) / 4) * 33;
+}
+
+__device__ __forceinline__ int q8_qs_idx(int blk) {
+    return (blk >> 2) * 33 + (blk & 3) * 8;
+}
+
+inline size_t q8_stage_bytes(int n_in, int ncols) {
+    const int nb = n_in / Q8K;
+    return size_t(ncols) * (size_t(q8_col_qs_words(nb)) + size_t(nb)) * sizeof(int);
+}
+
+__device__ __forceinline__ void q8_stage_blocks(const Q81Block* __restrict__ x, int* __restrict__ qs_s,
+                                                float* __restrict__ ds_s, int nb, int ncols, int col_qs_words,
+                                                int tid, int stride) {
+    const int total_blocks = ncols * nb;
+    for (int i = tid; i < total_blocks * 8; i += stride) {
+        const int blk = i >> 3;
+        const int w_i = i & 7;
+        const int j = blk / nb;
+        const int k = blk - j * nb;
+        qs_s[j * col_qs_words + q8_qs_idx(k) + w_i] =
+            __ldg(reinterpret_cast<const int*>(x[std::size_t(j) * nb + k].qs) + w_i);
+    }
+    for (int i = tid; i < total_blocks; i += stride) {
+        const int j = i / nb;
+        const int k = i - j * nb;
+        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&x[std::size_t(j) * nb + k].ds));
+        ds_s[i] = __low2float(*reinterpret_cast<const half2*>(&dsb));
+    }
+}
+
+template<int NCOLS, int NB>
+__launch_bounds__(kQ8WaveWarps * WARP)
+__global__ void native_q8_0_wave_kernel(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    extern __shared__ __align__(16) int q8_smem[];
+    pdl_wait();
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int nb = NB > 0 ? NB : (n_in / Q8K);
+    const int col_qs_words = q8_col_qs_words(nb);
+    int* qs_s = q8_smem;
+    float* ds_s = reinterpret_cast<float*>(qs_s + NCOLS * col_qs_words);
+    q8_stage_blocks(x, qs_s, ds_s, nb, NCOLS, col_qs_words, tid, kQ8WaveWarps * WARP);
+    __syncthreads();
+
+    const int* qsc[NCOLS];
+    const float* dsc[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        qsc[j] = qs_s + j * col_qs_words;
+        dsc[j] = ds_s + j * nb;
+    }
+    const int iqs = 2 * (lane & 3);
+    for (int row = int(blockIdx.x) * kQ8WaveWarps + warp; row < n_out; row += int(gridDim.x) * kQ8WaveWarps) {
+        float p[4][NCOLS];
+#pragma unroll
+        for (int v = 0; v < 4; ++v)
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) p[v][j] = 0.0f;
+        const Q80Block* wr = w + std::size_t(row) * nb;
+#pragma unroll
+        for (int v = 0; v < 4; ++v) {
+            const int vtid = lane + WARP * v;
+            auto step_kbx = [&](int kbx) {
+                const Q80Block* b = wr + kbx;
+                const int w0 = load_int_b2(b->qs, iqs);
+                const int w1 = load_int_b2(b->qs, iqs + 1);
+                const float d0 = b->d;
+                const int qoff = q8_qs_idx(kbx) + iqs;
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const int u0 = qsc[j][qoff];
+                    const int u1 = qsc[j][qoff + 1];
+                    const int sumi = DP4A(w1, u1, DP4A(w0, u0, 0));
+                    p[v][j] += d0 * dsc[j][kbx] * float(sumi);
+                }
+            };
+            if constexpr (NB > 0) {
+                for (int kbx = vtid / 4; kbx < NB; kbx += 32) step_kbx(kbx);
+            } else {
+                for (int kbx = vtid / 4; kbx < nb; kbx += 32) step_kbx(kbx);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            float t = p[0][j];
+#pragma unroll
+            for (int v = 1; v < 4; ++v) t += p[v][j];
+            t = warp_sum(t);
+            if (lane == 0) y[std::size_t(j) * n_out + row] = t;
+        }
+    }
+}
+
+template<int NCOLS, int NB>
+bool launch_q80_wave_impl(const Q80Block* w, const Q81Block* x, float* y, int n_in, int n_out, size_t smem,
+                          cudaStream_t s) {
+    static std::atomic<int> grid_max[64][25];
+    static std::atomic<size_t> smem_set[64];
+    static std::mutex mu;
+    int gm = 0;
+    if (!prepare_dyn_smem_wave(native_q8_0_wave_kernel<NCOLS, NB>, kQ8WaveWarps * WARP, smem, gm, grid_max,
+                               smem_set, mu)) {
+        return false;
+    }
+    const long long want = ((long long) n_out + kQ8WaveWarps - 1) / kQ8WaveWarps;
+    const unsigned grid = (unsigned) (want < gm ? want : gm);
+    launch_pdl(native_q8_0_wave_kernel<NCOLS, NB>, dim3(grid), dim3(kQ8WaveWarps * WARP), smem, s, w, x, y, n_in,
+               n_out);
+    return true;
+}
+
+template<int NCOLS>
+bool launch_q80_wave(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    const int sms = device_sms();
+    if (sms == 0 || n_out < kQ8WaveRowsPerSm * sms || n_in % Q8K != 0) return false;
+    const size_t smem = q8_stage_bytes(n_in, NCOLS);
+    if (smem > 96 * 1024) return false;
+    const auto* w = static_cast<const Q80Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    const int nb = n_in / Q8K;
+    if (nb == 40) return launch_q80_wave_impl<NCOLS, 40>(w, x, y, n_in, n_out, smem, s);
+    if (nb == 160) return launch_q80_wave_impl<NCOLS, 160>(w, x, y, n_in, n_out, smem, s);
+    if (nb == 256) return launch_q80_wave_impl<NCOLS, 256>(w, x, y, n_in, n_out, smem, s);
+    if (nb == 480) return launch_q80_wave_impl<NCOLS, 480>(w, x, y, n_in, n_out, smem, s);
+    return launch_q80_wave_impl<NCOLS, 0>(w, x, y, n_in, n_out, smem, s);
+}
 
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
@@ -1419,6 +1922,12 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
+    if constexpr (std::is_same_v<F, Q5KTraits>) {
+        if (launch_q5_k_wave<NCOLS>(weights, x_q8_1, y, n_in, n_out, s) ||
+            launch_q5_k_tiled<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) {
+            return;
+        }
+    }
     const dim3 threads(WARP, WARPS);
     // Q8_0 at 2-3 columns in the one-row layout: the weights loaded before the wait, as at one column (4+ columns
     // measured slower: the preloaded words cost occupancy where the activation loads bind)
@@ -1431,6 +1940,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 4) {
         if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
+        if (launch_q80_wave<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
     if (n_in / F::DIV < F::BPI) {
         constexpr int ROWS = 2;
@@ -1454,7 +1964,11 @@ void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, i
         case 6: launch_multi_n<F, 6>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 7: launch_multi_n<F, 7>(weights, x_q8_1, y, n_in, n_out, s); break;
         case 8: launch_multi_n<F, 8>(weights, x_q8_1, y, n_in, n_out, s); break;
-        default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= 8");
+        case 9: launch_multi_n<F, 9>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 10: launch_multi_n<F, 10>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 11: launch_multi_n<F, 11>(weights, x_q8_1, y, n_in, n_out, s); break;
+        case 12: launch_multi_n<F, 12>(weights, x_q8_1, y, n_in, n_out, s); break;
+        default: throw std::invalid_argument("native MMVQ multi-column launch requires 2 <= ncols <= 12");
     }
 }
 
@@ -1479,12 +1993,12 @@ template<int MT> struct MvCfg {
     static constexpr int R = 16 * MT;                                    // rows per block
     static constexpr int STAGES = MT == 1 ? 8 : 6;
     static constexpr int WBYTES = R * kMvRowBytes;                       // weight bytes of a slot
-    static constexpr int SLOT = WBYTES + MAX_NCOLS * kMvColWords * 4;
+    static constexpr int SLOT = WBYTES + kMvMaxCols * kMvColWords * 4;
     static constexpr int SMEM = STAGES * SLOT;
 };
 static_assert(sizeof(IQ4XSBlock) == 136 && sizeof(Q81Block) == 36, "the blocks this stages");
 static_assert(MvCfg<1>::SMEM <= 48 * 1024 && MvCfg<2>::SMEM <= 48 * 1024, "static shared memory");
-static_assert(MAX_NCOLS * MvCfg<2>::R * 9 * 4 <= MvCfg<2>::SMEM && MAX_NCOLS * MvCfg<1>::R * 9 * 4 <= MvCfg<1>::SMEM,
+static_assert(kMvMaxCols * MvCfg<2>::R * 9 * 4 <= MvCfg<2>::SMEM && kMvMaxCols * MvCfg<1>::R * 9 * 4 <= MvCfg<1>::SMEM,
               "the partial sums reuse the ring");
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -1566,6 +2080,10 @@ __global__ void __launch_bounds__(256, 2) native_iq4_xs_mma_kernel(const IQ4XSBl
     using C = MvCfg<MT>;
     __shared__ __align__(16) uint8_t s_mv[C::SMEM];
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int c0 = int(blockIdx.y) * kMvMaxCols;
+    x += (size_t) c0 * (n_in / 32);
+    y += (size_t) c0 * n_out;
+    ncols = min(kMvMaxCols, ncols - c0);
     const int row0 = blockIdx.x * C::R;
     const int nb = n_in / 256;
     const size_t row_bytes = (size_t) nb * 136;
@@ -1726,11 +2244,12 @@ void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_
                        cudaStream_t s) {
     const auto* w = static_cast<const IQ4XSBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    if ((n_out + 31) / 32 >= sms)
-        launch_pdl(native_iq4_xs_mma_kernel<2>, dim3(unsigned((n_out + 31) / 32)), dim3(256), 0, s, w, x, y, n_in,
+    const unsigned gy = unsigned((ncols + kMvMaxCols - 1) / kMvMaxCols);
+    if ((n_out + 31) / 32 * int(gy) >= sms)
+        launch_pdl(native_iq4_xs_mma_kernel<2>, dim3(unsigned((n_out + 31) / 32), gy), dim3(256), 0, s, w, x, y, n_in,
                    n_out, ncols);
     else
-        launch_pdl(native_iq4_xs_mma_kernel<1>, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s, w, x, y, n_in,
+        launch_pdl(native_iq4_xs_mma_kernel<1>, dim3(unsigned((n_out + 15) / 16), gy), dim3(256), 0, s, w, x, y, n_in,
                    n_out, ncols);
     g_mmvq_mma_launches.fetch_add(1, std::memory_order_relaxed);
 }
@@ -1853,20 +2372,28 @@ __device__ __forceinline__ void q80_mma_body(const Q80Block* __restrict__ w, con
 __global__ void __launch_bounds__(256) native_q80_mma_kernel(const Q80Block* __restrict__ w,
                                                              const Q81Block* __restrict__ x, float* __restrict__ y,
                                                              int n_in, int n_out, int ncols) {
-    q80_mma_body(w, x, y, n_in, n_out, ncols, int(blockIdx.x));
+    const int c0 = int(blockIdx.y) * kMvMaxCols;
+    const int sub = min(kMvMaxCols, ncols - c0);
+    if (sub > 0)
+        q80_mma_body(w, x + (size_t) c0 * (n_in / 32), y + (size_t) c0 * n_out, n_in, n_out, sub, int(blockIdx.x));
 }
 
 __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
                                                                  int ncols) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
-    q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, n_in, p.n_out, ncols, p.bx);
+    const int c0 = int(blockIdx.y) * kMvMaxCols;
+    const int sub = min(kMvMaxCols, ncols - c0);
+    if (sub > 0)
+        q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x + (size_t) c0 * (n_in / 32), p.y + (size_t) c0 * p.n_out,
+                     n_in, p.n_out, sub, p.bx);
 }
 
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
     // columns, where 16-row blocks at two a SM hide less latency)
-    if (mmvq_mma_sms() == 0 || ncols < (n_out >= 65536 ? 4 : 7)) return false;
-    launch_pdl(native_q80_mma_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,
+    if (mmvq_mma_sms() == 0 || ncols > MAX_NCOLS || ncols < (n_out >= 65536 ? 4 : 7)) return false;
+    const unsigned gy = unsigned((ncols + kMvMaxCols - 1) / kMvMaxCols);
+    launch_pdl(native_q80_mma_kernel, dim3(unsigned((n_out + 15) / 16), gy), dim3(256), 0, s,
                static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols);
     return true;
 }
@@ -1878,7 +2405,7 @@ void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     }
-    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8 (ncols " + std::to_string(ncols) + ", n_in " + std::to_string(n_in) + ")");
+    if (ncols < 1 || ncols > MAX_NCOLS) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 12 (ncols " + std::to_string(ncols) + ", n_in " + std::to_string(n_in) + ")");
 }
 void validate_planes_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
@@ -2015,9 +2542,14 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         launch_check();
         return;
     }
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (launch_q5_k_wave<1>(weights, x_q8_1, y, n_in, n_out, s) ||
+        launch_q5_k_tiled<1>(weights, x_q8_1, y, n_in, n_out, s)) {
+        launch_check();
+        return;
+    }
     const auto* w = static_cast<const Q5KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
@@ -2116,7 +2648,7 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (ncols > 1) {
-        if (g_multi_exact && g_mmvq_mma && ncols >= g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) {
+        if (ncols <= MAX_NCOLS && g_multi_exact && g_mmvq_mma && ncols >= g_mmvq_mma_min_t + (n_in > n_out ? 1 : 0)) {
             if (const int sms = mmvq_mma_sms()) {
                 launch_iq4_xs_mma(weights, x_q8_1, y, n_in, n_out, ncols, sms, static_cast<cudaStream_t>(stream));
                 launch_check();
@@ -2250,7 +2782,7 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
         validate_pointer(seg.x[i]);
         validate_pointer(seg.y[i]);
         if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-        const bool m = ncols >= 4 && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);
+        const bool m = ncols >= 4 && ncols <= MAX_NCOLS && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);
         if (i == 0) mma = m;
         else if (m != mma) return separate();
     }
@@ -2270,7 +2802,7 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
     const dim3 grid{unsigned(end)}, threads(WARP, WARPS);
     using F = SmallTraits<Q80Block, 8>;
     if (mma) {
-        launch_pdl(native_q80_mma_seg_kernel, grid, dim3(256), 0, s, w, a, n_in, ncols);
+        launch_pdl(native_q80_mma_seg_kernel, dim3(grid.x, unsigned((ncols + kMvMaxCols - 1) / kMvMaxCols)), dim3(256), 0, s, w, a, n_in, ncols);
     } else {
         switch (ncols) {
         case 1: launch_pdl(native_small_q80_seg_kernel<1>, grid, threads, 0, s, w, a, n_in); break;
@@ -2280,7 +2812,11 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
         case 5: launch_pdl(native_mmvq_multi_seg_kernel<F, 5>, grid, threads, 0, s, w, a, n_in); break;
         case 6: launch_pdl(native_mmvq_multi_seg_kernel<F, 6>, grid, threads, 0, s, w, a, n_in); break;
         case 7: launch_pdl(native_mmvq_multi_seg_kernel<F, 7>, grid, threads, 0, s, w, a, n_in); break;
-        default: launch_pdl(native_mmvq_multi_seg_kernel<F, 8>, grid, threads, 0, s, w, a, n_in); break;
+        case 8: launch_pdl(native_mmvq_multi_seg_kernel<F, 8>, grid, threads, 0, s, w, a, n_in); break;
+        case 9: launch_pdl(native_mmvq_multi_seg_kernel<F, 9>, grid, threads, 0, s, w, a, n_in); break;
+        case 10: launch_pdl(native_mmvq_multi_seg_kernel<F, 10>, grid, threads, 0, s, w, a, n_in); break;
+        case 11: launch_pdl(native_mmvq_multi_seg_kernel<F, 11>, grid, threads, 0, s, w, a, n_in); break;
+        default: launch_pdl(native_mmvq_multi_seg_kernel<F, 12>, grid, threads, 0, s, w, a, n_in); break;
         }
     }
     launch_check();
@@ -2509,6 +3045,102 @@ __global__ void __launch_bounds__(128) native_q8p_chain_gemv_kernel(Q8Planes w, 
     }
 }
 
+// High-occupancy register-prefetched INT8 MMA kernel for Q8_0 planes at small/medium batches (4..32 columns) on sm_80+.
+// Uses 32 rows/CTA (2 row tiles x 4 chain-warps = 256 threads) and only ~3..12 KB static smem for epilogue chain reduction,
+// matching the exact (c0 + c1) + (c2 + c3) tree order of native_q8p_chain_kernel bit for bit.
+template<int CT>
+__global__ void __launch_bounds__(256, 4) native_q8p_chain_mma_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NPRE = 2;
+    const SegPick p = seg_pick(a, int(blockIdx.x));
+    const int tid = int(threadIdx.x), wp = tid >> 5, tile = wp >> 2, chain = wp & 3;
+    const int lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int row0 = p.bx * 32 + 16 * tile, nb = n_in / 32;
+    const int ra = p.row0 + min(row0 + g, p.n_out - 1), rb = p.row0 + min(row0 + g + 8, p.n_out - 1);
+    const int8_t* ca = w.codes + (size_t) ra * n_in;
+    const int8_t* cb = w.codes + (size_t) rb * n_in;
+    const half* sa = w.scales + (size_t) ra * nb;
+    const half* sb = w.scales + (size_t) rb * nb;
+    uint32_t pa0[NPRE], pa1[NPRE], pa2[NPRE], pa3[NPRE];
+    float pda[NPRE], pdb[NPRE];
+#pragma unroll
+    for (int j = 0; j < NPRE; ++j) {
+        const int kbx = chain + 4 * j;
+        if (kbx < nb) {
+            const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) kbx * 32);
+            const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) kbx * 32);
+            pa0[j] = __ldg(qa + t);
+            pa2[j] = __ldg(qa + 4 + t);
+            pa1[j] = __ldg(qb + t);
+            pa3[j] = __ldg(qb + 4 + t);
+            pda[j] = __half2float(__ldg(sa + kbx));
+            pdb[j] = __half2float(__ldg(sb + kbx));
+        }
+    }
+    pdl_launch_dependents();
+    pdl_wait();
+    float acc[CT][4] = {};
+    auto step_mma = [&](uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, float da, float db, int kbx) {
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            const int c0 = 8 * ct;
+            const int cg = c0 + g, cc0 = c0 + 2 * t, cc1 = cc0 + 1;
+            const uint32_t b0 = cg < ncols ? reinterpret_cast<const uint32_t*>(p.x[(size_t) cg * nb + kbx].qs)[t] : 0u;
+            const uint32_t b1 = cg < ncols ? reinterpret_cast<const uint32_t*>(p.x[(size_t) cg * nb + kbx].qs)[4 + t] : 0u;
+            const float dx0 = cc0 < ncols ? __low2float(p.x[(size_t) cc0 * nb + kbx].ds) : 0.0f;
+            const float dx1 = cc1 < ncols ? __low2float(p.x[(size_t) cc1 * nb + kbx].ds) : 0.0f;
+            int d[4];
+            qc_mma(d, a0, a1, a2, a3, b0, b1);
+            acc[ct][0] = fmaf(__fmul_rn(da, dx0), float(d[0]), acc[ct][0]);
+            acc[ct][1] = fmaf(__fmul_rn(da, dx1), float(d[1]), acc[ct][1]);
+            acc[ct][2] = fmaf(__fmul_rn(db, dx0), float(d[2]), acc[ct][2]);
+            acc[ct][3] = fmaf(__fmul_rn(db, dx1), float(d[3]), acc[ct][3]);
+        }
+    };
+#pragma unroll
+    for (int j = 0; j < NPRE; ++j) {
+        const int kbx = chain + 4 * j;
+        if (kbx < nb) step_mma(pa0[j], pa1[j], pa2[j], pa3[j], pda[j], pdb[j], kbx);
+    }
+    for (int kbx = chain + 4 * NPRE; kbx < nb; kbx += 4) {
+        const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) kbx * 32);
+        const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) kbx * 32);
+        const uint32_t a0 = __ldg(qa + t);
+        const uint32_t a2 = __ldg(qa + 4 + t);
+        const uint32_t a1 = __ldg(qb + t);
+        const uint32_t a3 = __ldg(qb + 4 + t);
+        const float da = __half2float(__ldg(sa + kbx));
+        const float db = __half2float(__ldg(sb + kbx));
+        step_mma(a0, a1, a2, a3, da, db, kbx);
+    }
+    __shared__ float s_chain[2][3][32][CT][4];
+    if (chain > 0) {
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct)
+#pragma unroll
+            for (int q = 0; q < 4; ++q)
+                s_chain[tile][chain - 1][lane][ct][q] = acc[ct][q];
+    }
+    __syncthreads();
+    if (chain == 0) {
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int row = row0 + g + 8 * (q >> 1), col = 8 * ct + 2 * t + (q & 1);
+                if (row < p.n_out && col < ncols) {
+                    const float c1 = s_chain[tile][0][lane][ct][q];
+                    const float c2 = s_chain[tile][1][lane][ct][q];
+                    const float c3 = s_chain[tile][2][lane][ct][q];
+                    p.y[(size_t) col * p.n_out + row] = qc_out(__fadd_rn(__fadd_rn(acc[ct][q], c1), __fadd_rn(c2, c3)), softcap);
+                }
+            }
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 template<int CT, int CG, int RW, int MT>
 void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int ncols, cudaStream_t s, float softcap) {
     static std::atomic<bool> raised[64];   // the shared-memory opt-in is per device
@@ -2525,11 +3157,17 @@ void launch_q8p_chain_as(Q8Planes w, const SegArgs& a, int tiles, int n_in, int 
 }
 
 // The segments' (up to 3) rows for ncols columns, in the order above: 4 rows a block up to 3 columns, 32 x 8 up to 8,
-// 32 x 16 up to 16, else 128 x 64 (the columns' activations read once for twice the rows, a warp 32 rows x 16 columns)
+// 32 x 16 up to 16, else 128 x 64. For small-M projections (sum_rows <= 32768 at 4..16 cols, or <= 4096 at 17..32 cols),
+// native_q8p_chain_mma_kernel avoids dynamic-smem occupancy throttling on sm_89 while preserving bit-for-bit equality;
+// large-M heads (200K vocab) stay on launch_q8p_chain_as which streams activations from shared memory once per step.
 void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Block* const* x, float* const* y, int n_seg, int n_in,
                       int ncols, cudaStream_t s, float softcap) {
     if (n_in % 256 != 0) throw std::invalid_argument("native MMVQ: Q8_0 planes need K a multiple of 256");
-    const int rows = ncols <= 3 ? 4 : ncols <= 16 ? 32 : 128;
+    int sum_rows = 0;
+    for (int i = 0; i < n_seg; ++i) sum_rows += n_out[i];
+    const bool small_mma = (ncols >= 4 && ncols <= 16 && sum_rows <= 32768) ||
+                           (ncols >= 17 && ncols <= 32 && sum_rows <= 4096);
+    const int rows = ncols <= 3 ? 4 : (small_mma || ncols <= 16) ? 32 : 128;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -2548,10 +3186,264 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         case 2: launch_pdl(native_q8p_chain_gemv_kernel<2>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         }
+    } else if (small_mma) {
+        if (ncols <= 8)
+            launch_pdl(native_q8p_chain_mma_kernel<1>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+        else if (ncols <= 16)
+            launch_pdl(native_q8p_chain_mma_kernel<2>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+        else
+            launch_pdl(native_q8p_chain_mma_kernel<4>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    } else if (ncols <= 16) launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
-    else launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
+    } else if (ncols <= 16) {
+        launch_q8p_chain_as<2, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
+    } else {
+        launch_q8p_chain_as<2, 4, 8, 2>(w, a, end, n_in, ncols, s, softcap);
+    }
+}
+
+// ---------------------------------------------------------------- Fused shared-expert gate + up + clamped SwiGLU -> Q8_1
+constexpr int kShExpWarps = 8;
+
+template<int Type, int NCOLS, int NB>
+__launch_bounds__(kShExpWarps * WARP)
+__global__ void native_gated_shexp_q8_1_kernel(const void* __restrict__ w_gate_v,
+                                               const void* __restrict__ w_up_v,
+                                               const Q81Block* __restrict__ x,
+                                               Q81Block* __restrict__ out,
+                                               int n_in, int n_ff, float clamp_limit,
+                                               size_t act_aligned) {
+    extern __shared__ __align__(16) uint8_t sh_raw[];
+    pdl_wait();
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int n_blk_ff = n_ff / Q8K;
+
+    int4* xe = reinterpret_cast<int4*>(sh_raw);
+    float4* xs6 = reinterpret_cast<float4*>(sh_raw);
+    int* qs_s = reinterpret_cast<int*>(sh_raw);
+    float* ds_s = nullptr;
+    int nb = 0;
+    int col_qs_words = 0;
+    if constexpr (Type == 13) {
+        nb = NB > 0 ? NB : (n_in / QK);
+        q5_stage_q8_block_elems(x, xe, NCOLS * (nb * 8) * 4, tid, kShExpWarps * WARP);
+    } else if constexpr (Type == 14) {
+        nb = NB > 0 ? NB : (n_in / QK);
+        q6_stage_blocks(x, xs6, nb, NCOLS, tid, kShExpWarps * WARP);
+    } else {
+        nb = NB > 0 ? NB : (n_in / Q8K);
+        col_qs_words = q8_col_qs_words(nb);
+        ds_s = reinterpret_cast<float*>(qs_s + NCOLS * col_qs_words);
+        q8_stage_blocks(x, qs_s, ds_s, nb, NCOLS, col_qs_words, tid, kShExpWarps * WARP);
+    }
+    __syncthreads();
+
+    float* sh_vals = reinterpret_cast<float*>(sh_raw + act_aligned);
+
+    const int4* xc5[NCOLS];
+    const int* qsc8[NCOLS];
+    const float* dsc8[NCOLS];
+    if constexpr (Type == 13) {
+        const int x_stride = nb * 8;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) xc5[j] = xe + j * x_stride * 4;
+    } else if constexpr (Type == 8) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            qsc8[j] = qs_s + j * col_qs_words;
+            dsc8[j] = ds_s + j * nb;
+        }
+    }
+
+    const int pos5 = lane & 3;
+    const int kqs5 = 2 * (lane & 15);
+    const int iqs8 = 2 * (lane & 3);
+
+    for (int blk = int(blockIdx.x); blk < n_blk_ff; blk += int(gridDim.x)) {
+        for (int sub = 0; sub < 4; ++sub) {
+            const int row = blk * 32 + warp * 4 + sub;
+            float pg[4][NCOLS];
+            float pu[4][NCOLS];
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    pg[v][j] = 0.0f;
+                    pu[v][j] = 0.0f;
+                }
+            }
+
+            if constexpr (Type == 13) {
+                const auto* wg_row = static_cast<const Q5KBlock*>(w_gate_v) + std::size_t(row) * nb;
+                const auto* wu_row = static_cast<const Q5KBlock*>(w_up_v) + std::size_t(row) * nb;
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int vtid = lane + WARP * v;
+                    auto step5 = [&](int kbx) {
+                        const Q5W wg = q5_load_w5(wg_row + kbx, kqs5);
+                        const Q5W wu = q5_load_w5(wu_row + kbx, kqs5);
+                        const int kby = kbx * 8;
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            int4 e[2];
+                            e[0] = xc5[j][q5_xslot(kby + wg.bq8_offset + 0) + pos5];
+                            e[1] = xc5[j][q5_xslot(kby + wg.bq8_offset + 1) + pos5];
+                            pg[v][j] += q5_apply_e(wg, e);
+                            pu[v][j] += q5_apply_e(wu, e);
+                        }
+                    };
+                    if constexpr (NB > 0) {
+                        for (int kbx = vtid / 16; kbx < NB; kbx += 8) step5(kbx);
+                    } else {
+                        for (int kbx = vtid / 16; kbx < nb; kbx += 8) step5(kbx);
+                    }
+                }
+            } else if constexpr (Type == 14) {
+                const auto* wg_row = static_cast<const Q6KBlock*>(w_gate_v) + std::size_t(row) * nb;
+                const auto* wu_row = static_cast<const Q6KBlock*>(w_up_v) + std::size_t(row) * nb;
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    auto step6 = [&](int kbx) {
+                        const Q6Words wg = q6_words(wg_row + kbx, lane);
+                        const Q6Words wu = q6_words(wu_row + kbx, lane);
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const float4 xv = xs6[(kbx * NCOLS + j) * WARP + lane];
+                            const int u[2] = {__float_as_int(xv.x), __float_as_int(xv.y)};
+                            const float d8[2] = {xv.z, xv.w};
+                            pg[v][j] += q6_q8_dot_sc(wg.vl, wg.vh, u, wg.sc, wg.d, d8);
+                            pu[v][j] += q6_q8_dot_sc(wu.vl, wu.vh, u, wu.sc, wu.d, d8);
+                        }
+                    };
+                    if constexpr (NB > 0) {
+                        for (int kbx = v; kbx < NB; kbx += 4) step6(kbx);
+                    } else {
+                        for (int kbx = v; kbx < nb; kbx += 4) step6(kbx);
+                    }
+                }
+            } else {
+                const auto* wg_row = static_cast<const Q80Block*>(w_gate_v) + std::size_t(row) * nb;
+                const auto* wu_row = static_cast<const Q80Block*>(w_up_v) + std::size_t(row) * nb;
+#pragma unroll
+                for (int v = 0; v < 4; ++v) {
+                    const int vtid = lane + WARP * v;
+                    auto step8 = [&](int kbx) {
+                        const Q80Block* bg = wg_row + kbx;
+                        const Q80Block* bu = wu_row + kbx;
+                        const int wg0 = load_int_b2(bg->qs, iqs8);
+                        const int wg1 = load_int_b2(bg->qs, iqs8 + 1);
+                        const float dg0 = bg->d;
+                        const int wu0 = load_int_b2(bu->qs, iqs8);
+                        const int wu1 = load_int_b2(bu->qs, iqs8 + 1);
+                        const float du0 = bu->d;
+                        const int qoff = q8_qs_idx(kbx) + iqs8;
+#pragma unroll
+                        for (int j = 0; j < NCOLS; ++j) {
+                            const int u0 = qsc8[j][qoff];
+                            const int u1 = qsc8[j][qoff + 1];
+                            const float d1 = dsc8[j][kbx];
+                            const int sumg = DP4A(wg1, u1, DP4A(wg0, u0, 0));
+                            const int sumu = DP4A(wu1, u1, DP4A(wu0, u0, 0));
+                            pg[v][j] += dg0 * d1 * float(sumg);
+                            pu[v][j] += du0 * d1 * float(sumu);
+                        }
+                    };
+                    if constexpr (NB > 0) {
+                        for (int kbx = vtid / 4; kbx < NB; kbx += 32) step8(kbx);
+                    } else {
+                        for (int kbx = vtid / 4; kbx < nb; kbx += 32) step8(kbx);
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                float tg = pg[0][j];
+                float tu = pu[0][j];
+#pragma unroll
+                for (int v = 1; v < 4; ++v) {
+                    tg += pg[v][j];
+                    tu += pu[v][j];
+                }
+                tg = warp_sum(tg);
+                tu = warp_sum(tu);
+                if (lane == 0) {
+                    if (clamp_limit > 0.0f) {
+                        tg = fminf(tg, clamp_limit);
+                        tu = fmaxf(fminf(tu, clamp_limit), -clamp_limit);
+                    }
+                    const float val = __fmul_rn(__fdividef(tg, __fadd_rn(1.0f, __expf(-tg))), tu);
+                    sh_vals[j * 32 + warp * 4 + sub] = val;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp < NCOLS) {
+            const float xi = sh_vals[warp * 32 + lane];
+            const float amax = warp_max(fabsf(xi));
+            const float sum = warp_sum(xi);
+            const float d = q8_1_finite(amax / 127.0f);
+            const int8_t q = q8_1_quant(xi, d, amax);
+            Q81Block* dst = out + std::size_t(warp) * n_blk_ff + blk;
+            dst->qs[lane] = q;
+            if (lane == 0) dst->ds = q8_1_ds(d, sum);
+        }
+        if (blk + int(gridDim.x) < n_blk_ff) __syncthreads();
+    }
+}
+
+template<int Type, int NCOLS, int NB>
+bool launch_gated_shexp_impl(const void* w_gate, const void* w_up, const Q81Block* x, Q81Block* out,
+                             int n_in, int n_ff, float clamp_limit, size_t act_aligned, size_t smem,
+                             cudaStream_t s) {
+    static std::atomic<int> grid_max[64][25];
+    static std::atomic<size_t> smem_set[64];
+    static std::mutex mu;
+    int gm = 0;
+    if (!prepare_dyn_smem_wave(native_gated_shexp_q8_1_kernel<Type, NCOLS, NB>, kShExpWarps * WARP, smem, gm,
+                               grid_max, smem_set, mu)) {
+        return false;
+    }
+    const long long want = n_ff / Q8K;
+    const unsigned grid = (unsigned) (want < gm ? want : gm);
+    launch_pdl(native_gated_shexp_q8_1_kernel<Type, NCOLS, NB>, dim3(grid), dim3(kShExpWarps * WARP), smem, s, w_gate,
+               w_up, x, out, n_in, n_ff, clamp_limit, act_aligned);
+    return true;
+}
+
+template<int Type, int NCOLS>
+bool launch_gated_shexp_col(const void* w_gate, const void* w_up, const Q81Block* x, Q81Block* out,
+                            int n_in, int n_ff, float clamp_limit, size_t act_aligned, size_t smem,
+                            cudaStream_t s) {
+    if constexpr (Type == 13 || Type == 14) {
+        if (n_in / QK == 20)
+            return launch_gated_shexp_impl<Type, NCOLS, 20>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned,
+                                                           smem, s);
+    } else {
+        if (n_in / Q8K == 160)
+            return launch_gated_shexp_impl<Type, NCOLS, 160>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit,
+                                                             act_aligned, smem, s);
+    }
+    return launch_gated_shexp_impl<Type, NCOLS, 0>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+}
+
+template<int Type>
+bool launch_gated_shexp_type(const void* w_gate, const void* w_up, const Q81Block* x, Q81Block* out,
+                             int n_in, int n_ff, int ncols, float clamp_limit, size_t act_aligned, size_t smem,
+                             cudaStream_t s) {
+    switch (ncols) {
+    case 1: return launch_gated_shexp_col<Type, 1>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 2: return launch_gated_shexp_col<Type, 2>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 3: return launch_gated_shexp_col<Type, 3>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 4: return launch_gated_shexp_col<Type, 4>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 5: return launch_gated_shexp_col<Type, 5>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 6: return launch_gated_shexp_col<Type, 6>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 7: return launch_gated_shexp_col<Type, 7>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    case 8: return launch_gated_shexp_col<Type, 8>(w_gate, w_up, x, out, n_in, n_ff, clamp_limit, act_aligned, smem, s);
+    default: return false;
+    }
 }
 
 }  // namespace
@@ -2670,5 +3562,38 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
+bool native_gated_shexp_q8_1(int type, const void* w_gate, const void* w_up, const void* x_q8_1, void* out_q8_1,
+                             int n_in, int n_ff, int ncols, float clamp_limit, void* stream) {
+    if (type != 8 && type != 13 && type != 14) return false;
+    if (!w_gate || !w_up || !x_q8_1 || !out_q8_1 || !stream) return false;
+    if ((reinterpret_cast<std::uintptr_t>(w_gate) & 3) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(w_up) & 3) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(x_q8_1) & 3) != 0 ||
+        (reinterpret_cast<std::uintptr_t>(out_q8_1) & 3) != 0) {
+        return false;
+    }
+    if (n_ff < 32 || n_ff % 32 != 0 || ncols < 1 || ncols > 8 || n_in <= 0) return false;
+    const int blk_elems = (type == 8) ? Q8K : QK;
+    if (n_in % blk_elems != 0) return false;
+
+    size_t act_bytes = 0;
+    if (type == 13) act_bytes = size_t(ncols) * size_t(n_in / Q8K) * 4 * sizeof(int4);
+    else if (type == 14) act_bytes = size_t(ncols) * size_t(n_in / QK) * WARP * sizeof(float4);
+    else act_bytes = q8_stage_bytes(n_in, ncols);
+    const size_t act_aligned = (act_bytes + 15) & ~size_t(15);
+    const size_t smem = act_aligned + 1024;
+    if (smem > 96 * 1024) return false;
+
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    auto* out = static_cast<Q81Block*>(out_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    bool launched = false;
+    if (type == 13) launched = launch_gated_shexp_type<13>(w_gate, w_up, x, out, n_in, n_ff, ncols, clamp_limit, act_aligned, smem, s);
+    else if (type == 14) launched = launch_gated_shexp_type<14>(w_gate, w_up, x, out, n_in, n_ff, ncols, clamp_limit, act_aligned, smem, s);
+    else launched = launch_gated_shexp_type<8>(w_gate, w_up, x, out, n_in, n_ff, ncols, clamp_limit, act_aligned, smem, s);
+    if (!launched) return false;
+    launch_check();
+    return true;
+}
 
 } // namespace basalt::kernels

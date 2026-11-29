@@ -58,9 +58,11 @@ public:
     /// `table_offset` is the byte offset of row 0 in the file and `n_rows` the row count; both come from a
     /// validated GGUF parse (PleTable::open checks the table exactly fills the file from there).
     /// A worker thread submits and reaps reads, so `issue` costs the caller no ReadFile calls.
-    /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page.
+    /// `row_bytes`: one row's size in the file (90 IQ4_NL, 160 FP8), at most one page. `rows_per_page` > 0: the rows
+    /// sit whole in 4 KiB pages, that many a page, the page's rest unused (Strata's Engram file: 40 rows of 100 bytes);
+    /// 0: end to end.
     bool open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES);
+              uint64_t cache_rows, std::string& err, uint32_t row_bytes = ROW_BYTES, uint32_t rows_per_page = 0);
     /// Opens the table through a read-only memory map (`--ple-io ram`) instead of unbuffered SSD reads. With `lock`
     /// true, calls `lock_ram()` immediately; with `lock` false, maps the range so callers can account for `ram_bytes()`
     /// while sizing other host tiers and call `lock_ram()` afterwards. `issue` copies straight from the map.

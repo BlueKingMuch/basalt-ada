@@ -72,6 +72,7 @@ struct HcFusedArgs {
     const uint16_t* s_up = nullptr;     ///< f16 [hc * n_embd][16] (hc_lr / 32 used)
     const int8_t* q_inject = nullptr;
     const uint16_t* s_inject = nullptr; ///< f16 [hc][hc * n_embd / 32]
+    float* tap_mean = nullptr;          ///< optional [T, n_embd] mean over hc streams of R'
 };
 
 /// The hyper-connection reads use 8-bit copies of their matrices (every token's outputs stay independent of T and

@@ -279,11 +279,16 @@ __device__ __forceinline__ float index_key_row(const uint16_t* __restrict__ w, c
 
 // Index key of a closed group: rms_norm(w_idx_k . comp) * norm_w, rotated at the group's first position. A cluster
 // of kKeyBlocks blocks per token splits the projection's rows; block 0 gathers them and finishes the key.
-__global__ void __cluster_dims__(kKeyBlocks, 1, 1) __launch_bounds__(32 * kKeyRows)
+__global__ void
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
+__cluster_dims__(kKeyBlocks, 1, 1)
+#endif
+__launch_bounds__(32 * kKeyRows)
 index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
                  const int32_t* __restrict__ pos, int ratio, float eps,
                  const uint16_t* __restrict__ w, const float* __restrict__ norm_w,
                  const float* __restrict__ freq, uint8_t* __restrict__ comp_ik, bool packed) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     const int t = blockIdx.y;
     const int row = row_of[t];
     if (row < 0) return;   // the whole cluster: it is one token's
@@ -304,6 +309,48 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
     if (rank != 0) return;
     const float v = threadIdx.x < kIdxDim ? y[threadIdx.x] : 0.f;
     const float ss = block_sum(v * v, red);   // the threads past the key add zeros
+    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
+    if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
+    __syncthreads();
+    if (threadIdx.x < kIdxDim) {
+        const int c = threadIdx.x;
+        float o = y[c];
+        if (c >= kIdxDim - kRopeDim) {
+            const int p = (c - (kIdxDim - kRopeDim)) >> 1;
+            float x0 = y[kIdxDim - kRopeDim + 2 * p], x1 = y[kIdxDim - kRopeDim + 2 * p + 1];
+            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[p]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_idx(o, c, comp_ik, (size_t) row, packed);
+    }
+#else
+    asm volatile("trap;");
+#endif
+}
+
+// Separate grids provide the cross-block ordering on devices without clusters. The projection's warp reduction
+// and the finish block's thread count/order match index_key_kernel. Separate scratch preserves ckv for window commit.
+__global__ void __launch_bounds__(32 * kKeyRows)
+index_key_project_kernel(const float* pre, const int32_t* row_of, const uint16_t* w, float* keys) {
+    const int t = blockIdx.y;
+    if (row_of[t] < 0) return;
+    __shared__ float x[kLatent];
+    for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = pre[(size_t) t * kLatent + i];
+    __syncthreads();
+    const int o = blockIdx.x * kKeyRows + (threadIdx.x >> 5);
+    const float v = index_key_row(w, x, o);
+    if ((threadIdx.x & 31) == 0) keys[(size_t) t * kIdxDim + o] = v;
+}
+
+__global__ void __launch_bounds__(32 * kKeyRows)
+index_key_finish_kernel(const float* keys, const int32_t* row_of, const int32_t* pos, int ratio, float eps,
+                        const float* norm_w, const float* freq, uint8_t* comp_ik, bool packed) {
+    const int t = blockIdx.x, row = row_of[t];
+    if (row < 0) return;
+    __shared__ float y[kIdxDim];
+    __shared__ float red[32];
+    const float v = threadIdx.x < kIdxDim ? keys[(size_t) t * kIdxDim + threadIdx.x] : 0.f;
+    const float ss = block_sum(v * v, red);
     const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
     if (threadIdx.x < kIdxDim) y[threadIdx.x] = v * r * norm_w[threadIdx.x];
     __syncthreads();
@@ -1231,7 +1278,18 @@ void kv_window(const float* kv_raw, const float* norm_w, const int32_t* pos, int
 namespace {
 // The index keys of the groups the call closed.
 void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, const int32_t* pos, int n_tokens,
-                cudaStream_t s) {
+                float* keys, cudaStream_t s) {
+    int device = 0, major = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (major < 9) {
+        index_key_project_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, a.w_idx_k, keys);
+        check_launch("index_key_project");
+        index_key_finish_kernel<<<n_tokens, 32 * kKeyRows, 0, s>>>(keys, row_of, pos, a.ratio, a.rms_eps,
+            a.idx_k_norm_w, a.rope_freq, a.comp_ik, a.format == CacheFormat::Fp8);
+        check_launch("index_key_finish");
+        return;
+    }
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
                                                                           a.idx_k_norm_w, a.rope_freq, a.comp_ik,
                                                                           a.format == CacheFormat::Fp8);
@@ -1239,7 +1297,7 @@ void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, 
 }
 }  // namespace
 
-size_t compress_workspace_bytes() { return (size_t) kMaxT * (3 * kLatent * sizeof(float) + sizeof(int32_t)) + 256; }
+size_t compress_workspace_bytes() { return (size_t) kMaxT * ((3 * kLatent + kIdxDim) * sizeof(float) + sizeof(int32_t)) + 256; }
 
 void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
     if (n_tokens < 1 || n_tokens > kMaxT || (a.ratio != 1 && a.ratio != 2)) throw std::invalid_argument("compress: bad args");
@@ -1248,6 +1306,7 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
     float* csc = ckv + kMaxT * kLatent;
     float* pre = csc + kMaxT * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
+    float* keys = reinterpret_cast<float*>(row_of + kMaxT);
     gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
     compress_kernel<<<1, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, n_tokens, a.ratio, a.rms_eps, a.norm_w,
@@ -1255,7 +1314,7 @@ void compress(const CompressArgs& a, const float* x, const int32_t* pos, int n_t
                                           a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
     check_launch("compress");
     if (a.w_idx_k && a.comp_ik) {
-        index_keys(a, pre, row_of, pos, n_tokens, s);
+        index_keys(a, pre, row_of, pos, n_tokens, keys, s);
     }
 }
 
@@ -1267,6 +1326,7 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
     float* csc = ckv + kMaxT * kLatent;
     float* pre = csc + kMaxT * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + kMaxT * kLatent);
+    float* keys = reinterpret_cast<float*>(row_of + kMaxT);
     gemv_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     if (a.ratio > 1) gemv_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
     compress_batch_kernel<<<n_tokens, kLatent, 0, s>>>(ckv, a.ratio > 1 ? csc : nullptr, pos, a.ratio, a.rms_eps, a.norm_w,
@@ -1274,7 +1334,7 @@ void compress_window(const CompressArgs& a, const float* x, const int32_t* pos, 
                                                        a.comp_kv, pre, row_of, a.format == CacheFormat::Fp8);
     check_launch("compress_window");
     if (a.w_idx_k && a.comp_ik) {
-        index_keys(a, pre, row_of, pos, n_tokens, s);
+        index_keys(a, pre, row_of, pos, n_tokens, keys, s);
     }
 }
 
@@ -1411,7 +1471,7 @@ void kv_window_stage(const float* kv_raw, const float* norm_w, const int32_t* po
 }
 
 size_t compress_batch_workspace_bytes(int max_tokens) {
-    return (size_t) max_tokens * (3 * kLatent * sizeof(float) + sizeof(int32_t)) + 256;
+    return (size_t) max_tokens * ((3 * kLatent + kIdxDim) * sizeof(float) + sizeof(int32_t)) + 256;
 }
 
 void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, int n_tokens, void* workspace, void* stream) {
@@ -1421,6 +1481,7 @@ void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, i
     float* csc = ckv + (size_t) n_tokens * kLatent;
     float* pre = csc + (size_t) n_tokens * kLatent;
     int32_t* row_of = reinterpret_cast<int32_t*>(pre + (size_t) n_tokens * kLatent);
+    float* keys = reinterpret_cast<float*>(row_of + n_tokens);
     gemm_bf16(a.w_kv, x, n_tokens, a.n_embd, kLatent, ckv, stream);
     if (a.ratio > 1) gemm_bf16(a.w_gate, x, n_tokens, a.n_embd, kLatent, csc, stream);
     const float* sc = a.ratio > 1 ? csc : nullptr;
@@ -1430,7 +1491,7 @@ void compress_batch(const CompressArgs& a, const float* x, const int32_t* pos, i
     compress_state_kernel<<<1, kLatent, 0, s>>>(ckv, sc, pos, n_tokens, a.ratio, a.state_kv, a.state_score);
     check_launch("compress_state");
     if (a.w_idx_k && a.comp_ik) {
-        index_keys(a, pre, row_of, pos, n_tokens, s);
+        index_keys(a, pre, row_of, pos, n_tokens, keys, s);
     }
 }
 

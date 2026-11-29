@@ -332,15 +332,18 @@ __global__ void __launch_bounds__(THREADS) kv_post_seg_kernel(QsaDecKvPost a, Qs
                                                               int page_size, RopeArgs ra) {
     const int b = blockIdx.x + (a.part == 2 ? n * n_kv : 0);
     if (b < n * n_kv) {
-        take_slot(a, t.slots[t.rows[b / n_kv].slot]);
+        take_slot(a, qsa_slot_global(t.slots[t.rows[b / n_kv].slot]));
         a.tail_snap = nullptr;
         kv_post_dev<TAB, KV8>(a, n, n_kv, page_size, ra, b);
         return;
     }
     const QsaSeg sg = t.segs[b - n * n_kv];
     if (sg.slot < 0) return;   // an unused entry of the table
-    const QsaSegSlot& sl = t.slots[sg.slot];
+    const QsaSegSlot sl = qsa_slot_global(t.slots[sg.slot]);
     take_slot(a, sl);
+    // Note: K-head RoPE (b < n * n_kv) already receives slot-offset positions via a.pos_k;
+    // indexer_append_row derives rope_pos from raw cell indices in a.steps, so offset ra.mtab here.
+    if (ra.mtab != nullptr) ra.mtab += (size_t) sl.mrope_off * 3;
     a.tail_snap = a.tail_snap != nullptr ? sl.tail_snap : nullptr;
     a.idx_raw += (size_t) sg.first * ID;
     a.steps += (size_t) sg.first * kStepCount;

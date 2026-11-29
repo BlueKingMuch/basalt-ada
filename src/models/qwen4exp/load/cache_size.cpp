@@ -49,7 +49,8 @@ int cache_size(Context& context) {
             (void) cudaSetDevice(d0);
         }
         (void) cudaGetLastError();
-        const int max_t = std::max({o.spec, o.batch, 2});
+        const int max_t = o.batch > 0 ? std::max({basalt::kernels::kVerifyMaxT, o.spec, o.batch, 2})
+                                      : std::max({o.spec, o.batch, 2});
         const int64_t hs = native_head.loaded()
             ? basalt::core::Verifier::hs_peer_bytes(native_head.row_bytes(), native_head.type(), n_vocab, g.n_embd, max_t,
                                                     d0, o.peer_device) : 0;
@@ -93,9 +94,9 @@ int cache_size(Context& context) {
         {
             const char* ml = std::getenv("CUDA_MODULE_LOADING");
             constexpr int64_t kLazyKernelsMib = 96;
-            constexpr int64_t kSlotWindowsMib = 24;   // one session's solo windows, or the batch windows
+            constexpr int64_t kSlotWindowsMib = 24;   // the shared batch windows (solo windows are shared across slots)
             if (o.serve || ml == nullptr || std::strcmp(ml, "EAGER") != 0) late_room += kLazyKernelsMib << 20;
-            if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += ((int64_t) o.batch * kSlotWindowsMib) << 20;
+            if (o.serve && o.batch >= 2 && slot0_is_solo) late_room += kSlotWindowsMib << 20;
         }
         const int64_t reserve_b = std::max<int64_t>((int64_t) o.vram_reserve_mib << 20,
                                                     late_room + ((int64_t) vram_floor_mib() << 20));

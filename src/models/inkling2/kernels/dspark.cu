@@ -91,7 +91,7 @@ __device__ __forceinline__ void mix_stage(int r, int j, const float* __restrict_
     if (pos3 && j == 0 && threadIdx.x < 3) pos3[r * 3 + threadIdx.x] = p;
 }
 
-__global__ void __launch_bounds__(kThreads) mix_kernel(const float* __restrict__ tap, int64_t tap_stride, DsMixArgs a,
+__global__ void __launch_bounds__(kThreads) mix_kernel(const float* __restrict__ tap, int64_t tap_stride, const __grid_constant__ DsMixArgs a,
                                                        float* __restrict__ out, int64_t out_stride,
                                                        const int32_t* __restrict__ pos, float* __restrict__ fr, int fr_cap,
                                                        int32_t* __restrict__ pos3) {
@@ -561,9 +561,11 @@ __device__ __forceinline__ int collect_tiles(px::Final& f, int n_tiles, const fl
 // over PCIe).
 constexpr int kW1Words = kDsRank * 2 / 16;   // uint4 of a w1 row: a lane each
 static_assert(kW1Words == 32, "a w1 row is a warp's uint4");
+// `prev` is not __restrict__: thread 0 writes the pick there and the block reads it back after the barrier, and a
+// restrict pointer lets the compiler load it before the barrier (sm_89 does: the other warps then saw the last pick).
 __global__ void __launch_bounds__(512) head_final_kernel(DsHead h, const Q81* __restrict__ xh_g, const Q81* __restrict__ xl_g,
                                                          int n_tiles, const float2* __restrict__ cand, const float2* __restrict__ part,
-                                                         int32_t* __restrict__ prev, int32_t* __restrict__ ids,
+                                                         int32_t* prev, int32_t* __restrict__ ids,
                                                          float* __restrict__ conf, int i, const uint16_t* __restrict__ w1,
                                                          uint16_t* __restrict__ w1_row) {
     __shared__ Q81 xh[kHeadNb], xl[kFoldNb];
@@ -1305,10 +1307,11 @@ __global__ void __launch_bounds__(kStepThreads) head_step_mma_kernel(const uint4
     }
 }
 
+// `prev` is not __restrict__, as in head_final_kernel: a block's pick is written there and read back after the barrier.
 __global__ void __launch_bounds__(512) head_final_batch_kernel(DsHead h, const Q81* __restrict__ hq,
                                                                const Q81* __restrict__ lat_step, int n_tiles, int step_i,
                                                                int n_max, const uint8_t* __restrict__ scratch,
-                                                               size_t scratch_stride, int32_t* __restrict__ prev,
+                                                               size_t scratch_stride, int32_t* prev,
                                                                int32_t* __restrict__ ids, float* __restrict__ conf,
                                                                const uint16_t* __restrict__ w1,
                                                                uint16_t* __restrict__ w1_row,

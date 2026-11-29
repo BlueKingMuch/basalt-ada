@@ -552,8 +552,18 @@ struct SchemaConverter::Impl {
         }
     }
 
+    // True when the character at `i` follows an odd run of backslashes, so a regex reads it literally.
+    static bool escaped_at(const std::string& s, size_t i) {
+        size_t n = 0;
+        while (i > n && s[i - 1 - n] == '\\') n++;
+        return n % 2 == 1;
+    }
+
     std::string pattern_to_rule(const std::string& pattern, const std::string& name) {
-        if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') {
+        // An escaped final '$' is a literal dollar sign, not the end anchor: "^\$" (a string that starts with '$')
+        // is anchored at its start only, like any other pattern without the closing '$'.
+        if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$' ||
+            escaped_at(pattern, pattern.length() - 1)) {
             throw unsupported_pattern("not anchored with '^' and '$'");
         }
         std::string sub_pattern = pattern.substr(1, pattern.length() - 2);

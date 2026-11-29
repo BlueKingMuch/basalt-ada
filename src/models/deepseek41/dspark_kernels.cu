@@ -253,6 +253,103 @@ __global__ void k_markov_bias(const uint16_t* __restrict__ w2, const float* __re
     if (lane == 0) col[warp] = logits[warp] + s;
 }
 
+constexpr int kMarkovArgmaxBlocks = 264;
+struct MarkovArgmaxWs {
+    float val[kMarkovArgmaxBlocks];
+    int idx[kMarkovArgmaxBlocks];
+    unsigned done;
+};
+
+__device__ __forceinline__ bool better_argmax(float v, int i, float bv, int bi) {
+    return v > bv || (v == bv && i < bi);
+}
+
+// Fused Markov bias + argmax across n_vocab rows: each lane holds its 8 elements of w1p in registers
+// (zero shared-memory bank conflicts) and reduces per-warp/block/grid with ops.cu's tie-breaking rule.
+__global__ void __launch_bounds__(256)
+k_markov_bias_argmax(const uint16_t* __restrict__ w2, const float* __restrict__ w1p,
+                     const float* __restrict__ logits, int n_vocab, int32_t* __restrict__ out,
+                     MarkovArgmaxWs* __restrict__ ws) {
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    __shared__ bool last;
+    const int warp = int(threadIdx.x) >> 5;
+    const int lane = int(threadIdx.x) & 31;
+    const float* p = w1p + lane * 8;
+    const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+    const float p4 = p[4], p5 = p[5], p6 = p[6], p7 = p[7];
+
+    float bv = -INFINITY;
+    int bi = 0x7fffffff;
+    const int warps_per_grid = int(gridDim.x) * (int(blockDim.x) >> 5);
+    for (int row = int(blockIdx.x) * (int(blockDim.x) >> 5) + warp; row < n_vocab; row += warps_per_grid) {
+        const uint4 q = *reinterpret_cast<const uint4*>(w2 + (size_t) row * kMarkovRank + lane * 8);
+        float s = 0.f;
+        s += __uint_as_float(q.x << 16) * p0;
+        s += __uint_as_float(q.x & 0xffff0000u) * p1;
+        s += __uint_as_float(q.y << 16) * p2;
+        s += __uint_as_float(q.y & 0xffff0000u) * p3;
+        s += __uint_as_float(q.z << 16) * p4;
+        s += __uint_as_float(q.z & 0xffff0000u) * p5;
+        s += __uint_as_float(q.w << 16) * p6;
+        s += __uint_as_float(q.w & 0xffff0000u) * p7;
+        s = warp_sum(s);
+        if (lane == 0) {
+            const float v = logits[row] + s;
+            if (better_argmax(v, row, bv, bi)) {
+                bv = v;
+                bi = row;
+            }
+        }
+    }
+    if (lane == 0) {
+        sv[warp] = bv;
+        si[warp] = bi;
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        const int nw = int(blockDim.x) >> 5;
+        bv = int(threadIdx.x) < nw ? sv[threadIdx.x] : -INFINITY;
+        bi = int(threadIdx.x) < nw ? si[threadIdx.x] : 0x7fffffff;
+        for (int o = 16; o; o >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+            if (better_argmax(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (threadIdx.x == 0) {
+            ws->val[blockIdx.x] = bv;
+            ws->idx[blockIdx.x] = bi;
+            __threadfence();
+            last = atomicInc(&ws->done, gridDim.x - 1) == gridDim.x - 1;
+        }
+    }
+    __syncthreads();
+    if (!last || threadIdx.x >= 32) return;
+    __threadfence();
+    bv = -INFINITY;
+    bi = 0x7fffffff;
+    for (int b = int(threadIdx.x); b < int(gridDim.x); b += 32) {
+        const float v = *(volatile float*) &ws->val[b];
+        const int i = *(volatile int*) &ws->idx[b];
+        if (better_argmax(v, i, bv, bi)) {
+            bv = v;
+            bi = i;
+        }
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, o);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, o);
+        if (better_argmax(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+        }
+    }
+    if (threadIdx.x == 0) *out = bi == 0x7fffffff ? 0 : bi;
+}
+
 __global__ void k_conf(const float* __restrict__ w, const float* __restrict__ h, const float* __restrict__ w1p,
                        int n_hidden, float* __restrict__ out) {
     __shared__ float red[32];
@@ -292,6 +389,94 @@ void dspark_moe_down(const void* down_w, int n_ff, int n_out, const void* h_q8_1
     kern<<<grid, 256, smem, (cudaStream_t) stream>>>((const unsigned char*) down_w, n_ff, n_out, (const Q81*) h_q8_1, ids, k,
                                                     live_rows, d);
     check("dspark_moe_down");
+}
+
+namespace {
+__global__ void k_native_plan(const uint8_t* experts, size_t bytes, const int32_t* ids, int pairs, int k,
+                              const int32_t* live, unsigned long long* ptr, int32_t* start, int32_t* ng,
+                              int32_t* dst, int32_t* tok, float* out, int width) {
+    const int active = live ? *live * k : pairs;
+    if (active <= 32) {
+        if (threadIdx.x < 32) {
+            const int lane = int(threadIdx.x);
+            const int32_t my_id = lane < active ? ids[lane] : -1;
+            const unsigned active_mask = active == 32 ? 0xffffffffu : ((1u << active) - 1u);
+            const unsigned m = __match_any_sync(0xffffffffu, my_id) & active_mask;
+            const int first_lane = __ffs(int(m)) - 1;
+            const bool is_head = lane < active && first_lane == lane;
+            const unsigned heads = __ballot_sync(0xffffffffu, is_head);
+            const int g_cnt = __popc(heads);
+            int cnt = is_head ? __popc(m) : 0;
+            const int own_cnt = cnt;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int up = __shfl_up_sync(0xffffffffu, cnt, o);
+                if (lane >= o) cnt += up;
+            }
+            const int excl = cnt - own_cnt;
+            const int g_start = __shfl_sync(0xffffffffu, excl, first_lane >= 0 ? first_lane : 0);
+            if (is_head) {
+                const int my_g = __popc(heads & ((1u << lane) - 1u));
+                ptr[my_g] = reinterpret_cast<unsigned long long>(experts + size_t(my_id) * bytes);
+                start[my_g] = g_start;
+            }
+            if (lane < active) {
+                const int rank = __popc(m & ((1u << lane) - 1u));
+                const int e_pos = g_start + rank;
+                dst[e_pos] = lane;
+                tok[e_pos] = lane / k;
+            }
+            if (lane == 0) {
+                start[g_cnt] = active;
+                *ng = g_cnt;
+            }
+        }
+    } else if (threadIdx.x == 0) {
+        int g_cnt = 0;
+        int e_pos = 0;
+        for (int i = 0; i < active; ++i) {
+            const unsigned long long p = reinterpret_cast<unsigned long long>(experts + size_t(ids[i]) * bytes);
+            bool seen = false;
+            for (int g = 0; g < g_cnt; ++g) {
+                if (ptr[g] == p) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (seen) continue;
+            ptr[g_cnt] = p;
+            start[g_cnt] = e_pos;
+            for (int j = i; j < active; ++j) {
+                if (ids[j] == ids[i]) {
+                    dst[e_pos] = j;
+                    tok[e_pos] = j / k;
+                    ++e_pos;
+                }
+            }
+            ++g_cnt;
+        }
+        start[g_cnt] = active;
+        *ng = g_cnt;
+    }
+    for (int i = active * width + threadIdx.x; i < pairs * width; i += blockDim.x) out[i] = 0.f;
+}
+}
+
+size_t dspark_expert_plan_bytes(int pairs) { return size_t(pairs) * 8 + size_t(3 * pairs + 2) * 4; }
+
+void dspark_native_experts(const kernels::NativeExpertLayout& layout, const void* experts, const void* x_q8_1,
+                           const int32_t* ids, int n_tokens, int k, const int32_t* live_rows,
+                           void* plan, void* scratch, float* out, void* stream) {
+    const int pairs = n_tokens * k;
+    auto* ptr = static_cast<unsigned long long*>(plan);
+    auto* start = reinterpret_cast<int32_t*>(ptr + pairs);
+    auto* ng = start + pairs + 1;
+    auto* dst = ng + 1;
+    auto* tok = dst + pairs;
+    k_native_plan<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<const uint8_t*>(experts), layout.bytes,
+        ids, pairs, k, live_rows, ptr, start, ng, dst, tok, out, int(layout.n_embd));
+    check("dspark_native_experts/plan");
+    kernels::native_expert_grouped(layout, ptr, start, ng, dst, tok, pairs, pairs, x_q8_1, scratch, out, stream);
 }
 
 void dspark_moe_combine(const float* d, const float* w, const float* shared, int n_tokens, int k, int n, float* out,
@@ -379,6 +564,15 @@ void dspark_markov_bias(const uint16_t* w2, const float* w1p, const float* logit
                         void* stream) {
     k_markov_bias<<<(n_vocab * 32 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(w2, w1p, logits, n_vocab, col);
     check("dspark_markov_bias");
+}
+
+size_t dspark_markov_argmax_workspace_bytes() { return sizeof(MarkovArgmaxWs); }
+
+void dspark_markov_bias_argmax(const uint16_t* w2, const float* w1p, const float* logits, int n_vocab,
+                               int32_t* out, void* ws, void* stream) {
+    k_markov_bias_argmax<<<kMarkovArgmaxBlocks, 256, 0, (cudaStream_t) stream>>>(
+        w2, w1p, logits, n_vocab, out, static_cast<MarkovArgmaxWs*>(ws));
+    check("dspark_markov_bias_argmax");
 }
 
 void dspark_conf(const float* w, const float* h, const float* w1p, int n_hidden, float* out, void* stream) {

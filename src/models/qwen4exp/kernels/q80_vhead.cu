@@ -685,9 +685,16 @@ void check(const char* what) {
 void dispatch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, const int* k, void* scratch,
               void* stream, const char* who, int n_scr, unsigned* pub = nullptr, const unsigned* sub = nullptr) {
     if (!q80p_supported(n_in, ncols) || n_out <= 0 || !w || !x || !y || (k != nullptr && scratch == nullptr) ||
-        n_scr <= 0 || n_scr > n_out) {
+        n_scr <= 0 || n_scr > n_out || (ncols > 8 && (pub != nullptr || sub != nullptr))) {
         basalt::log::error("basalt", "%s: unsupported shape (n_in %d, n_out %d, ncols %d)", who, n_in, n_out, ncols);
         std::exit(1);
+    }
+    if (ncols > 8) {
+        const size_t x8 = (size_t) 8 * (n_in / 32) * sizeof(Q81Block);
+        dispatch(w, x, y, n_in, n_out, 8, k, scratch, stream, who, n_scr, nullptr, nullptr);
+        dispatch(w, (const char*) x + x8, y + (size_t) 8 * n_out, n_in, n_out, ncols - 8, k, scratch, stream, who, n_scr,
+                 nullptr, nullptr);
+        return;
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
@@ -706,7 +713,7 @@ void dispatch(const void* w, const void* x, float* y, int n_in, int n_out, int n
 
 }  // namespace
 
-bool q80p_supported(int n_in, int ncols) { return n_in == kBlocks * 32 && ncols >= 1 && ncols <= 8; }
+bool q80p_supported(int n_in, int ncols) { return n_in == kBlocks * 32 && ncols >= 1 && ncols <= 12; }
 
 void q80p_pack(void* rows, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -741,7 +748,7 @@ size_t q80p_vhead_link_bytes() { return (size_t) kLinkWords * 4; }
 size_t q80p_vhead_input_bytes(int n_in, int ncols) { return input_k_offset(n_in, ncols) + 16; }
 
 void q80p_vhead_post(const void* x_q8_1, int n_in, int ncols, const int* k, void* input, void* link, void* stream) {
-    if (!q80p_supported(n_in, ncols) || !x_q8_1 || !k || !input || !link) {
+    if (!q80p_supported(n_in, ncols) || ncols > 8 || !x_q8_1 || !k || !input || !link) {
         basalt::log::error("basalt", "q80p_vhead_post: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }
@@ -753,7 +760,7 @@ void q80p_vhead_post(const void* x_q8_1, int n_in, int ncols, const int* k, void
 
 void q80p_vhead_fetch(const void* input, const void* link, void* x_q8_1, int* k, int n_in, int ncols, void* scratch,
                       void* stream) {
-    if (!q80p_supported(n_in, ncols) || !input || !link || !x_q8_1 || !k || !scratch) {
+    if (!q80p_supported(n_in, ncols) || ncols > 8 || !input || !link || !x_q8_1 || !k || !scratch) {
         basalt::log::error("basalt", "q80p_vhead_fetch: unsupported shape (n_in %d, ncols %d)", n_in, ncols);
         std::exit(1);
     }

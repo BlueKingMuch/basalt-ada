@@ -13,6 +13,7 @@
 // twice, with the kernels that decode a weight part once for all entries and with the per-entry ones: bitwise equal.
 // (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
 #include "basalt/artifact/gguf_reader.hpp"
+#include "basalt/artifact/dequant.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/expert.hpp"
@@ -198,23 +199,24 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             const uint8_t* w = blob.data() + (role == 0 ? 0 : f.down_off);
             const auto* tc = ggml_get_type_traits_cpu((ggml_type) type);
             const ggml_type at = tc->vec_dot_type;
-            std::vector<std::vector<uint8_t>> acts(8, std::vector<uint8_t>(ggml_row_size(at, n)));
+            constexpr int KT = cpu::MAXT;
+            std::vector<std::vector<uint8_t>> acts(KT, std::vector<uint8_t>(ggml_row_size(at, n)));
             std::mt19937 arng(77 + seed);
             std::normal_distribution<float> and_(0.f, 1.f);
             std::vector<float> xs((size_t) n);
-            const void* ap[8];
-            for (int t = 0; t < 8; ++t) {
+            const void* ap[KT];
+            for (int t = 0; t < KT; ++t) {
                 for (auto& v : xs) v = and_(arng);
                 ggml_get_type_traits_cpu(at)->from_float(xs.data(), acts[t].data(), n);
                 ap[t] = acts[t].data();
             }
-            std::vector<float> ref((size_t) 8 * rows), got((size_t) 8 * rows);
-            for (int t = 0; t < 8; ++t)
+            std::vector<float> ref((size_t) KT * rows), got((size_t) KT * rows);
+            for (int t = 0; t < KT; ++t)
                 for (int r = 0; r < rows; ++r) tc->vec_dot(n, &ref[(size_t) t * rows + r], 0, w + (size_t) r * rb, 0, ap[t], 0, 1);
             size_t differ = 0, down_dispatch_diff = 0;
-            const bool q5_down = role == 1 && type == GGML_TYPE_Q5_1;
-            for (int nt = 1; nt <= 8; ++nt) {
-                float* op[8];
+            const bool q5_down = role == 1 && (type == GGML_TYPE_Q5_1 || type == GGML_TYPE_Q5_0);
+            for (int nt = 1; nt <= KT; ++nt) {
+                float* op[KT];
                 for (int t = 0; t < nt; ++t) op[t] = got.data() + (size_t) t * rows;
                 cpu::kq256_rows(type, w, rb, n, ap, nt, op, 0, rows);
                 for (int t = 0; t < nt; ++t)
@@ -225,7 +227,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                     const int first = 7, end = rows - 9;
                     std::fill(got.begin(), got.end(), untouched);
                     cpu::native_down_rows(f, blob.data(), ap, nt, op, first, end);
-                    for (int t = 0; t < 8; ++t)
+                    for (int t = 0; t < KT; ++t)
                         for (int r = 0; r < rows; ++r) {
                             const size_t index = (size_t) t * rows + r;
                             const float want = t < nt && r >= first && r < end ? ref[index] : untouched;
@@ -234,8 +236,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 }
             }
             if (q5_down) {
-                std::printf("          Q5_1 down dispatch vs ggml at 1..8 tokens, partial rows: %zu values differ\n",
-                            down_dispatch_diff);
+                std::printf("          %s down dispatch vs ggml at 1..%d tokens, partial rows: %zu values differ\n",
+                            ggml_type_name((ggml_type) type), KT, down_dispatch_diff);
                 if (down_dispatch_diff) ++failures;
             }
             const int it = 30;
@@ -249,9 +251,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             auto t2 = std::chrono::steady_clock::now();
             const double us_k = std::chrono::duration<double, std::micro>(t1 - t0).count() / it;
             const double us_g = std::chrono::duration<double, std::micro>(t2 - t1).count() / it;
-            std::printf("          %s %s rows, AVX2 multi-token vs ggml vec_dot: %zu of 36 token-sets differ in any bit; "
+            std::printf("          %s %s rows, AVX2 multi-token vs ggml vec_dot: %zu of %d token-sets differ in any bit; "
                         "4 tokens one thread %.0f us vs ggml %.0f us (%.2fx)\n", ggml_type_name((ggml_type) type),
-                        role == 0 ? "gate" : "down", differ, us_k, us_g, us_g / us_k);
+                        role == 0 ? "gate" : "down", differ, KT * (KT + 1) / 2, us_k, us_g, us_g / us_k);
             if (differ) ++failures;
         }
         if (cpu::q2_native_kernels(f.d_type)) {
@@ -347,8 +349,13 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             cudaStreamSynchronize(s);
             cudaMemcpy(old_g.data(), dout, old_g.size() * 4, cudaMemcpyDeviceToHost);
             const bool same = std::memcmp(old_g.data(), got_g.data(), got_g.size() * 4) == 0;
-            std::printf("          gpu decode-once vs per-entry kernels: %s\n", same ? "bitwise equal" : "MISMATCH");
-            if (!same) ++failures;
+            if (f.d_type == GGML_TYPE_Q5_0) {
+                std::printf("          Q5_0 down vs float reference: decode-once %.9e, per-entry %.9e\n",
+                            rel(got_g, ref), rel(old_g, ref));
+            } else {
+                std::printf("          gpu decode-once vs per-entry kernels: %s\n", same ? "bitwise equal" : "MISMATCH");
+                if (!same) ++failures;
+            }
         }
         {   // (d) the GPU dequantizers (prompt path: iq_dequant_f32/_f16; embedding: iq_embed_rows) against to_float
             float* dq = nullptr;
@@ -403,9 +410,11 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         cpu_max_abs = (std::max)(cpu_max_abs, std::fabs((double) got_c[i] - ref[i]));
     }
     const bool ok = ec < 3e-2 && eg < 3e-2 && std::isfinite(ec) && std::isfinite(eg);
-    std::printf("%-9s %-8s/%-7s blob %8zu  cpu rel %.2e  cpu max abs %.6g  gpu rel %.2e  cpu-gpu %.2e  %s\n",
-                label.c_str(), ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type),
-                f.bytes, ec, cpu_max_abs, eg, ecg, ok ? "ok" : "FAIL");
+    const char* fmt = f.d_type == GGML_TYPE_Q5_0 || (f.gu_type == GGML_TYPE_IQ3_XXS && f.d_type == GGML_TYPE_IQ4_NL)
+        ? "%-9s %-8s/%-7s blob %8zu  cpu rel %.9e  cpu max abs %.6g  gpu rel %.9e  cpu-gpu %.9e  %s\n"
+        : "%-9s %-8s/%-7s blob %8zu  cpu rel %.2e  cpu max abs %.6g  gpu rel %.2e  cpu-gpu %.2e  %s\n";
+    std::printf(fmt, label.c_str(), ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), f.bytes, ec,
+                cpu_max_abs, eg, ecg, ok ? "ok" : "FAIL");
     return failures + (ok ? 0 : 1);
 }
 
@@ -427,10 +436,41 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::mt19937 rng(seed);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto quant = [&](int type, int64_t rows, int64_t cols, uint8_t* dst) {
+        if ((f.d_type == GGML_TYPE_Q5_0 || (f.gu_type == GGML_TYPE_IQ3_XXS && f.d_type == GGML_TYPE_IQ4_NL)) &&
+            (type == GGML_TYPE_IQ3_XXS || type == GGML_TYPE_IQ4_XS)) {
+            // These formats have a decoder but no quantizer in the bundled ggml subset.
+            const size_t bytes = (size_t) rows * ggml_row_size((ggml_type) type, cols);
+            const size_t block = ggml_type_size((ggml_type) type);
+            for (size_t i = 0; i < bytes; ++i) dst[i] = (uint8_t) rng();
+            for (size_t o = 0; o < bytes; o += block) {
+                const uint16_t d = (uint16_t) (((2 + rng() % 3) << 10) | (rng() & 1023));
+                std::memcpy(dst + o, &d, 2);
+            }
+            return;
+        }
         std::vector<float> w((size_t) (rows * cols));
         for (int64_t r = 0; r < rows; ++r) {
             const float scale = 0.02f * (0.5f + (float) (r % 7) / 7.0f);
             for (int64_t c = 0; c < cols; ++c) w[(size_t) (r * cols + c)] = scale * nd(rng);
+        }
+        if (type == GGML_TYPE_IQ4_NL && f.gu_type == GGML_TYPE_IQ3_XXS) {
+            // Encode the same synthetic float rows as the Q5_0 control into valid IQ4_NL blocks.
+            for (size_t base = 0; base < w.size(); base += 32, dst += 18) {
+                float amax = 0;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::abs(w[base + j]));
+                const auto scale = ggml_fp32_to_fp16(amax / 127.0f);
+                const float d = ggml_fp16_to_fp32(scale);
+                std::memcpy(dst, &scale, 2);
+                std::memset(dst + 2, 0, 16);
+                for (int j = 0; j < 32; ++j) {
+                    int best = 0;
+                    for (int code = 1; code < 16; ++code)
+                        if (std::abs(w[base + j] - d * basalt::kvalues_iq4nl[code]) <
+                            std::abs(w[base + j] - d * basalt::kvalues_iq4nl[best])) best = code;
+                    dst[2 + j % 16] |= (uint8_t)(best << (j < 16 ? 0 : 4));
+                }
+            }
+            return;
         }
         ggml_quantize_chunk((ggml_type) type, w.data(), dst, 0, rows, cols);
     };

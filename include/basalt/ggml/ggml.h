@@ -45,7 +45,14 @@ enum ggml_type {
     GGML_TYPE_NVFP4 = 40,
     GGML_TYPE_Q2_0 = 42,
     GGML_TYPE_MXFP8 = 46,
-    GGML_TYPE_COUNT = 47,
+    // Strata's S_K formats (.strata packs, basalt/ggml/ggml_common.h), not GGUF types: ids far above ggml's own
+    GGML_TYPE_S2_K = 102,
+    GGML_TYPE_S3_K = 103,
+    GGML_TYPE_S4_K = 104,
+    GGML_TYPE_S5_K = 105,
+    GGML_TYPE_S6_K = 106,
+    GGML_TYPE_S8_K = 108,
+    GGML_TYPE_COUNT = 109,
 };
 
 typedef uint16_t ggml_fp16_t;

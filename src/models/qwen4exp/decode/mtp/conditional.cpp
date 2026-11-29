@@ -8,20 +8,39 @@ using namespace mtp_detail;
 // is copied once, by the round.  The host applies the same rule to the same probabilities, so it waits only for
 // the drafts the graph makes; the device side only removes the host round trip between steps.
 bool MtpDrafter::prewarm(std::string& err) {
+    if (df2_) return df2_->prewarm(err);
     const OnDevice on_device(device_);
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
-    if (cond_off_ || max_steps < 2) return true;
-    const int saved = tier_;
-    bool ok = true;
-    for (int tier = 0; ok && tier < (tier2_.empty() ? 1 : 2); ++tier) {
-        tier_ = tier2_.empty() ? saved : tier;
-        for (int T = 1; ok && T <= std::min(max_t_, basalt::kernels::kVerifyMaxT) && !cond_off_; ++T)
-            ok = capture_cond(T, max_steps);
+    if (!cond_off_ && max_steps >= 2) {
+        const int saved = tier_;
+        bool ok = true;
+        for (int tier = 0; ok && tier < (tier2_.empty() ? 1 : 2); ++tier) {
+            tier_ = tier2_.empty() ? saved : tier;
+            for (int T = 1; ok && T <= std::min(max_t_, basalt::kernels::kVerifyMaxT) && !cond_off_; ++T)
+                ok = capture_cond(T, max_steps);
+        }
+        tier_ = saved;
+        if (!ok && !cond_off_) {
+            err = "mtp: draft graph capture";
+            return false;
+        }
     }
-    tier_ = saved;
-    if (!ok && cond_off_) return true;   // the per-step graphs take over, as at a lazy failure
-    if (!ok) err = "mtp: draft graph capture";
-    return ok;
+    if (batch_seg_ok()) {
+        for (int T = 1; T <= batch_max_t_; ++T)
+            if (!capture_batch_catchup(T, err)) return false;
+        const int saved = tier_;
+        const int s_max = std::min(n_stores_, kMtpBatchMaxS);
+        for (int tier = 0; tier < (tier2_.empty() ? 1 : 2); ++tier) {
+            tier_ = tier2_.empty() ? saved : tier;
+            for (int S = 1; S <= s_max; ++S)
+                if (!capture_batch_step0(S, err) || !capture_batch_step(S, err)) {
+                    tier_ = saved;
+                    return false;
+                }
+        }
+        tier_ = saved;
+    }
+    return true;
 }
 
 bool MtpDrafter::capture_cond(int T, int steps) {

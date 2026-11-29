@@ -84,6 +84,13 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
                      float* out, void* stream, bool block = false, KvInt8 q8 = {}, int64_t min_pos = 0);
+/// Device-parameterized gqa_window_attn for CUDA Graph capture: `meta_dev` points to 2 int32s `[anchor_tok, pos0]`
+/// (reads `pos0 = meta_dev[1]`), and `lo_dev` points to 1 int32 `store_lo` on the device. Computes
+/// `hi = pos0 + T`, `block_win = (pos0 - store_lo < max_window - 1)`,
+/// `win = block_win ? max(1, pos0 - store_lo + 1) : max_window` inside the kernel, bitwise matching `gqa_window_attn`.
+void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                         int head_dim, const int32_t* meta_dev, const int32_t* lo_dev, int T, int64_t max_window,
+                         int64_t cap, float* scratch, int64_t scratch_cells, float* out, void* stream);
 struct GqaWindowSeg {
     const uint16_t* k_cache = nullptr;
     const uint16_t* v_cache = nullptr;

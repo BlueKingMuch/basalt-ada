@@ -154,7 +154,7 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int
 // One chunk of one query and KV head: partial acc / max / sum for the 12 query heads, as attn_chunk_kernel.
 template <int KV_MODE, bool SEG>
 __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int kvh, int qi, ChunkSmem<KV_MODE>& sm) {
-    const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
+    const QsaAttnPools pools = SEG ? qsa_slot_global(a.tab.slots[a.tab.rows[qi].slot]).pools() : a.p;
     constexpr int ROW = ChunkSmem<KV_MODE>::ROW;
     constexpr int PER = ROW / 16;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD;

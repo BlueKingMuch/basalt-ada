@@ -84,7 +84,7 @@ bool Verifier::WindowRecorder::head() {
                     else
                         native_mmvq(v_.head_->type(), w, x, y, (int) N, n, T, s);
                 };
-                if (v_.hs_two_ && !v_.batch_rec_ && q80p_supported((int) N, T)) {
+                if (v_.hs_two_ && !v_.batch_rec_ && T <= 8 && q80p_supported((int) N, T)) {
                     // the peer's share (hs_launch) screens its rows against CUDA0's thresholds and lists its scored
                     // entries; CUDA0 posts the input beside its own screen, then writes the list into its columns
                     const int r0 = v_.hs_rows_, r1 = (int) v_.n_vocab_ - r0;

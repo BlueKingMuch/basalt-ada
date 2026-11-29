@@ -354,6 +354,110 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
+    // the CPU takes a miss first (cpu_first), a window of a listed width copies the experts most rows use first
+    // (fetch_by_rows), and start_cpu with the caller's flag quantizes an activation once
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 6;
+        spec.n_embd = kDim;
+        spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;
+        spec.diag_tier_vram = kSlots;   // the slots start with experts 0..kSlots-1
+        spec.cpu_first = 1;
+        spec.fetch_by_rows = 1u << 5;
+        core::ExpertTier tier(spec);
+        float* h_rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &h_rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::LoadPlan plan;
+        std::string err;
+        core::ExpertTier::Reserve reserve;
+        bool ok = tier.open(reserve, h_rows, plan, err);
+        if (ok) {
+            core::Loader loader;
+            ok = loader.run(plan, err) && tier.attach(err);
+        }
+        if (!ok) std::fprintf(stderr, "fetch order: %s\n", err.c_str());
+        CHECK(ok);
+        if (ok) {
+            // six misses: the CPU takes one, then half of the other five rounded up, and the bus the last two
+            const int n_rows[6] = {1, 3, 1, 5, 2, 1};
+            core::ExpertTier::Use use[6] = {};
+            for (int i = 0; i < 6; ++i) use[i].nt = n_rows[i];
+            const int32_t ids5[6] = {20, 21, 22, 23, 24, 25};
+            tier.begin_token(5);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, ids5, 6, lk, err));
+            CHECK(tier.fetch(0, lk, use, 5) == 2);
+            tier.await_fetch(nullptr);
+            for (int i = 0; i < 6; ++i) CHECK(lk.fetched[i] == (i == 3 || i == 1));   // the experts of 5 and of 3 rows
+            // a width that is not listed keeps the lookup's order: its last two
+            const int32_t ids4[6] = {30, 31, 32, 33, 34, 35};
+            tier.begin_token(4);
+            core::ExpertTier::Lookup lk4;
+            CHECK(tier.lookup(1, ids4, 6, lk4, err));
+            CHECK(tier.fetch(1, lk4, use, 4) == 2);
+            tier.await_fetch(nullptr);
+            for (int i = 0; i < 6; ++i) CHECK(lk4.fetched[i] == (i >= 4));
+            // and so does a call without the window's rows
+            const int32_t ids1[6] = {36, 37, 38, 39, 40, 41};
+            tier.begin_token(5);
+            core::ExpertTier::Lookup lk1;
+            CHECK(tier.lookup(2, ids1, 6, lk1, err));
+            CHECK(tier.fetch(2, lk1) == 2);
+            tier.await_fetch(nullptr);
+            for (int i = 0; i < 6; ++i) CHECK(lk1.fetched[i] == (i >= 4));
+            tier.settle();
+
+            // the CPU's rows of two misses: quantized once for two calls of one layer and token, the same rows as without
+            std::vector<float> x((size_t) kDim);
+            Lcg rx{99};
+            for (float& v : x) v = (float) (rx.next() % 2001) / 1000.f - 1.f;
+            const int32_t ids2[2] = {44, 45};
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk2;
+            CHECK(tier.lookup(0, ids2, 2, lk2, err));
+            CHECK(!lk2.dev[0] && !lk2.dev[1]);
+            const size_t n_bytes = 2 * (size_t) kDim * sizeof(float);
+            std::vector<uint8_t> plain(n_bytes), flagged(n_bytes), reused(n_bytes);
+            const auto rows_of = [&](std::vector<uint8_t>& to, bool* ready) {
+                std::memset(h_rows, 0, n_bytes);
+                tier.start_cpu(0, x.data(), lk2, h_rows, /*reading=*/false, ready);
+                tier.finish_cpu();
+                std::memcpy(to.data(), h_rows, n_bytes);
+            };
+            bool ready = false;
+            rows_of(plain, nullptr);
+            rows_of(flagged, &ready);
+            CHECK(ready);
+            rows_of(reused, &ready);
+            CHECK(std::memcmp(plain.data(), flagged.data(), n_bytes) == 0);
+            CHECK(std::memcmp(plain.data(), reused.data(), n_bytes) == 0);
+            bool any = false;
+            for (const uint8_t b : plain) any = any || b != 0;
+            CHECK(any);   // the CPU wrote the rows
+            // a flag that is set skips the quantization, so another input gives the first one's rows: the flag is the
+            // caller's promise that the activation is the same
+            std::vector<float> y(x);
+            for (float& v : y) v = -v;
+            std::vector<uint8_t> stale(n_bytes);
+            std::memset(h_rows, 0, n_bytes);
+            tier.start_cpu(0, y.data(), lk2, h_rows, /*reading=*/false, &ready);
+            tier.finish_cpu();
+            std::memcpy(stale.data(), h_rows, n_bytes);
+            CHECK(std::memcmp(plain.data(), stale.data(), n_bytes) == 0);
+            tier.settle();
+            std::printf("expert_tier_test: bus copies by rows, the CPU's first miss and the activation reuse hold\n");
+        }
+        cudaFreeHost(h_rows);
+    }
     // a second card holding homes of its own: a lookup of one of them is a second card hit, and its slots hold the pack's bytes
     if (n_dev >= 2) {
         core::ExpertTierSpec spec;

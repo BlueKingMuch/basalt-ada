@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
+from serve.engine.errors import EngineError
 from serve.engine.image_source import VIDEO, ImageSources, load_image
 from serve.engine.process import frame_pipes
 from serve.util.console import tagged
@@ -293,20 +294,51 @@ class Vision:
         im.save(out, format="PNG")
         return out.getvalue()
 
+    def _workdir(self) -> Path:
+        """The folder of the images, their embeddings and a request's combined file (under the lock), made again when
+        it is gone: Windows' disk cleanup removes empty folders in %TEMP%, and a server can wait hours for its first
+        image. The embeddings cached in a folder that went are forgotten, so their images are encoded again."""
+        if not self.dir.is_dir():
+            self.cache.clear()
+            self.cache_bytes = 0
+            self.videos.clear()
+            self.dir.mkdir(parents=True, exist_ok=True)
+        return self.dir
+
+    def _cached(self, key: str) -> bool:
+        """Whether key's embeddings are cached and their file is still there (under the lock); an entry whose file
+        went is dropped, so the item is encoded again."""
+        hit = self.cache.get(key)
+        if hit is None:
+            return False
+        if hit[0].is_file():
+            return True
+        del self.cache[key]
+        self.cache_bytes -= hit[2]
+        self.videos.pop(key, None)
+        return False
+
+    def _combined(self, parts: list[Path]) -> Path:
+        """The request's embeddings in prompt order as one file, in the work folder; no partial file is left behind."""
+        with self.lock:
+            combined = self._workdir() / f"req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            with open(combined, "wb") as f:
+                for path in parts:
+                    f.write(path.read_bytes())
+        except BaseException:
+            _unlink_quietly(combined)
+            raise
+        return combined
+
     def encode(self, images: list[bytes]) -> tuple[Path, list[int]]:
         """Encode a request's images (from read) into one embeddings file; return it and each image's token count."""
         pins = []
         try:
             encoded = self._encode_pinned(images, pins)
-            combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-            try:
-                with open(combined, "wb") as f:
-                    for path, _, _ in encoded:
-                        f.write(path.read_bytes())
-            except BaseException:                       # no partial file is left behind
-                _unlink_quietly(combined)
-                raise
-            return combined, [n for _, n, _ in encoded]
+            return self._combined([path for path, _, _ in encoded]), [n for _, n, _ in encoded]
+        except OSError as e:                            # a work file that could not be written or read: the server's
+            raise EngineError(f"the image encoder's work files: {e}") from e   # fault, answered as a 500
         finally:
             with self.lock:
                 for k in pins:
@@ -328,15 +360,9 @@ class Vision:
                     k += 1
                 else:
                     parts.append(self._encode_video(data, opts or {}, pins))
-            combined = self.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-            try:
-                with open(combined, "wb") as f:
-                    for path, _ in parts:
-                        f.write(path.read_bytes())
-            except BaseException:
-                _unlink_quietly(combined)
-                raise
-            return combined, [r for _, r in parts]
+            return self._combined([path for path, _ in parts]), [r for _, r in parts]
+        except OSError as e:                            # as in encode
+            raise EngineError(f"the image encoder's work files: {e}") from e
         finally:
             with self.lock:
                 for k in pins:
@@ -351,10 +377,11 @@ class Vision:
         key = hashlib.sha256(data + b"\0" + words.encode()).hexdigest()[:32]
         with self.lock:
             self._pin(key, pins)
-            if key in self.cache and key in self.videos:
+            if self._cached(key) and key in self.videos:
                 return self.cache[key][0], self.videos[key]
             tag = uuid.uuid4().hex[:8]                                 # per attempt, as for an image
-            vid, part, out = self.dir / f"{key}-{tag}.vid", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            d = self._workdir()
+            vid, part, out = d / f"{key}-{tag}.vid", d / f"{key}-{tag}.part", d / f"{key}.sve"
             vid.write_bytes(data)
             try:
                 line = self._encv(vid, part, words)
@@ -405,12 +432,13 @@ class Vision:
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             self._pin(key, pins)
-            if key in self.cache:
+            if self._cached(key):
                 return self.cache[key]
             # the image and the encoder's answer are written under names of this attempt: the encoder holds the image
             # while it reads it, so a second attempt at the same image must not write under that open handle
             tag = uuid.uuid4().hex[:8]
-            img, part, out = self.dir / f"{key}-{tag}.img", self.dir / f"{key}-{tag}.part", self.dir / f"{key}.sve"
+            d = self._workdir()
+            img, part, out = d / f"{key}-{tag}.img", d / f"{key}-{tag}.part", d / f"{key}.sve"
             img.write_bytes(data)
             try:
                 line = self._enc(img, part)
@@ -538,10 +566,11 @@ class EngineVision(Vision):
         with self.lock:
             for k in keys:
                 self._pin(k, pins)
-            todo = [k for k in dict.fromkeys(keys) if k not in self.cache]
+            todo = [k for k in dict.fromkeys(keys) if not self._cached(k)]
             # per attempt, as on the sidecar path: the engine holds an image while it reads it
             tag = uuid.uuid4().hex[:8]
-            jobs = [(self.dir / f"{k}-{tag}.img", self.dir / f"{k}-{tag}.part") for k in todo]
+            d = self._workdir()
+            jobs = [(d / f"{k}-{tag}.img", d / f"{k}-{tag}.part") for k in todo]
             try:
                 for (img, _), k in zip(jobs, todo):
                     img.write_bytes(datas[k])
@@ -549,7 +578,7 @@ class EngineVision(Vision):
                     lines = self.engine.encode_images(jobs)
                     for k, (_, part), line in zip(todo, jobs, lines):
                         n = int(line.split()[1])              # an ERR line raises here, as it did before
-                        out = self.dir / f"{k}.sve"
+                        out = d / f"{k}.sve"
                         os.replace(part, out)                 # published whole: a reader never sees half of it
                         self._remember(k, out, n)
             finally:

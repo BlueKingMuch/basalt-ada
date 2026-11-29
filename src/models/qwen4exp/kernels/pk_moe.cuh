@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
         unsigned long long t0 = 0;
         if (tr) { t0 = pk_now(); atomicMin(tr + PK_T_GU_FIRST, t0); }
         if (row < 2 * L.n_ff)
-            gu2::pair<TG>((const uint8_t*) sm.gptr[by], row, sm.start[by], sm.start[by + 1], sm.tok, xq, L, gate, up,
+            gu2::pair<TG>(global_at<const uint8_t>(sm.gptr[by]), row, sm.start[by], sm.start[by + 1], sm.tok, xq, L, gate, up,
                           s_grid, lane);
         __syncthreads();
         if (tr) {
@@ -162,7 +162,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
             if (tid == 0)
                 while (ld_acquire_gpu(done + g) < (unsigned) nx) __nanosleep(20);
             __syncthreads();
-            dm_swiglu_q8(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
+            dm_swiglu_q8<TD>(gate, up, e0, e1, (int) L.n_ff, sm.hq, tid);
             g_staged = g;
             __syncthreads();
         }
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256, 2) pk_moe_kernel(PkMoeArgs a, NativeExper
         }
 #pragma unroll
         for (int sb = 0; sb < SUB; ++sb)
-            dm_down_item<TD>((const uint8_t*) sm.gptr[g] + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
+            dm_down_item<TD>(global_at<const uint8_t>(sm.gptr[g]) + L.down_off + (size_t) ((sp * SUB + sb) * R) * L.d_row, e0, e1,
                              sm.hq, L, sp * SUB + sb, sm.out + sb * R, tid, kPkSpan, sm.gptr[g]);
         __syncthreads();
         constexpr int q = kPkSpan / 4;

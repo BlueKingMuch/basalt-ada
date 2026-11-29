@@ -1,6 +1,7 @@
 // src/models/hy4flash/kernels/kernels_parity.cpp - the Hy4-flash decode kernels against plain CPU references (double
 // accumulation) at the model's geometry: the identity hyper-connections, the per-head Q8_0 products, the MLA
 // preparation and attention with a sink, the router and the Engram apply. Exit 77 without a GPU.
+#include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/mhc.hpp"
@@ -1472,6 +1473,7 @@ void test_mmq_expert(int type, const char* label) {
     p.ids = ident;
     p.total_rows = R;
     p.max_rows = std::max(R0, std::max(R1, R2));
+    p.pack = true;   // as the session launches its heads and experts
     p.dst = dy;
     p.ld_dst = rows;
     mmq::Context ctx;
@@ -1557,7 +1559,7 @@ void test_prompt_vs_decode_nvfp4() {
     mmq::quantize(dx, dt, xq1, kNvfp4, L, L, R, st);
     mmq::Product p;
     p.w = dw; p.type = kNvfp4; p.w_rows = 2 * F; p.w_cols = L; p.expert_bytes = stride; p.n = NE; p.xq = xq1; p.bounds = db;
-    p.ids = ident; p.total_rows = R; p.max_rows = R2; p.dst = gu; p.ld_dst = 2 * F;
+    p.ids = ident; p.total_rows = R; p.max_rows = R2; p.dst = gu; p.ld_dst = 2 * F; p.pack = true;
     ctx.run(p, st);
     const ExpertTails tails{dw, stride, lay.bytes - 16, db, NE};
     const auto chain = [&](const ExpertTails* t) {
@@ -1586,6 +1588,238 @@ void test_prompt_vs_decode_nvfp4() {
     failures += !caught;
 }
 
+// A Strata S4_K expert (blob [gate | up | down | n_ff fp16 SwiGLU divisors], kernels::NativeExpertLayout::div) on the decode
+// path's grouped kernel and through the prompt path's chain - MMQ gate/up, the clamped SwiGLU divided by the blob's divisors, MMQ
+// down - each against a double reference on the CPU's dequantize_row_s4_k: h = silu(min(g, limit)) clamp(u, +-limit) / sq.
+// The chain without the divisors must fail.
+void test_sk_expert() {
+    namespace mmq = basalt::prefill::mmq;
+    constexpr int kS4k = 104, kBlock = 134;
+    const int L = 1536, F = 1536, NE = 3, R0 = 5, R1 = 3, R2 = 9, R = R0 + R1 + R2;
+    const float limit = 10.f;
+    const char* label = "S4_K expert decode";
+    const char* label_p = "S4_K expert prompt";
+    if (!mmq::built() || !mmq::fits(kS4k, 2 * F) || !mmq::fits(kS4k, L) || !bk::native_expert_supported(kS4k, kS4k, L, F)) {
+        std::printf("%-30s skipped\n", label);
+        return;
+    }
+    const bk::NativeExpertLayout lay = bk::native_expert_layout(kS4k, kS4k, L, F, limit);
+    if (lay.div != (size_t) F * 2 || lay.bytes != lay.down_off + (size_t) L * lay.d_row + lay.div) {
+        std::printf("%-30s FAIL (layout: div %zu, bytes %zu)\n", label, lay.div, lay.bytes);
+        ++failures;
+        return;
+    }
+    const size_t unit = 1072, stride = (lay.bytes + 4096 + unit - 1) / unit * unit;   // whole 134-byte blocks, as MMQ steps
+    const size_t sq_off = lay.bytes - lay.div;
+    std::vector<uint8_t> blobs(stride * NE, 0);
+    // random S4_K blocks (d near 0.02, group steps u from 96, random codes) and divisors in [0.5, 2]
+    std::uniform_int_distribution<int> code(0, 255), ud(96, 255);
+    std::uniform_real_distribution<float> dd(0.01f, 0.03f), sd(0.5f, 2.f);
+    for (int e = 0; e < NE; ++e) {
+        uint8_t* b = blobs.data() + stride * e;
+        for (size_t o = 0; o + kBlock <= sq_off; o += kBlock) {
+            const uint16_t d = f2h(dd(rng));
+            std::memcpy(b + o, &d, 2);
+            for (int i = 2; i < 6; ++i) b[o + i] = (uint8_t) ud(rng);
+            for (int i = 6; i < kBlock; ++i) b[o + i] = (uint8_t) code(rng);
+        }
+        for (int k = 0; k < F; ++k) {
+            const uint16_t s = f2h(sd(rng));
+            std::memcpy(b + sq_off + 2 * (size_t) k, &s, 2);
+        }
+    }
+    std::vector<float> x = randn((size_t) R * L);
+    std::vector<int32_t> bounds = {0, R0, R0 + R1, R}, tok(R);
+    for (int i = 0; i < R; ++i) tok[i] = i;
+    std::vector<double> ref((size_t) R * L, 0.0);
+    {
+        const auto* tt = ggml_get_type_traits((ggml_type) kS4k);
+        std::vector<float> wg((size_t) F * L), wu((size_t) F * L), wd((size_t) L * F), sqv(F);
+        std::vector<double> hh(F);
+        for (int e = 0; e < NE; ++e) {
+            const uint8_t* b = blobs.data() + stride * e;
+            for (int r = 0; r < F; ++r) {
+                tt->to_float(b + (size_t) r * lay.gu_row, wg.data() + (size_t) r * L, L);
+                tt->to_float(b + lay.up_off + (size_t) r * lay.up_row, wu.data() + (size_t) r * L, L);
+            }
+            for (int r = 0; r < L; ++r) tt->to_float(b + lay.down_off + (size_t) r * lay.d_row, wd.data() + (size_t) r * F, F);
+            for (int k = 0; k < F; ++k) {
+                uint16_t s;
+                std::memcpy(&s, b + sq_off + 2 * (size_t) k, 2);
+                sqv[k] = h2f(s);
+            }
+            for (int t = bounds[e]; t < bounds[e + 1]; ++t) {
+                const float* xt = x.data() + (size_t) t * L;
+                for (int k = 0; k < F; ++k) {
+                    double g = 0, u = 0;
+                    for (int i = 0; i < L; ++i) {
+                        g += (double) wg[(size_t) k * L + i] * xt[i];
+                        u += (double) wu[(size_t) k * L + i] * xt[i];
+                    }
+                    g = std::min(g, (double) limit);
+                    u = std::max(std::min(u, (double) limit), -(double) limit);
+                    hh[k] = g * sig(g) * u / sqv[k];
+                }
+                for (int r = 0; r < L; ++r) {
+                    double o = 0;
+                    for (int k = 0; k < F; ++k) o += (double) wd[(size_t) r * F + k] * hh[k];
+                    ref[(size_t) t * L + r] = o;
+                }
+            }
+        }
+    }
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    uint8_t* dw = dev(blobs);
+    float* dx = dev(x);
+    int32_t *db = dev(bounds), *dt = dev(tok), *ident = nullptr;
+    cudaMalloc(&ident, R * 4);
+    mmq::iota(ident, R, st);
+    // the decode path: one group per expert
+    std::vector<unsigned long long> gp(NE);
+    for (int e = 0; e < NE; ++e) gp[e] = (unsigned long long) (dw + stride * e);
+    std::vector<int32_t> ng = {NE, R, 0, 0};
+    unsigned long long* dgp = dev(gp);
+    int32_t* dng = dev(ng);
+    void *x8 = nullptr, *scr = nullptr;
+    cudaMalloc(&x8, bk::native_q8_1_bytes(L, 1) * R);
+    cudaMalloc(&scr, bk::native_expert_scratch_bytes(R, F));
+    float* dec = devf((size_t) R * L);
+    const size_t row_q8 = bk::native_q8_1_bytes(L, 1);
+    for (int c0 = 0; c0 < R; c0 += 8)   // the decode quantizer takes up to 8 rows a launch
+        bk::native_quantize_q8_1(dx + (size_t) c0 * L, (uint8_t*) x8 + row_q8 * c0, L, std::min(8, R - c0), st);
+    bk::native_expert_grouped_clamped(lay, limit, dgp, db, dng, dt, dt, NE, R, x8, scr, dec, st);
+    cudaStreamSynchronize(st);
+    report(label, host(dec, (size_t) R * L), ref, 3e-2);
+    // the prompt path's chain
+    void *xq1 = nullptr, *xq2 = nullptr;
+    cudaMalloc(&xq1, mmq::q8_bytes(R, L));
+    cudaMalloc(&xq2, mmq::q8_bytes(R, F));
+    float *gu = devf((size_t) R * 2 * F), *h = devf((size_t) R * F), *out = devf((size_t) R * L);
+    mmq::load(kS4k, 2 * F);
+    mmq::load(kS4k, L);
+    mmq::Context ctx;
+    mmq::quantize(dx, dt, xq1, kS4k, L, L, R, st);
+    mmq::Product p;
+    p.w = dw; p.type = kS4k; p.w_rows = 2 * F; p.w_cols = L; p.expert_bytes = stride; p.n = NE; p.xq = xq1; p.bounds = db;
+    p.ids = ident; p.total_rows = R; p.max_rows = R2; p.dst = gu; p.ld_dst = 2 * F; p.pack = true;
+    ctx.run(p, st);
+    const ExpertTails tails{dw, stride, sq_off, db, NE, true};
+    const auto chain = [&](const ExpertTails* t) {
+        swiglu_split_clamped(gu, h, R, F, limit, st, t);
+        mmq::quantize(h, nullptr, xq2, kS4k, F, F, R, st);
+        mmq::Product d = p;
+        d.w = dw + lay.down_off; d.w_rows = L; d.w_cols = F; d.xq = xq2; d.dst = out; d.ld_dst = L;
+        ctx.run(d, st);
+        cudaStreamSynchronize(st);
+        return host(out, (size_t) R * L);
+    };
+    report(label_p, chain(&tails), ref, 3e-2);
+    const std::vector<float> bare = chain(nullptr);
+    double max_abs = 0, max_ref = 0;
+    for (size_t i = 0; i < bare.size(); ++i) {
+        max_abs = std::max(max_abs, std::fabs(bare[i] - ref[i]));
+        max_ref = std::max(max_ref, std::fabs(ref[i]));
+    }
+    const bool caught = max_abs / std::max(max_ref, 1e-30) > 3e-2;
+    std::printf("%-30s max rel %.3e without the divisors  %s\n", label_p, max_abs / std::max(max_ref, 1e-30),
+                caught ? "ok (caught)" : "FAIL (not caught)");
+    failures += !caught;
+    // the prompt path's gate/up dequantizer (iq_dequant_gu_f16) on expert 0's first rows against the CPU's
+    const int rows = 4;
+    uint16_t* dq = nullptr;
+    cudaMalloc(&dq, (size_t) 2 * rows * L * 2);
+    bk::iq_dequant_gu_f16(kS4k, dw, dw + lay.up_off, rows, L, dq, st);
+    cudaStreamSynchronize(st);
+    const std::vector<uint16_t> dqh = host(dq, (size_t) 2 * rows * L);
+    std::vector<float> want((size_t) L), gotv;
+    std::vector<double> refv;
+    const auto* tt = ggml_get_type_traits((ggml_type) kS4k);
+    for (int r = 0; r < rows; ++r)
+        for (int part = 0; part < 2; ++part) {
+            tt->to_float(blobs.data() + (part ? lay.up_off : 0) + (size_t) r * lay.gu_row, want.data(), L);
+            for (int i = 0; i < L; ++i) {
+                gotv.push_back(h2f(dqh[((size_t) 2 * r + part) * L + i]));
+                refv.push_back(want[(size_t) i]);
+            }
+        }
+    report("S4_K dequant gate/up f16", gotv, refv, 1e-3);
+    cudaFree(dq);
+    cudaFree(dw); cudaFree(dx); cudaFree(db); cudaFree(dt); cudaFree(ident); cudaFree(dgp); cudaFree(dng);
+    cudaFree(x8); cudaFree(scr); cudaFree(dec); cudaFree(xq1); cudaFree(xq2); cudaFree(gu); cudaFree(h); cudaFree(out);
+    cudaStreamDestroy(st);
+}
+
+// An ids table that ends where its mapping ends (a 16,384-row chunk's pair table is exactly 1 MiB): MMQ loads a tile's ids
+// a whole tile at a time, and the entries past an expert's last row must not be read. The last expert has fewer rows than
+// the smallest tile, and behind the table's last entry the address range is reserved but not mapped.
+void test_mmq_ids_end() {
+    namespace mmq = basalt::prefill::mmq;
+    namespace vmm = basalt::core::vmm;
+    const char* label = "mmq ids at a mapping's end";
+    const int rows = 1536, K = 1536, NE = 2, R0 = 3, R1 = 5, R = R0 + R1;
+    const uint64_t g = mmq::built() && mmq::fits(8, rows) && vmm::supported() ? vmm::granularity() : 0;
+    uint8_t* va = g ? vmm::reserve(2 * g) : nullptr;
+    const unsigned long long backing = va ? vmm::map(va, g) : 0;
+    if (!backing) {
+        std::printf("%-30s skipped (no MMQ for Q8_0 or no virtual memory management)\n", label);
+        if (va) vmm::release_range(va, 2 * g);
+        return;
+    }
+    int32_t* ident = (int32_t*) (va + g) - R;   // its last entry is the last mapped word
+    mmq::iota(ident, R, nullptr);
+    std::vector<Q8> w;
+    std::vector<uint8_t> blobs;
+    for (int e = 0; e < NE; ++e) {
+        w.push_back(make_q8(rows, K));
+        blobs.insert(blobs.end(), w.back().bytes.begin(), w.back().bytes.end());
+    }
+    std::vector<float> x = randn((size_t) R * K);
+    const std::vector<int32_t> bounds = {0, R0, R};
+    uint8_t* dw = dev(blobs);
+    float *dx = dev(x), *dy = devf((size_t) R * rows);
+    int32_t* db = dev(bounds);
+    void* xq = nullptr;
+    cudaMalloc(&xq, mmq::q8_bytes(R, K));
+    mmq::load(8, rows);
+    mmq::quantize(dx, nullptr, xq, 8, K, K, R, nullptr);
+    mmq::Product p;
+    p.w = dw;
+    p.type = 8;
+    p.w_rows = rows;
+    p.w_cols = K;
+    p.expert_bytes = mmq::matrix_bytes(8, rows, K);
+    p.n = NE;
+    p.xq = xq;
+    p.bounds = db;
+    p.ids = ident;
+    p.total_rows = R;
+    p.max_rows = R1;
+    p.pack = true;
+    p.dst = dy;
+    p.ld_dst = rows;
+    mmq::Context ctx;
+    ctx.run(p, nullptr);
+    if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {   // the context is gone with it: this test runs last
+        std::printf("%-30s FAIL: %s\n", label, cudaGetErrorString(ce));
+        ++failures;
+        return;
+    }
+    std::vector<float> got = host(dy, (size_t) R * rows);
+    std::vector<double> ref((size_t) R * rows);
+    for (int e = 0; e < NE; ++e)
+        for (int t = bounds[(size_t) e]; t < bounds[(size_t) e + 1]; ++t)
+            for (int r = 0; r < rows; ++r) {
+                double d = 0;
+                for (int i = 0; i < K; ++i) d += (double) w[(size_t) e].vals[(size_t) r * K + i] * x[(size_t) t * K + i];
+                ref[(size_t) t * rows + r] = d;
+            }
+    report(label, got, ref, 2e-2);   // the activations are rounded to q8_1
+    cudaFree(dw); cudaFree(dx); cudaFree(dy); cudaFree(db); cudaFree(xq);
+    vmm::unmap(va, g, backing);
+    vmm::release_range(va, 2 * g);
+}
+
 }  // namespace
 
 int main() {
@@ -1608,8 +1842,10 @@ int main() {
     test_mmq_expert(12, "mmq experts Q4_K");
     test_mmq_expert(14, "mmq experts Q6_K");
     test_prompt_vs_decode_nvfp4();
+    test_sk_expert();
     test_read_ahead();
     bench_mla();
+    test_mmq_ids_end();   // last: a fault there takes the context with it
     std::printf(failures ? "FAILED\n" : "all ok\n");
     return failures ? 1 : 0;
 }

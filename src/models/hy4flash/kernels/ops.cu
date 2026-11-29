@@ -103,7 +103,12 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
             }
             const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
             const char* src = (const char*) r.p[i] + ro;
+#if __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
+#else
+            // no bulk prefetch before sm_90 (Ada): a line prefetch for each 128 bytes of the piece
+            for (uint64_t k = 0; k < take; k += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(src + k) : "memory");
+#endif
             last = src + take - 16;
             o += take;
         }
@@ -123,18 +128,23 @@ __global__ void swiglu_split_kernel(const float* __restrict__ gu, float* __restr
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * n_ff) return;
     const int64_t r = i / n_ff, k = i - r * n_ff;
-    float g = gu[r * 2 * n_ff + k], u = gu[r * 2 * n_ff + n_ff + k], sd = 1.f;
+    float g = gu[r * 2 * n_ff + k], u = gu[r * 2 * n_ff + n_ff + k], sd = 1.f, dv = 1.f;
     if constexpr (TAILS) {
         int q = 0;   // the row's expert: the last q with bounds[q] <= r
         while (q + 1 < t.n && t.bounds[q + 1] <= r) ++q;
-        const float* s = (const float*) (t.blobs + (size_t) q * t.stride + t.tail_off);
-        g *= s[0];
-        u *= s[1];
-        sd = s[2];
+        const uint8_t* tail = t.blobs + (size_t) q * t.stride + t.tail_off;
+        if (t.div) {   // Strata's S_K: h / sq[k], as the decode kernels (iq_kernels.cu) divide
+            dv = __half2float(((const __half*) tail)[k]);
+        } else {
+            const float* s = (const float*) tail;
+            g *= s[0];
+            u *= s[1];
+            sd = s[2];
+        }
     }
     g = fminf(g, limit);
     u = fminf(fmaxf(u, -limit), limit);
-    if constexpr (TAILS) h[i] = g / (1.f + expf(-g)) * u * sd;
+    if constexpr (TAILS) h[i] = t.div ? __fdiv_rn(g / (1.f + expf(-g)) * u, dv) : g / (1.f + expf(-g)) * u * sd;
     else h[i] = g / (1.f + expf(-g)) * u;
 }
 

@@ -188,7 +188,7 @@ __device__ void copy_misses(const KvStreamMap& m, const Runs& r, int blk, int nb
     }
 }
 
-__global__ void copy_kernel(KvStreamMap m, Runs r) { copy_misses(m, r, blockIdx.x, gridDim.x); }
+__global__ void copy_kernel(KvStreamMap m, const __grid_constant__ Runs r) { copy_misses(m, r, blockIdx.x, gridDim.x); }
 
 // Block j: segment j's rows resolve into its slot's map.  A segment without a slot or rows, or a resident slot (null
 // map), does nothing.  The segments name distinct slots, so no two blocks touch one map.
@@ -196,8 +196,11 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
                                                          const int32_t* __restrict__ steps, int cap, int page_size) {
     const QsaSeg sg = t.segs[blockIdx.x];
     if (sg.slot < 0 || sg.len <= 0) return;
-    const KvStreamMap m = t.slots[sg.slot].map;
+    KvStreamMap m = t.slots[sg.slot].map;   // its pointers global ones: read from the table they are generic
     if (m.ctl == nullptr) return;
+    m.page_table = global_ptr(m.page_table); m.slot_block = global_ptr(m.slot_block); m.slot_stamp = global_ptr(m.slot_stamp);
+    m.slot_ref = global_ptr(m.slot_ref); m.ctl = global_ptr(m.ctl); m.miss_block = global_ptr(m.miss_block);
+    m.miss_slot = global_ptr(m.miss_slot);
     resolve_block(m, ids + (long long) sg.first * cap, steps + (long long) sg.first * kStepCount, sg.len, cap,
                   page_size);
 }

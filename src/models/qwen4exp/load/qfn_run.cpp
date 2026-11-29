@@ -30,7 +30,37 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty()) o.mtp = o.model;
+        const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+        const bool has_df2 = !o.dflash2.empty() || model_file.find("dflash2") != nullptr;
+        if (o.drafter == "none") {
+            o.mtp.clear();
+            o.dflash2.clear();
+            o.use_dflash2 = false;
+        } else if (o.drafter == "mtp") {
+            o.dflash2.clear();
+            o.use_dflash2 = false;
+            if (has_mtp) o.mtp = o.model;
+            else o.mtp.clear();
+        } else if (o.drafter == "dflash2") {
+            if (!has_df2) {
+                return fatal_start_error("--drafter dflash2 requires --dflash2 FILE or an embedded dflash2 section");
+            }
+            o.use_dflash2 = true;
+            o.mtp = o.dflash2.empty() ? o.model : o.dflash2;
+        } else if (o.drafter == "auto") {
+            if (has_df2) {
+                o.use_dflash2 = true;
+                o.mtp = o.dflash2.empty() ? o.model : o.dflash2;
+            } else if (has_mtp) {
+                o.use_dflash2 = false;
+                o.mtp = o.model;
+            } else {
+                o.use_dflash2 = false;
+                o.mtp.clear();
+            }
+        } else {
+            return fatal_start_error("--drafter: expected auto, dflash2, mtp, or none, got '" + o.drafter + "'");
+        }
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (!o.expert_profile.empty()) {
@@ -141,15 +171,15 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     const bool no_spec = cli::normalize_speculation_options(o);
     basalt::core::layer_set_shared_early(true);
     {
-        // the source tensors hold the PLE table
+        const std::string& ple_path = o.ple_gguf.empty() ? o.model : o.ple_gguf;
         try {
-            const basalt::GgufModel model(o.native_shards);
+            const basalt::GgufModel model(o.ple_gguf.empty() ? o.native_shards : std::vector<std::string>{o.ple_gguf});
             if (model.find("per_layer_token_embd.weight") == nullptr) {
-                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", o.model.c_str());
+                basalt::log::error("basalt generate", "%s has no per_layer_token_embd.weight", ple_path.c_str());
                 return 2;
             }
         } catch (const std::exception& e) {
-            basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), e.what());
+            basalt::log::error("basalt generate", "%s: %s", ple_path.c_str(), e.what());
             return 2;
         }
     }

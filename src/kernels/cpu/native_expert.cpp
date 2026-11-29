@@ -5,6 +5,7 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/kernels/cpu/iq_avx512.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
+#include "basalt/kernels/cpu/iq_exact_avx2.hpp"
 #include "basalt/kernels/cpu/kq_avx2.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx512.hpp"
 #include "basalt/kernels/cpu/nvfp4_avx2.hpp"
@@ -19,6 +20,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <vector>
+
+#if defined(_MSC_VER) && defined(_M_X64)
+extern "C" void phase1a_iq2_dot_nt1(const uint8_t*, int, const void*, float*);
+#endif
 
 namespace basalt::kernels::cpu {
 namespace {
@@ -45,6 +50,7 @@ void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* ac
                 u *= su;
             }
             ff[t][r] = swiglu(glu, g, u);
+            if (f.div) ff[t][r] /= ggml_fp16_to_fp32(((const ggml_fp16_t*) (blob + f.bytes - f.div))[r]);
         }
     }
 }
@@ -175,6 +181,13 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     }
     f.tail = gu_type == GGML_TYPE_NVFP4 ? kNvfp4Tail : 0;
     f.bytes += f.tail;
+    // Strata's S_K experts end in their n_ff fp16 SwiGLU divisors; gate, up and down are all S_K in such a pack
+    if (is_sk_type(gu_type) != is_sk_type(d_type) || is_sk_type(gu_type) != is_sk_type(up_type)) {
+        err = "native experts: S_K gate/up and down come together (the divisor tail is the S_K packs')";
+        return false;
+    }
+    f.div = is_sk_type(gu_type) ? (size_t) n_ff * 2 : 0;
+    f.bytes += f.div;
     f.act_bytes = ggml_row_size(tg->vec_dot_type, n_embd);
     f.h_bytes = ggml_row_size(td->vec_dot_type, n_ffk);
     if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
@@ -289,6 +302,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         nvfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, sg, su, glu_of(f), act, nt, ff, r0, r1);
         return;
     }
+    // Limited layers' IQ1_S, IQ1_M and IQ2_XXS on AVX2 CPUs: decoded once for up to four tokens, every token bit for bit
+    // the ggml dot below.
+    if (!avx512 && avx2 && f.swiglu_limit > 0.f && f.gate_softcap <= 0.f && iq_exact_256_supported(f.gu_type)) {
+        iq_exact_256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, n, sg, su, f.tail != 0, f.swiglu_limit, act, nt, ff, r0, r1);
+        return;
+    }
     // MXFP4 multi-token AVX2 / AVX-VNNI kernel (bitwise equal per token to ggml_vec_dot_mxfp4_q8_0, incl. SiTU-GLU).
     if (avx2 && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
         mxfp4_256_gu_rows(blob, f.gu_row, f.up_off, n, glu_of(f), act, nt, ff, r0, r1);
@@ -310,6 +329,11 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         return;
     }
     const int n = (int) f.n_ff;
+    // Q5_0 / Q2_0 down rows: multi-token AVX2 kernels, bit-exact with ggml's dot.
+    if ((f.d_type == GGML_TYPE_Q5_0 || f.d_type == GGML_TYPE_Q2_0) && cpu_avx2_ok()) {
+        kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
     // Larger Q5_1 groups amortize the shared unpack; small groups keep the per-token dot.
     if (f.d_type == GGML_TYPE_Q5_1 && nt >= 3 && cpu_avx2_ok()) {
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
@@ -342,10 +366,36 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq_exact_512_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
-    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
-        iq_exact_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+    if (!avx512 && cpu_avx2_ok() && f.swiglu_limit > 0.f && !f.tail && iq_exact_256_supported(f.d_type) && n % 256 == 0) {
+        iq_exact_256_down_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }
+    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq256_supported(f.d_type) && n > 0 && n % 256 == 0) {
+        if (cpu_avxvnni_ok())
+            iq_exact_256_rows_vnni(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        else
+            iq_exact_256_rows_base(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
+        return;
+    }
+#if defined(_MSC_VER) && defined(_M_X64)
+    if (!avx512 && cpu_avx2_ok() && !cpu_avxvnni_ok() && f.d_type == GGML_TYPE_IQ2_S && nt == 1 && !f.tail &&
+        n > 0 && n % 256 == 0) {
+        static const bool iq2_nt1_enabled = [] {
+            const char* value = std::getenv("BASALT_TEST_IQ2_NT1");
+            return !(value && value[0] == '0' && value[1] == '\0');
+        }();
+        if (iq2_nt1_enabled) {
+            const int nb = n / 256;
+            const uint8_t* base = blob + f.down_off;
+            for (int r = r0; r < r1; ++r) {
+                float tmp[2];
+                phase1a_iq2_dot_nt1(base + (size_t) r * f.d_row, nb, hq[0], tmp);
+                out[0][r] = tmp[0];
+            }
+            return;
+        }
+    }
+#endif
     for (int r = r0; r < r1; ++r) {
         const uint8_t* dr = blob + f.down_off + (size_t) r * f.d_row;
         for (int t = 0; t < nt; ++t) {

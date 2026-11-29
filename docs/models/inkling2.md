@@ -45,9 +45,13 @@ the text model.
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards: [peer or split](#two-cards).
 - **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
 - **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 18 KiB with `--kv int8`, 16 KiB
-  with `--kv fp8`, or 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
-  normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), plus the drafter's
-  full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window layers' rings do not grow.
+  with `--kv fp8`, 10 KiB with `--kv nvfp4` (E2M1 codes with an E4M3 scale per 16 channels, keys and queries turned by a
+  normalized 128-point Hadamard transform; the 40 fixed-size sliding-window rings stay FP8 at 84.5 MiB total), 12.5 KiB
+  with `--kv k8v4` (E4M3 keys; each head's values rotated by the 128-point Walsh-Hadamard transform and kept as 4-bit codes,
+  a scale a block of 32), or 12.6 KiB with `--kv i8v4` (INT8 keys with one scale a row, the scales apart in blocks of 64
+  positions, the values as with `k8v4`; against `k8v4` a 235K-token prompt about 4 % faster and decode at that depth about
+  1 % slower, RTX 4080 SUPER), plus the drafter's full layer (4 KiB fp16, 2.06 KiB int8 with `--kv int8`); the window
+  layers' rings do not grow (fp8 under `nvfp4` or `k8v4`, int8 under `i8v4`).
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
   and decode computes them on the CPU. After routing, a visit with RAM experts publishes its choices and the input rows

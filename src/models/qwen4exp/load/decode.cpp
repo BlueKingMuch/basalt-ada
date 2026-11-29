@@ -75,10 +75,12 @@ int decode(Context& context) {
         ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
+        ver.set_df2_tap(mtp.is_dflash2());
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             return fatal_start_error(err);
         }
         const bool use_mtp = !o.mtp.empty();
+        if (use_mtp && mtp.is_dflash2()) mtp.set_ver_tap(ver.df2_tap(), ver.df2_tap_stride_rows());
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             return fatal_start_error(err);
         }

@@ -112,7 +112,17 @@ struct PleReader::Impl {
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
+    uint32_t rows_per_page = 0;           // > 0: whole rows in pages (row r at page r / n, slot r % n); 0: end to end
     uint32_t max_inflight = 0;
+
+    uint64_t row_at(uint64_t r) const {
+        return rows_per_page ? table_offset + r / rows_per_page * PAGE + r % rows_per_page * row_bytes
+                             : table_offset + r * (uint64_t) row_bytes;
+    }
+    uint64_t table_end() const {
+        return rows_per_page ? table_offset + (n_rows + rows_per_page - 1) / rows_per_page * PAGE
+                             : table_offset + n_rows * (uint64_t) row_bytes;
+    }
     uint8_t* slab = nullptr;              // max_inflight slots of one page
     std::vector<uint32_t> free_slots;
     std::vector<Job> inflight;            // indexed by slot
@@ -199,7 +209,7 @@ struct PleReader::Impl {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        const uint64_t first = table_offset / PAGE, end = (table_offset + n_rows * (uint64_t) row_bytes) / PAGE;
+        const uint64_t first = table_offset / PAGE, end = table_end() / PAGE;
         Job j;
         j.offset = (first + (end > first ? rng % (end - first) : 0)) * PAGE;
         j.keepalive = true;
@@ -332,20 +342,26 @@ PleReader::~PleReader() {
 }
 
 bool PleReader::open(const std::string& path, uint64_t table_offset, uint64_t n_rows, uint32_t max_inflight,
-                     uint64_t cache_rows, std::string& err, uint32_t row_bytes) {
+                     uint64_t cache_rows, std::string& err, uint32_t row_bytes, uint32_t rows_per_page) {
     close();
     if (max_inflight == 0 || max_inflight > 1024) { err = "PleReader: max_inflight must be 1..1024"; return false; }
     if (row_bytes == 0 || row_bytes > PAGE) { err = "PleReader: row_bytes must be 1..4096"; return false; }
-    // the table is a section of the model file, which the expert source maps and the loaders read
+    if (rows_per_page && ((uint64_t) rows_per_page * row_bytes > PAGE || table_offset % PAGE)) {
+        err = "PleReader: whole rows in pages need rows_per_page * row_bytes <= 4096 and a page-aligned table";
+        return false;
+    }
+    // the table is a section of the model file (or, for Strata's packs, its Engram file), which the expert source maps and
+    // the loaders read
     if (!impl_->file.open(path, err, 0, /*mapped_elsewhere=*/true)) return false;
     impl_->row_bytes = row_bytes;
-    if (table_offset + n_rows * (uint64_t) row_bytes > impl_->file.size()) {
+    impl_->rows_per_page = rows_per_page;
+    impl_->table_offset = table_offset;
+    impl_->n_rows = n_rows;
+    if (impl_->table_end() > impl_->file.size()) {
         err = "PleReader: the table extends past the end of " + path;
         close();
         return false;
     }
-    impl_->table_offset = table_offset;
-    impl_->n_rows = n_rows;
     impl_->max_inflight = max_inflight;
     impl_->slab = (uint8_t*) DirectFile::alloc_aligned((size_t) max_inflight * PAGE);
     if (impl_->slab == nullptr) { err = "PleReader: cannot allocate read buffers"; close(); return false; }
@@ -529,7 +545,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             ++m.stats.cache_hits;
             continue;
         }
-        const uint64_t at = m.table_offset + (uint64_t) rows[i] * rb;
+        const uint64_t at = m.row_at(rows[i]);
         const uint64_t first = at / PAGE * PAGE;
         miss.push_back(Miss{first, (uint32_t) ((at + rb - 1) / PAGE * PAGE - first + PAGE), (uint32_t) (at - first),
                             rows[i], dst});

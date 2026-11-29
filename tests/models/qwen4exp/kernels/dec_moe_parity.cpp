@@ -2,6 +2,7 @@
 //
 //     build/dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N]
 //     build/dec_moe_parity --nvfp4 [--bench | --stress N]   (synthetic NVFP4 experts with their scale tail, no GGUF)
+//     build/dec_moe_parity --q5_0 [--bench]  (only Q5_0-down pairs, widths1..8)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
 //                                                 IQ2_S / IQ3_XXS / IQ3_S gate/up with Q5_1 down, no GGUF)
@@ -562,16 +563,17 @@ int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
-                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n");
+                     "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --kq [--bench]\n       dec_moe_parity --q5_0 [--bench]\n");
         return 2;
     }
-    bool bench = false;
+    bool bench = false, skip_late_h2d = false;
     int stress_n = 0;
     bool stress_dup = false, stress_torn = false;
     unsigned stress_seed = 4242u;
     int stress_warm = 75;
     std::vector<int> layers;
     for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--skip-late-h2d") == 0) { skip_late_h2d = true; continue; }
         if (std::strcmp(argv[i], "--bench") == 0) { bench = true; continue; }
         if (std::strcmp(argv[i], "--stress") == 0 && i + 1 < argc) { stress_n = std::atoi(argv[++i]); continue; }
         if (std::strcmp(argv[i], "--stress-dup") == 0) { stress_dup = true; continue; }
@@ -583,7 +585,10 @@ int main(int argc, char** argv) {
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
     const bool nvfp4 = std::strcmp(argv[1], "--nvfp4") == 0, kq = std::strcmp(argv[1], "--kq") == 0;
-    const bool synth = nvfp4 || kq;
+    const bool q5 = std::strcmp(argv[1], "--q5_0") == 0;
+    const bool synth = nvfp4 || kq || q5;
+    if (skip_late_h2d && !q5) return 2;
+    if (skip_late_h2d) std::puts("Q5_0 sanitizer: excluding the two intentionally late H2D release cases");
     std::unique_ptr<basalt::GgufFile> gguf_p;
     if (!synth) gguf_p = std::make_unique<basalt::GgufFile>(argv[1]);
     int ndev = 0;
@@ -600,6 +605,10 @@ int main(int argc, char** argv) {
         fmt[9] = {21, 8}; fmt[10] = {23, 8};
         fmt[11] = {22, 7}; fmt[12] = {18, 7}; fmt[13] = {21, 7};
         auto_layers = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}; stress_n = 0;
+    }
+    if (q5) {
+        fmt[0] = {16, 6}; fmt[1] = {22, 6}; fmt[2] = {18, 6}; fmt[3] = {23, 6};
+        auto_layers = {0, 1, 2, 3}; layers.clear(); stress_n = 0;
     }
     for (int l = 0; !synth && l < 64; ++l) {
         const basalt::GgufFile& gguf = *gguf_p;
@@ -640,7 +649,7 @@ int main(int argc, char** argv) {
         if (!K::dec_moe_formats_ok(gt, dt, H, FF)) { ++g_fail; continue; }
         // NX distinct experts' blobs; expert id e uses blob e % NX
         constexpr int NX = 48;
-        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : kq ? kq_blobs(L, NX, rng)
+        std::vector<uint8_t> blobs = nvfp4 ? nvfp4_blobs(L, NX, rng) : (kq || q5) ? kq_blobs(L, NX, rng)
                                                                     : std::vector<uint8_t>((size_t) NX * L.bytes);
         for (int x = 0; !synth && x < NX; ++x) {
             const basalt::GgufFile& gguf = *gguf_p;
@@ -771,7 +780,7 @@ int main(int argc, char** argv) {
         float* h_peer = hmap<float>((size_t) K::kDmCap * H);
         float* h_ymiss = hmap<float>((size_t) K::kDmCap * H);
         const size_t xq_stride = (size_t) MT * H / 32 * 36;
-        for (int T : {1, 3, 8}) {
+        for (int T : (q5 ? std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8} : std::vector<int>{1, 3, 8})) {
             const int n = T * (int) KK;
             std::vector<int32_t> ids(n);
             for (int t = 0; t < T; ++t) {
@@ -1177,7 +1186,7 @@ int main(int argc, char** argv) {
                             ck(cudaEventCreate(&e_glue), "event");
                             ck(cudaEventCreate(&e_word), "event");
                             for (int counted = 0; counted < 2; ++counted) {
-                                for (int late = 0; late < 2; ++late) {
+                                for (int late = 0; late < (skip_late_h2d ? 1 : 2); ++late) {
                                     K::DmGlueArgs gl = counted ? gp : gr;
                                     gl.landed = d_lw;
                                     gl.landed_need = d_lw + 1;
@@ -1592,7 +1601,7 @@ int main(int argc, char** argv) {
                 }
                 cudaFree(d_p3);
             }
-            if (bench && T == 3) {
+            if (bench && (q5 || T == 3)) {
                 // eight copies of the blobs (past the L2), the route kernel pointing each call at the next one
                 uint8_t* big = dmal<uint8_t>(8 * blobs.size());
                 for (int c = 0; c < 8; ++c)

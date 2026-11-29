@@ -17,6 +17,7 @@ int vision(Context& context) {
     // Layer 1 carries six `blk.1.ple_*` tensors and the model is wrong without the module.  Everything below is construction - the table
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
+    const std::string& ple_path = o.ple_gguf.empty() ? o.model : o.ple_gguf;
     basalt::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
@@ -37,18 +38,25 @@ int vision(Context& context) {
             pio.keepalive_window_s = 60.0;
             if (pio.mode != basalt::kernels::PleIo::Direct) pio.keepalive_ms = 0;
         }
-        if (!ple_table.open(o.model, err, pio)) {
+        if (!ple_table.open(ple_path, err, pio)) {
             return fatal_start_error(err);
+        }
+        if (!o.ple_gguf.empty()) {
+            if (ple_table.rows() != basalt::kernels::PLE_TABLE_ROWS)
+                return fatal_start_error("external PLE table row count does not match the model hash");
+            basalt::log::info("basalt generate", "PLE override=%s format=%s rows=%llu io=%s",
+                             ple_path.c_str(), ple_table.format(), (unsigned long long) ple_table.rows(),
+                             pio.mode == basalt::kernels::PleIo::Direct ? "direct" : "ram");
         }
         if (pio.mode == basalt::kernels::PleIo::Direct) {
             // --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk can take
             // longer than the stall watchdog's limit for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
-            if (basalt::platform::disk_rotational(o.model, dev) == 1)
+            if (basalt::platform::disk_rotational(ple_path, dev) == 1)
                 basalt::log::warn("basalt generate", "the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes. "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
-                                     "recommended", o.model.c_str(), dev.c_str());
+                                     "recommended", ple_path.c_str(), dev.c_str());
         }
         if (pio.lock)
             basalt::log::info("basalt generate", "PLE table %s (--ple-io ram) in %.1f s",

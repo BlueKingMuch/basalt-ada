@@ -225,8 +225,10 @@ __global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* __res
     for (int i = 0; i < kPer; ++i) {
         const int c = threadIdx.x + i * kThreads;
         const int g = c / kDf2ConvGroup;
-        float acc = (base[c] + dr[g]) * zr[c];
-        if (t > 0) acc += (base[kWidth + c] + dr[kDf2ConvGroups + g]) * zp[c];
+        // the product and its accumulation rounded as written, so that every conv kernel (fused or not) gives one result:
+        // left to contraction, `p * q + r * s` may fuse either product, and sm_89 builds chose differently per kernel
+        float acc = __fmul_rn(base[c] + dr[g], zr[c]);
+        if (t > 0) acc = __fmaf_rn(base[kWidth + c] + dr[kDf2ConvGroups + g], zp[c], acc);
         ar[c] = f2bf16(acc);
         if (yr) yr[c] = acc;
     }
@@ -248,8 +250,8 @@ __global__ void __launch_bounds__(kThreads) conv2_add_kernel(const float* __rest
     for (int i = 0; i < kPer; ++i) {
         const int c = threadIdx.x + i * kThreads;
         const int g = c / kDf2ConvGroup;
-        float acc = (b2[c] + dr[g]) * zr[c];
-        if (t > 0) acc += (b2[kWidth + c] + dr[kDf2ConvGroups + g]) * zp[c];
+        float acc = __fmul_rn(b2[c] + dr[g], zr[c]);   // rounded as written (conv2_pack_kernel)
+        if (t > 0) acc = __fmaf_rn(b2[kWidth + c] + dr[kDf2ConvGroups + g], zp[c], acc);
         xr[c] += acc;
     }
 }
@@ -287,8 +289,8 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
         const int c = tid + j * 512;
         if (c < kWidth) {
             const int g = c / kDf2ConvGroup;
-            float acc = (b0v[j] + dr[g]) * zr[c];
-            if (t > 0) acc += (b1v[j] + dr[kDf2ConvGroups + g]) * zp[c];
+            float acc = __fmul_rn(b0v[j] + dr[g], zr[c]);   // rounded as written (conv2_pack_kernel)
+            if (t > 0) acc = __fmaf_rn(b1v[j] + dr[kDf2ConvGroups + g], zp[c], acc);
             xv[j] = xr[c] + acc;
             xr[c] = xv[j];
             ss = fmaf(xv[j], xv[j], ss);

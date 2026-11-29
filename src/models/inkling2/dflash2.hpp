@@ -57,9 +57,10 @@ public:
     void* fc_p = nullptr;                ///< [2304][9216] Q8 planes (Tensor Core wgemm decode/batch commit)
     float *hidden_norm = nullptr, *norm = nullptr, *mask = nullptr;
     uint16_t *sel_h = nullptr, *pred = nullptr, *succ = nullptr;
-    void* head_fp4 = nullptr;            ///< the batched drafter's NVFP4 planes [head_rows][2304], rows past n_vocab zero
+    void* head_fp4 = nullptr;            ///< NVFP4 planes [head_rows][2304], rows past n_vocab zero (null: Q8 head wgemm)
     float* head_fp4_scale = nullptr;
     int64_t head_rows = 0;               ///< n_vocab rounded up to whole 128-row tiles
+    bool head_planes = true;             ///< whether `head` was converted to q8_planes (false if BASALT_INKLING_DENSE_PLANES=0)
     const void* head = nullptr;          ///< target's Q8 head (q8_planes at runtime after InklingModel::finish)
     const uint16_t* embedding = nullptr; ///< target's BF16 embedding rows (mapped host memory)
     const float* embed_norm = nullptr;   ///< target's F32 embedding RMSNorm weights
@@ -195,7 +196,7 @@ private:
     static constexpr int kHeadDrafts = 4;
     float *x_ = nullptr, *xn_ = nullptr, *z_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr;
-    void *act_a_ = nullptr, *act_h_ = nullptr;
+    void *act_a_ = nullptr, *act_q_ = nullptr, *act_h_ = nullptr;
     void* a4_ = nullptr;                            // a draft pass's rows as FP4 activation planes
     float *gs4_ = nullptr, *amax4_ = nullptr;       // their token scales; the SwiGLU rows' largest values
     basalt::kernels::wgemm::Workspace ws_;
@@ -207,6 +208,7 @@ private:
     float *conf_d_ = nullptr, *conf_h_ = nullptr;
     void* sync_stream_ = nullptr;
     bool synced_ = true;
+    bool blackwell_ = false;                        // Blackwell (major == 12) uses fp4_dense; Ada uses wgemm::gemm
 };
 
 }  // namespace basalt::models::inkling2

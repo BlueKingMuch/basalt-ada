@@ -82,6 +82,7 @@ struct Result {
 
 struct LoadRequest {
     std::vector<std::string> paths;   ///< pack or GGUF shards
+    std::string dspark_file, vision_projector;  ///< optional DeepSeek auxiliary GGUFs
     std::string diag_dump;            ///< diagnostic: directory for per-layer tensor dumps (empty = off)
     int diag_tier_ram = -1;           ///< diagnostic: fixed RAM-tier experts per layer (-1 = sized from free memory)
     int diag_tier_vram = -1;          ///< diagnostic: fixed VRAM-tier experts per layer (-1 = sized from free memory)
@@ -111,6 +112,8 @@ struct LoadRequest {
     int64_t kv_resident = 0;          ///< --kv-resident: K/V cells per attention layer kept in VRAM (0: all)
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
+    double prefill_cpu_gbps = 0;      ///< --prefill-cpu-gbps: the CPU pool's reads of expert weights in a short prompt (0: the model's own)
+    double prefill_cpu_row_us = -1;   ///< --prefill-cpu-row-us: the pool's time per (token, expert) row there (-1: the model's own)
 };
 
 struct DecodeRequest {
@@ -342,6 +345,7 @@ public:
 struct Started {
     std::unique_ptr<LoadedModel> model;
     std::vector<std::unique_ptr<ModelSession>> sessions;
+    std::vector<std::pair<int, double>> card_h2d_gbps;   ///< (CUDA device, probed H2D GB/s) before allocation
 };
 
 /// The texts of the model's own tokens in the pack's vocabulary (a name may hold one `*` for a suffix that differs between files): the defaults of --eos-ids, --turn-token, --image-pad-id,

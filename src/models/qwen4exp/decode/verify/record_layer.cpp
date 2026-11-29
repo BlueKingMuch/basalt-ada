@@ -99,6 +99,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
+    float* const df2_tap =
+        (v_.df2_tap_ != nullptr && l >= 6 && l <= 46 && (l - 6) % 10 == 0)
+            ? (v_.df2_tap_ + (size_t) ((l - 6) / 10) * MT * N)
+            : nullptr;
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
@@ -109,6 +113,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.w_up = (const uint16_t*) wu[half]->data; a.w_inject = (const uint16_t*) wi[half]->data;
             a.eps = EPS; a.lo = v_.lo_ + t * g.hc_lr; a.rs = v_.rs_ + t * HC;
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
+            a.tap_mean = (half == 0 && df2_tap != nullptr) ? (df2_tap + (size_t) t * N) : nullptr;
         }
         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
                             (int) (l * kProfPer + (half == 0 ? 27 : 30)));
@@ -121,6 +126,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         h.w_up = (const uint16_t*) wu[half]->data; h.w_inject = (const uint16_t*) wi[half]->data;
         h.eps = EPS; h.lo = v_.lo_; h.rs = v_.rs_; h.inject_out = inj_out;
         h.mixed = v_.mixed_; h.xn = v_.xn_;
+        h.tap_mean = (half == 0) ? df2_tap : nullptr;
         return h;
     };
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
@@ -133,9 +139,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     // a GDN layer's middle as one persistent kernel (mid_chain.hpp) between the layer's two hc reads: the qkv + z pair,
     // the recurrence and the output projection, bitwise the kernels it replaces
     bool mid_ok = false;
+    bool mid_out = false;
     MidChainArgs ma;
-    if (dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
-        n <= v_.mid_max_t_ && N == 2560 && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+    if (dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ && !gs_ring &&
+        v_.mid_max_t_ > 0 && N == 2560 && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
                         *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
@@ -145,10 +152,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             dense_tc_supported(wout->native_type, (int) ZV) &&
             dense_tc_type_on(wout->native_type)) {
             const int64_t gi = gdn_idx[(size_t) l];
-            ma.T = n;
+            ma.T = std::min(n, v_.mid_max_t_);
             ma.xq = v_.xq_;
             ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
             ma.type_q = wqkv->native_type; ma.type_z = wg->native_type; ma.type_o = wout->native_type;
+            if (v_.batch_rec_) {
+                ma.segs = v_.segb_;
+                ma.state_off = (size_t) gi * gdn_floats;
+            }
             DecRecArgs& ra = ma.rec;
             ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
             ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
@@ -158,7 +169,13 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ra.gate = v_.gate_L_ + (size_t) gi * MT * HV; ra.beta = v_.beta_L_ + (size_t) gi * MT * HV; ra.yq = v_.xq_;
             ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS;
             ma.bo = v_.bo_;
-            mid_ok = mid_chain_supported(ma);
+            const bool layer_mid = mid_chain_supported(ma);
+            if (n <= v_.mid_max_t_) {
+                ma.T = n;
+                mid_ok = layer_mid;
+            } else {
+                mid_out = layer_mid;
+            }
         }
     }
     {
@@ -212,7 +229,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, read_q8, gs_split, mid_out)) return false;
         } else {
             if (!qsa(l, v, read_q8)) return false;
         }
@@ -330,9 +347,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
-        if (v_.dm_->stage_src != nullptr && v_.batch_rec_) {   // batch windows: many rows, many misses
+        if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || n >= 2)) {   // speculative solo & batch windows with enough misses
             ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
-            ra.stage_k = v_.dm_->stage_k;
+            ra.stage_k = v_.dm_->stage_k + l * (kDmCap + 1);
         }
         PdlScope pr(false);   // after the router's kernel: a plain launch
         if (glue_on) {   // the ring's work inside post's gate/up launch, released by the read's counts

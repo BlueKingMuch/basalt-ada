@@ -55,7 +55,9 @@ bool Verifier::finisher_on() const {
            fin_blocks_ > 0;
 }
 
-bool Verifier::lazy_on() const { return finisher_on() && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr; }
+bool Verifier::lazy_on() const {
+    return finisher_on() && !prof_on_ && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr;
+}
 
 // the stage's GDN layers after its first, the lazy ones
 basalt::kernels::GdnCommitLayers Verifier::commit_gdn_lazy_args() const {
@@ -94,7 +96,12 @@ void Verifier::order_after_commit(bool solo) {
 // The commit on its own stream: the epoch's counters, the indexer and PLE commits, then the GDN items from `kCommitBlocks`
 // blocks that claim them one at a time (the next window's finisher claims what is left).
 bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr) return true;
+    const SoloBound want = bound_of(*ss_);
+    if (commit_exec_ != nullptr && commit_bound_ == want) return true;
+    if (commit_exec_ != nullptr) {
+        if (!wait_commit(err)) return false;
+        cudaStreamSynchronize(cm_);
+    }
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -145,12 +152,31 @@ bool Verifier::capture_commit(std::string& err) {
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    if (commit_exec_ != nullptr) {
+        cudaGraphExecUpdateResultInfo info{};
+        if (cudaGraphExecUpdate(commit_exec_, graph, &info) == cudaSuccess &&
+            info.result == cudaGraphExecUpdateSuccess) {
+            cudaGraphDestroy(graph);
+            commit_bound_ = want;
+            return true;
+        }
+        (void) cudaGetLastError();
+        cudaGraphExecDestroy(commit_exec_);
+        commit_exec_ = nullptr;
+        commit_bound_ = {};
+    }
+    if (cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        err = std::string("verify: commit capture: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
     cudaGraphDestroy(graph);
+    commit_bound_ = want;
     return true;
 }
 

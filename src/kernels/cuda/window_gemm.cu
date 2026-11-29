@@ -287,7 +287,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
-        if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0) refuse("NVFP4 rows not a multiple of 128", c);
+        // other row counts only as the first rows of planes of whole 128-row scale tiles, whose scale plane the call names
+        if (c.fmt == Format::Nvfp4 && c.m[i].rows % 128 != 0 && !c.m[i].scales) refuse("NVFP4 rows not a multiple of 128", c);
         if (c.m[i].row_scales && c.fmt != Format::F8) refuse("a scale per row on a matrix other than F8", c);
     }
     const int64_t pr = part_rows(c);

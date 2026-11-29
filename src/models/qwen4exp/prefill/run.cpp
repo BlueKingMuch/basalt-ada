@@ -13,6 +13,10 @@ using namespace detail;
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
+    if (hand_in_ == nullptr && !rows_in_place_ && df2_tap_bf16_ != nullptr && df2_tap_cap_ > 0) {
+        df2_keep0_ = std::max<int64_t>(pos0, pos0 + n - df2_tap_cap_);
+        for (Prefill* np = next_; np != nullptr; np = np->next_) np->df2_keep0_ = df2_keep0_;
+    }
     Run run(*this, tokens, n, pos0, err);
     return run.execute();
 }

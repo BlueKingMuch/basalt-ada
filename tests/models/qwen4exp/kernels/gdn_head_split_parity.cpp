@@ -636,8 +636,11 @@ int main(int argc, char** argv) {
     CK(cudaGetDeviceCount(&ndev));
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, 0));
+    // Below 9.0 the head split is not validated: on 8.9 its slices are bitwise, but in a few type mixes the split's
+    // error against the CPU exceeds the bound relative to the whole layer's (max rel 9.4e-5 against 8.0e-5).
     if (p.major < 9) {
-        std::printf("gdn_head_split_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor);
+        std::printf("gdn_head_split_parity: the head split is validated from compute capability 9.0 (this card %d.%d)\n",
+                    p.major, p.minor);
         return 77;
     }
     g_dev1 = ndev > 1 ? 1 : 0;

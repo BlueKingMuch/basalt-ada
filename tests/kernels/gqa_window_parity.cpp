@@ -222,9 +222,14 @@ int main(int argc, char** argv) {
     std::printf("gqa_window_attn: a deep window's rows bitwise their one-row windows: %s (%d of %d differ)\n",
                 place_diff || !placed ? "NO" : "yes", place_diff, placed);
     if (place_diff || !placed) ++fails;
-    const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's
-    std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash, hash == frozen ? "identical" : "DIFFERENT");
-    if (hash != frozen) ++fails;
+    const unsigned long long frozen = 0x966f4088b1f5f753ull;   // the one-tile kernel's, on compute capability 12
+    // the tensor cores' sums are their architecture's: another card is held to the reference and the row checks above
+    int cc_dev = 0, cc_major = 0;
+    const bool frozen_card = cudaGetDevice(&cc_dev) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev) == cudaSuccess && cc_major == 12;
+    std::printf("gqa_window_attn hash: %016llx (bits against the frozen hash: %s)\n", hash,
+                !frozen_card ? "not compared on this card" : hash == frozen ? "identical" : "DIFFERENT");
+    if (frozen_card && hash != frozen) ++fails;
     // one launch of 64 segments of 5 rows (a batched drafter's blocks at 64 slots, past the 32 segments and 64 rows a
     // launch once took) against each segment alone, bitwise; half in the ring, half in the full cache's windows
     {

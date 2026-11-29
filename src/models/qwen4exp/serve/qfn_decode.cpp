@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "../../../program/serve/decode_loop.hpp"
@@ -48,6 +49,10 @@ void QfnRequest::seed_tiers() {
 }
 
 void QfnRequest::decode_state_begin() {
+    cum_adapt.df2 = runtime_.mtp.is_dflash2();
+    if (runtime_.mtp_on && runtime_.mtp.is_dflash2() && runtime_.mtp.dflash2()) {
+        runtime_.mtp.dflash2()->set_ple_session(runtime_.rsp);
+    }
     drafts = std::vector<int32_t>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0);
     dprob = std::vector<float>((size_t) std::max(runtime_.S, basalt::core::kMtpChainMax), 0.0f);
     sbuf = std::vector<int32_t>((size_t) runtime_.S, 0);
@@ -112,7 +117,10 @@ inline int QfnRequest::draft_window() {
     int T = 1;
         if (held.on) T = held.T;
         else
-        while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+        while (T < runtime_.S_mtp && (!runtime_.mtp.is_dflash2() || T - 1 < n_chain) &&
+               (cum_adapt.df2 ? basalt::core::draft_keep_df2(dprob.data(), T - 1, cum_adapt.th())
+                              : basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())))
+            ++T;
     return T;
 }
 
@@ -264,9 +272,12 @@ inline void QfnRequest::tier_finish() {
 inline bool QfnRequest::run_window(int T, int e0, int& TB) {
         const std::function<int(int32_t*)> guess = [&](int32_t* wb) -> int {
             n_chain = runtime_.mtp.draft_more(n_chain, drafts.data(), dprob.data());   // made beside this window's stage 0
-            if (n_chain <= T || !basalt::core::draft_keep(dprob.data(), T - 1, kPairTheta)) return 0;
+            auto keep = [&](const float* pr, int j, float th) {
+                return cum_adapt.df2 ? basalt::core::draft_keep_df2(pr, j, th) : basalt::core::draft_keep(pr, j, th);
+            };
+            if (n_chain <= T || !keep(dprob.data(), T - 1, kPairTheta)) return 0;
             int tb = 1;
-            while (tb < runtime_.S_mtp && T - 1 + tb < n_chain && basalt::core::draft_keep(dprob.data() + T, tb - 1, cum_adapt.th()))
+            while (tb < runtime_.S_mtp && T - 1 + tb < n_chain && keep(dprob.data() + T, tb - 1, cum_adapt.th()))
                 ++tb;
             if (tb < 2) return 0;
             wb[0] = drafts[(size_t) T - 1];
@@ -399,6 +410,7 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
     basalt::core::decode_gaps().mark(5);
     if (!from_sfx && e0 == 0) cum_adapt.observe(dprob.data(), T - 1, a);
     runtime_.mtp.set_cum_th(cum_adapt.th());
+    if (runtime_.mtp.is_dflash2() && runtime_.mtp.dflash2()) runtime_.mtp.dflash2()->set_cum_th(cum_adapt.th());
     bool drafted = true;
     draft_failed = false;
         if (hold) {
@@ -431,6 +443,13 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
             for (int i = 0; i < TB; ++i) held.win[(size_t) i] = win_b[(size_t) i];
             std::swap(cv, ov);
         } else if (will_draft && runtime_.mtp_on) {
+            if (runtime_.mtp.is_dflash2()) {
+                runtime_.mtp.set_ver_tap(cv->df2_tap(), cv->df2_tap_stride_rows());
+                if (runtime_.mtp.dflash2()) {
+                    runtime_.mtp.dflash2()->set_ple_session(runtime_.rsp);
+                    runtime_.mtp.dflash2()->set_cum_th(pair_hint ? cum_adapt.th() * kPairChainScale : cum_adapt.th());
+                }
+            }
             runtime_.mtp.set_launch_hook(after_launch);
             pair_hint = pair_req && full_ema >= kPairFull;
             runtime_.mtp.set_cum_th(pair_hint ? cum_adapt.th() * kPairChainScale : cum_adapt.th());
@@ -450,6 +469,12 @@ inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, 
                 }
                 tk_valid = true;
             }
+        } else if (!will_draft && runtime_.mtp_on && runtime_.mtp.is_dflash2()) {
+            const int keep = basalt::program::serve::reply_rows(outv.data(), e0, a, produced_n, max_new,
+                                                                runtime_.o.eos_ids, ppl != nullptr).keep;
+            runtime_.mtp.set_ver_tap(cv->df2_tap(), cv->df2_tap_stride_rows());
+            after_launch();
+            if (keep > 0) drafted = runtime_.mtp.prefill(cv->final_R_all(), outv.data(), keep, p, runtime_.err);
         }
     return drafted;
 }

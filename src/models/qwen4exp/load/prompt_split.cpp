@@ -139,7 +139,7 @@ int prompt_split(Context& context) {
         return o.prefill_auto_fit ? std::min<int64_t>(o.prefill_chunk, kMaxAutoChunk) : o.prefill_chunk;
     };
     // the cells before a prompt's end the draft layer attends to (all of them without a window: no split then)
-    const int64_t draft_window = o.mtp.empty() ? 0 : o.mtp_window > 0 ? o.mtp_window + 64 : INT64_MAX / 4;
+    const int64_t draft_window = o.mtp.empty() ? 0 : o.use_dflash2 ? 2048 + 64 : o.mtp_window > 0 ? o.mtp_window + 64 : INT64_MAX / 4;
     constexpr int64_t kSplitRefCells = 131072;   // the longest prompt the start sizes the stages' regions for
     int64_t split_hand_rows = 0;   // the rows each hand-off buffer holds (0 before they exist: a chunk's)
     int64_t split_chunk_cap = 0;   // the longest chunk every stage can hold (0 before they are laid out: no limit)

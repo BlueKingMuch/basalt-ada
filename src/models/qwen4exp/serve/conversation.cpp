@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/conversation.cpp - conversation operations for the persistent engine.
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
@@ -41,7 +42,8 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
                   o.rope.freq_base, o.rope.freq_scale, o.rope.orig_ctx, o.rope.ext_factor, o.rope.attn_factor,
                   o.rope.beta_fast, o.rope.beta_slow, o.cvec_first, o.cvec_last, o.cvec_mode, o.cvec_single);
     std::string text = std::string("basalt conversation state kv ") + o.kv + " rope " +
-                       o.rope.type + num + " mtp " + o.mtp + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+                       o.rope.type + num + " mtp " + o.mtp + " dflash2 " + o.dflash2 + " drafter " + o.drafter +
+                       " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
     for (const auto& [path, scale] : o.cvec_files) text += " cvec " + path + " " + std::to_string(scale);
     uint64_t h = conversation_store_hash(text.data(), text.size(), 1);
     const int64_t geo[] = {g.n_embd, g.n_layers, g.qsa_interval, g.ssm_state_size, g.ssm_v_heads, g.n_head_kv,
@@ -160,6 +162,9 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         basalt::core::SavedConversation image;
         size_t reused_bytes = 0;
         if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
+        if (mtp_on && mtp.is_dflash2() && mtp.dflash2()) {
+            mtp.dflash2()->park_store(mtp.main_store(), live.data(), (int64_t) live.size());
+        }
         if (!basalt::core::conversation_snapshot_save(image, view, *rsp, g, draft0, err,
                 std::move(reuse), &reused_bytes)) return false;
         for (size_t k = 0; k < n_st; ++k) {   // the later stages
@@ -243,6 +248,9 @@ bool QfnRuntime::checkpoint_at(int64_t L, std::vector<ConvCheckpoint>* parts, bo
             part.ids = c.ids;
             if (!gpu_sync_ok() || !checkpoint_save(part, st->ss, g)) return false;
             c.stage_parts.push_back(std::move(part));
+        }
+        if (mtp_on && mtp.is_dflash2() && mtp.dflash2()) {
+            mtp.dflash2()->park_store(mtp.main_store(), c.ids.data(), (int64_t) c.ids.size());
         }
     }
     keep_check(std::move(c));
@@ -438,6 +446,9 @@ bool QfnRuntime::park_one(int b, std::string& e) {
                 basalt::log::warn("basalt serve", "%s's idle conversation stays in VRAM (%s)", who.c_str(), se.c_str());
                 return false;
             }
+            if (mtp_on && mtp.is_dflash2() && mtp.dflash2()) {
+                mtp.dflash2()->park_store(store, ids.data(), (int64_t) ids.size());
+            }
             if (!basalt::core::conversation_memory_admit(basalt::core::conversation_available_memory(), 0, floor)) {
                 basalt::log::info("basalt serve", "%s's idle conversation stays in VRAM: RAM below the %llu MiB floor "
                                   "after its capture", who.c_str(), (unsigned long long) (floor >> 20));
@@ -550,11 +561,20 @@ int QfnRuntime::init_conversations() {
                                ms > 0.0 ? 1000.0 * (double) (at - pp_from) / ms : 0.0);
     };
     sp.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-        std::vector<int32_t> nxt((size_t) T);
-        for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
-        // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-        const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-        if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+        if (mtp_on && mtp.is_dflash2()) {
+            const int64_t r0 = std::max<int64_t>(0, sp.df2_keep0() - p0);
+            if (r0 < T) {
+                const int64_t off = std::max<int64_t>(0, p0 + r0 - sp.df2_keep0());
+                const int64_t rows = std::min<int64_t>(T - r0, sp.df2_tap_cap() - off);
+                if (rows > 0 && !mtp.dflash2()->commit_prefill_bf16((int) off, (int) rows, p0 + r0, e)) return false;
+            }
+        } else {
+            std::vector<int32_t> nxt((size_t) T);
+            for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
+            // batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
+            const bool batched = mtp_on && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+            if (!e.empty() || (mtp_on && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+        }
         // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
         const int64_t done = p0 + T;
         pp_reached = done;

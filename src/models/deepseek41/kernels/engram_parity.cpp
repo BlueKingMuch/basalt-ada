@@ -40,10 +40,12 @@ std::vector<float> run(const Dev<float>& gw, const std::vector<float>& kv, std::
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool no_bench = false;
     std::string fixture, pack;
     int row_type = 20, row_bytes = 144;   // IQ4_NL; a --row-bytes given must be the type's row of 256 values
     for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];
+        if (!std::strcmp(argv[i], "--no-bench")) no_bench = true;
+        else if (!std::strcmp(argv[i], "--fixture") && i + 1 < argc) fixture = argv[++i];
         else if (!std::strcmp(argv[i], "--pack") && i + 1 < argc) pack = argv[++i];
         else if (!std::strcmp(argv[i], "--row-type") && i + 1 < argc) row_type = std::atoi(argv[++i]);
         else if (!std::strcmp(argv[i], "--row-bytes") && i + 1 < argc) row_bytes = std::atoi(argv[++i]);
@@ -98,6 +100,27 @@ int main(int argc, char** argv) {
     std::printf("window/position independence: %s\n", bitwise ? "bitwise identical" : "DIFFERS");
     v.expect(bitwise, "output depends on window width or position");
 
+    // ---- compact prompt: one 2048-row piece plus a partial piece equals a whole apply, guards included.
+    // This is the calculation proof from the prior compact-parity test; planning is checked separately on the CPU.
+    {
+        constexpr int tile = 2048, T = tile + 11;
+        constexpr size_t row = (size_t)HC * D;
+        const auto initial = randn((size_t)(T + 2) * row, 271, 0.5f);
+        Dev<float> reference(initial), sliced(initial);
+        Dev<float> kv(randn((size_t)T * KVW, 272, 0.5f)), gate(randn(row, 273, 0.5f));
+        engram_apply(kv.p, gate.p, nullptr, T, a, reference.p + row, nullptr);
+        for (int t = 0; t < T; t += tile)
+            engram_apply(kv.p + (size_t)t * KVW, gate.p, nullptr, std::min(tile, T - t), a,
+                         sliced.p + (size_t)(t + 1) * row, nullptr);
+        const auto whole = reference.down(), pieces = sliced.down();
+        const bool exact = std::memcmp(whole.data(), pieces.data(), whole.size() * sizeof(float)) == 0 &&
+            std::memcmp(whole.data(), initial.data(), row * sizeof(float)) == 0 &&
+            std::memcmp(whole.data() + (size_t)(T + 1) * row,
+                        initial.data() + (size_t)(T + 1) * row, row * sizeof(float)) == 0;
+        std::printf("compact Engram 2048+11 with guards: %s\n", exact ? "bitwise identical" : "DIFFERS");
+        v.expect(exact, "compact Engram application differs or modifies a guard row");
+    }
+
     // ---- hash: a window-by-window pass equals a whole-sequence pass; dead tokens and the sequence start pad
     EngramHashParams hp;
     hp.token_map.resize(1000);
@@ -128,7 +151,7 @@ int main(int argc, char** argv) {
     }
 
     // ---- microbench
-    for (int T : {1, 4}) {
+    if (!no_bench) for (int T : {1, 4}) {
         Dev<float> dkv(std::vector<float>(kv_h.begin(), kv_h.begin() + (size_t) T * KVW)),
             dx(std::vector<float>(x_h.begin(), x_h.begin() + (size_t) T * HC * D));
         char name[64];

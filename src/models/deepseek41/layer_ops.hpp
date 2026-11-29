@@ -72,6 +72,8 @@ public:
     virtual void trim_positions() {}
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
+    /// Total device KV cache bytes currently backed (window rings plus backed ElasticArray extents); -1 if unknown.
+    virtual int64_t kv_backed_bytes() const { return -1; }
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.
@@ -110,6 +112,21 @@ public:
                                       std::string& err) = 0;
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
+    /// Settles/pumps tier copies for `layer` before launching its graph-captured head.
+    virtual void pre_layer(int layer, int n_tokens) { (void) layer; (void) n_tokens; }
+    /// True when resident VRAM experts for `layer` can be planned & launched inside the head graph.
+    virtual bool can_gpu_vram_plan(int layer) const { (void) layer; return false; }
+    /// Capturable GPU plan construction from router `ids_dev` into device `WindowPlan` (must run before `stage_ids`).
+    virtual void plan_vram_experts(int layer, int n_tokens, const int32_t* ids_dev, void* stream) {
+        (void) layer; (void) n_tokens; (void) ids_dev; (void) stream;
+    }
+    /// Capturable launch of resident VRAM experts planned by `plan_vram_experts`.
+    virtual bool run_vram_experts(int layer, int n_tokens, void* stream, std::string& err) {
+        (void) layer; (void) n_tokens; (void) stream; (void) err;
+        return true;
+    }
+    /// Device allocations owned by the current batched attention workspace.
+    virtual uint64_t batch_device_bytes() const { return 0; }
 };
 
 /// Ops built from the kernel groups' entry points (ops_kernels.cpp).

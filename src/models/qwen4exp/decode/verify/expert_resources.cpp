@@ -103,8 +103,9 @@ bool Verifier::dm_init(std::string& err) {
     }
     // the warm-ups' predictors, quantized once: every layer's router in int8 for the peer's, in 4-bit for the CPU pool's
     const bool cpu_warm = warm_pool_ != nullptr && warm_src_ != nullptr && K <= 16 &&
-                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [&](const basalt::kernels::cpu::NativeFmt& f) {
-                              return f.bytes == lay.fmt[0].bytes && f.down_off == lay.fmt[0].down_off;
+                          (int64_t) lay.fmt.size() == g.n_layers &&
+                          std::all_of(lay.fmt.begin(), lay.fmt.end(), [](const basalt::kernels::cpu::NativeFmt& f) {
+                              return f.bytes > 0 && f.down_off <= f.bytes;
                           });
     std::vector<int8_t> rq_h;
     std::vector<float> rs_h;
@@ -191,8 +192,12 @@ bool Verifier::dm_init(std::string& err) {
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
         w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes = lay.fmt[0].bytes;
-        w->down_off = lay.fmt[0].down_off;
+        w->bytes.resize((size_t) g.n_layers);
+        w->down_off.resize((size_t) g.n_layers);
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            w->bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
+            w->down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
+        }
         w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
         d->warm = w;
     }
@@ -200,24 +205,52 @@ bool Verifier::dm_init(std::string& err) {
     // over PCIe from their RAM copies into staging while the pool reads the rest.  An expert without a mapped RAM copy
     // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
-    // memory at once.
+    // memory at once, priced per layer for mixed-size packs and the measured host-to-device PCIe rate.
     bool stage = d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
-                 warm_src_ != nullptr && staging_ != nullptr && warm_src_->pcie_layer(0) && lay.fmt[0].bytes % 16 == 0;
-    for (int64_t l = 1; stage && l < g.n_layers; ++l) stage = lay.fmt[(size_t) l].bytes == lay.fmt[0].bytes;
-    const int64_t blob = (int64_t) lay.fmt[0].bytes, stride = dec_moe_stage_stride(blob);
+                 warm_src_ != nullptr && staging_ != nullptr && (int64_t) lay.fmt.size() == g.n_layers && lay.max_blob > 0;
+    for (int64_t l = 0; stage && l < g.n_layers; ++l)
+        stage = warm_src_->pcie_layer(l) && lay.fmt[(size_t) l].bytes > 0 && lay.fmt[(size_t) l].bytes % 16 == 0;
+    const int64_t stride = dec_moe_stage_stride((int64_t) lay.max_blob);
     const int stage_slots =
         (int) std::min<int64_t>(kDmStageMax, (int64_t) (kStagingBlobs * (int64_t) lay.max_blob) / stride);
     if (stage && stage_slots >= 1) {
         // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
         // the combine's wait for them
-        constexpr double kPoolBytesPerUs = 45e3, kLinkBytesPerUs = 18e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
-        const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / kLinkBytesPerUs;
-        std::vector<int32_t> kt((size_t) kDmCap + 1, 0);
-        for (int m = 1; m <= kDmCap; ++m) {
-            double best = kPoolFixUs + m * cpu_us;
-            for (int k = 1; k <= std::min(m, stage_slots); ++k) {
-                const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
-                if (t < best) { best = t; kt[(size_t) m] = k; }
+        constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+        const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+        const double link_bpus = link_gbps_ > 0.0 ? link_gbps_ * 1e3 : 18e3;
+        std::vector<int32_t> kt((size_t) g.n_layers * (kDmCap + 1), 0);
+        int min_m = kDmCap;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const auto& f = lay.fmt[(size_t) l];
+            const double blob = (double) f.bytes;
+            double cpu_us = blob / kPoolBytesPerUs;
+            if (!avx512) {
+                // AVX2 pool rates per sub-projection: 2/3-bit i-quant gate/up is unpack-bound (~20-26 GB/s), IQ4_XS
+                // multi-row gate/up reaches ~44-51 GB/s, Q2_0 down ~21 GB/s, and IQ4_NL/Q5_0 down streams near DDR (~43 GB/s).
+                const double gu_b = (double) std::min(f.down_off, f.bytes);
+                const double dn_b = (double) (f.bytes - std::min(f.down_off, f.bytes));
+                const bool i23 = (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22);
+                const double gu_bpus = i23 ? 23e3 : (f.gu_type == 23 ? 44e3 : 40e3);
+                const double dn_bpus = (f.d_type == 42) ? 23e3 : 43e3;
+                cpu_us = std::max(cpu_us, gu_b / gu_bpus + dn_b / dn_bpus);
+            }
+            const double link_us = blob / link_bpus;
+            // CpuWarm prefetches the top CPU-only blobs into L3/V-Cache before the doorbell, giving the pool a head-start
+            // on the first 1-2 misses; simultaneous PCIe DMA also shares host DRAM bandwidth with the CPU pool.
+            const double warm_save_us = d->warm != nullptr ? 35.0 : 0.0;
+            const double contend_us = !avx512 ? 0.25 * (blob / 42e3) : 0.10 * (blob / 45e3);
+            int32_t* ktl = kt.data() + (size_t) l * (kDmCap + 1);
+            for (int m = 1; m <= kDmCap; ++m) {
+                auto pool_time = [&](int cpu_m, int st_k) {
+                    return std::max(kPoolFixUs, kPoolFixUs + cpu_m * cpu_us - warm_save_us) + st_k * contend_us;
+                };
+                double best = pool_time(m, 0);
+                for (int k = 1; k <= std::min(m, stage_slots); ++k) {
+                    const double t = std::max(pool_time(m - k, k), kStageFixUs + k * link_us);
+                    if (t < best) { best = t; ktl[(size_t) m] = k; }
+                }
+                if (ktl[(size_t) m] > 0 && m < min_m) min_m = m;
             }
         }
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
@@ -235,8 +268,9 @@ bool Verifier::dm_init(std::string& err) {
         d->stage_gen = warm_src_->places_generation() + 1;   // read at the first batch window
         d->stage_stride = stride;
         d->stage_blocks = 8;
-        d->stage_min = 1;
-        while (d->stage_min < kDmCap && kt[(size_t) d->stage_min] == 0) ++d->stage_min;
+        d->stage_min = min_m;
+        basalt::log::info("basalt verify", "the verify window's staged share is on (up to %d slots, %.1f GB/s link, from %d misses)",
+                          stage_slots, link_bpus / 1e3, d->stage_min);
     }
     std::string served;
     if (d->pdev >= 0) {
@@ -246,7 +280,8 @@ bool Verifier::dm_init(std::string& err) {
     }
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
     if (d->warm != nullptr)
-        basalt::log::info("basalt verify", "the CPU pool warms its likeliest next-layer expert between doorbells");
+        basalt::log::info("basalt verify", "the CPU pool warms up to %d likeliest next-layer experts between doorbells",
+                          CpuWarm::kMaxBlobs);
     return true;
 }
 

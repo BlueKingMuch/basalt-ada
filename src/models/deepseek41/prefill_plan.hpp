@@ -4,6 +4,7 @@
 
 #include "models/deepseek41/context_policy.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -11,10 +12,16 @@
 namespace basalt::models::deepseek41::prefillp {
 
 constexpr int kMaxChunk = 16384;
+constexpr int kWideChunk = 32768;
+constexpr int kSingleChunkMax = 65535;              // row grids have a 16-bit Y dimension
+inline int single_chunk_cap(int n) {
+    return n > kWideChunk && n <= kSingleChunkMax ? (n + 255) / 256 * 256 : 0;
+}
 constexpr int kHomeChunk = 8192;                   // the chunk a prompt keeps at the full context beside a tier's homes
 constexpr int kMinChunk = 256;
 constexpr uint64_t kMargin = 1ull << 30;           // left free after a long prompt's workspaces
 constexpr uint64_t kShortMargin = 1ull << 28;      // ... and after a short one's, whose memory the tier plans for
+constexpr uint64_t kVisionRoom = 3ull << 29;       // the image encoder's buffers, when the pack carries one
 constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the caches of this many positions
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
@@ -62,8 +69,9 @@ inline uint64_t per_token_bytes(const Dims& d) {
 
 /// (token, slot) rows one expert launch of a chunk handles.
 inline int64_t stage_rows(int64_t n_used, int chunk) {
-    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kShortChunk * n_used;
-    return rows < least ? least : rows > kStageRows ? kStageRows : rows;
+    const int64_t rows = (int64_t) chunk * n_used, least = (int64_t) kMinChunk * n_used;
+    const int64_t capacity = std::max<int64_t>(kStageRows, chunk);
+    return rows < least ? least : rows > capacity ? capacity : rows;
 }
 
 /// Device bytes that do not: the expert launch buffers and the staged blobs, the attention's sub-chunk buffers.
@@ -89,6 +97,20 @@ inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
     return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
 }
 
+/// The compact path keeps the residual in place and reuses one Engram piece.
+inline uint64_t compact_saving(const Dims& d, int chunk) {
+    if (chunk <= kEngramRows) return 0;
+    return sizeof(float) * (4 * (uint64_t)d.n_embd * chunk
+         + (5 * (uint64_t)d.n_embd + (uint64_t)std::max<int64_t>(d.engram_cols, 1))
+           * (chunk - kEngramRows));
+}
+
+/// The extra-wide path also shares the projection temporary between non-overlapping uses.
+inline uint64_t single_chunk_bytes(const Dims& d, int cap, int tokens) {
+    return chunk_bytes(d, cap, tokens) - compact_saving(d, cap)
+           - 3 * sizeof(float) * (uint64_t)d.n_embd * cap;
+}
+
 /// The largest chunk a prompt of `tokens` can use (halving from `max_chunk`, never below `min_chunk`) that leaves `margin` free.
 inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_chunk = kMaxChunk, int min_chunk = kMinChunk) {
     Fit f;
@@ -103,6 +125,48 @@ inline Fit plan_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int t
               " MiB free, the prompt workspaces need " + std::to_string((chunk_bytes(d, min_chunk, tokens) + margin) >> 20) +
               " MiB at the smallest chunk (a smaller --max-context or a smaller expert tier leaves more)";
     return f;
+}
+
+constexpr int kCapStep = 256;   // a planned capacity is a multiple of this many tokens
+
+/// A capacity holding an even share of a prompt of `tokens` over `passes` passes.
+inline int even_cap(int tokens, int passes) {
+    const int share = (tokens + passes - 1) / passes;
+    return std::max(kMinChunk, (share + kCapStep - 1) / kCapStep * kCapStep);
+}
+
+/// The capacity for a prompt of `tokens` that reads it in the fewest passes the free memory allows: the largest multiple
+/// of kCapStep up to `max_cap` whose workspaces leave `margin` free sets the number of passes, then the capacity shrinks
+/// to an even share of the prompt. Every pass reads each expert it routes to once, however many tokens it carries, so
+/// fewer and equal passes read less than full chunks and a short remainder.
+inline Fit plan_even_chunk(const Dims& d, uint64_t free_bytes, uint64_t margin, int tokens, int max_cap = kWideChunk) {
+    Fit f;
+    const auto fits = [&](int c) { return chunk_bytes(d, c, tokens) + margin <= free_bytes; };
+    if (tokens < 1 || !fits(kMinChunk)) {
+        f.error = "not enough free device memory to read this prompt: " + std::to_string(free_bytes >> 20) +
+                  " MiB free, the prompt workspaces need " + std::to_string((chunk_bytes(d, kMinChunk, tokens) + margin) >> 20) +
+                  " MiB at the smallest chunk (a smaller --max-context or a smaller expert tier leaves more)";
+        return f;
+    }
+    // the largest fitting multiple of kCapStep in [kMinChunk, hi]: the workspaces grow with the capacity
+    const int hi = std::max(kMinChunk, std::min(max_cap / kCapStep * kCapStep, even_cap(tokens, 1)));
+    int lo = kMinChunk / kCapStep, up = hi / kCapStep;
+    if (fits(up * kCapStep)) lo = up;
+    while (up - lo > 1) {   // fits(lo), !fits(up)
+        const int m = (lo + up) / 2;
+        if (fits(m * kCapStep)) lo = m;
+        else up = m;
+    }
+    const int largest = lo * kCapStep;
+    f.chunk = even_cap(tokens, (tokens + largest - 1) / largest);
+    return f;
+}
+
+/// The capacity one pass more takes, when the workspaces of `cap` did not fit after all.
+inline int next_even_cap(int tokens, int cap) {
+    const int passes = (tokens + cap - 1) / cap + 1;
+    const int next = even_cap(tokens, passes);
+    return next < cap ? next : cap - kCapStep;
 }
 
 /// Positions the caches keep when a new sequence starts with `backed` positions mapped: all of them when giving the

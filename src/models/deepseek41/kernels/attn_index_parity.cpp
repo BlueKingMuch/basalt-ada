@@ -595,6 +595,7 @@ void bench() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    rng_options(argc,argv);
     Verdict v;
     for (CacheFormat f : {CacheFormat::Fp8, CacheFormat::Fp16}) {
         g_fmt = f;
@@ -605,8 +606,9 @@ int main(int argc, char** argv) {
     test_frozen(v);
     g_fmt = CacheFormat::Fp8;
     test_top_rows(v);
-    bench();
-    bench_top_rows();
+    bool no_bench=false;
+    for(int i=1;i<argc;++i) no_bench=no_bench || !std::strcmp(argv[i],"--no-bench");
+    if(!no_bench) { bench(); bench_top_rows(); }
     (void) argc; (void) argv;
     std::printf(v.failures ? "FAILED (%d)\n" : "PASS\n", v.failures);
     return v.failures ? 1 : 0;

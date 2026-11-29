@@ -301,20 +301,22 @@ bool Runtime::batch_round() {
     constexpr int kShortSpecCap = 16;
     constexpr int kLongSpecCap = 96;
     const int n_act = (int) act.size();
-    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 2 ? 5 : cap;
-    int spec_cap = cap, per_slot_cap = std::min(cap, slot_cap_by_n);
+    const int slot_cap_by_n = n_act >= 24 ? 2 : n_act >= 6 ? 3 : n_act >= 3 ? 5 : n_act == 2 ? 7 : cap;
+    int spec_cap = cap, row_cap = cap, per_slot_cap = std::min(cap, slot_cap_by_n);
     std::vector<SlotWin> wins(act.size());
     bool confident = false;
     std::vector<int> rows(act.size());
     const BSlot& s0 = bs[(size_t) act[0]];
-    if (slot_session(act[0]).own_window(s0.dprob, s0.n_dr) > 0) {
+    const bool own_win = slot_session(act[0]).own_window(s0.dprob, s0.n_dr) > 0;
+    if (own_win) {
+        // Drafters with their own length rule can take uneven shares up to row_cap; batch_fair_shares bounds contention.
         int64_t max_pos = 0;
         for (int i = 0; i < n_act; ++i) max_pos = std::max(max_pos, bs[(size_t) act[(size_t) i]].p);
         spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
-        const int row_cap = std::min(cap, std::max(n_act, spec_cap));
-        per_slot_cap = std::min(row_cap, slot_cap_by_n);
+        row_cap = std::min(cap, std::max(n_act, spec_cap));
+        per_slot_cap = std::min(row_cap, n_act == 1 ? row_cap : slot_cap_by_n);
         for (int i = 0; i < n_act; ++i) {
-            slot_window_begin(act[(size_t) i], wins[(size_t) i], per_slot_cap);
+            slot_window_begin(act[(size_t) i], wins[(size_t) i], row_cap);
             rows[(size_t) i] = wins[(size_t) i].T;
         }
         const std::vector<int> share = batch_fair_shares(rows, row_cap);
@@ -367,8 +369,12 @@ bool Runtime::batch_round() {
             kept.push_back(wins[i].kept);
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take
-            if (confident && wins[i].want > 0) wins[i].want = kSpecMax;
-            else wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+            if (own_win)
+                wins[i].want = std::min(wins[i].want, std::max(0, row_cap - n_act));
+            else if (confident && wins[i].want > 0)
+                wins[i].want = kSpecMax;
+            else
+                wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
             if (wins[i].want > 0) {
                 const BSlot& sl = bs[(size_t) act[i]];
                 ds.push_back(&slot_session(act[i]));

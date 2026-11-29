@@ -406,6 +406,11 @@ void test_top16_and_selector() {
 // and 320 rows. `bench`: us a call at 200064 rows for 4, 64, 256 and 320 draft rows.
 void test_head_screen(bool bench) {
     namespace fd = basalt::prefill::fp4_dense;
+    namespace wg = basalt::kernels::wgemm;
+    int dev_id = 0, cc_major = 0;
+    cudaGetDevice(&dev_id);
+    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, dev_id);
+    const bool blackwell = cc_major >= 12;
     constexpr int kE = kWidth;
     const int V = 128 * 64, D = 320;
     std::vector<uint8_t> q8((size_t) V * (kE / 32) * 34);
@@ -429,11 +434,42 @@ void test_head_screen(bool bench) {
     basalt::kernels::nvfp4p::from_q8(d_q8, V, kE, planes, scale, nullptr);
     const std::vector<float> x = randn((size_t) D * kE, 1.f);
     float* dx = dev(x);
-    void* act = zeros<uint8_t>(fd::act_bytes(D, kE));
-    float* gs = zeros<float>(D);
     float* logits = zeros<float>((size_t) D * V);
-    fd::quantize(dx, D, kE, kE, act, gs, nullptr);
-    fd::product(planes, scale, V, kE, act, gs, D, logits, V, false, nullptr);
+    void* act = nullptr;
+    float* gs = nullptr;
+    uint16_t* act16 = nullptr;
+    wg::Workspace ws;
+    size_t part_floats = 0, ticket_cnt = 0;
+    const uint8_t* sc_ptr = static_cast<const uint8_t*>(planes) + basalt::kernels::nvfp4p::scale_offset(V, kE);
+    const auto wg_head_call = [&](float* dst) {
+        wg::Call c;
+        c.fmt = wg::Format::Nvfp4;
+        c.K = kE;
+        c.m[0].w = static_cast<const uint8_t*>(planes);
+        c.m[0].scales = sc_ptr;
+        c.m[0].scale = scale;
+        c.m[0].rows = V;
+        c.m[0].y = dst;
+        c.m[0].ld_y = V;
+        return c;
+    };
+    if (blackwell) {
+        act = zeros<uint8_t>(fd::act_bytes(D, kE));
+        gs = zeros<float>(D);
+        fd::quantize(dx, D, kE, kE, act, gs, nullptr);
+        fd::product(planes, scale, V, kE, act, gs, D, logits, V, false, nullptr);
+    } else {
+        act16 = zeros<uint16_t>((size_t) D * kE);
+        wg::pack(dx, kE, kE, D, act16, nullptr);
+        wg::Call c0 = wg_head_call(logits);
+        wg::workspace_need(c0, part_floats, ticket_cnt);
+        const int CG = (D + wg::kRows - 1) / wg::kRows;
+        ws.partial_floats = (size_t) CG * part_floats;
+        ws.tickets_n = (size_t) CG * std::max<size_t>(ticket_cnt, 1);
+        ws.partial = zeros<float>(ws.partial_floats);
+        ws.tickets = zeros<int32_t>(ws.tickets_n);
+        wg::gemm(c0, act16, D, ws, nullptr);
+    }
     const std::vector<float> got = host(logits, (size_t) 4 * V);
     std::vector<double> ref((size_t) 4 * V);
     for (int t = 0; t < 4; ++t)
@@ -442,17 +478,24 @@ void test_head_screen(bool bench) {
             for (int k = 0; k < kE; ++k) acc += wdeq[(size_t) r * kE + k] * x[(size_t) t * kE + k];
             ref[(size_t) t * V + r] = acc;
         }
-    check_close("head screen (W4A4) vs the Q8 head, double", got, ref, 0.15);
-    // a row's bits at 1 and 64 rows a call, against the 320-row call
+    check_close(blackwell ? "head screen (W4A4) vs the Q8 head, double" : "head screen (wgemm NVFP4) vs the Q8 head, double",
+                got, ref, 0.15);
     const std::vector<float> all = host(logits, (size_t) D * V);
     bool same = true;
     for (const int n : {1, 64}) {
         float* l2 = zeros<float>((size_t) n * V);
-        void* a2 = zeros<uint8_t>(fd::act_bytes(n, kE));
-        float* g2 = zeros<float>(n);
-        fd::quantize(dx, n, kE, kE, a2, g2, nullptr);
-        fd::product(planes, scale, V, kE, a2, g2, n, l2, V, false, nullptr);
+        if (blackwell) {
+            void* a2 = zeros<uint8_t>(fd::act_bytes(n, kE));
+            float* g2 = zeros<float>(n);
+            fd::quantize(dx, n, kE, kE, a2, g2, nullptr);
+            fd::product(planes, scale, V, kE, a2, g2, n, l2, V, false, nullptr);
+            cudaFree(a2);
+            cudaFree(g2);
+        } else {
+            wg::gemm(wg_head_call(l2), act16, n, ws, nullptr);
+        }
         same = same && host(l2, (size_t) n * V) == std::vector<float>(all.begin(), all.begin() + (size_t) n * V);
+        cudaFree(l2);
     }
     std::printf("  %-44s %s\n", "head screen: rows at 1 / 64 / 320 a call", same ? "bitwise PASS" : "FAIL");
     if (!same) ++failures;
@@ -461,13 +504,48 @@ void test_head_screen(bool bench) {
         void* pb = zeros<uint8_t>(basalt::kernels::nvfp4p::bytes(VB, kE));
         cudaMemset(pb, 0x22, basalt::kernels::nvfp4p::bytes(VB, kE));   // finite codes and scales
         float* lb = zeros<float>((size_t) D * VB);
+        const uint8_t* pb_sc = static_cast<const uint8_t*>(pb) + basalt::kernels::nvfp4p::scale_offset(VB, kE);
+        wg::Workspace wsb;
+        if (!blackwell) {
+            wg::Call cb;
+            cb.fmt = wg::Format::Nvfp4;
+            cb.K = kE;
+            cb.m[0].w = static_cast<const uint8_t*>(pb);
+            cb.m[0].scales = pb_sc;
+            cb.m[0].scale = scale;
+            cb.m[0].rows = VB;
+            cb.m[0].y = lb;
+            cb.m[0].ld_y = VB;
+            size_t pf = 0, tc = 0;
+            wg::workspace_need(cb, pf, tc);
+            const int CG = (D + wg::kRows - 1) / wg::kRows;
+            wsb.partial_floats = (size_t) CG * pf;
+            wsb.tickets_n = (size_t) CG * std::max<size_t>(tc, 1);
+            wsb.partial = zeros<float>(wsb.partial_floats);
+            wsb.tickets = zeros<int32_t>(wsb.tickets_n);
+        }
         for (const int n : {4, 64, 256, 320}) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);
             cudaEventCreate(&e1);
-            fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
+            auto run_b = [&] {
+                if (blackwell) fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
+                else {
+                    wg::Call cb;
+                    cb.fmt = wg::Format::Nvfp4;
+                    cb.K = kE;
+                    cb.m[0].w = static_cast<const uint8_t*>(pb);
+                    cb.m[0].scales = pb_sc;
+                    cb.m[0].scale = scale;
+                    cb.m[0].rows = VB;
+                    cb.m[0].y = lb;
+                    cb.m[0].ld_y = VB;
+                    wg::gemm(cb, act16, n, wsb, nullptr);
+                }
+            };
+            run_b();
             cudaEventRecord(e0);
-            for (int i = 0; i < 20; ++i) fd::product(pb, scale, VB, kE, act, gs, n, lb, VB, false, nullptr);
+            for (int i = 0; i < 20; ++i) run_b();
             cudaEventRecord(e1);
             cudaEventSynchronize(e1);
             float ms = 0;
@@ -476,7 +554,17 @@ void test_head_screen(bool bench) {
             std::printf("  bench head screen %d x %d: %.1f us, %.0f TFLOP/s, %.0f GB/s of planes\n", VB, n, us,
                         2.0 * VB * kE * n / (us * 1e6), (double) basalt::kernels::nvfp4p::bytes(VB, kE) / (us * 1e3));
         }
+        if (wsb.partial) cudaFree(wsb.partial);
+        if (wsb.tickets) cudaFree(wsb.tickets);
+        cudaFree(pb);
+        cudaFree(lb);
     }
+    if (act) cudaFree(act);
+    if (gs) cudaFree(gs);
+    if (act16) cudaFree(act16);
+    if (ws.partial) cudaFree(ws.partial);
+    if (ws.tickets) cudaFree(ws.tickets);
+    cudaFree(d_q8); cudaFree(planes); cudaFree(scale); cudaFree(dx); cudaFree(logits);
 }
 
 int main(int argc, char** argv) {

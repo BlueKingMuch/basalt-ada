@@ -222,12 +222,29 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     // Engram
     if (const Json* ej = meta.get("engram"); ej && ej->is_object()) {
         EngramInfo& e = p.engram;
-        const Json* sec_j = ej->get("section");
-        const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
-        const core::ModelFile::Section* sec = p.file.find(sec_name);
-        if (!sec) {
-            err = path + ": meta.engram names a missing section";
-            return false;
+        const core::ModelFile::Section* sec = nullptr;
+        if (const Json* tables = ej->get("external_fp8")) {
+            if (!tables->is_array() || tables->items.empty() || num_or(ej->get("type_id"), 0) != kEngramExternalFp8) {
+                err = path + ": malformed external FP8 Engram descriptors";
+                return false;
+            }
+            for (const Json& t : tables->items) {
+                const Json *file = t.get("path"), *rows = t.get("rows"), *w = t.get("weights_offset"), *s = t.get("scales_offset");
+                if (!file || !file->is_string() || !rows || !w || !s || !rows->is_number() || !w->is_number() || !s->is_number()) {
+                    err = path + ": missing external Engram file range";
+                    return false;
+                }
+                e.external_fp8.push_back({file->s, rows->u64(), w->u64(), s->u64()});
+            }
+        } else {
+            const Json* sec_j = ej->get("section");
+            const std::string sec_name = sec_j && sec_j->is_string() ? sec_j->s : "engram";
+            sec = p.file.find(sec_name);
+            if (!sec) {
+                err = path + ": meta.engram names a missing section";
+                return false;
+            }
+            e.file_offset = sec->offset;
         }
         const Json *rows_j = ej->get("rows"), *rb_j = ej->get("row_bytes"), *rv_j = ej->get("row_values");
         if (!rows_j || rows_j->type != Json::Type::Int || rows_j->neg ||
@@ -236,7 +253,6 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": meta.engram is missing rows, row_bytes or row_values";
             return false;
         }
-        e.file_offset = sec->offset;
         e.rows = rows_j->u64();
         const uint64_t row_bytes_u = rb_j->u64();
         const uint64_t row_values_u = rv_j->u64();
@@ -249,11 +265,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         const size_t want = engram_row_bytes(e.type, e.row_values);   // the whole row: blocks of 32 values, or of 256
         if (want == 0 || row_bytes_u != want) {
             err = path + ": the Engram rows are type " + std::to_string(e.type) + " of " + std::to_string(row_bytes_u) +
-                  " bytes; IQ4_NL, Q5_K, Q6_K, MXFP4 and MXFP8 rows are read";
+                  " bytes; IQ4_NL, Q5_K, external FP8, Q6_K, MXFP4 and MXFP8 rows are read";
             return false;
         }
         e.row_bytes = (uint32_t) row_bytes_u;
-        if (e.rows > sec->bytes / (uint64_t) e.row_bytes) {
+        if (e.external_fp8.empty() && e.rows > sec->bytes / (uint64_t) e.row_bytes) {
             err = path + ": meta.engram rows exceed its section size";
             return false;
         }
@@ -264,6 +280,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                 return false;
             }
             e.layers.push_back(l);
+        }
+        if ((!e.external_fp8.empty() && e.external_fp8.size() != e.layers.size()) ||
+            (e.type == kEngramExternalFp8 && e.external_fp8.empty())) {
+            err = path + ": external Engram layer geometry mismatch";
+            return false;
         }
         EngramHashParams& h = e.hash;
         h.n_gram = (int) num_or(ej->get("ple.ngram_size"), 4);
@@ -282,14 +303,38 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             err = path + ": the Engram hash arrays do not match its layer count";
             return false;
         }
-        for (size_t i = 0; i < h.primes.size(); ++i) {
-            if (h.primes[i] == 0) {
-                err = path + ": meta.engram has a zero head vocab size";
+        if (!e.external_fp8.empty()) {
+            uint64_t base = 0;
+            for (size_t i = 0; i < e.external_fp8.size(); ++i) {
+                const uint64_t rows = e.external_fp8[i].rows;
+                if (!rows || base > e.rows || rows > e.rows - base) {
+                    err = path + ": invalid external Engram row ranges";
+                    return false;
+                }
+                for (int c = 0; c < h.n_cols(); ++c) {
+                    const size_t at = i * (size_t) h.n_cols() + c;
+                    if (!h.primes[at] || h.offsets[at] < base || h.offsets[at] - base >= rows ||
+                        h.primes[at] > rows - (h.offsets[at] - base)) {
+                        err = path + ": Engram hash addresses a different external layer";
+                        return false;
+                    }
+                }
+                base += rows;
+            }
+            if (base != e.rows || e.rows > INT32_MAX) {
+                err = path + ": external Engram rows exceed signed hash range";
                 return false;
             }
-            if (h.offsets[i] > e.rows || h.primes[i] > e.rows - h.offsets[i]) {
-                err = path + ": meta.engram head range exceeds table rows";
-                return false;
+        } else {
+            for (size_t i = 0; i < h.primes.size(); ++i) {
+                if (h.primes[i] == 0) {
+                    err = path + ": meta.engram has a zero head vocab size";
+                    return false;
+                }
+                if (h.offsets[i] > e.rows || h.primes[i] > e.rows - h.offsets[i]) {
+                    err = path + ": meta.engram head range exceeds table rows";
+                    return false;
+                }
             }
         }
         std::vector<uint8_t> raw;

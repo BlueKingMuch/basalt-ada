@@ -38,7 +38,7 @@ int layer_plan(Context& context) {
     // the first stage books room for the drafter and its head copy, the last for the head.  All of these allocations are
     // already made before a stage's cache is sized, so what has to be held back here is the windows and, on those
     // stages, the drafter and the head.
-    const int64_t kWindowMib = 96;       // the verify windows, with margin
+    const int64_t kWindowMib = o.batch > 0 ? 144 : 96;   // the verify windows, with margin
     const int64_t kDrafterMib = 1000;    // the MTP drafter and its copy of the head, on the first stage
     const int64_t kHeadMib = 600;        // the head, on the last stage
     auto stage_room = [&](int dev, bool later, int64_t extra_mib) -> int64_t {

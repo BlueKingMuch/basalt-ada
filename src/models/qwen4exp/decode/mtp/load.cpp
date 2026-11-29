@@ -139,6 +139,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (windowed && n_stores_ > 0) ring = store_ring * s.page_size;
     // K8V4 never applies to the drafter: its own attention paths (below, and src/core/verify/) handle whole formats
     // only, whatever ring shape it takes (a window, or -1: fully resident).
+    const int64_t kv_elastic_was = qsa_kv_elastic();
     uint64_t sb = 0;
     {
         struct KvFlagGuard {
@@ -149,12 +150,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 qsa_set_kv_hybrid(hybrid);
                 qsa_set_kv_elastic(elastic);
             }
-        } kv_flags{qsa_kv_hybrid(), qsa_kv_int8(), qsa_kv_elastic()};
+        } kv_flags{qsa_kv_hybrid(), qsa_kv_int8(), kv_elastic_was};
         qsa_set_kv_hybrid(false);
         if (kv_flags.hybrid) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
-        // the draft K/V is elastic like the layers' (its arena grows and shrinks with the session's), except where a
-        // store per batch slot copies whole pools
-        if (n_stores_ > 0) qsa_set_kv_elastic(0);
         sb = qsa_state_bytes(g, max_cells, false, ring);
         if (cudaMalloc(&state_arena_, sb) != cudaSuccess) {
             state_arena_ = nullptr;
@@ -188,6 +186,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     vram_ += sb;
     cur_ = n_stores_;
     uint64_t draft_kv_bytes = sb;
+    uint64_t draft_kv_max = sb;
     if (n_stores_ > 0) {   // one K/V per slot beside the working one (batch windows)
         KvArr lay[4];
         const int na = kv_layout(lay);
@@ -204,18 +203,44 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int64_t ring_pages = store_ring > 0 ? store_ring : st_.n_pages;
             store_ring_.assign((size_t) n_stores_ + 1, 0);
             for (size_t id = 0; id < stores_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
-            for (size_t id = 0; id < stores_.size(); ++id)
-                for (int i = 0; i < na; ++i) {
-                    auto& st = stores_[id];
-                    const uint64_t bytes = (uint64_t) store_ring_[id] * lay[i].page_bytes;
-                    if (cudaMalloc(&st[(size_t) i], bytes) != cudaSuccess) { err = "mtp: the slots' K/V do not fit"; return false; }
-                    cudaMemset(st[(size_t) i], 0, bytes);
-                    vram_ += bytes;
-                    draft_kv_bytes += bytes;
+            if (st_.kv_arena != nullptr) {
+                const bool seg_ok = st_.kv_mode == 0 && !st_.kv_q4 && !st_.kv_rot &&
+                                    basalt::kernels::qsa_dec_fused_supported(s) &&
+                                    basalt::kernels::qsa_dec_attn_supported(qsa_attn_pools(st_), s);
+                std::vector<uint64_t> pb((size_t) na);
+                for (int i = 0; i < na; ++i) pb[(size_t) i] = lay[i].page_bytes;
+                store_arenas_.resize((size_t) n_stores_ + 1);
+                for (int id = 0; id <= n_stores_; ++id) {
+                    const bool lazy_main = (id == n_stores_ && seg_ok);
+                    const int64_t ar_pages = std::max<int64_t>(1, store_ring_[(size_t) id]);
+                    auto ar = std::make_unique<KvArena>();
+                    if (!ar->open(pb, ar_pages, ps0, err)) return false;
+                    ar->set_extent_cells(kv_elastic_was);
+                    const int64_t init_cells = lazy_main ? 0 : std::min<int64_t>(kv_elastic_was, ar_pages * ps0);
+                    if (!ar->map(init_cells, err)) return false;
+                    for (int i = 0; i < na; ++i) stores_[(size_t) id][(size_t) i] = ar->array((size_t) i);
+                    draft_kv_bytes += ar->mapped_bytes();
+                    if (!lazy_main) draft_kv_max += ar->bytes_for(ar->max_cells());
+                    if (id < (int) slot_ss_.size() && slot_ss_[(size_t) id] != nullptr)
+                        slot_ss_[(size_t) id]->kv_extra.push_back(ar.get());
+                    else if (!lazy_main)
+                        ss.kv_extra.push_back(ar.get());
+                    store_arenas_[(size_t) id] = std::move(ar);
                 }
+            } else {
+                for (size_t id = 0; id < stores_.size(); ++id)
+                    for (int i = 0; i < na; ++i) {
+                        auto& st = stores_[id];
+                        const uint64_t bytes = (uint64_t) store_ring_[id] * lay[i].page_bytes;
+                        if (cudaMalloc(&st[(size_t) i], bytes) != cudaSuccess) { err = "mtp: the slots' K/V do not fit"; return false; }
+                        cudaMemset(st[(size_t) i], 0, bytes);
+                        vram_ += bytes;
+                        draft_kv_bytes += bytes;
+                        draft_kv_max += bytes;
+                    }
+            }
         }
     }
-    uint64_t draft_kv_max = draft_kv_bytes;
     if (st_.kv_arena != nullptr) {   // the elastic working K/V: what is backed now, and what the whole context takes
         draft_kv_bytes += st_.kv_arena->mapped_bytes();
         draft_kv_max += st_.kv_arena->bytes_for(st_.kv_arena->max_cells());
@@ -223,46 +248,60 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     LoadProgress::kv(LoadProgress::cuda(device_), draft_kv_bytes, max_cells, "draft", draft_kv_max);
 
     // ---- buffers
+    batch_max_t_ = n_stores_ > 0 ? std::max(max_t, basalt::kernels::kVerifyMaxT) : max_t;
+    const int s_max = n_stores_ > 0 ? std::min(n_stores_, kMtpBatchMaxS) : 1;
     window_ = (window > 0 && window < max_cells) ? window : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) basalt::kernels::qsa_decode_attn_scratch_floats(cap_, s);
-    const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
+    const uint64_t TB = (uint64_t) batch_max_t_, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
-    bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
+    const uint64_t R2 = std::max<uint64_t>(2 * (uint64_t) max_t, TB + 2 * (uint64_t) kMtpBatchMaxS);
+    const int xq_cols = std::max(8, batch_max_t_);
+    bool ok = mapped((TB + kMtpBatchMaxS * kMtpChainMax) * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
-              mapped(64, (void**) &h_row_, (void**) &m_row_) &&
-              mapped(T * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
-              mapped(T * 4 + 64, (void**) &h_prob_, (void**) &m_prob_);
+              mapped(256, (void**) &h_row_, (void**) &m_row_) &&
+              mapped((TB + kMtpBatchMaxS * kMtpChainMax) * 4 + 64, (void**) &h_out_, (void**) &m_out_) &&
+              mapped((TB + kMtpBatchMaxS * kMtpChainMax) * 4 + 64, (void**) &h_prob_, (void**) &m_prob_) &&
+              (n_stores_ == 0 || mapped((size_t) (6 * basalt::kernels::kQsaSegMaxRows) * sizeof(basalt::kernels::QsaSeg),
+                                        (void**) &h_qseg_, (void**) &m_qseg_));
     if (!ok) { err = "mtp: mapped staging failed"; return false; }
     auto carve = [&](Bump& b) {
-        tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
-        ident_ = b.take<int32_t>(T * (uint64_t) cap_);
-        Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
-        emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
-        hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
-        mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
-        lo_ = b.take<float>(T * (uint64_t) g.hc_lr); rs_ = b.take<float>(T * HC); bo_ = b.take<float>(T * N);
-        xn_ = b.take<float>(T * HC * N);
-        xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), 8));
-        xq2_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), 8));
+        tok_ = b.take<int32_t>(TB); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(8);
+        ident_ = b.take<int32_t>(TB * (uint64_t) cap_);
+        Rin_ = b.take<float>(TB * HC * N); R_ = b.take<float>(TB * HC * N);
+        emb_ = b.take<float>(TB * N); en_ = b.take<float>(TB * N); e2_ = b.take<float>(TB * N);
+        hn_ = b.take<float>(TB * HC * N); h2_ = b.take<float>(TB * HC * N);
+        mixed_ = b.take<float>(TB * N); inj_ = b.take<float>(TB * HC); inj2_ = b.take<float>(TB * HC);
+        lo_ = b.take<float>(TB * (uint64_t) g.hc_lr); rs_ = b.take<float>(TB * HC); bo_ = b.take<float>(TB * N);
+        xn_ = b.take<float>(TB * HC * N);
+        xq_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), xq_cols));
+        xq2_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) (NH * HD), xq_cols));
         xqr_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, 1));
-        qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
-        kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
-        attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
-        logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
-        shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
-        sample_ = b.take<float>(T * N);
-        hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
-        grp_ptr_ = b.take<unsigned long long>(T * K); grp_start_ = b.take<int32_t>(T * K + 1);
+        qfull_ = b.take<float>(TB * NH * 2 * HD); qcur_ = b.take<float>(TB * NH * HD);
+        kcur_ = b.take<float>(TB * NKV * HD); vcur_ = b.take<float>(TB * NKV * HD);
+        attn_ = b.take<float>(TB * NH * HD); attn32_ = b.take<float>(TB * NH * HD);
+        attn_scratch_ = b.take<float>((uint64_t) s_max * (uint64_t) attn_scratch_floats_);
+        logits_ = b.take<float>(TB * (uint64_t) g.n_expert); w_ = b.take<float>(TB * K); ids_ = b.take<int32_t>(TB * K);
+        shared_ = b.take<float>(TB * N); parts_ = b.take<float>(TB * K * N); y_ = b.take<float>(TB * N);
+        sample_ = b.take<float>(TB * N);
+        hit_slot_ = b.take<int32_t>(TB * K); hit_dst_ = b.take<int32_t>(TB * K); hit_count_ = b.take<int32_t>(4);
+        grp_ptr_ = b.take<unsigned long long>(TB * K); grp_start_ = b.take<int32_t>(TB * K + 1);
         grp_counts_ = b.take<int32_t>(4);
-        hit_xq_ = b.take<uint8_t>(T * (N / 32) * 34); hit_xs_ = b.take<float>(T * (N / 32));
-        hit_scratch_ = b.take<uint8_t>(basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff));
+        hit_xq_ = b.take<uint8_t>(TB * (N / 32) * 34); hit_xs_ = b.take<float>(TB * (N / 32));
+        hit_scratch_ = b.take<uint8_t>(basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (TB * K), g.n_embd, g.n_ff));
         sh_scratch_ = (float*) b.take<uint8_t>(basalt::kernels::shared_expert_scratch_bytes(g.n_ff));
-        out_ids_ = b.take<int32_t>(T + 4);
-        probs_ = b.take<float>(T + 4);
+        sh_gate_ = b.take<float>((uint64_t) s_max * (uint64_t) g.n_ff);
+        sh_up_ = b.take<float>((uint64_t) s_max * (uint64_t) g.n_ff);
+        sh_g_ = b.take<float>((uint64_t) s_max + 4);
+        if (n_stores_ > 0) {
+            d_qrows_ = b.take<basalt::kernels::QsaSeg>(2 * basalt::kernels::kQsaSegMaxRows);
+            d_qsegs_ = d_qrows_ ? d_qrows_ + basalt::kernels::kQsaSegMaxRows : nullptr;
+            d_qslots_ = b.take<basalt::kernels::QsaSegSlot>((uint64_t) n_stores_ + 1);
+            store_pt_all_ = b.take<int32_t>((uint64_t) (n_stores_ + 1) * (uint64_t) st_.n_pages);
+        }
+        out_ids_ = b.take<int32_t>(TB + 4);
+        probs_ = b.take<float>(TB + 4);
         dummy_inj_ = b.take<float>(HC);
     };
     Bump count;
@@ -274,8 +313,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     carve(real);
     vram_ += count.used;
     if (n_stores_ > 0) {
-        if (cudaMalloc((void**) &rstage_, T * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
-        vram_ += T * HC * N * sizeof(float);
+        if (cudaMalloc((void**) &rstage_, TB * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
+        vram_ += TB * HC * N * sizeof(float);
         if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
         vram_ += kKeepRows * HC * N * sizeof(float);
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
@@ -285,10 +324,34 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             if (cudaMalloc((void**) &r, (size_t) kPendRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
             vram_ += (uint64_t) kPendRows * HC * N * sizeof(float);
         }
+        std::vector<basalt::kernels::QsaSegSlot> hslots((size_t) n_stores_ + 1);
+        std::vector<int32_t> hpt((size_t) st_.n_pages);
+        for (int id = 0; id <= n_stores_; ++id) {
+            const int64_t ring_p = store_ring_[(size_t) id];
+            for (int64_t p = 0; p < st_.n_pages; ++p)
+                hpt[(size_t) p] = (int32_t) (ring_p > 0 ? p % ring_p : p);
+            int32_t* pt_dev = store_pt_all_ + (size_t) id * (size_t) st_.n_pages;
+            basalt::core::device_copy(pt_dev, hpt.data(), hpt.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            basalt::kernels::QsaSegSlot& sl = hslots[(size_t) id];
+            if (st_.kv_int8) {
+                sl.k_q = (int8_t*) stores_[(size_t) id][0];
+                sl.v_q = (int8_t*) stores_[(size_t) id][1];
+                sl.k_scale = (uint16_t*) stores_[(size_t) id][2];
+                sl.v_scale = (uint16_t*) stores_[(size_t) id][3];
+            } else {
+                sl.k_pool = (uint16_t*) stores_[(size_t) id][0];
+                sl.v_pool = (uint16_t*) stores_[(size_t) id][1];
+            }
+            sl.page_table = pt_dev;
+            sl.max_cells = (int32_t) std::min<int64_t>(st_.max_cells, store_pages_[(size_t) id] * s.page_size);
+            sl.mrope_off = (int32_t) slot_mrope_off(id);
+        }
+        basalt::core::device_copy(d_qslots_, hslots.data(), hslots.size() * sizeof(basalt::kernels::QsaSegSlot),
+                                  cudaMemcpyHostToDevice);
     }
     {
-        std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
-        for (uint64_t t = 0; t < T; ++t)
+        std::vector<int32_t> id((size_t) (TB * (uint64_t) cap_));
+        for (uint64_t t = 0; t < TB; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
         basalt::core::device_copy(ident_, id.data(), id.size() * 4, cudaMemcpyHostToDevice);
     }

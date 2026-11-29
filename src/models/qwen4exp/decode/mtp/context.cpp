@@ -21,6 +21,7 @@ void MtpDrafter::note_candidates(const int32_t* ids, int n) {
 }
 
 void MtpDrafter::begin_request(const int64_t* prompt, int64_t n) {
+    if (df2_) { df2_->begin_request(prompt, n); return; }
     if (n_xcap_ == 0) return;
     const OnDevice on_device(device_);
     for (int32_t t : xlist_) in_sub_[(size_t) t] = 0;

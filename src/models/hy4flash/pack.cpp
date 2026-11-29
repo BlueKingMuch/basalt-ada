@@ -208,20 +208,32 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
 
     if (const Json* ej = meta.get("engram"); ej && ej->is_object()) {
         EngramInfo& e = p.engram;
+        // type 110: Strata's rows (an f32 scale and int8 values, 40 to a 4 KiB page), left in its Engram file
+        const bool strata = num_or(ej->get("type_id"), 0) == 110;
         const Json* sj = ej->get("section");
-        const core::ModelFile::Section* sec = p.file.find(sj && sj->is_string() ? sj->s : "engram");
+        const core::ModelFile::Section* sec = strata ? nullptr : p.file.find(sj && sj->is_string() ? sj->s : "engram");
+        const Json* ext = ej->get("external");
         const Json *rj = ej->get("rows"), *rbj = ej->get("row_bytes"), *rvj = ej->get("row_values");
-        if (!sec || num_or(ej->get("type_id"), 0) != 43 || !rj || !rj->is_number() || rj->neg ||
-            !rbj || !rbj->is_number() || rbj->neg || !rvj || !rvj->is_number() || rvj->neg) {
-            err = path + ": meta.engram has no section, missing table geometry, or is not F8_E4M3 rows";
+        const Json *foj = ej->get("file_offset"), *rppj = ej->get("rows_per_page");
+        if ((strata ? !(ext && ext->is_string() && foj && foj->is_number() && !foj->neg && rppj && rppj->is_number() && !rppj->neg)
+                    : (!sec || num_or(ej->get("type_id"), 0) != 43)) ||
+            !rj || !rj->is_number() || rj->neg ||
+            !rbj || !rbj->is_number() || rbj->neg ||
+            !rvj || !rvj->is_number() || rvj->neg) {
+            err = path + ": meta.engram has no section, missing table geometry, or is not F8_E4M3 rows (or Strata's rows with their file)";
             return false;
         }
         e.present = true;
-        e.file_offset = sec->offset;
+        e.file_offset = strata ? foj->u64() : sec->offset;
         e.rows = rj->u64();
         const uint64_t rb = rbj->u64(), rv = rvj->u64();
         e.row_bytes = (uint32_t) rb;
         e.row_values = (int) rv;
+        if (strata) {
+            e.path = ext->s;
+            e.rows_per_page = (uint32_t) rppj->u64();
+            e.scaled_rows = true;
+        }
         for (double d : numbers(ej->get("ple.layers"))) e.layers.push_back((int) d);
         e.n_gram = (int) num_or(ej->get("ple.ngram_size"), 3);
         e.n_head = (int) num_or(ej->get("ple.heads_per_ngram"), 8);
@@ -230,7 +242,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         e.primes = unsigneds(ej->get("ple.head_vocab_sizes"));
         e.offsets = unsigneds(ej->get("ple.head_offsets"));
         const size_t ne = e.layers.size();
-        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd || rb != rv ||
+        if (e.rows == 0 || rv == 0 || rv > (uint64_t) g.n_embd ||
+            rb != rv + (e.scaled_rows ? 4ull : 0ull) ||
+            (e.rows_per_page && (uint64_t) e.rows_per_page * e.row_bytes > 4096) ||
             e.n_gram < 2 || e.n_gram > 3 || e.n_head <= 0 || e.n_head > g.n_embd ||
             (int64_t) e.n_cols() * e.row_values > g.n_embd ||
             e.mult.size() != ne * (size_t) e.n_gram ||

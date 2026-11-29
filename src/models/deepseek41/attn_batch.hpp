@@ -28,6 +28,8 @@ struct AttnCaches {
 class AttnBatch {
 public:
     virtual ~AttnBatch() = default;
+    /// Bytes owned by this workspace, including lazily allocated device scratch.
+    virtual uint64_t device_bytes() const = 0;
     /// Attention of `layer` over T tokens at pos0.. (x: normed input [T][n_embd]; out: [T][n_embd]). Layers run in order
     /// 0..n-1 for one chunk; the layer-0 call starts a chunk.
     virtual bool run(int layer, int64_t pos0, int n_tokens, const float* x, float* out, void* stream, std::string& err) = 0;

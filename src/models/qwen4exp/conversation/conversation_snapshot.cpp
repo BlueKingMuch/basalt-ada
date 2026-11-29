@@ -242,7 +242,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
 }
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto, bool index,
-                          std::string& error) {
+                          std::string& error, bool async) {
     Layout a{}, b{};
     if (!layout(from, g, upto, index, a, error) || !valid(from, a, upto, error) || !backed(from, a, error) ||
         !layout(to, g, upto, index, b, error) || !valid(to, b, upto, error) || !backed(to, b, error))
@@ -256,9 +256,20 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {a.data, a.value_data, a.scales, a.value_scales, a.pooled};
+    const bool dev_async = async && from.kv_mode == 0 && to.kv_mode == 0;
     for (size_t i = 0; i < sizes.size(); ++i) {
-        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
-        if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+        if (!sizes[i]) continue;
+        if (!dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (dev_async) {
+            if (!src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], sizes[i], cudaMemcpyDeviceToDevice, nullptr);
+            if (e != cudaSuccess) {
+                error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
+                return false;
+            }
+        } else {
+            if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+        }
     }
     return settle_resident(to, g, upto, error);
 }

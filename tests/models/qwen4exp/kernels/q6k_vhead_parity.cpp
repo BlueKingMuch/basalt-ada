@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
     const int rows = argc > 1 ? std::atoi(argv[1]) / 16 * 16 : 248320;
     const int iters = argc > 2 ? std::atoi(argv[2]) : 40;
     const std::string only = argc > 3 ? argv[3] : "";
-    const int MT = 8;
+    const int MT = 12;
     const size_t wbytes = (size_t) rows * kBpr * kBlk;
     std::mt19937 rng(11);
     std::vector<uint8_t> hw(wbytes);
@@ -280,7 +280,7 @@ int main(int argc, char** argv) {
             }
             exact_rows[nc] = (double) n_exact / nc;
             long skip_bad = 0;   // the discarded-columns contract, at two widths
-            if (nc == 4 || nc == 8) {
+            if (nc == 4 || nc == 8 || nc == 12) {
                 const int kk = nc / 2, all = nc;
                 ck(cudaMemcpy(d_cf, &kk, sizeof(int), cudaMemcpyHostToDevice), "col_from k");
                 k::q6k_vhead(proxy, w, xq, y1, kNin, rows, nc, scratch, s, d_cf);
@@ -330,10 +330,10 @@ int main(int argc, char** argv) {
             if (bad) fail = 1;
         }
     };
-    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const float spread[MT] = {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
     // flat columns first and among the others: alone, one of them lists more rows than a list of every column's
     // usual near-top rows holds
-    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1};
+    const float flat[MT] = {0.02f, 1, 0.1f, 1, 0.3f, 1, 0.02f, 1, 0.05f, 1, 0.2f, 1};
     if (only.empty() || only == "spread") run_set("spread", spread);
     if (only.empty() || only == "flat") run_set("flat", flat);
     std::printf("%s\n", fail ? "q6k_vhead_parity: FAIL" : "q6k_vhead_parity: OK");

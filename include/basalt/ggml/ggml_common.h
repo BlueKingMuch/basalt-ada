@@ -176,6 +176,54 @@ typedef struct {
 } block_mxfp8;
 static_assert(sizeof(block_mxfp8) == QK_MXFP8 / QK_MXFP8_SUB + QK_MXFP8, "wrong mxfp8 block size/padding");
 
+// Strata's S_K formats (.strata v1.0; engine/src/quant/sk_codecs.cpp of https://github.com/Niko1221/Strata, MIT):
+// 256 values in four groups of 64, group g's step d * (u[g] / 255). S2_K .. S6_K hold unsigned b-bit codes q with the
+// value (q - (2^b - 1) / 2) * step (symmetric half-integer levels, no mins); S8_K holds int8 codes, value q * step.
+// Code bytes: S2 byte i = q[4i] | q[4i+1] << 2 | q[4i+2] << 4 | q[4i+3] << 6. S3 = S2's packing of the low 2 bits, then
+// 32 bytes whose bit b of byte i is bit 2 of q[8i+b]. S4 byte i = q[2i] | q[2i+1] << 4. S5 = S4's nibbles of the low 4
+// bits, then 32 bytes of bit 4 as S3's. S6 = S4's nibbles, then 64 bytes of bits 4-5 packed as S2.
+#define QK_SK 256
+#define QK_SK_GROUP 64
+typedef struct {
+    ggml_half d;          // step base
+    uint8_t u[4];         // group steps, d * u / 255
+    uint8_t qs[QK_SK / 4];
+} block_s2_k;
+static_assert(sizeof(block_s2_k) == 70, "wrong s2_k block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t u[4];
+    uint8_t ql[QK_SK / 4];   // low 2 bits
+    uint8_t qh[QK_SK / 8];   // bit 2
+} block_s3_k;
+static_assert(sizeof(block_s3_k) == 102, "wrong s3_k block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t u[4];
+    uint8_t qs[QK_SK / 2];
+} block_s4_k;
+static_assert(sizeof(block_s4_k) == 134, "wrong s4_k block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t u[4];
+    uint8_t ql[QK_SK / 2];   // low 4 bits
+    uint8_t qh[QK_SK / 8];   // bit 4
+} block_s5_k;
+static_assert(sizeof(block_s5_k) == 166, "wrong s5_k block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t u[4];
+    uint8_t ql[QK_SK / 2];   // low 4 bits
+    uint8_t qh[QK_SK / 4];   // bits 4-5
+} block_s6_k;
+static_assert(sizeof(block_s6_k) == 198, "wrong s6_k block size/padding");
+typedef struct {
+    ggml_half d;
+    uint8_t u[4];
+    int8_t qs[QK_SK];
+} block_s8_k;
+static_assert(sizeof(block_s8_k) == 262, "wrong s8_k block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

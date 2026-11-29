@@ -41,15 +41,17 @@ Formats measured for layers 20 to 23 over 20 chunks: native MXFP8 0.00265 KLD, Q
 
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
-| Routed experts | NVFP4, MXFP8 (Q8_0 in the DQ8 pack) | decode: q8_1 activations, fp32 sums (MXFP8 decoded to fp32 per block, matching CPU AVX2/AVX-512); experts in RAM on the CPU: Q8_0 activations, fp32 sums (MXFP8 codes decoded to fp32 by F16C, a weight block once for all the tokens of a window, every token's dot the same bits as the table-lookup scalar row on AVX2 and AVX-512), the card's softcapped SwiGLU; prompt chunks: NVFP4 layers on FP4 block-scaled tensor cores (two FP4 terms per activation row, fp16 SwiGLU/down intermediates), MXFP8 layers on block-scaled MXFP8 tensor cores (E4M3 activations + UE8M0 scales, fp32 accumulation, fp16 SwiGLU intermediate); Q8_0 layers via MMQ |
-| Q8_0 projections (`w.proj`, `w.out`), head | Q8_0 (loaded into `q8_planes` for `w.proj`/`w.out`) | q8_1 activations via `native_q8_planes_mmvq` (decode, bitwise `native_q8_0_mmvq`); block-32 Q8_0 2-CTA TMA int8 tensor cores (`prefill::q8`, prompt); fp32 logits, softcap 30 |
+| Routed experts | NVFP4, MXFP8 (Q8_0 in the DQ8 pack) | decode: q8_1 activations, fp32 sums (MXFP8 decoded to fp32 per block, matching CPU AVX2/AVX-512); experts in RAM on the CPU: Q8_0 activations, fp32 sums (MXFP8 codes decoded to fp32 by F16C, a weight block once for all the tokens of a window, every token's dot the same bits as the table-lookup scalar row on AVX2 and AVX-512), the card's softcapped SwiGLU; prompt chunks: NVFP4 layers on FP4 block-scaled tensor cores (two FP4 terms per activation row, fp16 SwiGLU/down intermediates; on a card without them, Ada, on the fp16 tensor cores: each code times its UE4M3 scale exact in fp16, fp16 activation rows, H and down rows, fp32 accumulation), MXFP8 layers on block-scaled MXFP8 tensor cores (E4M3 activations + UE8M0 scales, fp32 accumulation, fp16 SwiGLU intermediate); older Q8_0 layers via MMQ |
+| Q8_0 projections (`w.proj`, `w.out`), head | Q8_0 (loaded into `q8_planes` for `w.proj`/`w.out` and `head`, unless `BASALT_INKLING_DENSE_PLANES=0` on non-Blackwell) | q8_1 activations via `native_q8_planes_mmvq` (decode, and Ada prompt chunks in 320-row slices, bitwise `native_q8_0_mmvq`); block-32 Q8_0 2-CTA TMA int8 tensor cores (`prefill::q8`, Blackwell prompt); with `BASALT_INKLING_DENSE_PLANES=0`, MMQ on q8_1 rows (or with `BASALT_INKLING_PROMPT_Q8F16=1`, fp16 tensor cores); fp32 logits, softcap 30 |
 | Router | F32 | fp32 sigmoid, top 8 |
 | Attention-residual mixes, controllers, norms | F32, BF16 weights | fp32 |
-| Attention caches | fp16, int8 (`--kv int8`: signed codes with an FP16 scale per 64 channels), fp8 (E4M3, unit scale), or nvfp4 (`--kv nvfp4`: E2M1 codes with an E4M3 scale per 16 channels and 128-point Hadamard rotation on K/Q for the 8 full visits; fixed sliding-window rings in FP8) | decode: fp32 scores and softmax (a full int8 cache at 32,768 keys and more, and full fp16/fp8/nvfp4 caches: fp16 tensor-core tiles, [below](#attention-caches)); prompt: values dequantized to fp16 tiles, fp32 accumulation |
+| Attention caches | fp16, int8 (`--kv int8`: signed codes with an FP16 scale per 64 channels), fp8 (E4M3, unit scale), nvfp4 (`--kv nvfp4`: E2M1 codes with an E4M3 scale per 16 channels and 128-point Hadamard rotation on K/Q for the 8 full visits; fixed sliding-window rings in FP8), k8v4 (`--kv k8v4`: E4M3 keys, rotated 4-bit values), or i8v4 (`--kv i8v4`: INT8 keys with one scale a row, k8v4's values) | decode: fp32 scores and softmax (a full int8 cache at 32,768 keys and more, and full fp16/fp8/nvfp4 caches: fp16 tensor-core tiles, [below](#attention-caches)); a full k8v4 visit on a card without clusters, a full i8v4 visit on every card, on the tensor cores (queries and weights rounded to fp16, fp32 accumulation); prompt: values dequantized to fp16 tiles, fp32 accumulation, i8v4's far keys on the INT8 tensor cores (int32 sums); the far tiles move a row's running maximum only when it grows by more than 2^8 (`BASALT_INKLING_ATTN_LAZY=0`: at every step; mean KL 0.00049 over 1,673 tokens of the k8v4 check, RTX 4080 SUPER) |
 | Short-convolution state | fp32 | fp32 |
 
 A decode row's arithmetic does not depend on how many rows share its window. Prompt chunks round differently from decoded rows;
 a read of up to 16 tokens (64 with experts in RAM) runs as decode windows and rounds as decoded rows.
+
+On a card without FP4 MMA the prompt's NVFP4 experts ran through MMQ on q8_1 rows of the input and of H; on the fp16 tensor cores (`BASALT_INKLING_PROMPT_F16=0` keeps MMQ) eight rows of 128 random experts lie at a max rel. error of 3.5e-4 from an fp64 CPU reference instead of MMQ's 1.0e-2, and the chats, code questions and needle of the k8v4 check differ from MMQ's at a mean KL of 0.0011 (1,314 shared tokens, RTX 4080 SUPER), the same answers' facts. Its down rows are rounded to fp16 before the weighted fp32 sum, as the FP4 and MXFP8 paths keep theirs (`BASALT_INKLING_PROMPT_DOWN16=0` keeps them in fp32): 4.2e-4 from the reference, and the check differs from fp32 rows at a mean KL of 0.00087 (1,370 shared tokens), the needle the same.
 
 The prompt path's NVFP4 experts, measured over 20 chunks: one FP4 term per activation (the release's W4A4) 0.00407 KLD, two
 terms 0.00264; the same chunks through MMQ (q8_1 activations) 0.00252. Two terms were taken: the prompt reads about 1.5 times
@@ -76,6 +78,26 @@ as fast as through MMQ.
   before rounding; values are stored directly. The 40 fixed-size sliding-window rings stay in FP8 (84.5 MiB total at any
   context length). Decode and prompt kernels unpack E2M1 × E4M3 directly to exact fp16 tiles for tensor-core attention; parked
   conversations tag full-attention cells as format 5.
+- **`--kv k8v4`:** the full visits' keys as with `fp8`; each head's values rotated by the orthonormal 128-point Walsh-Hadamard
+  transform and kept as 4-bit codes with an fp16 scale a block of 32 (ggml's q4_0 rounding), 8.7 % RMS error on the values
+  once rotated back. The attention output is rotated back before the gate; the window rings stay E4M3. A position takes
+  12.5 KiB instead of 16. Greedy answers with their top-20 log probabilities against `--kv fp16`, over the same 1,024 tokens
+  (short chats, a 170K-token code context, a 153K-token needle; RTX 4080 SUPER): mean KL 0.00146 with `fp8`, 0.00216 with
+  `k8v4`; the needle and the code answers' facts stay the same.
+- **k8v4 decode on the tensor cores** (a card without clusters; `BASALT_INKLING_ATTN_MMA=0` keeps the fp32 kernels): a full
+  visit's scores and value sums on mma m16n8k16, the queries scaled and rounded to fp16, the softmax in base 2, its weights
+  rounded to fp16, fp32 accumulation; the values round to fp16 as before. Each row's bits stay independent of its window.
+  The same chats, code questions and needle against the fp32 kernels (RTX 4080 SUPER, the 4-slot 262K config): mean KL
+  0.00052 over the 1,773 tokens before each answer's first difference, the same needle codes and code facts.
+- **`--kv i8v4`:** the full visits' keys as signed INT8 codes under one fp16 scale a row (the row's largest magnitude over
+  127), in blocks of 64 positions: the codes in 128-byte rows, then the block's scales, a head's one run; their values as
+  with `k8v4`; the window rings as with `int8`. A position takes 12.6 KiB. The prompt's far tiles take Q·Kᵀ on the INT8 tensor cores: each query
+  row rounded to INT8 codes of step max |q| / 127, one int32 sum a score times both steps; the near keys and the values
+  go through fp16 tiles as before. Decode takes the tensor-core path of `k8v4` on every card, the codes exact in fp16,
+  each score times its key's scale. Against a CPU reference over the same codes: decode max rel. 2.5e-4, the prompt with
+  its rounded queries 1.2e-3. The chats, code questions and needle above against `--kv fp16`, over the 1,307 tokens where
+  both formats still follow it (RTX 4080 SUPER, the 4-slot 262K config): mean KL 0.00062 with `i8v4`, 0.00091 with
+  `k8v4`; the needle and the code answers' facts stay the same.
 - **Slices:** both INT8 readers split a full-cache row's keys into slices of whole 128-key passes, sized by the row's own
   key count, and merge them in fp32 in slice order. The most slices an INT8 row takes follows the card's multiprocessor
   count (the count whose launches end in whole waves, 63 on an 84-SM card, logged at load as `attention slices`). A row

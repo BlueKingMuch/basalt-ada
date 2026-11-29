@@ -13,6 +13,7 @@ __device__ __forceinline__ bool mkb_give_up(unsigned long long t0, int kind, int
     return basalt::kernels::wait_give_up(mkb_word, mkb_now() - t0, (unsigned long long) MKB_NS,
                                          basalt::kernels::wait_abort_code_of(basalt::kernels::kWaitMidChain, (unsigned) kind, (unsigned) line, blockIdx.x));
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ bool mkb_try(unsigned bar, unsigned ph) {
     unsigned d;
     asm volatile("{ .reg .pred p; mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2; selp.u32 %0, 1, 0, p; }" : "=r"(d) : "r"(bar), "r"(ph) : "memory");
@@ -24,3 +25,4 @@ __device__ __forceinline__ void mkb_mwait(unsigned bar, unsigned ph, int line) {
     while (!mkb_try(bar, ph))
         if (mkb_now() - t0 > basalt::kernels::kWaitPollNs && mkb_give_up(t0, 1, line)) return;
 }
+#endif

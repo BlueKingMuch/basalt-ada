@@ -43,6 +43,8 @@ struct MP {
     const uint8_t* xq;                   // the first read's q8_1 rows
     const uint8_t *wq, *wz, *wo;
     DecRecArgs rec;
+    const SegRow* segs;                  // batch window: per-row segment table (null: one sequence at rec.state)
+    size_t state_off;                    // batch window: layer offset in floats from segs[t].gdn
     float *qkv, *z;                      // the pair's outputs
     float* bo;                           // the output projection's result
     float* abv;                          // the rec heads' alpha/beta [R_HV][2 XT]
@@ -63,6 +65,8 @@ struct MPerm {
     uint32_t grid[512];
     const uint8_t *lwq, *lwz, *lwo, *lyq;
     float* lbo;
+    const float* seg_st[XT];
+    int32_t seg_r0[XT];
     DecRecArgs ra;
     Geo geo;
     int vb;   // logical CTA id (arrival ticket)
@@ -73,6 +77,7 @@ __device__ __forceinline__ void m_tile(const MP& p, const MPerm& L, int tile, co
     if (tile < P_NTQ) { src = L.lwq + (size_t) tile * L.geo.tbq; bytes = L.geo.tbq; type = L.geo.tq; y = p.qkv; n_out = P_NQ; row0 = tile * 16; }
     else { const int t = tile - P_NTQ; src = L.lwz + (size_t) t * L.geo.tbz; bytes = L.geo.tbz; type = L.geo.tz; y = p.z; n_out = P_NZ; row0 = t * 16; }
 }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 // tile k of this CTA (k < ns: issued at the start) into slot k % ns
 __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, int k, char* sm) {
     const uint8_t* s; int by, ty, no, r0; float* y;
@@ -81,6 +86,7 @@ __device__ __forceinline__ void m_fill(const MP& p, MPerm& P, const PSplit& ps, 
     mbar_expect_tx(&P.slot[sl], by);
     bulk_w2s(sm + (size_t) sl * P.geo.slotb, s, by, &P.slot[sl]);
 }
+#endif
 
 __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     unsigned long long t;
@@ -88,10 +94,19 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
 }
 
+template <int N>
+__device__ __forceinline__ float conv_silu_seg(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t, int j) {
+    const float v0 = j == 0 ? hist[0] : j == 1 ? hist[1] : j == 2 ? hist[2] : xv[t >= 3 ? t - 3 : 0];
+    const float v1 = j == 0 ? hist[1] : j == 1 ? hist[2] : xv[t >= 2 ? t - 2 : 0];
+    const float v2 = j == 0 ? hist[2] : xv[t >= 1 ? t - 1 : 0];
+    const float sum = fmaf(xv[t], w[3], fmaf(v2, w[2], fmaf(v0, w[0], v1 * w[1])));
+    return sum / (1.0f + __expf(-sum));
+}
+
 // TM: the window's rows, or (TM > RXT) their bound, the rows then read from p.T
 template <int TM, int FQ, int FZ, int FO, bool ST>
 __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
     const int T = TM <= RXT ? TM : p.T;
 #define STP(cond, pt) do { if constexpr (ST) { if (cond) stamp_at(p, b, pt); } } while (0)
     extern __shared__ __align__(128) char sm_dyn[];
@@ -101,10 +116,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, G = gridDim.x;
     unsigned tk = 0;
     if (tid == 0) tk = atomicInc(&p.cnt[2 * NCTR], (unsigned) (G - 1));   // arrival ticket; wraps, never cleared
+#if __CUDA_ARCH__ >= 900
     if (tid == 0) {
         for (int s = 0; s < P_SLOTS; ++s) mbar_init(&P.slot[s], 1);
         mbar_init(&P.ofull, 1); mbar_init(&P.oxbar, 1); mbar_init(&P.rbar, 1);
     }
+#endif
     {   // the layer's arguments: one batch of independent loads, issued before any bulk copy
         constexpr int NR = (int) (sizeof(DecRecArgs) / 4);
         static_assert(NR <= CT, "argument batch");
@@ -133,8 +150,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     const bool out_role = n_out > 0;
     // the weights do not depend on the first read: the CTA's first pair tiles and the rec head's state and conv history
     // are requested before the grid dependency wait
+#if __CUDA_ARCH__ >= 900
     if (tid == 0) { pfence(); for (int k = 0; k < P.geo.ns && k < mine; ++k) m_fill(p, P, ps, k, sm); }
-    if (rec_role && tid == 96) {
+    if (rec_role && p.segs == nullptr && tid == 96) {
         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
         const float* st0 = p.rec.state;
         const float* hist = st0 + (size_t) S * R_HV * S;
@@ -153,6 +171,54 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (ot + G < O_TILES) pf_l2(P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow, (size_t) 16 * P.geo.orow);
         STP(true, ST_OUT_REQ1);
     };
+#else
+    auto m_fill_ada = [&](int k, int ltid) {
+        const uint8_t* s; int by, ty, no, r0; float* y;
+        m_tile(p, P, ps.tile(k), s, by, ty, y, no, r0);
+        char* dst = sm + (size_t) (k % P.geo.ns) * P.geo.slotb;
+        for (int o = 16 * ltid; o < by; o += 16 * 256) hc_cp16(dst + o, s + o);
+    };
+    {
+        const int gi0 = wp >> 3, ltid0 = tid & 255, ns_g = P.geo.ns >> 1;
+        for (int j = 0; j < ns_g; ++j) {
+            const int k = gi0 + 2 * j;
+            if (k < mine) m_fill_ada(k, ltid0);
+            hc_cp_commit();
+        }
+    }
+    if (rec_role && p.segs == nullptr && wp == 3) {
+        const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
+        const float* st0 = p.rec.state;
+        const float* hist = st0 + (size_t) S * R_HV * S;
+        if (lane == 0) {
+            prefetch_l2_lines(hist + (size_t) qh * S * 3, (size_t) S * 3 * 4);
+            prefetch_l2_lines(hist + (size_t) (qk + qh * S) * 3, (size_t) S * 3 * 4);
+            prefetch_l2_lines(hist + (size_t) (2 * qk + head * S) * 3, (size_t) S * 3 * 4);
+        }
+    }
+    auto out_req_ada = [&](int ot) {
+        STP(tid == 0, ST_OUT_REQ0);
+        const int units = P.geo.orb >> 4;
+        for (int q = tid; q < 16 * units; q += CT) {
+            const int r = q / units, o = (q - r * units) << 4;
+            hc_cp16(sm + r * P.geo.ors + o, P.lwo + (size_t) (ot * 16 + r) * P.geo.orow + o);
+        }
+        hc_cp_commit();
+        if constexpr (FO == 8) {
+            const int tail = P.geo.orow - P.geo.orb, tr = (tail + 127) >> 7;
+            if (tid < 16 * tr) {
+                const int r = tid / tr, o = (tid - r * tr) << 7;
+                if (o < tail) asm volatile("prefetch.global.L2 [%0];" ::"l"(P.lwo + (size_t) (ot * 16 + r) * P.geo.orow + P.geo.orb + o) : "memory");
+            }
+        }
+        if (ot + G < O_TILES) {
+            const char* nxt = (const char*) (P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow);
+            for (size_t o = 128 * (size_t) tid; o < (size_t) 16 * P.geo.orow; o += 128 * CT)
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(nxt + o) : "memory");
+        }
+        STP(tid == 0, ST_OUT_REQ1);
+    };
+#endif
     pdl_wait();
     STP(tid == 0, ST_WAIT);
     if (b == 0 && tid == 0) for (int k = 0; k < NCTR; ++k) p.cnt[(1 - p.par) * NCTR + k] = 0;   // the set the next launch uses
@@ -161,6 +227,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     {
         const int gi = wp >> 3, lw = wp & 7, ltid = tid & 255, g = lane >> 2, t = lane & 3;
         const int hb = lw & 3, n = hb & 1, nchunk = P_NIN / 512, nb32 = P_NIN / 32;
+        static_assert(XT <= kMaxCols && 8 * 16 * kMaxCols == 1024, "gred holds 8 warps x 16 rows x kMaxCols floats per group");
         float* gred = reinterpret_cast<float*>(sm + OFF_PRED) + gi * 1024;
         XFrag xs[3];
 #pragma unroll
@@ -183,7 +250,13 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             const int ns = P.geo.ns, slot = k % ns;
             const uint8_t* s; int by, ty, no, row0; float* y;
             m_tile(p, P, ps.tile(k), s, by, ty, y, no, row0);
+#if __CUDA_ARCH__ >= 900
             mwait(&P.slot[slot], ((PH >> (PB_SLOT + slot)) ^ (unsigned) (k / ns)) & 1u);   // slot uses before tile k: k / ns
+#else
+            if ((ns >> 1) == 2) asm volatile("cp.async.wait_group 1;" ::: "memory");
+            else asm volatile("cp.async.wait_group 0;" ::: "memory");
+            barn(2 + gi, 256);
+#endif
             const uint8_t* sl = reinterpret_cast<const uint8_t*>(sm) + (size_t) slot * P.geo.slotb;
             const int row_bytes = (P_NIN / 256) * sb_bytes(ty);
             float acc[4] = {0.f, 0.f, 0.f, 0.f};
@@ -196,7 +269,14 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             barn(2 + gi, 256);
             STP(ltid == 0, ST_TILE0 + k);
             const bool qrel = ps.tile(k) < P_NTQ && (k + 2 >= mine || ps.tile(k + 2) >= P_NTQ);   // this group's last qkv tile
+#if __CUDA_ARCH__ >= 900
             if (ltid == 0 && k + ns < mine && !qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // the slot's next tile
+#else
+            if (!qrel) {
+                if (k + ns < mine) m_fill_ada(k + ns, ltid);
+                if ((ns >> 1) == 2 || k + ns < mine) hc_cp_commit();
+            }
+#endif
             if (ltid < 16 * kMaxCols) {
                 const int row = ltid / kMaxCols, col = ltid % kMaxCols;
                 if (col < T) {
@@ -209,30 +289,57 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             barn(2 + gi, 256);
             if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
+#if __CUDA_ARCH__ >= 900
             if (ltid == 0 && k + ns < mine && qrel) { pfence(); m_fill(p, P, ps, k + ns, sm); }   // after the release
+#else
+            if (qrel) {
+                if (k + ns < mine) m_fill_ada(k + ns, ltid);
+                if ((ns >> 1) == 2 || k + ns < mine) hc_cp_commit();
+            }
+#endif
         }
+#if __CUDA_ARCH__ < 900
+        hc_cp_wait();
+#endif
         if (ltid == 0) { STP(true, ST_PZ_REL + gi); redrel(&c[C_PZ]); }
         // every slot's uses by both groups
         for (int k = 0; k < mine; ++k) PH ^= 1u << (PB_SLOT + k % P.geo.ns);
+        if (p.segs != nullptr && tid < T) {
+            const SegRow sr = p.segs[tid];
+            P.seg_st[tid] = sr.gdn + p.state_off;
+            P.seg_r0[tid] = sr.row0;
+        }
         cbar();
         STP(tid == 0, ST_PAIR_END);
     }
     if (p.pair_only != 0) return;
     // ======== out tile into smem (the pair's ring is free; rec lives above it)
+#if __CUDA_ARCH__ >= 900
     if (out_role && !rec_role && tid == 32) out_req(b);
+#else
+    if (out_role && !rec_role) out_req_ada(b);
+#endif
     // ======== rec (the heads over the last CTAs; rec_rank's code with RecS)
     for (int hi = 0; hi < n_heads; ++hi) {
         const DecRecArgs& a = P.ra;
         const int head = b - rec0 + hi * rec_n, rank = tid / 128, ltid = tid % 128, rg = ltid / 32, bid = 8 + rank, col = rank * 32 + lane;
         const int qh = head % a.h_k, qk = S * a.h_k, value_dim = S * a.h_v, Cc = a.C;
         const int cq = qh * S + ltid, ck = qk + qh * S + ltid, cv = 2 * qk + head * S + col;
+        const float* const st0 = p.segs != nullptr ? global_ptr(P.seg_st[0]) : global_ptr(a.state);
         float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
         {
-            const float* hist = a.state + (size_t) S * a.h_v * S;
+            const float* hist = st0 + (size_t) S * a.h_v * S;
 #pragma unroll
             for (int j = 0; j < 4; ++j) { wq[j] = __ldg(a.conv_w + cq * 4 + j); wk[j] = __ldg(a.conv_w + ck * 4 + j); wv[j] = __ldg(a.conv_w + cv * 4 + j); }
 #pragma unroll
             for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
+        }
+        if (p.segs != nullptr) {   // warm any later segments' head state into L2 before spinning on C_PAIR
+            for (int t = 1; t < T; ++t)
+                if (P.seg_r0[t] == t) {
+                    const float* pf_p = global_ptr(P.seg_st[t]) + ((size_t) (tid >> 2) * a.h_v + head) * S + (tid & 3) * 32;
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(pf_p) : "memory");
+                }
         }
         const float gam = __ldg(a.gamma + col);
         if (tid == 0) spin_ge(&c[C_PAIR], (unsigned) (2 * G));
@@ -251,18 +358,41 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             zz[t] = 0.0f;
         }
         // the state tile: after the hop and the qkv loads (an in-flight 64 KB copy delays this SM's loads and polls)
-        if (tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
+#if __CUDA_ARCH__ >= 900
+        if (p.segs == nullptr && tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
+#else
+        {
+            const uint8_t* st_base = reinterpret_cast<const uint8_t*>(st0 + (size_t) head * S);
+            const size_t st_stride = (size_t) a.h_v * S * 4;
+#pragma unroll
+            for (int sp = 0; sp < 8; ++sp) {
+                const int sr = 16 * sp + wp;
+                hc_cp16(sm + (sr * 512 + 16 * lane), st_base + (size_t) sr * st_stride + 16 * lane);
+            }
+            hc_cp_commit();
+        }
+#endif
         float yq[TM], yk[TM], yv[TM];   // yv: rank's value columns (rg 1), held for the second half's staging
 #pragma unroll
         for (int t = 0; t < TM; ++t) {
             if (t >= T) break;
-            yq[t] = conv_silu_x(hq, wq, xq, t);
-            yk[t] = conv_silu_x(hk, wk, xk, t);
+            int j_seg = t;
+            if (p.segs != nullptr) {
+                const int r0 = P.seg_r0[t];
+                j_seg = t - r0;
+                if (t > 0 && j_seg == 0) {
+                    const float* hist = global_ptr(P.seg_st[t]) + (size_t) S * a.h_v * S;
+#pragma unroll
+                    for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
+                }
+            }
+            yq[t] = conv_silu_seg(hq, wq, xq, t, j_seg);
+            yk[t] = conv_silu_seg(hk, wk, xk, t, j_seg);
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
             for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); sk += __shfl_xor_sync(0xffffffffu, sk, o); }
             if (lane == 0) { RS_.part[rank][0][t][rg] = sq; RS_.part[rank][1][t][rg] = sk; }
             if (rg == 1) {
-                yv[t] = conv_silu_x(hv, wv, xv, t);
+                yv[t] = conv_silu_seg(hv, wv, xv, t, j_seg);
                 if (t < RXT) RS_.v[rank][t][lane] = yv[t];
                 a.h[(size_t) t * Cc + cv] = yv[t];
             }
@@ -283,16 +413,33 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (rank == 0) a.gate[(size_t) ltid * a.h_v + head] = RS_.g[rank][ltid];
             if (rank == 1) a.beta[(size_t) ltid * a.h_v + head] = RS_.b[rank][ltid];
         }
-        MW(&P.rbar, PB_REC);   // the state tile (tensor copy issued above)
+#if __CUDA_ARCH__ >= 900
+        if (p.segs == nullptr) MW(&P.rbar, PB_REC);   // the state tile (tensor copy issued above)
+#else
+        hc_cp_wait();
+        cbar();
+#endif
         STP(tid == 0, ST_R_STATE);
         float sreg[RPG];
+#if __CUDA_ARCH__ >= 900
+        if (p.segs != nullptr) {
+            const float* base = st0 + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+            const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sreg[r] = __ldg(&base[r * row_stride]);
+        } else
+#endif
         {
             const float* stile = reinterpret_cast<const float*>(sm);
 #pragma unroll
             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
         }
         cbar();   // the state tile is consumed (the out tile lands there); also the ranks' qn/kn
+#if __CUDA_ARCH__ >= 900
         if (out_role && hi == n_heads - 1 && tid == 32) out_req(b);
+#else
+        if (out_role && hi == n_heads - 1) out_req_ada(b);
+#endif
         float wsum_t = 0.0f;
         for (int t = 0; t < T; ++t) {
             if (TM > RXT && t == RXT) {   // the second half's q/k/v into the staging rows, once every rank has read the first's
@@ -304,6 +451,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                     if (rg == 1) RS_.v[rank][u - RXT][lane] = yv[u];
                 }
                 cbar();
+            }
+            if (p.segs != nullptr && t > 0 && P.seg_r0[t] == t) {
+                const float* base = global_ptr(P.seg_st[t]) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+                const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) sreg[r] = __ldg(&base[r * row_stride]);
             }
             const int ts = TM > RXT && t >= RXT ? t - RXT : t;   // the token's staging row
             const float gg = __expf(RS_.g[rank][t]);
@@ -358,6 +511,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const bool oxs = FO != 0 && TM <= RXT ? oxs_fixed : P.geo.ox + T * nb32 * kQ81 <= OFF_PERM;   // x staged in smem (else read from L2 through L1)
         const uint8_t* xsm = oxs ? reinterpret_cast<const uint8_t*>(sm + P.geo.ox) : P.lyq;
         float* red = reinterpret_cast<float*>(sm + P.geo.ored);
+#if __CUDA_ARCH__ >= 900
         if (oxs) {
             if (tid == 0) hop_copy(&c[C_REC], R_HV, sm + P.geo.ox, P.lyq, (unsigned) (T * nb32 * kQ81), &P.oxbar);
             MW(&P.oxbar, PB_OX);
@@ -365,11 +519,26 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (tid == 0) spin_ge(&c[C_REC], R_HV);
             cbar();
         }
+#else
+        if (tid == 0) spin_ge(&c[C_REC], R_HV);
+        cbar();
+        if (oxs) {
+            const int nwords = (T * nb32 * kQ81) >> 2;
+            uint32_t* dst_x = reinterpret_cast<uint32_t*>(sm + P.geo.ox);
+            const uint32_t* src_x = reinterpret_cast<const uint32_t*>(P.lyq);
+            for (int q = tid; q < nwords; q += CT) dst_x[q] = ldca32(src_x + q);
+        }
+#endif
         STP(tid == 0, ST_O_REC);
 #pragma unroll 1
         for (int oj = 0; oj < n_out; ++oj) {
         const int ot = b + oj * G;
+#if __CUDA_ARCH__ >= 900
         MW(&P.ofull, PB_OW);
+#else
+        hc_cp_wait();
+        cbar();
+#endif
         STP(tid == 0, ST_OFULL);
         const uint8_t* slot = reinterpret_cast<const uint8_t*>(sm);
         if constexpr (FO == 8) {
@@ -477,7 +646,11 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             }
         }
         cbar();
+#if __CUDA_ARCH__ >= 900
         if (oj + 1 < n_out && tid == 32) out_req(ot + G);   // the tile region is free
+#else
+        if (oj + 1 < n_out) out_req_ada(ot + G);   // the tile region is free
+#endif
         if (tid < 16 * RC) {
             const int row = tid / RC, col = tid % RC;
             if (col < T) {
@@ -516,6 +689,7 @@ using namespace mkmid;
 
 struct MidDev {
     bool checked = false, ok = false;
+    int major = 0;
     int ctas = 0;              // the grid: one CTA per SM, at most kMidCtas
     unsigned* cnt = nullptr;   // [2][NCTR] hand-off counters, then the arrival ticket
     float* abv = nullptr;
@@ -533,21 +707,21 @@ constexpr int kMidCtas = R_CTA0 + R_HV;   // the grid that keeps the tuned split
 constexpr int kMidMinCtas = 16;
 using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
-// Q8_0 has its own instance: all three types Q8_0, not the stamping build
+// Q8_0 output has its own FO == 8 instances (not built for stamping)
 bool types_ok(const MidChainArgs& a) {
     if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
-    const int n8 = (a.type_q == 8) + (a.type_z == 8) + (a.type_o == 8);
-    return n8 == 0 || (n8 == 3 && a.stamps == nullptr);
+    return a.type_o != 8 || a.stamps == nullptr;
 }
 
-// One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic one (the
-// types picked at run time) for any other.
-#define MID_TRIPLES X(14, 14, 14) X(23, 21, 12) X(8, 8, 8)
+// One kernel per (window rows, projection types) for the projection type triples of the packs, and the generic ones (the
+// types picked at run time, with FO == 8 split out for Q8_0 output) for any other.
+#define MID_TRIPLES X(14, 14, 14) X(14, 14, 8) X(8, 8, 14) X(23, 21, 12) X(8, 8, 8)
 template <int T>
 MFn mid_pick_t(int q, int z, int o) {
 #define X(a, b, c) if (q == a && z == b && o == c) return k_mid<T, a, b, c, false>;
     MID_TRIPLES
 #undef X
+    if (o == 8) return k_mid<T, 0, 0, 8, false>;
     return k_mid<T, 0, 0, 0, false>;
 }
 // the stamping instances (bench only): (14, 14, 14) and the generic one
@@ -572,14 +746,21 @@ void mid_chain_init() {
     MidDev& d = mid_dev();
     if (d.checked) return;
     d.checked = true;
-    int dev = 0, optin = 0, sms = 0;
+    int dev = 0, optin = 0, sms = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
     cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-    if (!hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
-        basalt::log::warn("basalt", "mid_chain: device not covered (%d SMs, %d B optin smem; need %d, %d): the unfused kernels run", sms, optin, kMidMinCtas, SMEM_MAX);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    const char* env_ada = std::getenv("BASALT_ADA_MID_CHAIN");
+    const bool ada_disabled = env_ada && env_ada[0] == '0' && env_ada[1] == '\0';
+    const bool arch_ok = major >= 9 || (major == 8 && minor == 9 && !ada_disabled);
+    if (!arch_ok || !hc_fused_supported() || sms < kMidMinCtas || optin < SMEM_MAX) {
+        basalt::log::warn("basalt", "mid_chain: device not covered (compute capability %d.%d, %d SMs, %d B optin smem; need 8.9 or 9.x+, %d, %d): the unfused kernels run",
+                          major, minor, sms, optin, kMidMinCtas, SMEM_MAX);
         return;
     }
+    d.major = major;
     d.ctas = sms < kMidCtas ? sms : kMidCtas;
     wait_abort_init();
     unsigned long long* const word = wait_abort_device_word();
@@ -590,6 +771,7 @@ void mid_chain_init() {
     for (const int t : {1, 2, 3, 4, XT}) {
         if (!ok) break;
         ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+        if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 8), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 14, 14, 14, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
 #define X(a, b, c) if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
@@ -608,10 +790,15 @@ int mid_chain_ring_slots(int type_q, int type_z, int type_o) { return make_geo(t
 
 bool mid_chain_supported(const MidChainArgs& a) {
     const MidDev& d = mid_dev();
-    return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) &&
+    const int eff_ctas = a.ctas > 0 ? a.ctas : d.ctas;
+    // Mixed Q8_0 output (e.g. 14/14/8) uses 8 of 16 warps in the out phase: on devices with fewer SMs than O_TILES (160),
+    // each CTA loops over 2+ out tiles at half warp occupancy, where dense_tc's 2-CTA/SM Q8_0 kernel is faster.
+    const bool q8_out_ok = a.type_o != 8 || (a.type_q == 8 && a.type_z == 8) || eff_ctas >= O_NOUT / 16;
+    const bool state_ok = a.segs != nullptr ? (a.state_off & 3) == 0 : (a.rec.state != nullptr && ((uintptr_t) a.rec.state & 15) == 0);
+    return d.ok && a.ctas >= 0 && a.ctas <= d.ctas && (a.ctas == 0 || a.ctas >= kMidMinCtas) && a.T >= 1 && a.T <= kMidChainMaxT && types_ok(a) && q8_out_ok &&
            a.xq != nullptr && a.bo != nullptr && a.rec.yq != nullptr && a.rec.qkv != nullptr && a.rec.z != nullptr &&
            ((uintptr_t) a.wq & 15) == 0 && ((uintptr_t) a.wz & 15) == 0 && ((uintptr_t) a.wo & 15) == 0 &&
-           ((uintptr_t) a.rec.state & 15) == 0 && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == 2560 && a.rec.h_v == R_HV &&
+           state_ok && ((uintptr_t) a.xq & 3) == 0 && a.rec.n_embd == 2560 && a.rec.h_v == R_HV &&
            a.rec.h_k == R_HK && a.rec.C == R_C && a.rec.nk == 0;
 }
 
@@ -629,6 +816,8 @@ void mid_chain(const MidChainArgs& a, void* stream) {
     p.wz = static_cast<const uint8_t*>(a.wz);
     p.wo = static_cast<const uint8_t*>(a.wo);
     p.rec = a.rec;
+    p.segs = a.segs;
+    p.state_off = a.state_off;
     p.qkv = const_cast<float*>(a.rec.qkv);
     p.z = const_cast<float*>(a.rec.z);
     p.bo = a.bo;
@@ -637,12 +826,14 @@ void mid_chain(const MidChainArgs& a, void* stream) {
     p.pair_only = a.pair_only ? 1 : 0;
     p.stamps = a.stamps;
     p.lay = a.ord;
-    CUtensorMap stm_map;
-    if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
-        basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
-        std::exit(1);
+    if (d.major >= 9 && a.segs == nullptr) {
+        CUtensorMap stm_map;
+        if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
+            basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
+            std::exit(1);
+        }
+        std::memcpy(&p.stm, &stm_map, sizeof stm_map);
     }
-    std::memcpy(&p.stm, &stm_map, sizeof stm_map);
     // consecutive launches of a graph alternate between two counter sets; the first zeroes both, the others clear the
     // set the next one uses once their predecessor has completed (see the kernel)
     p.par = (unsigned) (a.ord & 1);

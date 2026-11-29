@@ -2,7 +2,7 @@
 // the norm), against dec_gdn_rec_seg (a cluster per head) bitwise: h, gates, betas, the raw qkv channels, y, y16 and the q8_1 rows, over
 // segment mixes up to the batch window's 16 rows, with and without SegDst, both widths and both output gates, and the
 // norm in place (a.o == a.y).  dec_gdn_rec_seg is itself bitwise to dec_gdn_rec per segment (dec_gdn_parity).
-// Exit 77 without a GPU.
+// Exit 77 without a GPU supporting the cluster reference.
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
@@ -157,12 +157,21 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
+    if (!dec_gdn_rec_supported(2560)) {
+        std::printf("gdn_seg_split_parity: cluster reference unsupported on this device\n");
+        return 77;
+    }
     cudaStreamCreate(&S0);
     const Geo big{5120, 16, 48}, small{2560, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
+    // compute capability 8.9 has the one-launch reference at width 2560 only
+    const bool wide = dec_gdn_rec_supported(big.n_embd);
+    if (!wide) std::printf("gdn_seg_split_parity: no one-launch reference at width %d on this device, skipped\n", big.n_embd);
     for (const Geo& g : {big, small})
-        for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
-    for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
+        if (g.n_embd != big.n_embd || wide)
+            for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
+    if (wide)
+        for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);
     std::printf("%s\n", fails ? "FAIL" : "PASS");
     return fails ? 1 : 0;

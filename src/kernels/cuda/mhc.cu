@@ -219,9 +219,8 @@ __global__ void hc_pre_kernel(const float* __restrict__ x, const float* __restri
 }
 
 // Stage: one float4 column of one token, all four destination streams.
-__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* __restrict__ x,
-                                            const float* __restrict__ coef, int n_embd, int i,
-                                            float* __restrict__ out) {
+__device__ __forceinline__ void hc_post_col(const float* __restrict__ f, const float* x,
+                                            const float* __restrict__ coef, int n_embd, int i, float* out) {
     const int n4 = n_embd >> 2;
     const float4 fv = reinterpret_cast<const float4*>(f)[i];
     float4 xs[kHcMult];
@@ -248,6 +247,16 @@ __global__ void hc_post_kernel(const float* __restrict__ f, const float* __restr
     if (i >= (n_embd >> 2)) return;
     hc_post_col(f + (size_t) t * n_embd, x + (size_t) t * kHcMult * n_embd, coef + (size_t) t * coef_stride, n_embd,
                 i, out + (size_t) t * kHcMult * n_embd);
+}
+
+__global__ void hc_post_inplace_kernel(const float* __restrict__ f, float* __restrict__ x,
+                                      const float* __restrict__ coef, int coef_stride, int n_embd) {
+    const int t = blockIdx.y;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (n_embd >> 2)) return;
+    float* token = x + (size_t)t * kHcMult * n_embd;
+    // Each thread loads every source copy of its column before writing any output of that column.
+    hc_post_col(f + (size_t)t * n_embd, token, coef + (size_t)t * coef_stride, n_embd, i, token);
 }
 
 }  // namespace
@@ -288,3 +297,15 @@ void hc_post(const float* f, const float* x, const float* coef, int coef_stride,
 }
 
 }  // namespace basalt::kernels
+
+namespace basalt::models::deepseek41 {
+
+void hc_post_inplace(const float* f, float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
+                     void* stream) {
+    const int n4 = n_embd / 4;
+    kernels::hc_post_inplace_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t)stream>>>
+        (f, x, coef, coef_stride, n_embd);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+}  // namespace basalt::models::deepseek41

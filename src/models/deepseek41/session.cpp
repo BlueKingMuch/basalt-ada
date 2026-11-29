@@ -31,8 +31,10 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -43,6 +45,17 @@ namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
 constexpr int kStepTailTokens = 16;     // a tail shorter than this reads one decode step at a time when no workspaces fit
+
+int short_step_prompt_tokens() {
+    constexpr int kDefault = prefillp::kStepPrompt;
+    const char* v = std::getenv("BASALT_DEEPSEEK_SHORT_READ");
+    if (!v || !*v) return kDefault;
+    char* end = nullptr;
+    errno = 0;
+    const long parsed = std::strtol(v, &end, 10);
+    if (errno != 0 || end == v || *end != '\0' || parsed < 0 || parsed > std::numeric_limits<int>::max()) return kDefault;
+    return parsed == 0 ? prefillp::kStepPrompt : static_cast<int>(parsed);
+}
 
 #define DS_CUDA(call)                                                                                   \
     do {                                                                                                \
@@ -63,7 +76,7 @@ public:
         if (eng_st_) cudaStreamSynchronize(eng_st_);
         if (row_st_) cudaStreamSynchronize(row_st_);
         for (auto& reads : eread_)   // reads still out land in eraw_ before it goes
-            for (ngram::PleReader::Ticket& t : reads) finish_read(t);
+            for (EngramReader::Ticket& t : reads) finish_read(t);
         vis_.reset();
         prefill_.reset();
         ops_.reset();
@@ -87,6 +100,7 @@ public:
             if (e) cudaEventDestroy(e);
         if (row_st_) cudaStreamDestroy(row_st_);
         for (float* h : erow_h_) cudaFreeHost(h);
+        for (uint8_t* p : eraw_h_) cudaFreeHost(p);
         if (stream_) cudaStreamDestroy(stream_);
     }
 
@@ -120,7 +134,8 @@ public:
         const size_t cols = (size_t) en.hash.n_cols() * 256;
         eids_.resize((size_t) en.hash.n_cols() * W);
         erows_.resize(eids_.size());
-        eraw_.assign(en.layers.size(), std::vector<uint8_t>(eids_.size() * en.row_bytes));
+        gpu_engram_ = !en.layers.empty() && en.type == kEngramExternalFp8 && en.row_bytes == 264 && en.row_values == 256;
+        if (!gpu_engram_) eraw_.assign(en.layers.size(), std::vector<uint8_t>(eids_.size() * en.row_bytes));
         eread_.resize(en.layers.size());
         efirst_ = (size_t) (std::min_element(en.layers.begin(), en.layers.end()) - en.layers.begin());
         bool ok = buf(x_, 4 * n * W) && buf(x2_, 4 * n * W) && buf(cur_, n * W) && buf(normed_, n * W) &&
@@ -130,12 +145,23 @@ public:
                   buf(rw_, 64) && buf(logits_, (size_t) g_.n_vocab * W) &&
                   buf(lp_buf_, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1));
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {
-            float *h = nullptr, *d = nullptr, *kv = nullptr;
+            float *d = nullptr, *kv = nullptr;
             void* q = nullptr;
-            ok = cudaHostAlloc((void**) &h, cols * W * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
-            if (h) erow_h_.push_back(h);
-            ok = ok && cudaHostGetDevicePointer((void**) &d, h, 0) == cudaSuccess && buf(kv, 5 * n * W) &&
-                 cudaMalloc(&q, kernels::native_q8_1_bytes((int) cols, W)) == cudaSuccess;
+            if (gpu_engram_) {
+                uint8_t *rh = nullptr, *rd = nullptr;
+                ok = cudaHostAlloc((void**) &rh, eids_.size() * en.row_bytes,
+                                   cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
+                if (rh) eraw_h_.push_back(rh);
+                ok = ok && cudaHostGetDevicePointer((void**) &rd, rh, 0) == cudaSuccess && buf(d, cols * W);
+                eraw_d_.push_back(rd);
+            } else {
+                float* h = nullptr;
+                ok = cudaHostAlloc((void**) &h, cols * W * sizeof(float),
+                                   cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess;
+                if (h) erow_h_.push_back(h);
+                ok = ok && cudaHostGetDevicePointer((void**) &d, h, 0) == cudaSuccess;
+            }
+            ok = ok && buf(kv, 5 * n * W) && cudaMalloc(&q, kernels::native_q8_1_bytes((int) cols, W)) == cudaSuccess;
             if (q) allocs_.push_back(q);
             erow_d_.push_back(d);
             ekv_.push_back(kv);
@@ -211,9 +237,18 @@ public:
     }
 
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
+    // every row is drawn on its own and compared with its draft, so a lookup proposal is verified like the drafter's
+    bool copy_drafts() const override { return max_window() > 1; }
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
-        if (!drafter_) return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+        if (!drafter_) {
+            if (ops_) {
+                ops_->commit_window(pos, stream_);
+                ops_->end_window();
+            }
+            prepare_row0(anchor, pos);
+            return {model::Status::NotImplemented, "deepseek41: no drafter is loaded"};
+        }
         holding_ = false;   // drafts a batch left unread are another round's
         const int cap = std::min(max_window() - 1, kDsparkBlock);
         if (cap < 1) return {model::Status::Error, "deepseek41: drafting requires a decode window of at least 2"};
@@ -274,15 +309,16 @@ public:
             std::string err;
             if (!prepare_draw(r, err)) return {model::Status::Error, err};
             if (!step(r.tokens, r.n_tokens, r.pos, true, r.row_tokens, r.logits, err)) return {model::Status::Error, err};
-            return {};
-        }
-        for (int i = 0; i < r.n_tokens; ++i) {
-            const bool last = i + 1 == r.n_tokens;
+        } else {
             std::string err;
-            if (last && !prepare_draw(r, err)) return {model::Status::Error, err};
-            if (!step(r.tokens + i, 1, r.pos + i, last, last ? r.next_token : nullptr, last ? r.logits : nullptr, err))
+            if (r.n_tokens > 1 && !step_range(r.tokens, r.n_tokens - 1, r.pos, err))
+                return {model::Status::Error, err};
+            const int last = r.n_tokens - 1;
+            if (!prepare_draw(r, err)) return {model::Status::Error, err};
+            if (!step(r.tokens + last, 1, r.pos + last, true, r.next_token, r.logits, err))
                 return {model::Status::Error, err};
         }
+        if (const auto& t = m_.shared_tier().tier) t->grow_decode();
         return {};
     }
 
@@ -294,16 +330,17 @@ public:
             std::string fe;
             if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
         }
-        if (r.n_tokens > 1 && std::max(r.total_tokens, r.n_tokens) > prefillp::kStepPrompt) {
+        const int short_cap = short_step_prompt_tokens();
+        if (r.n_tokens > 1 && (prefill_ || std::max(r.total_tokens, r.n_tokens) > short_cap)) {
             std::string err;
             const int batched = r.n_tokens;
             const int plan_tokens = std::max(r.total_tokens, r.n_tokens);
             {
                 if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
                 open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) {
+                if (plan_tokens >= kLendTierTokens) {   // a main card of copies only lends them all; homes stay anyway
                     std::string te;
-                    if (core::ExpertTier* t = ops_->expert_tier(te)) t->lend_all();
+                    if (core::ExpertTier* t = ops_->expert_tier(te); t && (!t->main_homes() || t->peer_share())) t->lend_all();
                 }
                 // the caches take their memory before the prompt workspaces do
                 if (!ops_->ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
@@ -311,8 +348,7 @@ public:
                     // a long context's caches left no room: a short tail (< 16 tokens) takes the decode path, a longer read the tier's memory
                     if (r.n_tokens < kStepTailTokens) {
                         close_prompt_path();
-                        for (int i = 0; i < r.n_tokens; ++i)
-                            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
+                        if (!step_range(r.tokens, r.n_tokens, r.pos, err)) return {model::Status::Error, err};
                         return {};
                     }
                     std::string te;
@@ -331,10 +367,8 @@ public:
             }
             return {};
         }
-        for (int i = 0; i < r.n_tokens; ++i) {
-            std::string err;
-            if (!step(r.tokens + i, 1, r.pos + i, false, nullptr, nullptr, err)) return {model::Status::Error, err};
-        }
+        std::string err;
+        if (!step_range(r.tokens, r.n_tokens, r.pos, err)) return {model::Status::Error, err};
         return {};
     }
 
@@ -374,12 +408,7 @@ public:
         if (t == nullptr) return {model::Status::Error, e.empty() ? std::string("this session has no expert tier") : e};
         cudaStreamSynchronize(stream_);
         release_short_prompt();
-        if (low) {
-            t->lend_all();
-        } else {
-            if (!t->reclaim(e)) return {model::Status::Error, e};
-            t->grow();
-        }
+        if (!t->set_low_memory(low, e)) return {model::Status::Error, e};
         expert_slots = t->gpu_slots();
         return {};
     }
@@ -421,6 +450,8 @@ public:
             for (const core::ExpertTier::CardSlots& c : t->slots_by_card()) out.push_back({c.device, c.slots, c.bytes});
         return out;
     }
+
+    int64_t kv_bytes() const override { return ops_ ? ops_->kv_backed_bytes() : -1; }
 
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
         std::string e;
@@ -518,13 +549,20 @@ public:
         }
         vision::Image& img = image_->picture;
         if (!vision::decode_image(data, bytes, img, err)) return {model::Status::Error, err};
-        // The encoder's weights and this picture's work buffers go above the VRAM reserve: in what the tier's extra copies
-        // leave, else in the room of all its copies; images_done gives it back.
+        // The encoder's weights and this picture's work buffers go above the VRAM reserve. The encoder takes back the rows
+        // of decode copies its buffers need, the last first; the planned copies too when that is short, and all the tier's
+        // copies when even that is. images_done gives them back.
         std::string te;
         core::ExpertTier* t = ops_->expert_tier(te);
         const auto above_floor = [&] {
             size_t free_b = 0, total_b = 0;
             return !t || basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess || free_b >= t->free_floor();
+        };
+        const auto planned = [&] {   // the decode rows still open and the planned copies
+            if (!t || t->copy_bytes() == 0) return false;
+            cudaStreamSynchronize(stream_);
+            t->shrink();
+            return true;
         };
         const auto lend = [&] {
             if (!t) return false;
@@ -536,11 +574,20 @@ public:
             release_short_prompt();
             cudaStreamSynchronize(stream_);
             vis_borrowed_ = true;
-            if (t) t->shrink();
+            if (t) {
+                size_t free_b = 0, total_b = 0;
+                while (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < t->free_floor() + prefillp::kVisionRoom &&
+                       t->release_row()) {}
+            }
             vision::Mmproj mp;
             if (!m_.open_mmproj(mp, err)) { images_done(); return {model::Status::Error, err}; }
             vis_ = std::make_unique<VisionEncoder>();
             bool loaded = vis_->init(mp, m_.vision_blas(), err);
+            if (!loaded && planned()) {
+                vis_ = std::make_unique<VisionEncoder>();
+                err.clear();
+                loaded = vis_->init(mp, m_.vision_blas(), err);
+            }
             if (!loaded && lend()) {
                 vis_ = std::make_unique<VisionEncoder>();
                 err.clear();
@@ -552,6 +599,10 @@ public:
         }
         const VisionPlan pl = plan_image(img.w, img.h, vis_merge_, vis_min_pixels_);
         bool room = vis_->reserve(pl, err) && above_floor();
+        if (!room && planned()) {
+            err.clear();
+            room = vis_->reserve(pl, err) && above_floor();
+        }
         if (!room && lend()) {
             err.clear();
             room = vis_->reserve(pl, err) && above_floor();
@@ -699,11 +750,8 @@ protected:
 
 public:
 private:
-    // The prompt path's workspaces and the expert tier share the card. The tier opens first; the workspaces size to
-    // the free memory beside it. Once a prompt has run they are released and the tier takes the memory as extra slots,
-    // which it gives back before the next prompt allocates them again.
-    // The prompt workspaces for the largest chunk the free memory carries (a long context's caches have taken part of
-    // the card). The estimate picks the first size to try, and the free memory left after the allocation confirms it.
+    // Size the prompt workspaces after borrowing expert slots and backing the context. Verify the actual free memory
+    // after allocation before accepting a chunk.
     bool make_prefill_fit(int tokens, std::string& err) {
         const prefillp::Dims d = m_.prompt_dims();
         uint64_t free_b = 0, total_b = 0;
@@ -714,25 +762,65 @@ private:
         }
         // the reserve stays free through the read: the chunk halves to fit above it
         std::string te;
-        const core::ExpertTier* tier = ops_->expert_tier(te);
+        core::ExpertTier* tier = ops_->expert_tier(te);
         const bool beside = short_prompt_;
         const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, tier ? tier->free_floor() : 0);
-        if (beside) tokens = prefillp::kShortChunk;   // these workspaces stay for the next short read, whatever its size
-        const prefillp::Fit fit = prefillp::plan_chunk(d, free_b, margin, tokens);
+        // a short read's chunk holds the prompt, at most kShortChunk tokens, and takes back the rows of decode copies its
+        // workspaces need, the last first (the planned copies only when no row is left); the others stay
+        int short_chunk = prefillp::kShortChunk;
+        if (beside) {
+            short_chunk = prefillp::kMinChunk;
+            while (short_chunk < std::min(tokens, prefillp::kShortChunk)) short_chunk *= 2;
+            const uint64_t need = prefillp::chunk_bytes(d, short_chunk, tokens) + margin;
+            while (free_b < need && tier && tier->release_next()) {
+                if (!core::device_memory(-1, free_b, total_b, why)) {
+                    err = "deepseek41: cannot read the free device memory: " + why;
+                    return false;
+                }
+            }
+        }
+        // a longer read takes the fewest passes the free memory allows, evenly split (up to the wide chunk on the main
+        // card; a second card's prompt share takes kMaxChunk tokens at most)
+        const int max_cap = tier && tier->peer_share() ? prefillp::kMaxChunk : prefillp::kWideChunk;
+        if (!beside && tier && !tier->peer_share()) {
+            // the passes are those of the memory with every copy given back; then only the copies these workspaces need
+            // go back, the decode rows last first and then the planned copies, and the others serve the read's experts
+            // (filling the memory the passes leave with copies costs more than the passes gain)
+            const prefillp::Fit all = prefillp::plan_even_chunk(d, free_b + tier->copy_bytes(), margin, tokens, max_cap);
+            const uint64_t need = all.chunk ? prefillp::chunk_bytes(d, all.chunk, tokens) + margin : 0;
+            while (free_b < need && tier->release_next()) {
+                if (!core::device_memory(-1, free_b, total_b, why)) {
+                    err = "deepseek41: cannot read the free device memory: " + why;
+                    return false;
+                }
+            }
+        }
+        const prefillp::Fit fit = beside ? prefillp::plan_chunk(d, free_b, margin, tokens, short_chunk)
+                                         : prefillp::plan_even_chunk(d, free_b, margin, tokens, max_cap);
         if (!fit.chunk) {
             err = "deepseek41: " + fit.error;
             return false;
         }
-        for (int cap = fit.chunk; cap >= prefillp::kMinChunk; cap /= 2) {
+        for (int cap = fit.chunk; cap >= prefillp::kMinChunk;) {
             std::string e;
             prefill_ = make_prefill(m_, *ops_, stream_, cap, e);
             const uint64_t after = prefillp::chunk_bytes(d, cap, tokens) - prefillp::workspace_bytes(d, cap) + margin;
-            if (prefill_ && basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= after) {
+            const auto room = [&] { return basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess && free_b >= after; };
+            // what the estimate missed comes out of the copies, the last first, before the chunk shrinks
+            while (prefill_ && tier && !room() && tier->release_next()) {}
+            if (prefill_ && room()) {
                 cudaGetLastError();   // a larger size that did not fit left its error behind
+                if (!beside)
+                    basalt::log::info("basalt deepseek41", "prompt of %d tokens: %d passes of up to %d tokens, %llu MiB free after the workspaces",
+                                      tokens, (tokens + cap - 1) / cap, cap, (unsigned long long) (free_b >> 20));
                 return true;
             }
+            const bool built = prefill_ != nullptr;
+            const bool short_of_memory = cudaGetLastError() == cudaErrorMemoryAllocation;
             prefill_.reset();
             if (!e.empty()) err = e;
+            if (!built && short_of_memory && tier && tier->release_next()) continue;   // the same size, more memory
+            cap = beside ? cap / 2 : prefillp::next_even_cap(tokens, cap);
         }
         if (err.empty()) err = "deepseek41: not enough free device memory for the prompt workspaces";
         return false;
@@ -754,11 +842,11 @@ private:
 
     void open_prompt_path(int n_tokens) {
         std::string e;
-        // the tier opens at its normal size before anything else takes the card; the workspaces size to what is left
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t || prefill_) return;
-        short_prompt_ = n_tokens <= prefillp::kShortPrompt;   // its workspaces fit beside the copies
-        if (!short_prompt_) t->shrink();
+        short_prompt_ = n_tokens <= prefillp::kShortPrompt;
+        // a read takes back only the copies its workspaces need (make_prefill_fit); with a second card a long one all of them
+        if (!short_prompt_ && t->peer_share()) t->shrink();
     }
     void settle_tier() {
         std::string e;
@@ -770,14 +858,18 @@ private:
         prefill_.reset();
         short_prompt_ = false;
     }
-    // A short read's workspaces stay for the next one: the tier planned for them.
+    // A short read gives its workspaces back too: decode copies take their room until the next prompt opens.
     void close_prompt_path() {
         std::string e;
         core::ExpertTier* t = ops_->expert_tier(e);
         if (!t) return;
-        if (short_prompt_) return;
         cudaStreamSynchronize(stream_);
         prefill_.reset();
+        if (short_prompt_) {
+            short_prompt_ = false;
+            t->grow();   // the planned rows it took back, when there were no others
+            return;
+        }
         if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
         t->grow();
     }
@@ -938,29 +1030,32 @@ private:
         engram_prev(pos, prev);
         for (size_t k = 0; k < en.layers.size(); ++k) {
             if ((k == efirst_) != first) continue;
-            ngram::PleReader::Ticket& t = eread_[k][(size_t) slot];
+            EngramReader::Ticket& t = eread_[k][(size_t) slot];
             finish_read(t);   // a failed window's read lands before its rows are asked for again
             engram_hash(en.hash, (int) k, tokens, n, pos, pos == 0 ? nullptr : prev, eids_.data());
             std::copy(eids_.begin(), eids_.begin() + (ptrdiff_t) (cols * n), erows_.begin());
-            t = m_.engram_reader().issue(erows_.data(), cols * n, eraw_[k].data() + (size_t) from * cols * en.row_bytes);
+            uint8_t* raw_dst = (gpu_engram_ ? eraw_h_[k] : eraw_[k].data()) + (size_t) from * cols * en.row_bytes;
+            t = m_.engram_reader().issue(erows_.data(), cols * n, raw_dst);
         }
     }
 
     // A read whose rows no window takes ends before eraw_ is filled again.
-    void finish_read(ngram::PleReader::Ticket& t) {
+    void finish_read(EngramReader::Ticket& t) {
         if (!t.id) return;
         std::string e;
         m_.engram_reader().collect(t, e);
         t = {};
     }
 
-    // Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows.
+    // Layer k's Engram rows of the window's `T` rows: both reads landed, dequantized into the mapped rows (or left raw
+    // when dequantized on GPU inside engram_project_of).
     bool engram_rows_of(size_t k, int T, std::string& err) {
         const EngramInfo& en = m_.pack().engram;
-        for (ngram::PleReader::Ticket& t : eread_[k]) {
+        for (EngramReader::Ticket& t : eread_[k]) {
             if (t.id && !m_.engram_reader().collect(t, err)) return false;
             t = {};
         }
+        if (gpu_engram_) return true;
         for (int r = 0; r < en.hash.n_cols() * T; ++r)
             engram_row_f32(en.type, en.row_values, eraw_[k].data() + (size_t) r * en.row_bytes, erow_h_[k] + (size_t) r * 256);
         return true;
@@ -970,6 +1065,7 @@ private:
         const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
         if (!kvw) return false;
         const int n_cols = m_.pack().engram.hash.n_cols();
+        if (gpu_engram_) engram_dequant_ext_fp8(eraw_d_[k], erow_d_[k], (size_t) n_cols * T, s);
         dense_f32(*kvw, erow_d_[k], eq8_[k], ekv_[k], n_cols * 256, (int) (5 * g_.n_embd), T, s);
         return true;
     }
@@ -1092,11 +1188,16 @@ private:
         dump("ffn_moe_topk", il, pos, ids_, (size_t) g_.n_used * sizeof(int32_t));
         dump("ffn_moe_weights_scaled", il, pos, rw_, (size_t) g_.n_used * sizeof(float));
         DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+        const bool gpu_plan = fused_ && ops_->can_gpu_vram_plan(il);
+        if (gpu_plan) ops_->plan_vram_experts(il, T, ids_, st);
         ops_->stage_ids(T, ids_, st);
         DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
         // it needs no routing: it runs while the host finds the routed experts' places
         if (!fused_) return true;
-        return T == 1 ? ops_->shared_expert(il, normed_, sh_out_, st, err_) : ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_);
+        if (T == 1 ? !ops_->shared_expert(il, normed_, sh_out_, st, err_)
+                   : !ops_->shared_expert_window(il, T, normed_, sh_out_, st, err_))
+            return false;
+        return !gpu_plan || ops_->run_vram_experts(il, T, st, err_);
     }
 
     // Shared expert and its sum with the routed result (unless the head and the experts' call already did both), expansion into
@@ -1155,6 +1256,16 @@ private:
         }
         if (!ok) err = err_.empty() ? "deepseek41: step failed" : err_;
         return ok;
+    }
+
+    bool step_range(const int32_t* tokens, int n_tokens, int64_t pos, std::string& err) {
+        const int max_step = (dump_dir_.empty() && ops_->graph_capable()) ? kMaxWindow : 1;
+        for (int i = 0; i < n_tokens;) {
+            const int w = std::min(max_step, n_tokens - i);
+            if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
+            i += w;
+        }
+        return true;
     }
 
     // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
@@ -1366,6 +1477,7 @@ private:
                 }
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");
                 if (!engram_rows(k)) return fail(err);
+                if (!dump_dir_.empty() && gpu_engram_) engram_dequant_ext_fp8(eraw_d_[k], erow_d_[k], (size_t) n_cols * T, st);
                 dump("engram_rows", il, pos, erow_d_[k], (size_t) n_cols * T * 256 * sizeof(float));
                 if (!gw || !engram_project(k, il, st)) return fail("layer " + std::to_string(il) + " has no Engram tensors");
                 dump("engram_kv", il, pos, ekv_[k], 5 * n * sizeof(float));
@@ -1384,6 +1496,7 @@ private:
                 if (!enqueue_tail(il, pos, st)) return false;
             } else {
                 if (il == feat_first_) drafter_->after_staging(stream_);   // the last staging has read its rows
+                ops_->pre_layer(il, T);
                 if (!run_head(il, pos, token, tail_pending, T)) return false;
                 if (il == 0) engram_ask(false);
                 if (il == 0) ops_->begin_token(pos, T);
@@ -1463,7 +1576,7 @@ private:
     cudaEvent_t row_ev_[2] = {};      // its fork and join
     std::unique_ptr<LayerOps> ops_;
     std::unique_ptr<Prefill> prefill_;
-    bool short_prompt_ = false;   // prefill_ is a short read's and stays between reads
+    bool short_prompt_ = false;   // prefill_ is a short read's; it goes back when the read ends
     std::unique_ptr<VisionEncoder> vis_;
     int vis_merge_ = 3, vis_min_pixels_ = 0;
     bool vis_borrowed_ = false;
@@ -1476,8 +1589,10 @@ private:
           *sh_out_ = nullptr, *ffn_sum_ = nullptr, *coef_a_ = nullptr, *coef_f_[2] = {nullptr, nullptr},
           *hc_ws_ = nullptr, *rlogits_ = nullptr, *rw_ = nullptr, *logits_ = nullptr;
     float* lp_buf_ = nullptr;   // row_logprobs: its scratch, kLogprobStride floats a row, then the picks
-    // per Engram layer: its dequantized rows (mapped host memory) as the host and the kernels see them, the projection's
-    // q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer
+    // per Engram layer: its dequantized rows (mapped host memory, or device buffer filled by GPU FP8 dequant), the
+    // projection's q8_1 scratch and result; the stream a projection one layer ahead runs on, its start and its end per layer
+    bool gpu_engram_ = false;
+    std::vector<uint8_t*> eraw_h_, eraw_d_;
     std::vector<float*> erow_h_, erow_d_, ekv_;
     std::vector<void*> eq8_;
     cudaStream_t eng_st_ = nullptr;
@@ -1486,7 +1601,7 @@ private:
     // per Engram layer: a window's rows as read from the table ([row][column]) and the two reads that fill them
     // (engram_issue); one read's table rows; the slot of the first Engram layer
     std::vector<std::vector<uint8_t>> eraw_;
-    std::vector<std::array<ngram::PleReader::Ticket, 2>> eread_;
+    std::vector<std::array<EngramReader::Ticket, 2>> eread_;
     std::vector<int32_t> eids_;
     std::vector<uint32_t> erows_;
     size_t efirst_ = 0;

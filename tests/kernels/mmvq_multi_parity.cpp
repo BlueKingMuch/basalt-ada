@@ -84,7 +84,7 @@ uint16_t sane_half(std::mt19937& rng) {
 }
 
 // T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
-const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
+const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12};
 constexpr int COINCIDE_MAX_T = 4;
 
 bool ck(cudaError_t e, const char* what) {
@@ -341,8 +341,8 @@ int mma_section(cudaStream_t s) {
     const bool env = k::native_mmvq_mma();
     int bad = 0;
     for (const MmaCase& c : MMA_CASES) {
-        for (int T = 2; T <= 8; ++T) bad += !compare_mma(c, T, 0, 0, s);
-        for (int T : {3, 8}) bad += !compare_mma(c, T, 4, 4, s);   // the 4-byte copies
+        for (int T = 2; T <= 12; ++T) bad += !compare_mma(c, T, 0, 0, s);
+        for (int T : {3, 8, 11, 12}) bad += !compare_mma(c, T, 4, 4, s);   // the 4-byte copies
     }
     k::native_mmvq_set_mma(env);
     return bad;
@@ -496,21 +496,21 @@ int q80_segments_section(cudaStream_t s) {
         const uint16_t h = sane_half(rng);
         std::memcpy(&w[b * BYTES], &h, 2);
     }
-    std::vector<float> x((std::size_t) 3 * 8 * N_IN);
+    std::vector<float> x((std::size_t) 3 * 12 * N_IN);
     std::normal_distribution<float> nd(0.f, 1.f);
     for (auto& v : x) v = nd(rng);
     uint8_t *dw = nullptr, *dq = nullptr;
     float *dx = nullptr, *ya = nullptr, *yb = nullptr;
-    const std::size_t ybytes = (std::size_t) 8 * total * 4;
-    if (!ck(cudaMalloc(&dw, wbytes), "malloc") || !ck(cudaMalloc(&dq, 3 * 8 * qcol), "malloc") ||
+    const std::size_t ybytes = (std::size_t) 12 * total * 4;
+    if (!ck(cudaMalloc(&dw, wbytes), "malloc") || !ck(cudaMalloc(&dq, 3 * 12 * qcol), "malloc") ||
         !ck(cudaMalloc(&dx, x.size() * 4), "malloc") || !ck(cudaMalloc(&ya, ybytes), "malloc") ||
         !ck(cudaMalloc(&yb, ybytes), "malloc"))
         return 1;
     cudaMemcpy(dw, w.data(), wbytes, cudaMemcpyHostToDevice);
     cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-    k::quantize_q8_1_rows(dx, 3 * 8, N_IN, dq, s);
+    k::quantize_q8_1_rows(dx, 3 * 12, N_IN, dq, s);
     int bad = 0;
-    for (int T = 1; T <= 8; ++T) {
+    for (int T = 1; T <= 12; ++T) {
         cudaMemset(ya, 0xff, ybytes);
         cudaMemset(yb, 0xfe, ybytes);
         k::Q80Segments sg;
@@ -519,7 +519,7 @@ int q80_segments_section(cudaStream_t s) {
         for (int i = 0; i < 3; ++i) {
             sg.row0[i] = rows0[i];
             sg.n_out[i] = nout[i];
-            sg.x[i] = dq + (std::size_t) i * 8 * qcol;
+            sg.x[i] = dq + (std::size_t) i * 12 * qcol;
             sg.y[i] = ya + yoff;
             k::native_mmvq(Q8_0, dw + rows0[i] * row_bytes, sg.x[i], yb + yoff, N_IN, nout[i], T, s);
             yoff += (std::size_t) T * nout[i];
@@ -587,6 +587,258 @@ void bench_q80(cudaStream_t s) {
     cudaEventDestroy(e1);
 }
 
+// ---- Q8_0 persistent 1-wave at DSpark-sized shapes (n_out < 65536, ncols = 4..6)
+int q80_wave_section(cudaStream_t s) {
+    std::printf("\n=== Q8_0 wave (ncols = 4..6, n_in = 8192 / 15360) ===\n");
+    basalt::kernels::native_mmvq_set_multi_exact(true);
+    const Case wave_cases[] = {
+        {"Q8_0 8192", 8, 8192, 5120, 32, 34, {0, -1}},
+        {"Q8_0 15360", 8, 15360, 5120, 32, 34, {0, -1}},
+        {"Q8_0 1280", 8, 1280, 32768, 32, 34, {0, -1}},
+        {"Q8_0 5120", 8, 5120, 2304, 32, 34, {0, -1}},
+    };
+    int bad = 0;
+    for (const Case& c : wave_cases) {
+        for (int T : {4, 5, 6, 7, 8}) {
+            long long nf = 0, dfin = 0;
+            bool ran = false;
+            const long long diff = compare(c, T, s, nf, dfin, ran);
+            const bool ok = ran && diff == 0 && nf == 0;
+            std::printf("%-12s T=%d: %lld diff, %lld non-finite  %s\n", c.name, T, diff, nf, ok ? "ok" : "FAIL");
+            bad += !ok;
+        }
+    }
+    return bad;
+}
+
+// ---- Fused Shared-Expert kernel: native_gated_shexp_q8_1 (Q5_K, Q6_K, Q8_0)
+int gated_shexp_section(cudaStream_t s) {
+    namespace k = basalt::kernels;
+    std::printf("\n=== Fused Shared-Expert (native_gated_shexp_q8_1) ===\n");
+    constexpr int N_IN = 5120, N_FF = 2304, N_DOWN_OUT = 512, MAX_T = 8;
+    int bad = 0;
+
+    // Negative / fallback checks (must return false cleanly)
+    {
+        uint8_t dummy[16]{};
+        auto chk_false = [&](bool got, const char* label) {
+            if (got) {
+                std::printf("fallback %-24s FAIL (expected false)\n", label);
+                ++bad;
+            }
+        };
+        chk_false(k::native_gated_shexp_q8_1(12, dummy, dummy, dummy, dummy, N_IN, N_FF, 4, 10.f, s), "unsupported type");
+        chk_false(k::native_gated_shexp_q8_1(13, dummy, dummy, dummy, dummy, N_IN, N_FF, 0, 10.f, s), "ncols=0");
+        chk_false(k::native_gated_shexp_q8_1(13, dummy, dummy, dummy, dummy, N_IN, N_FF, 9, 10.f, s), "ncols=9");
+        chk_false(k::native_gated_shexp_q8_1(13, dummy, dummy, dummy, dummy, N_IN, 16, 4, 10.f, s), "n_ff=16");
+        chk_false(k::native_gated_shexp_q8_1(13, dummy, dummy, dummy, dummy, N_IN, 48, 4, 10.f, s), "n_ff=48");
+        chk_false(k::native_gated_shexp_q8_1(13, dummy, dummy, dummy, dummy, 128, N_FF, 4, 10.f, s), "Q5_K n_in=128");
+        chk_false(k::native_gated_shexp_q8_1(13, dummy, dummy, dummy, dummy, 8192, N_FF, 8, 10.f, s), "smem>96KB");
+        chk_false(k::native_gated_shexp_q8_1(13, nullptr, dummy, dummy, dummy, N_IN, N_FF, 4, 10.f, s), "null ptr");
+    }
+
+    struct ShexpType {
+        const char* name;
+        int type;
+        int block_elems;
+        int block_bytes;
+        int scale_at[2];
+    };
+    const ShexpType TYPES[] = {
+        {"Q5_K", 13, 256, 176, {0, 2}},
+        {"Q6_K", 14, 256, 210, {208, -1}},
+        {"Q8_0", 8, 32, 34, {0, -1}},
+    };
+
+    const std::size_t q_in_all = k::native_q8_1_bytes(N_IN, MAX_T);
+    const std::size_t q_ff_all = k::native_q8_1_bytes(N_FF, MAX_T);
+    const std::size_t q_ff_col = k::native_q8_1_bytes(N_FF, 1);
+
+    std::mt19937 rng(2026u);
+    std::normal_distribution<float> nd(0.f, 0.25f);
+    std::vector<float> hx((std::size_t) MAX_T * N_IN);
+    for (auto& v : hx) v = nd(rng);
+
+    uint8_t *dxq = nullptr, *dout_fused = nullptr, *dout_ref = nullptr;
+    float *dx = nullptr, *dg = nullptr, *du = nullptr, *dsw = nullptr, *dy_fused = nullptr, *dy_ref = nullptr;
+    if (!ck(cudaMalloc(&dx, hx.size() * 4), "shexp dx") || !ck(cudaMalloc(&dxq, q_in_all), "shexp dxq") ||
+        !ck(cudaMalloc(&dout_fused, q_ff_all), "shexp out_fused") ||
+        !ck(cudaMalloc(&dout_ref, q_ff_all), "shexp out_ref") ||
+        !ck(cudaMalloc(&dg, (std::size_t) MAX_T * N_FF * 4), "shexp dg") ||
+        !ck(cudaMalloc(&du, (std::size_t) MAX_T * N_FF * 4), "shexp du") ||
+        !ck(cudaMalloc(&dsw, (std::size_t) MAX_T * N_FF * 4), "shexp dsw") ||
+        !ck(cudaMalloc(&dy_fused, (std::size_t) MAX_T * N_DOWN_OUT * 4), "shexp dy_fused") ||
+        !ck(cudaMalloc(&dy_ref, (std::size_t) MAX_T * N_DOWN_OUT * 4), "shexp dy_ref"))
+        return bad + 1;
+    cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+    k::native_quantize_q8_1(dx, dxq, N_IN, MAX_T, s);
+
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+
+    for (const ShexpType& st : TYPES) {
+        const std::size_t wbytes = k::native_mmvq_weight_bytes(st.type, N_IN, N_FF);
+        const std::size_t wdbytes = k::native_mmvq_weight_bytes(st.type, N_FF, N_DOWN_OUT);
+        auto make_weights = [&](std::size_t bytes, int elems) {
+            std::vector<uint8_t> buf(bytes);
+            for (auto& b : buf) b = (uint8_t) (rng() & 0xff);
+            const std::size_t nblk = bytes / (std::size_t) st.block_bytes;
+            for (std::size_t bi = 0; bi < nblk; ++bi) {
+                for (int at : st.scale_at) {
+                    if (at >= 0) {
+                        const uint16_t h = sane_half(rng);
+                        std::memcpy(&buf[bi * (std::size_t) st.block_bytes + (std::size_t) at], &h, 2);
+                    }
+                }
+            }
+            (void) elems;
+            return buf;
+        };
+        std::vector<uint8_t> hwg = make_weights(wbytes, N_IN);
+        std::vector<uint8_t> hwu = make_weights(wbytes, N_IN);
+        std::vector<uint8_t> hwd = make_weights(wdbytes, N_FF);
+
+        uint8_t *dwg = nullptr, *dwu = nullptr, *dwd = nullptr;
+        if (!ck(cudaMalloc(&dwg, wbytes), "shexp dwg") || !ck(cudaMalloc(&dwu, wbytes), "shexp dwu") ||
+            !ck(cudaMalloc(&dwd, wdbytes), "shexp dwd"))
+            return bad + 1;
+        cudaMemcpy(dwg, hwg.data(), wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwu, hwu.data(), wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(dwd, hwd.data(), wdbytes, cudaMemcpyHostToDevice);
+
+        for (float clamp_limit : {0.0f, 10.0f}) {
+            for (int T = 1; T <= MAX_T; ++T) {
+                const std::size_t qbytes = (std::size_t) T * q_ff_col;
+                cudaMemset(dout_fused, 0xff, qbytes);
+                cudaMemset(dout_ref, 0xfe, qbytes);
+
+                const bool launched =
+                    k::native_gated_shexp_q8_1(st.type, dwg, dwu, dxq, dout_fused, N_IN, N_FF, T, clamp_limit, s);
+                k::native_mmvq(st.type, dwg, dxq, dg, N_IN, N_FF, T, s);
+                k::native_mmvq(st.type, dwu, dxq, du, N_IN, N_FF, T, s);
+                if (clamp_limit == 0.0f) {
+                    k::native_swiglu_quantize_q8_1(dg, du, dout_ref, N_FF, T, s);
+                } else {
+                    std::vector<float> hg((std::size_t) T * N_FF), hu((std::size_t) T * N_FF),
+                        hsw((std::size_t) T * N_FF);
+                    if (!ck(cudaStreamSynchronize(s), "shexp sync")) return bad + 1;
+                    cudaMemcpy(hg.data(), dg, hg.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(hu.data(), du, hu.size() * 4, cudaMemcpyDeviceToHost);
+                    for (std::size_t i = 0; i < hsw.size(); ++i) {
+                        const float gt = std::min(hg[i], clamp_limit);
+                        const float ut = std::max(std::min(hu[i], clamp_limit), -clamp_limit);
+                        hsw[i] = (gt / (1.0f + std::exp(-gt))) * ut;
+                    }
+                    cudaMemcpy(dsw, hsw.data(), hsw.size() * 4, cudaMemcpyHostToDevice);
+                    k::native_quantize_q8_1(dsw, dout_ref, N_FF, T, s);
+                }
+                k::native_mmvq(st.type, dwd, dout_fused, dy_fused, N_FF, N_DOWN_OUT, T, s);
+                k::native_mmvq(st.type, dwd, dout_ref, dy_ref, N_FF, N_DOWN_OUT, T, s);
+                if (!ck(cudaStreamSynchronize(s), "shexp run")) return bad + 1;
+
+                std::vector<uint8_t> qf(qbytes), qr(qbytes);
+                std::vector<float> yf((std::size_t) T * N_DOWN_OUT), yr((std::size_t) T * N_DOWN_OUT);
+                cudaMemcpy(qf.data(), dout_fused, qbytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(qr.data(), dout_ref, qbytes, cudaMemcpyDeviceToHost);
+                cudaMemcpy(yf.data(), dy_fused, yf.size() * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(yr.data(), dy_ref, yr.size() * 4, cudaMemcpyDeviceToHost);
+
+                long long byte_diff = 0;
+                int max_q_diff = 0;
+                double max_ds_rel = 0.0;
+                const std::size_t n_qblk = qbytes / 36;
+                for (std::size_t b = 0; b < n_qblk; ++b) {
+                    const uint8_t* bf = &qf[b * 36];
+                    const uint8_t* br = &qr[b * 36];
+                    for (int k_i = 0; k_i < 36; ++k_i) byte_diff += (bf[k_i] != br[k_i]);
+                    uint16_t df, dr, sf, sr;
+                    std::memcpy(&df, bf, 2);
+                    std::memcpy(&sf, bf + 2, 2);
+                    std::memcpy(&dr, br, 2);
+                    std::memcpy(&sr, br + 2, 2);
+                    const double vd_f = half_to_double(df), vd_r = half_to_double(dr);
+                    const double vs_f = half_to_double(sf), vs_r = half_to_double(sr);
+                    max_ds_rel = std::max(max_ds_rel, std::fabs(vd_f - vd_r) / (std::fabs(vd_r) + 1e-4));
+                    max_ds_rel = std::max(max_ds_rel, std::fabs(vs_f - vs_r) / (std::fabs(vs_r) + 1e-4));
+                    for (int k_i = 4; k_i < 36; ++k_i) {
+                        max_q_diff = std::max(max_q_diff, std::abs((int) (int8_t) bf[k_i] - (int) (int8_t) br[k_i]));
+                    }
+                }
+                double max_y_err = 0.0, max_y_scale = 0.0;
+                long long y_nonfinite = 0;
+                for (std::size_t i = 0; i < yf.size(); ++i) {
+                    if (!std::isfinite(yf[i]) || !std::isfinite(yr[i])) ++y_nonfinite;
+                    max_y_err = std::max(max_y_err, std::fabs((double) yf[i] - (double) yr[i]));
+                    max_y_scale = std::max(max_y_scale, std::fabs((double) yr[i]));
+                }
+
+                const bool ok = launched && y_nonfinite == 0 &&
+                                (clamp_limit == 0.0f
+                                     ? (byte_diff == 0)
+                                     : (max_q_diff <= 1 && max_ds_rel <= 2e-3 && max_y_err <= 5e-3 * (max_y_scale + 1e-30)));
+                bad += !ok;
+                if (!ok || T == 1 || T == 5 || T == 8) {
+                    std::printf("%-4s 5120->2304 T=%d clamp=%2.0f: q8_byte_diff=%lld max_q_diff=%d max_ds_rel=%.2e down_err=%.3e/%3.1e  %s\n",
+                                st.name, T, clamp_limit, byte_diff, max_q_diff, max_ds_rel, max_y_err, max_y_scale,
+                                ok ? "ok" : "FAIL");
+                }
+            }
+        }
+
+        // Microbenchmark at ncols = 5 (5120 -> 2304): fused vs unfused (mmvq gate + mmvq up + swiglu_quantize_q8_1)
+        {
+            constexpr int T_BENCH = 5, WARM = 10, N_IT = 50;
+            for (int r = 0; r < WARM; ++r) {
+                k::native_gated_shexp_q8_1(st.type, dwg, dwu, dxq, dout_fused, N_IN, N_FF, T_BENCH, 10.f, s);
+                k::native_mmvq(st.type, dwg, dxq, dg, N_IN, N_FF, T_BENCH, s);
+                k::native_mmvq(st.type, dwu, dxq, du, N_IN, N_FF, T_BENCH, s);
+                k::native_swiglu_quantize_q8_1(dg, du, dout_ref, N_FF, T_BENCH, s);
+            }
+            cudaEventRecord(e0, s);
+            for (int r = 0; r < N_IT; ++r)
+                k::native_gated_shexp_q8_1(st.type, dwg, dwu, dxq, dout_fused, N_IN, N_FF, T_BENCH, 10.f, s);
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms_fused = 0.f;
+            cudaEventElapsedTime(&ms_fused, e0, e1);
+
+            cudaEventRecord(e0, s);
+            for (int r = 0; r < N_IT; ++r) {
+                k::native_mmvq(st.type, dwg, dxq, dg, N_IN, N_FF, T_BENCH, s);
+                k::native_mmvq(st.type, dwu, dxq, du, N_IN, N_FF, T_BENCH, s);
+                k::native_swiglu_quantize_q8_1(dg, du, dout_ref, N_FF, T_BENCH, s);
+            }
+            cudaEventRecord(e1, s);
+            cudaEventSynchronize(e1);
+            float ms_unfused = 0.f;
+            cudaEventElapsedTime(&ms_unfused, e0, e1);
+
+            const double us_fused = 1000.0 * ms_fused / N_IT;
+            const double us_unfused = 1000.0 * ms_unfused / N_IT;
+            std::printf("%-4s 5120->2304 T=5 bench: fused %6.2f us vs unfused(3-call) %6.2f us (%.2fx)\n",
+                        st.name, us_fused, us_unfused, us_unfused / std::max(us_fused, 1e-6));
+        }
+
+        cudaFree(dwg);
+        cudaFree(dwu);
+        cudaFree(dwd);
+    }
+
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaFree(dx);
+    cudaFree(dxq);
+    cudaFree(dout_fused);
+    cudaFree(dout_ref);
+    cudaFree(dg);
+    cudaFree(du);
+    cudaFree(dsw);
+    cudaFree(dy_fused);
+    cudaFree(dy_ref);
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -600,7 +852,8 @@ int main(int argc, char** argv) {
     const int bad_off = sweep(false, s, off);
     basalt::kernels::native_mmvq_set_multi_exact(true);   // back to the default
     const int bad_mma = mma_section(s);
-    const int bad_q80 = q80_section(s) + q80_segments_section(s);
+    const int bad_q80 = q80_section(s) + q80_segments_section(s) + q80_wave_section(s);
+    const int bad_shexp = gated_shexp_section(s);
     if (do_bench) { bench(s); bench_q80(s); }
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
@@ -614,8 +867,13 @@ int main(int argc, char** argv) {
         return 1;
     }
     if (bad_q80 != 0) {
-        std::printf("\nmmvq_multi_parity: FAILED. %d one-column Q8_0 case(s) differ from the two-column call or the "
-                    "float64 reference, or segmented launch(es) from a call per range.\n", bad_q80);
+        std::printf("\nmmvq_multi_parity: FAILED. %d Q8_0 case(s) differ from the reference, single-column calls, or "
+                    "segmented launches.\n", bad_q80);
+        return 1;
+    }
+    if (bad_shexp != 0) {
+        std::printf("\nmmvq_multi_parity: FAILED. %d fused shared-expert case(s) failed parity or fallback checks.\n",
+                    bad_shexp);
         return 1;
     }
     if (bad_mma != 0) {

@@ -18,7 +18,7 @@
 #include <io.h>       // _wopen, _waccess, _close, _fileno, _get_osfhandle
 #include <sys/stat.h>  // _S_IREAD, _S_IWRITE
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/stat.h>  // ::stat
@@ -68,16 +68,17 @@ std::string to_utf8(const wchar_t* w) {
 }
 
 namespace {
-std::mutex direct_mu;
-std::unordered_set<int> direct_fds;
+enum class ReadMode { Reopen, Unbuffered, Buffered };
+std::mutex overlapped_mu;
+std::unordered_map<int, ReadMode> overlapped_fds;
 
 /// The CRT owns the handle once it has a descriptor. Reads on these handles each use their own event and offset.
-int direct_descriptor(HANDLE h) {
+int overlapped_descriptor(HANDLE h, ReadMode mode = ReadMode::Unbuffered) {
     if (h == INVALID_HANDLE_VALUE) return -1;
     const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
     if (fd < 0) { CloseHandle(h); return -1; }
-    std::lock_guard<std::mutex> lock(direct_mu);
-    direct_fds.insert(fd);
+    std::lock_guard<std::mutex> lock(overlapped_mu);
+    overlapped_fds.emplace(fd, mode);
     return fd;
 }
 
@@ -106,11 +107,17 @@ int open_fd_utf8(const std::string& path) {
     return _wopen(to_wide_path(path).c_str(), _O_RDONLY | _O_BINARY);
 }
 
+int open_shared_pread_utf8(const std::string& path) {
+    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr), ReadMode::Buffered);
+}
+
 void close_fd(int fd) {
     if (fd < 0) return;
     {
-        std::lock_guard<std::mutex> lock(direct_mu);
-        direct_fds.erase(fd);
+        std::lock_guard<std::mutex> lock(overlapped_mu);
+        overlapped_fds.erase(fd);
     }
     _close(fd);
 }
@@ -156,19 +163,21 @@ std::string temp_dir() {
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
-    bool direct = false;
+    ReadMode mode = ReadMode::Reopen;
     {
-        std::lock_guard<std::mutex> lock(direct_mu);
-        direct = direct_fds.count(fd) != 0;
+        std::lock_guard<std::mutex> lock(overlapped_mu);
+        const auto it = overlapped_fds.find(fd);
+        if (it != overlapped_fds.end()) mode = it->second;
     }
+    const bool overlapped = mode != ReadMode::Reopen;
     const HANDLE shared = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-    const HANDLE h = direct ? shared : read_handle(shared);
+    const HANDLE h = overlapped ? shared : read_handle(shared);
     if (h == INVALID_HANDLE_VALUE) return -1;
     const DWORD want = (DWORD) (n < (size_t) (1ull << 30) ? n : (size_t) (1ull << 30));
     OVERLAPPED ov{};
     ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
     ov.OffsetHigh = (DWORD) (off >> 32);
-    if (direct) {
+    if (overlapped) {
         ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (ov.hEvent == nullptr) return -1;
     }
@@ -180,7 +189,9 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
         }
     } close{h != shared ? h : INVALID_HANDLE_VALUE, ov.hEvent};
     DWORD got = 0;
-    if (!ReadFile(h, dst, want, &got, &ov)) {
+    // Obtain the buffered overlapped count after completion, including when ReadFile completed inline.
+    const bool buffered_overlapped = mode == ReadMode::Buffered;
+    if (!ReadFile(h, dst, want, buffered_overlapped ? nullptr : &got, &ov)) {
         const DWORD e = GetLastError();
         if (e == ERROR_IO_PENDING) {
             got = 0;
@@ -189,6 +200,8 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
         } else if (e != ERROR_HANDLE_EOF) {
             return -1;
         }
+    } else if (buffered_overlapped && !GetOverlappedResult(h, &ov, &got, TRUE)) {
+        return GetLastError() == ERROR_HANDLE_EOF ? 0 : -1;
     }
     return (int64_t) got;
 }
@@ -221,12 +234,12 @@ void advise_dontneed(int fd, uint64_t off, uint64_t bytes) {
 int open_unbuffered(int fd) {
     if (fd < 0) return -1;
     const HANDLE original = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-    return direct_descriptor(ReOpenFile(original, GENERIC_READ,
+    return overlapped_descriptor(ReOpenFile(original, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED));
 }
 
 int open_unbuffered(const std::string& path) {
-    return direct_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
         FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, nullptr));
 }
@@ -290,6 +303,10 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode) {
 
 int open_fd_utf8(const std::string& path) {
     return ::open(path.c_str(), O_RDONLY);
+}
+
+int open_shared_pread_utf8(const std::string& path) {
+    return open_fd_utf8(path);
 }
 
 void close_fd(int fd) {

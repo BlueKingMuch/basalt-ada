@@ -254,6 +254,42 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     return sync(error);
 }
 
+bool conversation_state_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
+                             const ModelGeometry& g, std::string& error) {
+    ConversationStateSizes zf, zt;
+    if (!checkpoint_targets(from, g, ids.size(), zf, error) || !checkpoint_targets(to, g, ids.size(), zt, error))
+        return false;
+    if (from.layer_lo != to.layer_lo || from.layer_hi != to.layer_hi || from.gdn_ord0 != to.gdn_ord0 ||
+        from.gdn_alloc != to.gdn_alloc || from.qsa_ord0 != to.qsa_ord0 || from.qsa_alloc != to.qsa_alloc ||
+        zf.gdn != zt.gdn || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
+        return fail(error, "the two sessions' running-state carves differ");
+    auto d2d = [&](void* dst, const void* src, size_t bytes) -> bool {
+        if (!bytes) return true;
+        if (!dst || !src) return fail(error, "missing running-state buffer");
+        const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, nullptr);
+        if (status == cudaSuccess) return true;
+        error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
+        return false;
+    };
+    if (!d2d(to.gdn_state, from.gdn_state, zf.gdn)) return false;
+    if (to.ple_hist && !d2d(to.ple_hist, from.ple_hist, zf.ple)) return false;
+    const size_t row = !ids.empty() ? ids.size() / basalt::kernels::qsa_real_shapes().idx_block : 0;
+    for (size_t j = 0; j < owned_qsa(from); ++j) {
+        const auto& sf = owned(from, j);
+        const auto& st = owned(to, j);
+        if (!d2d(st.idx_tail, sf.idx_tail, zf.tail) ||
+            !d2d(st.idx_dead, sf.idx_dead, zf.dead) ||
+            !d2d(st.idx_block_pos, sf.idx_block_pos, zf.block_pos))
+            return false;
+        if (!ids.empty() && zf.dead && !d2d(st.idx_pooled + row * g.idx_key_dim, sf.idx_dead, zf.dead))
+            return false;
+    }
+    const size_t tokens = ids.size();
+    to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;
+    to.ple_prev[1] = tokens >= 1 ? ids[tokens - 1] : -1;
+    return true;
+}
+
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
                                  const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
     bytes = 0;

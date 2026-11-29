@@ -32,7 +32,7 @@ from serve.monitor import Monitor
 
 
 def meminfo_mib(field: str) -> int | None:
-    """A field of /proc/meminfo in MiB; None where there is no such file."""
+    """A field of /proc/meminfo in MiB, or the matching OS figure (psutil / Win32) where /proc/meminfo is absent."""
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:
@@ -40,6 +40,24 @@ def meminfo_mib(field: str) -> int | None:
                     return int(line.split()[1]) >> 10
     except (OSError, ValueError, IndexError):
         pass
+    try:
+        import psutil
+        vm = psutil.virtual_memory()
+        if field == "MemTotal":
+            return int(vm.total) >> 20
+        if field == "MemAvailable":
+            return int(vm.available) >> 20
+        if field == "MemFree":
+            return int(vm.free) >> 20
+    except (ImportError, OSError, RuntimeError):
+        pass
+    from serve.util.telemetry import _win_mem_bytes
+    used, total = _win_mem_bytes()
+    if total is not None and used is not None:
+        if field == "MemTotal":
+            return total >> 20
+        if field in ("MemAvailable", "MemFree"):
+            return max(0, total - used) >> 20
     return None
 
 
@@ -1007,9 +1025,25 @@ class Service:
                 "phase": s.get("phase") if busy else None,
                 "prefill_tok_s_mean": getattr(self.engine, "prefill_tok_s_mean", None) if busy else None}
         info = dict(getattr(self.engine, "info", {}) or {})
-        experts_total = info.get("spill_total")          # every routed (layer, expert) pair, on the SSD or not
-        spill = spill_of(info)
         cards, l3 = engine_facts(info)
+        if state == "unloaded":
+            for k in ("expert_slots", "expert_slots_primary", "expert_cache_mib", "expert_cache_primary_mib",
+                      "ram_experts_mib", "arena_mib", "vram_free_mib"):
+                info.pop(k, None)
+            spill = None
+            experts_total = None
+            cards_live = {}
+            emap = None
+        else:
+            experts_total = info.get("spill_total")      # every routed (layer, expert) pair, on the SSD or not
+            spill = spill_of(info)
+            if state == "asleep":
+                info.pop("expert_slots", None)
+                cards_live = {}
+            else:
+                cards_live = cards
+            console = getattr(self.engine, "console", None)
+            emap = console.expert_map() if console is not None else None
         # a start under way reads 0; the last READY's context stands in until the new one arrives
         engine = {"model": self.model, "max_context": self.engine.max_context or getattr(self.engine, "known_ctx", 0), **info,
                   "spill": spill, "expert_total": experts_total if isinstance(experts_total, int) else None}
@@ -1018,12 +1052,11 @@ class Service:
         with self.status_lock:
             self._drop_stale_best()
             best = {k: dict(v) for k, v in self.best.items()}
-        console = getattr(self.engine, "console", None)
         return {**({"slots": rows if self.loaded() else []} if include_slots else {}),
                 "engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
-                "experts_map": console.expert_map() if console is not None else None,
+                "experts_map": emap,
                 "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
-                "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
+                "hardware": hardware_view(tel["now"], tel["static"], info, cards_live, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
     def prom_snapshot(self) -> dict:

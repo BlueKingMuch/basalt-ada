@@ -4,6 +4,7 @@
 // (dequantized weights times the tail, the unrounded activation) and against the decode path's grouped kernel on the
 // same blobs; one expert of the launch takes no rows. Without tails swiglu_split_clamped is the plain clamped SwiGLU
 // (checked against a CPU float reference). Prints microbench lines.
+#include "basalt/core/vmm.hpp"
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -92,6 +93,87 @@ std::vector<double> ref_expert(const Expert& e, const float* x) {
         out[r] = s;
     }
     return out;
+}
+
+// An ids table that ends where its mapping ends, as prefill_ffn's: the down product of a full chunk's last launch reads
+// ident_ + pos up to the table's last entry. MMQ loads a tile's ids a whole tile at a time, and the entries past an
+// expert's last row must not be read. Here the last expert has fewer rows than the smallest tile, and behind the table's
+// last entry the address range is reserved but not mapped. Runs last: a fault takes the context with it.
+void check_ids_at_mapping_end(dstest::Verdict& v) {
+    namespace vmm = basalt::core::vmm;
+    const char* what = "MMQ reads no ids past an expert's last row (ids table at a mapping's end)";
+    const int rows = 1536, K = 1536, NE = 2, R0 = 3, R1 = 5, R = R0 + R1;
+    const uint64_t gran = mmq::fits(GGML_TYPE_Q8_0, rows) && vmm::supported() ? vmm::granularity() : 0;
+    uint8_t* va = gran ? vmm::reserve(2 * gran) : nullptr;
+    const unsigned long long backing = va ? vmm::map(va, gran) : 0;
+    if (!backing) {
+        std::printf("ids at a mapping's end: skipped (no MMQ for Q8_0 or no virtual memory management)\n");
+        if (va) vmm::release_range(va, 2 * gran);
+        return;
+    }
+    int32_t* ident = (int32_t*) (va + gran) - R;   // its last entry is the last mapped word
+    mmq::iota(ident, R, nullptr);
+    std::mt19937 rng(43);
+    std::normal_distribution<float> nd(0.f, 0.05f);
+    const size_t row_b = ggml_row_size(GGML_TYPE_Q8_0, K), mat = row_b * rows;
+    std::vector<uint8_t> blobs(mat * NE);
+    std::vector<std::vector<float>> deq(NE, std::vector<float>((size_t) rows * K));
+    for (int e = 0; e < NE; ++e) {
+        std::vector<float> w((size_t) rows * K);
+        for (float& x : w) x = nd(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, w.data(), blobs.data() + mat * e, 0, rows, K);
+        for (int r = 0; r < rows; ++r)
+            ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(blobs.data() + mat * e + row_b * r, deq[(size_t) e].data() + (size_t) r * K, K);
+    }
+    const std::vector<float> x = dstest::randn((size_t) R * K, 11);
+    const std::vector<int32_t> bounds = {0, R0, R};
+    void* xq = nullptr;
+    bool ok = false;
+    {
+        Dev<uint8_t> dw(blobs);
+        Dev<float> dx(x), dy((size_t) R * rows);
+        Dev<int32_t> db(bounds);
+        dstest::check(cudaMalloc(&xq, mmq::q8_bytes(R, K)), "cudaMalloc xq");
+        mmq::load(GGML_TYPE_Q8_0, rows);
+        mmq::quantize(dx.p, nullptr, xq, GGML_TYPE_Q8_0, K, K, R, nullptr);
+        mmq::Product p;
+        p.w = dw.p;
+        p.type = GGML_TYPE_Q8_0;
+        p.w_rows = rows;
+        p.w_cols = K;
+        p.expert_bytes = mat;
+        p.n = NE;
+        p.xq = xq;
+        p.bounds = db.p;
+        p.ids = ident;
+        p.total_rows = R;
+        p.max_rows = R1;
+        p.dst = dy.p;
+        p.ld_dst = rows;
+        mmq::Context ctx;
+        ctx.run(p, nullptr);
+        if (const cudaError_t ce = cudaDeviceSynchronize(); ce != cudaSuccess) {
+            std::printf("ids at a mapping's end: %s\n", cudaGetErrorString(ce));
+        } else {
+            const std::vector<float> got = dy.down();
+            double max_abs = 0, max_ref = 0;
+            for (int e = 0; e < NE; ++e)
+                for (int t = bounds[(size_t) e]; t < bounds[(size_t) e + 1]; ++t)
+                    for (int r = 0; r < rows; ++r) {
+                        double d = 0;
+                        for (int i = 0; i < K; ++i) d += (double) deq[(size_t) e][(size_t) r * K + i] * x[(size_t) t * K + i];
+                        max_abs = std::max(max_abs, std::fabs(got[(size_t) t * rows + r] - d));
+                        max_ref = std::max(max_ref, std::fabs(d));
+                    }
+            const double rel = max_abs / std::max(max_ref, 1e-30);
+            std::printf("ids at a mapping's end: max abs %.3e, max rel %.3e (the activations are rounded to q8_1)\n", max_abs, rel);
+            ok = rel <= 2e-2;
+            cudaFree(xq);
+            vmm::unmap(va, gran, backing);
+            vmm::release_range(va, 2 * gran);
+        }
+    }
+    v.expect(ok, what);
 }
 
 // The Engram projection's change, at the pack's geometry: PrefillFfn::dense_rows runs the [5 * n_embd][n_cols * 256]
@@ -366,6 +448,7 @@ int main() {
         }), (double) rows * 3 * FF * 4);
     }
     cudaStreamDestroy(st);
+    check_ids_at_mapping_end(v);   // last: a fault takes the context with it
     std::printf(v.failures ? "FAILED\n" : "PASS\n");
     return v.failures ? 1 : 0;
 }

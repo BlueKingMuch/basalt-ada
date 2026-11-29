@@ -1,10 +1,11 @@
 // src/models/inkling2/prompt.cpp - the prompt path of an Inkling 2 session. A read of more rows than a decode window runs in
 // chunks of up to kPromptChunk rows (kWidePromptChunk for a long read with room for it), each one forward through the visits of
 // walk.hpp over chunk-wide row buffers: the Q8_0 projections and the experts are MMQ products on the int8 tensor cores (the
-// experts grouped by expert and read in place), the router's scores and the loop controllers' products run on the tf32 tensor
-// cores, the attention flash style over the caches (kernels/attn_prompt.cu), the rest are the decode forward's kernels over all
-// the rows. A chunk leaves the caches as the decode forward leaves them: a full visit's cells, a sliding-window visit's ring
-// (the chunk's keys are staged, then its last positions moved in) and the convolution rings' last kConvRing positions.
+// experts grouped by expert and read in place; NVFP4 experts on the FP4 tensor cores on Blackwell, on the fp16 ones elsewhere:
+// prefill/moe_f16), the router's scores and the loop controllers' products run on the tf32 tensor cores, the attention flash
+// style over the caches (kernels/attn_prompt.cu), the rest are the decode forward's kernels over all the rows. A chunk leaves
+// the caches as the decode forward leaves them: a full visit's cells, a sliding-window visit's ring (the chunk's keys are
+// staged, then its last positions moved in) and the convolution rings' last kConvRing positions.
 #include "models/inkling2/prompt.hpp"
 
 #include "basalt/core/progress.hpp"
@@ -12,11 +13,13 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/expert_plan.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
+#include "basalt/prefill/moe_f16.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/q8_gemm.hpp"
@@ -29,6 +32,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 
@@ -38,6 +42,7 @@ namespace {
 namespace bk = basalt::kernels;
 namespace mmq = basalt::prefill::mmq;
 namespace fp4 = basalt::prefill::fp4;
+namespace f16 = basalt::prefill::f16;
 namespace mxfp8 = basalt::prefill::mxfp8;
 namespace q8 = basalt::prefill::q8;
 
@@ -47,6 +52,88 @@ constexpr int kTypeMxfp8 = 46;
 constexpr int kOut = kHeads * kHeadDim;    // the attention output's width
 constexpr uint64_t kMmqSpare = 32ull << 20;   // MMQ's stream-k fixup pool
 constexpr int kRoutedRows = 1024;          // a chunk of at most this many rows stages only the RAM experts it routes to
+
+// BASALT_INKLING_ATTN_QK8=1: the far keys' Q K^T of the prompt attention on the 8-bit tensor cores of the cache's format:
+// E4M3 (AttnPromptArgs::qk_fp8, --kv fp8 and k8v4) or INT8 (qk_int8, --kv int8). The queries are rounded to that format;
+// opt-in while its quality is measured.
+bool qk8_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_ATTN_QK8");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+// The prompt attention's far tiles rescale O only when a row's maximum grows by more than 2^8
+// (AttnPromptArgs::lazy_max); BASALT_INKLING_ATTN_LAZY=0 rescales at every step, as before.
+bool attn_lazy_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_ATTN_LAZY");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+// E4M3 caches convert the next far tile while the current one's products run (AttnPromptArgs::far_overlap; the same
+// bits); BASALT_INKLING_ATTN_OVERLAP=0 converts it at the tile's start, as before.
+bool attn_overlap_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_ATTN_OVERLAP");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+
+// BASALT_INKLING_STAGE_COPIES=1: a chunk copies every card copy of a layer's RAM experts into the staging before the
+// layer's products, as before they read a copy where it lies (the comparison, and the way back).
+bool stage_copies_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_STAGE_COPIES");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+
+// An NVFP4 layer's experts on a card without FP4 MMA run on the fp16 tensor cores (experts_f16), unless
+// BASALT_INKLING_PROMPT_F16=0: then MMQ's products on q8_1 rows (the comparison, and the way back).
+bool prompt_f16_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_PROMPT_F16");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+// BASALT_INKLING_PROMPT_Q8F16=1 (opt-in): the Q8_0 products (the projections, the Q8_0 experts) on the fp16 tensor cores
+// on a card without FP4 MMA, each weight q d rounded to fp16 and fp16 input rows instead of q8_1 ones: about 20 times
+// closer to the exact product, but on an RTX 4080 SUPER the projections run 20-40 % slower than MMQ and the Q8_0
+// experts about as fast (ncu, 8664 x 2304: the tensor pipe 62 % active, the stalls its throttle and the shared-memory
+// queue of the B decode; L2 at 44 % of its peak, so not the bytes the tiles read again).
+bool prompt_q8f16_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_PROMPT_Q8F16");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
+}
+// The fp16 path's down rows in fp16 (as the FP4 and MXFP8 paths keep theirs), summed by moe_combine_f16: half the bytes
+// of fp32 rows to the sum. BASALT_INKLING_PROMPT_DOWN16=0 keeps fp32 rows.
+bool prompt_down16_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_INKLING_PROMPT_DOWN16");
+        return !(e != nullptr && e[0] == '0');
+    }();
+    return on;
+}
+// A controller's two kernels run over slices of 2,048 rows, so the up/blend kernel reads dest and msg from L2 (the down
+// kernel of the slice has just read them, 37.7 MB) instead of from memory. Every row's arithmetic is the same either way.
+// BASALT_INKLING_PROMPT_CTRL_SLICE=N takes slices of N rows (a multiple of 64), =0 the whole chunk at once.
+int ctrl_slice_rows() {
+    static const int n = [] {
+        const char* e = std::getenv("BASALT_INKLING_PROMPT_CTRL_SLICE");
+        const int v = e != nullptr ? std::atoi(e) : 2048;
+        return v > 0 ? std::max(64, v / 64 * 64) : 0;
+    }();
+    return n;
+}
 
 // One allocation carved into the chunk's buffers; with no base it only counts, so the sizing and the allocation agree.
 struct Carve {
@@ -391,10 +478,18 @@ public:
             mmq::load(type, rows);
             return true;
         };
+        if (!m_.dense_planes()) {
+            if (!ready(8, kProj) || !ready(8, kProjQ) || !ready(8, kProjKV) || !ready(8, E)) return false;
+            // a window layer's one product writes [Q | K | V] from yq on: the three buffers follow each other
+            if (b().yq && (b().yk != b().yq + (size_t) chunk_ * kProjQ || b().yv != b().yk + (size_t) chunk_ * kProjKV)) {
+                err = "the prompt path's projection buffers do not follow each other";
+                return false;
+            }
+        }
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerWeights& w = m_.layer(l);
             if (!lane_runs(l)) continue;
-            if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) continue;
+            if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape() && m_.blackwell()) continue;
             if (!ready(w.gu_type, 2 * (int64_t) F) || !ready(w.d_type, E)) {
                 (void) cudaStreamSynchronize(strm());
                 return false;
@@ -639,12 +734,56 @@ private:
 
     // x (rows of `cols` values) as MMQ's q8_1 rows for products of `type`
     void quant(const float* x, int cols, int rows, int type) { mmq::quantize(x, nullptr, b().xqd, type, cols, cols, rows, strm()); }
+    // y[rows][n_out] = W x for the rows quant() rounded: one Q8_0 matrix [n_out][cols] in blocks at w (a card whose
+    // projections are not planes, InklingModel::dense_planes)
+    void product(const uint8_t* w, int n_out, int cols, int rows, float* y) {
+        mmq::Product p;
+        p.w = w;
+        p.type = 8;
+        p.w_rows = n_out;
+        p.w_cols = cols;
+        p.expert_bytes = mmq::matrix_bytes(8, n_out, cols);
+        p.n = 1;
+        p.xq = b().xqd;
+        p.bounds = b().dbounds;
+        p.ids = b().ident;
+        p.total_rows = rows;
+        p.max_rows = rows;
+        p.dst = y;
+        p.ld_dst = n_out;
+        lane().mmq.run(p, strm());
+    }
+
+    // The Q8_0 projections on the fp16 tensor cores (prefill/moe_f16) on a card without the planes' path and without FP4
+    // MMA, with BASALT_INKLING_PROMPT_Q8F16=1 (else MMQ on q8_1 rows)
+    bool q8f16() const { return !m_.blackwell() && !m_.dense_planes() && prompt_q8f16_on(); }
+    // y[rows][n_out] = W x for the fp16 rows xh [rows][cols]: one Q8_0 matrix [n_out][cols] in blocks at w
+    void product_f16(const uint8_t* w, int n_out, int cols, int rows, const uint16_t* xh, float* y) {
+        f16::Product p;
+        p.type = 8;
+        p.base = w;
+        p.w_rows = n_out;
+        p.w_cols = cols;
+        p.n = 1;
+        p.dense_rows = rows;
+        p.a = xh;
+        p.lda = cols;
+        p.dst = y;
+        p.ld_dst = n_out;
+        f16::run(p, strm());
+    }
 
     // A loop controller over the chunk: out = blend(dest, msg) of stream `st` (out may be dest).
     void controller(const LayerWeights& w, int st, const float* dest, const float* msg, int rows, float* out) {
         const int rank = g_.gate_rank;
-        ctrl_down_prompt(dest, msg, w.ctrl_down[st], rows, rank, b().hid, strm());
-        ctrl_up_blend_prompt(dest, msg, b().hid, w.ctrl_gf[st], rows, rank, out, strm());
+        const int slice = ctrl_slice_rows() > 0 ? ctrl_slice_rows() : rows;
+        for (int r0 = 0; r0 < rows; r0 += slice) {   // out may be dest: a slice's rows are read before they are written
+            const int n = std::min(slice, rows - r0);
+            const size_t off = (size_t) r0 * g_.n_embd;
+            float* hid = b().hid + (size_t) r0 * rank;
+            ctrl_down_prompt(dest + off, msg + off, w.ctrl_down[st], n, rank, hid, strm());
+            ctrl_up_blend_prompt(dest + off, msg + off, hid, w.ctrl_gf[st], n, rank, out + off, strm());
+        }
     }
 
     // All four streams' messages of the previous pass into b().msg[0..3] in one read of bank[0..1].
@@ -684,36 +823,102 @@ private:
             for (int j = 0; j < 3; ++j) in[j] = b().mix + (size_t) j * RE;
         }
         const bool one = !full && in[0] == in[1] && in[1] == in[2];
+        const bool planes = m_.dense_planes();
         // the projections: fused RMSNorm + Q8 planes quantization into b().xqd, then 2-CTA TMA prefill::q8 GEMM
         const int8_t* proj_c = reinterpret_cast<const int8_t*>(w.proj);
-        if (one) {
-            rms_norm_q8_planes_prompt(in[0], w.attn_norm, rows, g_.rms_eps, b().xqd, strm());
-            const q8::Segment segs[3] = {
-                {proj_c, kProjQ, w.proj_q_sc_t, b().yq, kProj},
-                {proj_c + (size_t) kRowK * (size_t) E, kProjKV, w.proj_k_sc_t, b().yq + kProjQ, kProj},
-                {proj_c + (size_t) kRowV * (size_t) E, kProjKV, w.proj_v_sc_t, b().yq + kProjQ + kProjKV, kProj},
-            };
-            q8::gemm_segmented(segs, 3, E, b().xqd, rows, q8::Epilogue::Store, strm());
+        if (!planes && q8f16()) {
+            // Q8_0 blocks on the fp16 tensor cores: the norm writes fp16 rows into xq's place (free until the experts)
+            const size_t row_bytes = (size_t) E / 32 * 34;
+            auto* xh = reinterpret_cast<uint16_t*>(b().xq);
+            if (one) {
+                rms_norm_f16_prompt(in[0], w.attn_norm, rows, g_.rms_eps, xh, strm());
+                product_f16(w.proj, kProj, E, rows, xh, b().yq);
+            } else {
+                const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
+                rms_norm_f16_prompt(in[0], wn[0], rows, g_.rms_eps, xh, strm());
+                product_f16(w.proj, kProjQ, E, rows, xh, b().yq);
+                rms_norm_f16_prompt(in[1], wn[1], rows, g_.rms_eps, xh, strm());
+                product_f16(w.proj + (size_t) kRowK * row_bytes, kProjKV, E, rows, xh, b().yk);
+                rms_norm_f16_prompt(in[2], wn[2], rows, g_.rms_eps, xh, strm());
+                product_f16(w.proj + (size_t) kRowV * row_bytes, kProjKV, E, rows, xh, b().yv);
+            }
+        } else if (!planes) {
+            // Q8_0 blocks through MMQ: the norm and the q8_1 rows in one kernel, and where the three projections read one
+            // stream, one product over [Q | K | V] (its rows side by side from yq on)
+            const size_t row_bytes = (size_t) E / 32 * 34;
+            if (one) {
+                rms_norm_q8_1_prompt(in[0], w.attn_norm, rows, g_.rms_eps, b().xqd, strm());
+                product(w.proj, kProj, E, rows, b().yq);
+            } else {
+                const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
+                rms_norm_q8_1_prompt(in[0], wn[0], rows, g_.rms_eps, b().xqd, strm());
+                product(w.proj, kProjQ, E, rows, b().yq);
+                rms_norm_q8_1_prompt(in[1], wn[1], rows, g_.rms_eps, b().xqd, strm());
+                product(w.proj + (size_t) kRowK * row_bytes, kProjKV, E, rows, b().yk);
+                rms_norm_q8_1_prompt(in[2], wn[2], rows, g_.rms_eps, b().xqd, strm());
+                product(w.proj + (size_t) kRowV * row_bytes, kProjKV, E, rows, b().yv);
+            }
+        } else if (m_.blackwell()) {
+            if (one) {
+                rms_norm_q8_planes_prompt(in[0], w.attn_norm, rows, g_.rms_eps, b().xqd, strm());
+                const q8::Segment segs[3] = {
+                    {proj_c, kProjQ, w.proj_q_sc_t, b().yq, kProj},
+                    {proj_c + (size_t) kRowK * (size_t) E, kProjKV, w.proj_k_sc_t, b().yq + kProjQ, kProj},
+                    {proj_c + (size_t) kRowV * (size_t) E, kProjKV, w.proj_v_sc_t, b().yq + kProjQ + kProjKV, kProj},
+                };
+                q8::gemm_segmented(segs, 3, E, b().xqd, rows, q8::Epilogue::Store, strm());
+            } else {
+                const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
+                rms_norm_q8_planes_prompt(in[0], wn[0], rows, g_.rms_eps, b().xqd, strm());
+                q8::gemm(proj_c, w.proj_q_sc_t, kProjQ, E, b().xqd, rows, b().yq, kProjQ, q8::Epilogue::Store, strm());
+                rms_norm_q8_planes_prompt(in[1], wn[1], rows, g_.rms_eps, b().xqd, strm());
+                q8::gemm(proj_c + (size_t) kRowK * (size_t) E, w.proj_k_sc_t, kProjKV, E, b().xqd, rows, b().yk, kProjKV,
+                         q8::Epilogue::Store, strm());
+                rms_norm_q8_planes_prompt(in[2], wn[2], rows, g_.rms_eps, b().xqd, strm());
+                q8::gemm(proj_c + (size_t) kRowV * (size_t) E, w.proj_v_sc_t, kProjKV, E, b().xqd, rows, b().yv, kProjKV,
+                         q8::Epilogue::Store, strm());
+            }
         } else {
-            const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
-            rms_norm_q8_planes_prompt(in[0], wn[0], rows, g_.rms_eps, b().xqd, strm());
-            q8::gemm(proj_c, w.proj_q_sc_t, kProjQ, E, b().xqd, rows, b().yq, kProjQ, q8::Epilogue::Store, strm());
-            rms_norm_q8_planes_prompt(in[1], wn[1], rows, g_.rms_eps, b().xqd, strm());
-            q8::gemm(proj_c + (size_t) kRowK * (size_t) E, w.proj_k_sc_t, kProjKV, E, b().xqd, rows, b().yk, kProjKV,
-                     q8::Epilogue::Store, strm());
-            rms_norm_q8_planes_prompt(in[2], wn[2], rows, g_.rms_eps, b().xqd, strm());
-            q8::gemm(proj_c + (size_t) kRowV * (size_t) E, w.proj_v_sc_t, kProjKV, E, b().xqd, rows, b().yv, kProjKV,
-                     q8::Epilogue::Store, strm());
+            // Ada q8_planes prompt path: native_quantize_q8_1 + native_q8_planes_mmvq in slices of up to 320 rows.
+            constexpr int kSliceMax = 320;
+            if (one) {
+                for (int r0 = 0; r0 < rows; r0 += kSliceMax) {
+                    const int n = std::min(rows - r0, kSliceMax);
+                    bk::rms_norm_rows(in[0] + (size_t) r0 * E, w.attn_norm, n, E, g_.rms_eps, b().nrm, strm());
+                    bk::native_quantize_q8_1(b().nrm, b().xqd, E, n, strm());
+                    bk::native_q8_planes_mmvq(w.proj, b().xqd, b().yq + (size_t) r0 * kProj, E, kProj, n, strm());
+                }
+            } else {
+                const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
+                const int row0[3] = {0, kRowK, kRowV};
+                const int n_out[3] = {kProjQ, kProjKV, kProjKV};
+                float* ys[3] = {b().yq, b().yk, b().yv};
+                for (int j = 0; j < 3; ++j) {
+                    for (int r0 = 0; r0 < rows; r0 += kSliceMax) {
+                        const int n = std::min(rows - r0, kSliceMax);
+                        bk::rms_norm_rows(in[j] + (size_t) r0 * E, wn[j], n, E, g_.rms_eps, b().nrm, strm());
+                        bk::native_quantize_q8_1(b().nrm, b().xqd, E, n, strm());
+                        bk::Q80Segments sg;
+                        sg.n = 1;
+                        sg.row0[0] = row0[j];
+                        sg.n_out[0] = n_out[j];
+                        sg.x[0] = b().xqd;
+                        sg.y[0] = ys[j] + (size_t) r0 * n_out[j];
+                        bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, n, strm());
+                    }
+                }
+            }
         }
         // convolutions, clips and the keys: a sliding-window visit stages the chunk's own, a full visit writes its cells
         const bool fp8 = m_.cache_fp8() || (m_.cache_nvfp4() && c.ring);
         const bool int8 = m_.cache_int8();
         const bool nvfp4 = m_.cache_nvfp4() && !c.ring;
         AttnPrep ap;
+        const bool fused = one;   // one product over the fused matrix: its rows side by side
         ap.yq = b().yq;
-        ap.yk = one ? b().yq + kProjQ : b().yk;
-        ap.yv = one ? b().yq + kProjQ + kProjKV : b().yv;
-        if (one) ap.ldq = ap.ldk = ap.ldv = kProj;
+        ap.yk = fused ? b().yq + kProjQ : b().yk;
+        ap.yv = fused ? b().yq + kProjQ + kProjKV : b().yv;
+        if (fused) ap.ldq = ap.ldk = ap.ldv = kProj;
         ap.pos = b().pos;
         ap.full = full;
         ap.k_conv = w.k_conv;
@@ -732,6 +937,7 @@ private:
         ap.cap = c.ring ? chunk_ : c.cap;
         ap.fp8 = fp8;
         ap.int8 = int8;
+        ap.v_q4 = m_.cache_v_q4() && !c.ring;   // --kv k8v4, i8v4: a full visit's values as rotated 4-bit rows
         ap.nvfp4 = nvfp4;
         ap.q = b().q;
         ap.r = b().r;
@@ -751,15 +957,39 @@ private:
         aa.chunk_cap = ap.cap;
         aa.fp8 = fp8;
         aa.int8 = int8;
+        aa.v_q4 = ap.v_q4;
         aa.nvfp4 = nvfp4;
+        aa.qk_fp8 = fp8 && qk8_on();
+        aa.qk_int8 = int8 && (qk8_on() || aa.v_q4);   // --kv i8v4: a full visit's far keys always on the INT8 tensor cores
+        aa.lazy_max = attn_lazy_on();
+        aa.far_overlap = attn_overlap_on();
         aa.window = c.ring ? g_.window : 0;
         aa.scale = 1.0f / std::sqrt((float) kHeadDim);
         attention_prompt(aa, rows, b().attn, strm());
+        if (aa.v_q4) rotate_heads(b().attn, rows, strm());   // out of the values' rotation, before the gate
         if (c.ring) stage_to_ring(b().k_stage, b().v_stage, chunk_, c.k, c.v, c.cap, pos0, rows,
                                   (int) std::min<int64_t>(c.cap, chunk_), kv_cache_row_bytes(fp8, int8, nvfp4), strm());
-        attn_gate_q8_planes_prompt(b().attn, b().yq, one ? kProj : kProjQ, rows, b().xqd, strm());
-        q8::gemm(reinterpret_cast<const int8_t*>(w.out), w.out_sc_t, E, kOut, b().xqd, rows, b().o, E,
-                 q8::Epilogue::Store, strm());
+        if (m_.blackwell()) {
+            attn_gate_q8_planes_prompt(b().attn, b().yq, fused ? kProj : kProjQ, rows, b().xqd, strm());
+            q8::gemm(reinterpret_cast<const int8_t*>(w.out), w.out_sc_t, E, kOut, b().xqd, rows, b().o, E,
+                     q8::Epilogue::Store, strm());
+        } else if (m_.dense_planes()) {
+            constexpr int kSliceMax = 320;
+            const int64_t yq_ld = fused ? kProj : kProjQ;
+            for (int r0 = 0; r0 < rows; r0 += kSliceMax) {
+                const int n = std::min(rows - r0, kSliceMax);
+                attn_gate(b().attn + (size_t) r0 * kOut, b().yq + (size_t) r0 * yq_ld, n, b().nrm, strm(), yq_ld);
+                bk::native_quantize_q8_1(b().nrm, b().xqd, kOut, n, strm());
+                bk::native_q8_planes_mmvq(w.out, b().xqd, b().o + (size_t) r0 * E, kOut, E, n, strm());
+            }
+        } else if (q8f16()) {   // Q8_0 blocks on the fp16 tensor cores: the gated rows as fp16
+            auto* xh = reinterpret_cast<uint16_t*>(b().xq);
+            attn_gate_f16_prompt(b().attn, b().yq, fused ? kProj : kProjQ, rows, xh, strm());
+            product_f16(w.out, E, kOut, rows, xh, b().o);
+        } else {   // Q8_0 blocks: the gate and the q8_1 rows in one kernel, then MMQ
+            attn_gate_q8_1_prompt(b().attn, b().yq, fused ? kProj : kProjQ, rows, b().xqd, strm());
+            product(w.out, E, kOut, rows, b().o);
+        }
         // the attention's convolution and the residual: a block's first layer starts a new sum
         const bool boundary = g_.boundary(l);
         post_conv(b().o, b().pos, w.attn_post_conv, c.a_ring, boundary ? nullptr : hid, rows, b().resid, strm());
@@ -795,7 +1025,7 @@ private:
             if (!ahead_) {   // else the copy stream stages it (stage_ahead) and the first product waits (staged_ready)
                 const uint8_t* want = nullptr;
                 if (rows <= kRoutedRows && !(want = routed(pairs))) return false;
-                if (!m_.stage(l, want, strm(), !peer) ||
+                if (!m_.stage(l, want, strm(), !peer, reads_in_place(w)) ||
                     !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
                     return false;   // the guard after the last slot: spill.hpp
             }
@@ -849,15 +1079,20 @@ private:
     bool local_experts(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, k = g_.n_used, pairs = rows * k;
         bk::moe_sort(b().ids, rows, k, n, b().sort_scr, b().bounds, b().tok, b().dst, b().exp, strm());
-        if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape()) {
+        const bool nf16 = f16_experts(w);
+        // a RAM slot the slot table names (slot_copy) is read at its card copy, the others in the staging
+        const unsigned long long* copies = reads_in_place(w) ? w.slot_copy : nullptr;
+        if (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && fp4_shape() && m_.blackwell()) {
             return experts_fp4(w, n, rows);
         }
-        if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape()) {
+        if (w.gu_type == kTypeMxfp8 && w.d_type == kTypeMxfp8 && mxfp8_shape() && m_.blackwell()) {
             return experts_mxfp8(w, n, rows);
         }
+        if (nf16) return experts_f16(w, n, rows, copies);
         mmq::quantize(b().nrm, b().tok, b().xq, w.gu_type, E, E, pairs, strm());
         mmq::Product p;
         p.w = w.experts;
+        p.w_table = copies;
         p.type = w.gu_type;
         p.w_rows = 2 * F;
         p.w_cols = E;
@@ -869,6 +1104,7 @@ private:
         p.total_rows = pairs;
         p.max_rows = rows;
         p.opt_rows = (pairs + n - 1) / n;
+        p.pack = true;
         p.dst = b().gu;
         p.ld_dst = 2 * F;
         if (!staged_ready(w)) return false;
@@ -880,12 +1116,15 @@ private:
         form.up_softcap = g_.up_softcap;
         form.row_expert = b().exp;
         form.tail_stride = w.expert_stride;
+        form.tail_table = copies;
+        form.tail_off = L.bytes - 16;
         const bool nvfp4 = w.gu_type == kTypeNvfp4;
-        mmq::swiglu(b().gu, b().h, pairs, F, false, strm(), nvfp4 ? (const float*) (w.experts + L.bytes - 16) : nullptr, nullptr, 0,
-                    form);
-        mmq::quantize(b().h, nullptr, b().xq, w.d_type, F, F, pairs, strm());
+        // SwiGLU straight into the down product's q8_1 rows (the bytes of mmq::swiglu, then mmq::quantize of H)
+        mmq::swiglu_quantize(b().gu, b().xq, w.d_type, pairs, F, strm(), nvfp4 ? (const float*) (w.experts + L.bytes - 16) : nullptr,
+                             form);
         mmq::Product d = p;
         d.w = w.experts + L.down_off;
+        d.w_off = L.down_off;
         d.type = w.d_type;
         d.w_rows = E;
         d.w_cols = F;
@@ -905,7 +1144,8 @@ private:
         Lane& k = lane();
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
-        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) && m_.stage(l, nullptr, k.copy, !m_.peer_runs(l)) &&
+        return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) &&
+               m_.stage(l, nullptr, k.copy, !m_.peer_runs(l), reads_in_place(w)) &&
                ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
                ok(cudaEventRecord(k.staged, k.copy));
     }
@@ -943,6 +1183,75 @@ private:
     // one FP4 term costs KLD 0.0025 -> 0.0041), both through each weight fragment on one fp32 chain. Gate/up from the token
     // planes into H as the softcapped SwiGLU, H rounded per expert tile, then down into the pairs' rows.
     bool fp4_shape() const { return g_.n_embd == 2304 && g_.n_ff_exp == 1152 && g_.n_expert <= 1024; }
+    // The FP4 and MXFP8 tensor cores are Blackwell's: an NVFP4 layer elsewhere takes the fp16 ones (prefill/moe_f16), and
+    // so does a Q8_0 layer where the Q8_0 projections take that path too (its up rows right behind its gate rows).
+    bool f16_experts(const LayerWeights& w) const {
+        const int E = g_.n_embd, F = g_.n_ff_exp;
+        return (w.gu_type == kTypeNvfp4 && w.d_type == kTypeNvfp4 && f16_shape() && !m_.blackwell() && prompt_f16_on()) ||
+               (w.gu_type == 8 && w.d_type == 8 && f16_shape() && q8f16() &&
+                bk::native_expert_layout(8, 8, E, F).up_off == (size_t) F * (E / 32 * 34));
+    }
+    // Whether a spilled layer's products read its RAM slots' paid card copies where they lie (slot_copy, the staging
+    // leaving those slots out): the fp16 products only, which read no byte past an expert's blob. MMQ reads past an
+    // expert's last matrix (mmq::read_past_bytes), and past a copy lies the next one, packed by upstream's placement and
+    // often another layer's in another type: read as Q8_0 scales its bytes can be NaN. So MMQ's layers keep the staging,
+    // as the FP4 and MXFP8 kernels (Blackwell) do. BASALT_INKLING_STAGE_COPIES=1 stages every copy.
+    bool reads_in_place(const LayerWeights& w) const { return w.slot_map && w.slot_copy && !stage_copies_on() && f16_experts(w); }
+    bool f16_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024; }
+    // The NVFP4 (or, opted in, Q8_0) experts on the fp16 tensor cores (prefill/moe_f16): the input rows once as fp16 into xq's place, gate/up
+    // with the tail-scaled softcapped SwiGLU into H (fp16, in h's place), down into the pairs' rows of gu (fp16), the sum.
+    bool experts_f16(const LayerWeights& w, int n, int rows, const unsigned long long* copies) {
+        const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
+        const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+        auto* xh = reinterpret_cast<uint16_t*>(b().xq);
+        auto* h16 = reinterpret_cast<uint16_t*>(b().h);
+        f16::tokens(b().nrm, rows, E, E, xh, strm());
+        f16::plan_blocks(b().bounds, n, b().blk_off, strm());
+        f16::Product gu;
+        gu.type = w.gu_type == 8 ? 8 : 40;   // a Q8_0 layer's experts (no scale tail) or NVFP4's
+        gu.base = w.experts;
+        gu.stride = w.expert_stride;
+        gu.table = copies;
+        gu.w_rows = 2 * F;
+        gu.w_cols = E;
+        gu.n = n;
+        gu.bounds = b().bounds;
+        gu.blk_off = b().blk_off;
+        gu.blocks = f16::max_blocks(pairs, n);
+        gu.a = xh;
+        gu.ids = b().tok;
+        gu.lda = E;
+        gu.swiglu = true;
+        gu.tail_off = L.bytes - 16;
+        gu.gate_softcap = g_.gate_softcap;
+        gu.up_softcap = g_.up_softcap;
+        gu.h = h16;
+        gu.ld_h = F;
+        if (!staged_ready(w)) return false;
+        f16::run(gu, strm());
+        f16::Product d = gu;
+        d.swiglu = false;
+        d.w_off = L.down_off;
+        d.w_rows = E;
+        d.w_cols = F;
+        d.a = h16;
+        d.ids = nullptr;
+        d.lda = F;
+        d.dst_ids = b().dst;
+        d.ld_dst = E;
+        if (prompt_down16_on()) {
+            d.dst_f16 = reinterpret_cast<uint16_t*>(b().gu);
+            f16::run(d, strm());
+            if (w.slot_map && !staging_read()) return false;
+            moe_combine_f16(reinterpret_cast<const uint16_t*>(b().gu), b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
+        } else {
+            d.dst = b().gu;
+            f16::run(d, strm());
+            if (w.slot_map && !staging_read()) return false;
+            moe_combine(b().gu, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
+        }
+        return true;
+    }
     bool mxfp8_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 128 == 0 && g_.n_expert <= 1024; }
     bool experts_mxfp8(const LayerWeights& w, int n, int rows) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;

@@ -152,15 +152,19 @@ int main() {
                 o32[(size_t) p * kOut + r] = (float) row_dot(&down[((size_t) ids[p] * kOut + r) * mxfp4_row_bytes(kFF)], &h_got[(size_t) p * kFF], kFF);
         verdict("moe down vs fp32 h", dstest::compare(dout.down(), o32, 1e-2), 3e-2);
     }
-    {   // frozen: the hidden state and the outputs hash to the bits of the dp4a kernels
+    {   // frozen: the hidden state and the outputs hash to the bits of the dp4a kernels (SFU/ex2 on sm_120)
+        int cc_dev = 0, cc_major = 0;
+        const bool frozen_card = cudaGetDevice(&cc_dev) == cudaSuccess &&
+                                 cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev) == cudaSuccess && cc_major == 12;
         constexpr uint64_t kFrozen = 0x3be9ade2c87c72d7ull;
         uint64_t hh = 1469598103934665603ull;
         for (const auto& v : {h_got, dout.down()}) {
             const uint8_t* b = reinterpret_cast<const uint8_t*>(v.data());
             for (size_t i = 0; i < v.size() * sizeof(float); ++i) hh = (hh ^ b[i]) * 1099511628211ull;
         }
-        const bool ok = hh == kFrozen;
-        std::printf("moe frozen             %016llx (want %016llx)  %s\n", (unsigned long long) hh, (unsigned long long) kFrozen, ok ? "ok" : "FAIL");
+        const bool ok = !frozen_card || hh == kFrozen;
+        std::printf("moe frozen             %016llx (want %016llx)  %s\n", (unsigned long long) hh, (unsigned long long) kFrozen,
+                    !frozen_card ? "skipped on non-sm120" : ok ? "ok" : "FAIL");
         if (!ok) ++failures;
     }
     {   // a head that reads two rows: the other rows are skipped (zeros out of down), the two keep their bits

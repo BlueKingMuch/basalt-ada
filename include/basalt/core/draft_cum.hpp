@@ -33,6 +33,20 @@ DRAFT_CUM_HD inline bool draft_keep(const float* probs, int j, float th) {
     return c >= th;
 }
 
+/// DFlash 2 acceptance rate estimate calibrated empirically from `--draft-log` selector confidence.
+DRAFT_CUM_HD inline float draft_cum_acc_df2(float p, int d) {
+    (void) d;
+    return p < 0.30f ? 0.10f : p < 0.50f ? 0.22f : p < 0.70f ? 0.38f : p < 0.80f ? 0.57f
+         : p < 0.90f ? 0.58f : p < 0.95f ? 0.80f : p < 0.99f ? 0.87f : 0.98f;
+}
+
+/// Whether DFlash 2 draft j stays in the window: prod_{i <= j} acc_df2(probs[i], i) >= th.
+DRAFT_CUM_HD inline bool draft_keep_df2(const float* probs, int j, float th) {
+    float c = 1.0f;
+    for (int i = 0; i <= j; ++i) c = c * draft_cum_acc_df2(probs[i], i);
+    return c >= th;
+}
+
 /// The rule's base threshold: what a request starts from and the device graph's default.
 constexpr float kDraftCumBase0 = 0.35f;
 
@@ -52,6 +66,7 @@ inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
 /// observed and expected accepted counts decay per window; the ratio sets the threshold along a linear ramp.  The
 /// window's value is fixed before its drafts are made and shared by the host rule and the device graph.
 struct DraftCumAdapt {
+    bool df2 = false;                ///< true for DFlash 2 calibrated acceptance curve
     float base = draft_cum_base();   ///< the threshold while nothing is known
     double obs = 0.0, exp = 0.0;
     float cur = base;
@@ -62,7 +77,10 @@ struct DraftCumAdapt {
     void observe(const float* probs, int n, int acc) {
         if (n <= 0) return;
         double c = 1.0, e = 0.0;
-        for (int j = 0; j < n; ++j) { c *= (double) draft_cum_acc(probs[j]); e += c; }
+        for (int j = 0; j < n; ++j) {
+            c *= (double) (df2 ? draft_cum_acc_df2(probs[j], j) : draft_cum_acc(probs[j]));
+            e += c;
+        }
         observe_expected(e, acc);
     }
     /// A window in which `e` drafts were expected accepted and `acc` were.

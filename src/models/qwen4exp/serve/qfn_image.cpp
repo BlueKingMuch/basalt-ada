@@ -12,11 +12,6 @@ float QfnRequest::default_relax() const { return runtime_.o.relaxed_drafting; }
 Flow QfnRequest::prepare_image() {
     if (const Flow flow = begin_quality_gate(runtime_.ppl_base, runtime_.ppl_out, runtime_.S); flow != Flow::proceed) return flow;
     if (geni || !runtime_.mrope_identity) {
-        if (runtime_.batch_on()) {
-            std::printf("ERR cannot switch image M-RoPE table while another batch slot is actively decoding\n");
-            std::fflush(stdout);
-            return Flow::next;
-        }
         // positions for every cell this request can reach; the identity again for a text request
         std::string ve;
         runtime_.row_ptr.assign((size_t) n, nullptr);
@@ -73,6 +68,7 @@ Flow QfnRequest::prepare_image() {
                     runtime_.row_ptr[(size_t) (i + j)] = runtime_.img_rows.data() + im.off + (size_t) j * (size_t) runtime_.g.n_embd;
             }
         }
+        if (runtime_.ba_job) { runtime_.ba_thr.join(); runtime_.ba_job = false; }
         cudaDeviceSynchronize();
         // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
         auto upload_mrope = [&]() -> bool {

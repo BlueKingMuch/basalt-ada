@@ -646,5 +646,71 @@ class LiveRate(unittest.TestCase):
         self.assertAlmostEqual(Service._rate_of(s, list(rate)), 150, delta=10)
 
 
+class WindowsTelemetryAndState(unittest.TestCase):
+    def test_win32_cpu_name_cached_and_fallbacks(self):
+        if sys.platform != "win32":
+            self.skipTest("Windows-specific host APIs")
+        name = telemetry._cpu_name()
+        self.assertTrue(isinstance(name, str) and len(name) > 0 and "Family " not in name, name)
+        cached = telemetry._win_cached_bytes()
+        self.assertIsInstance(cached, int)
+        self.assertGreater(cached, 0)
+        used, total = telemetry._CpuRamFallback.ram()
+        self.assertIsInstance(used, int)
+        self.assertIsInstance(total, int)
+        self.assertGreater(total, used)
+
+    def test_pcie_width_max_and_unloaded_metrics_clear_residency(self):
+        from serve.service import meminfo_mib
+        tok = ByteTokenizer()
+        eng = Clocked(tok, "Thought.</think>\n\nHello.", max_context=16384)
+        eng.info = {
+            "version": "0.6.0", "kv": "fp8", "expert_slots": 3172, "ram_experts_mib": 50000,
+            "cards": "0000:07:00.0/3172/13.1/14000/128", "cpu_l3": "0-15", "spill_total": 8448,
+        }
+        eng.console = None
+        svc = Service(eng, tok, ChatTemplate.from_file(TEMPLATE))
+        try:
+            self.assertIsNotNone(meminfo_mib("MemTotal"))
+            # Loaded: residency present
+            m_loaded = svc.metrics()
+            self.assertEqual(m_loaded["engine"]["expert_slots"], 3172)
+            # Asleep: VRAM residency cleared, RAM residency retained
+            eng.alive = lambda: True
+            eng.asleep = True
+            m_asleep = svc.metrics()
+            self.assertEqual(m_asleep["live"]["state"], "asleep")
+            self.assertIsNone(m_asleep["engine"].get("expert_slots"))
+            self.assertEqual(m_asleep["engine"].get("ram_experts_mib"), 50000)
+            for g in m_asleep["hardware"]["gpus"]:
+                self.assertIsNone(g["vram_parts"])
+                self.assertIsNone(g["expert_slots"])
+            # Unloaded: all live residency cleared while static/hardware remain
+            eng.asleep = False
+            eng.alive = lambda: False
+            m_unloaded = svc.metrics()
+            self.assertEqual(m_unloaded["live"]["state"], "unloaded")
+            self.assertIsNone(m_unloaded["engine"].get("expert_slots"))
+            self.assertIsNone(m_unloaded["engine"].get("ram_experts_mib"))
+            self.assertIsNone(m_unloaded["engine"]["expert_total"])
+            for g in m_unloaded["hardware"]["gpus"]:
+                self.assertIsNone(g["vram_parts"])
+                self.assertIsNone(g["expert_slots"])
+            if m_unloaded["hardware"]["ram_parts"]:
+                self.assertEqual(m_unloaded["hardware"]["ram_parts"]["experts"], 0)
+        finally:
+            svc.stop()
+
+    def test_build_json_parent_fallback_for_runtime_layout(self):
+        with tempfile.TemporaryDirectory() as d:
+            rt = Path(d)
+            (rt / "bin").mkdir()
+            (rt / "BUILD.json").write_text(json.dumps({"upstream_describe": "v0.6.0"}), encoding="utf-8")
+            fake_bin = rt / "bin" / "basalt.exe"
+            fake_bin.write_text("", encoding="utf-8")
+            eng = ProcessEngine(str(fake_bin), [], lazy=True)
+            self.assertEqual(eng.info["version"], "0.6.0")
+
+
 if __name__ == "__main__":
     unittest.main()

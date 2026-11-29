@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.engine import vision
+from serve.engine.errors import EngineError
 from serve.engine.vision import EngineVision, Vision
 
 SVE = b"sve"
@@ -235,8 +236,9 @@ class VisionCache(unittest.TestCase):
                 encoded[-1][0].unlink()                 # a cached file gone before the copy
                 return encoded
             v._encode_pinned = vanishing
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaises(EngineError) as raised:   # the server's fault: a 500 with its text
                 v.encode(blobs(["a", "b"]))
+            self.assertIsInstance(raised.exception.__cause__, FileNotFoundError)
             self.assertEqual(list(v.dir.glob("req-*.sve")), [])
             self.assertEqual(v.pinned, {})
 

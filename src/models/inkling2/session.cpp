@@ -43,6 +43,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -66,6 +67,16 @@ bool guess_prefetch_fits(int device) {
     return cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, device) == cudaSuccess && l2 >= kGuessPrefetchMinL2;
 }
 
+// On Ada (sm_89) and earlier, native_expert_grouped + fused post-attn q8_1 is faster through 16 sessions and preserves
+// bitwise --batch 1 greedy parity; software-unpacked expert_tile only wins at 24+ sessions.
+bool use_tile_experts(int device, int sessions) {
+    if (const char* e = std::getenv("BASALT_INKLING_TILE_EXPERTS"); e && *e)
+        return std::atoi(e) != 0;
+    int major = 0;
+    return (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 10) ||
+           sessions >= 24;
+}
+
 constexpr int kWindowRows = kDecodeRows; // rows of one conversation's window (also its ring margin and logits buffer)
 constexpr int kMaxRows = kBatchRows;     // widest batched forward call across conversations
 constexpr int kChunkRead = 16;           // a longer read runs on the prompt path, a shorter one as decode windows
@@ -79,6 +90,36 @@ constexpr int kSegWords = (sizeof(bk::WindowSegs) + 15) / 4;   // device WindowS
 
 int call_rows_of(const InklingModel& m) {
     return m.sessions() > 1 ? std::min(kMaxRows, m.sessions() * kWindowRows) : kWindowRows;
+}
+
+// Whether a card reads a visit's experts into L2 ahead of it (the guesses of a window of up to kGuessRows rows, the
+// read-ahead of a wider one): from sm_90 on, with the bulk L2 prefetch. Before it (Ada) the read-ahead reads only a step's
+// last 16 bytes, and the guesses' loads take the bandwidth the window's own reads need: without both an RTX 4080 SUPER
+// decodes a 1-row window 14 % faster (107 -> 122 tok/s), with drafts 0 to 5 %.
+bool card_prefetches(int device) {
+    int major = 0;
+    return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess && major >= 9;
+}
+
+// The pack's Q8_0 blocks where the projections are no planes (InklingModel::dense_planes): native_q8_0_mmvq takes at most
+// 8 of a window's rows a launch (the planes 128), so a wider window (a 16-row verify window, a batch window) goes 8 rows
+// at a time. A row's bits are those of its own launch.
+constexpr int kQ80Rows = 8;
+constexpr size_t q8_1_row_bytes(int n_in) { return (size_t) n_in / 32 * 36; }
+void q8_0_rows(const uint8_t* w, const void* xq, float* y, int n_in, int n_out, int rows, cudaStream_t s) {
+    for (int r0 = 0; r0 < rows; r0 += kQ80Rows)
+        basalt::kernels::native_q8_0_mmvq(w, static_cast<const uint8_t*>(xq) + (size_t) r0 * q8_1_row_bytes(n_in),
+                                          y + (size_t) r0 * n_out, n_in, n_out, std::min(kQ80Rows, rows - r0), s);
+}
+void q8_0_rows_segments(const uint8_t* w, const basalt::kernels::Q80Segments& sg, int n_in, int rows, cudaStream_t s) {
+    for (int r0 = 0; r0 < rows; r0 += kQ80Rows) {
+        basalt::kernels::Q80Segments part = sg;
+        for (int i = 0; i < sg.n; ++i) {
+            part.x[i] = static_cast<const uint8_t*>(sg.x[i]) + (size_t) r0 * q8_1_row_bytes(n_in);
+            part.y[i] = sg.y[i] + (size_t) r0 * sg.n_out[i];
+        }
+        basalt::kernels::native_q8_0_mmvq_segments(w, part, n_in, std::min(kQ80Rows, rows - r0), s);
+    }
 }
 
 // The forward scratch: the rows of one call through the layers and the head. Every session of the model runs on the same
@@ -245,6 +286,7 @@ struct Lane {
     bool ra_on = false, pf_on = false;
     bool guess_pf = false;                      // the card guesses the next visit's experts into L2 (guess_prefetch_fits)
     int32_t* win_ids = nullptr;                 // [visit][kMaxRows][n_used] the last window's routed ids (with copies)
+    bool prefetch = true;                       // the card reads experts ahead of their visit (card_prefetches)
 };
 
 class Session final : public model::BatchSession, private Scratch {
@@ -322,6 +364,7 @@ public:
         if (m_.cards() > 1) {
             Lane& k = lane_[1];
             k.device = m_.card_device(1);
+            k.prefetch = card_prefetches(k.device);
             k.guess_pf = guess_prefetch_fits(k.device);
             cudaSetDevice(k.device);
             bool sok = cudaStreamCreateWithFlags(&k.stream, cudaStreamNonBlocking) == cudaSuccess &&
@@ -384,18 +427,19 @@ public:
             cudaSetDevice(m_.card_device(m_.card_of(v.layer)));   // a visit's caches on its layer's card
             c.ring = g_.swa[(size_t) v.layer];
             c.cap = visit_cells(c.ring, (int64_t) g_.window, ctx);
-            const size_t bytes = (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring);
+            const size_t bytes = c.ring ? (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(true) : (size_t) key_bytes(c.cap);
+            const size_t v_bytes = c.ring ? bytes : (size_t) value_bytes(c.cap);
             if (!c.ring) {   // the range of the whole context reserved, backed from the card's KV pool as the conversation grows
                 for (int j = 0; j < 2; ++j) {
                     auto a = std::make_unique<core::ElasticArray>();
-                    if (ok && !a->open(bytes, err, 1)) ok = false;
+                    if (ok && !a->open(j ? v_bytes : bytes, err, 1)) ok = false;
                     (j ? c.v : c.k) = a->data();
                     elastic_.push_back(std::move(a));
                     elastic_card_.push_back(slot_card_[(size_t) v.slot]);
                 }
             } else {
                 c.k = alloc(bytes, ok);
-                c.v = alloc(bytes, ok);
+                c.v = alloc(v_bytes, ok);
             }
             c.k_ring = f((int64_t) kConvRing * kKvHeads * kHeadDim);
             c.v_ring = f((int64_t) kConvRing * kKvHeads * kHeadDim);
@@ -457,8 +501,10 @@ public:
         static_cast<Scratch&>(*this) = sh_->x;
         lane_[0] = Lane{m_.device(), &sh_->x, stream_, ra_st_, pf_st_, ra_ev_, ra_join_, gs_ev_, pf_ev_, pf_join_, hand0_, ex_tally_,
                         rec_blobs_, rec_n_};
+        lane_[0].prefetch = card_prefetches(lane_[0].device);
         lane_[0].win_ids = win_ids_;
         lane_[0].guess_pf = guess_prefetch_fits(lane_[0].device);
+        tile_experts_ = use_tile_experts(m_.device(), m_.sessions());
         lane_[1].x = &sh_->x1;
         for (const VisitCache& c : vc_) {
             if (slot_card_[(size_t) (&c - vc_.data())] != 0) continue;
@@ -891,7 +937,27 @@ public:
     static model::Result stale() {
         return {model::Status::Error, "inkling2: a failed read left the conversation's state unknown: start it over or restore a checkpoint"};
     }
+    /// A full visit's key cell and value cell (every key/value head); a window ring's cells are key cells both.
     uint64_t cell_bytes() const { return (uint64_t) kKvHeads * row_bytes(); }
+    uint64_t v_cell_bytes() const { return m_.cache_v_q4() ? (uint64_t) kKvHeads * kVq4HeadBytes : cell_bytes(); }
+    /// --kv i8v4: a full visit's keys go in blocks of kI8v4Block positions (kernels.hpp)
+    bool i8v4() const { return m_.cache_int8() && m_.cache_v_q4(); }
+    /// The cells a full visit's caches keep for `positions`: i8v4's whole blocks (its parked caches' pages), else as many
+    int64_t cells_up(int64_t positions) const {
+        return i8v4() ? (positions + kI8v4Block - 1) / kI8v4Block * kI8v4Block : positions;
+    }
+    int64_t page_cells() const { return i8v4() ? kI8v4Block : 1; }
+    /// A full visit's key bytes for its first `cells` positions (i8v4: whole blocks), and the positions `bytes` hold.
+    uint64_t key_bytes(int64_t cells) const { return i8v4() ? (uint64_t) i8v4_key_bytes(cells) : (uint64_t) cells * cell_bytes(); }
+    int64_t key_cells(uint64_t bytes) const {
+        return i8v4() ? (int64_t) (bytes / (uint64_t) kI8v4BlockBytes) * kI8v4Block : (int64_t) (bytes / cell_bytes());
+    }
+    /// ... and its value bytes (whole blocks with i8v4 too, so a parked cell's bytes are whole)
+    uint64_t value_bytes(int64_t cells) const { return (uint64_t) cells_up(cells) * v_cell_bytes(); }
+    /// elastic_[i]'s bytes for the first `positions` cells: the arrays go key, value for each full visit
+    uint64_t array_bytes(size_t i, int64_t positions) const { return i % 2 ? value_bytes(positions) : key_bytes(positions); }
+    /// ... and the positions elastic_[i]'s backed `bytes` hold
+    int64_t array_cells(size_t i, uint64_t bytes) const { return i % 2 ? (int64_t) (bytes / v_cell_bytes()) : key_cells(bytes); }
 
     static model::Result wedged() { return {model::Status::Error, "inkling2: the model is wedged; restart the engine"}; }
 
@@ -909,7 +975,7 @@ public:
     // The positions every full-attention cache backs: the visits' and the drafter's full layers'.
     void count_backed() {
         backed_ = m_.context();
-        for (const auto& a : elastic_) backed_ = std::min(backed_, (int64_t) (a->backed() / cell_bytes()));
+        for (size_t i = 0; i < elastic_.size(); ++i) backed_ = std::min(backed_, array_cells(i, elastic_[i]->backed()));
         if (dspark_.on()) backed_ = std::min(backed_, std::max<int64_t>(0, dspark_.backed_cells() - kDsBlock));
     }
 
@@ -946,7 +1012,6 @@ public:
     bool ensure_positions(int64_t positions, std::string& err) {
         if (positions <= backed_) return true;
         const int64_t target = std::min<int64_t>(m_.context(), (positions + kv_step() - 1) / kv_step() * kv_step());
-        const uint64_t bytes = cell_bytes() * (uint64_t) target;
         uint64_t grow = grow_bytes(target, positions);
         const uint64_t keep_free = m_.held_free(kElasticKeep);
         const int64_t at = backed_;
@@ -998,7 +1063,7 @@ public:
         const auto map = [&] {
             for (size_t i = 0; i < elastic_.size(); ++i) {
                 const core::OnDevice on(m_.card_device(elastic_card_[i]));
-                if (!elastic_[i]->ensure(bytes, 0, err)) {
+                if (!elastic_[i]->ensure(array_bytes(i, target), 0, err)) {
                     out_of_memory = elastic_[i]->out_of_memory();
                     return false;
                 }
@@ -1053,7 +1118,7 @@ public:
     uint64_t grow_on(int card, int64_t positions, int64_t dpos) const {
         uint64_t n = card == 0 ? dspark_.grow_bytes(positions, dpos) : 0;   // DSPARK HOOK
         for (size_t i = 0; i < elastic_.size(); ++i)
-            if (elastic_card_[i] == card) n += elastic_[i]->growth(cell_bytes() * (uint64_t) positions);
+            if (elastic_card_[i] == card) n += elastic_[i]->growth(array_bytes(i, positions));
         return n;
     }
     uint64_t grow_bytes(int64_t positions, int64_t dpos) const {
@@ -1066,7 +1131,7 @@ public:
         const int64_t backed_keep = std::max(keep, kv_floor());
         for (size_t i = 0; i < elastic_.size(); ++i) {
             const core::OnDevice on(m_.card_device(elastic_card_[i]));
-            elastic_[i]->trim(cell_bytes() * (uint64_t) backed_keep);
+            elastic_[i]->trim(array_bytes(i, backed_keep));
         }
         dspark_.trim(keep);
         int64_t moved = 0;
@@ -1187,7 +1252,10 @@ public:
         }
         return !m_.wedged();
     }
-    size_t kv_bytes_of(const VisitCache& c) const { return (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(c.ring); }
+    size_t kv_bytes_of(const VisitCache& c) const {
+        return c.ring ? (size_t) kKvHeads * (size_t) c.cap * visit_row_bytes(true) : (size_t) key_bytes(c.cap);
+    }
+    size_t v_bytes_of(const VisitCache& c) const { return c.ring ? kv_bytes_of(c) : (size_t) value_bytes(c.cap); }
     size_t conv_ring_bytes() const { return (size_t) kConvRing * (2 * kKvHeads * kHeadDim + 2 * (size_t) g_.n_embd) * 4; }
 
     size_t running_bytes() const override {
@@ -1210,8 +1278,9 @@ public:
             std::vector<core::DeviceRegion>& to = slot_card_[i] ? st.peer_regions : st.regions;
             if (c.ring) {   // the cells the positions up to pos + kWindowRows sit in: the ring's first ones until it wraps
                 const size_t cells = (size_t) std::min<int64_t>(c.cap, pos + kWindowRows);
-                to.push_back({c.k, (size_t) kKvHeads * cells * row_bytes()});
-                to.push_back({c.v, (size_t) kKvHeads * cells * row_bytes()});
+                const size_t rb = visit_row_bytes(true);
+                to.push_back({c.k, (size_t) kKvHeads * cells * rb});
+                to.push_back({c.v, (size_t) kKvHeads * cells * rb});
             }
             to.push_back({c.k_ring, kv_ring});
             to.push_back({c.v_ring, kv_ring});
@@ -1235,33 +1304,39 @@ public:
         return {};
     }
 
-    int cell_format() const { return m_.cache_nvfp4() ? 5 : m_.cache_int8() ? 4 : m_.cache_fp8() ? 1 : 3; }   // 3: fp16, 1: E4M3, 4: scaled INT8, 5: NVFP4
+    // 3: fp16 rows, 1: unit-scale E4M3, 4: scaled INT8, 5: NVFP4, 6: E4M3 keys with rotated 4-bit value rows (--kv k8v4),
+    // 7: INT8 keys with one scale a row in blocks of 64 positions, with rotated 4-bit value rows (--kv i8v4)
+    int cell_format() const {
+        return m_.cache_v_q4() ? (m_.cache_int8() ? 7 : 6) : m_.cache_nvfp4() ? 5 : m_.cache_int8() ? 4 : m_.cache_fp8() ? 1 : 3;
+    }
 
     size_t cells_bytes(int64_t positions) const override {
         size_t n = 0;
         for (const VisitCache& c : vc_)
-            if (!c.ring) n += 2 * (size_t) positions * cell_bytes();
+            if (!c.ring) n += (size_t) (key_bytes(positions) + value_bytes(positions));
         return n + dspark_.cells_bytes(positions);   // DSPARK HOOK
     }
 
-    // A full-attention visit's cache is cell-major ([cell][head][dim]): its first `positions` cells are one run.
+    // A full-attention visit's cache is cell-major ([cell][head][dim]; i8v4's keys block-major, kernels.hpp): its first
+    // `positions` cells are one run, i8v4's the whole blocks that hold them (its pages: a parked cell's bytes stay whole).
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
         if (stale_) return stale();
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > backed_) return {model::Status::Error, "inkling2: positions past the backed caches"};
         cudaStreamSynchronize(stream_);
         kv.clear();
-        const size_t run = (size_t) positions * cell_bytes();
+        const int64_t cells = cells_up(positions);
+        const size_t run = (size_t) key_bytes(cells), v_run = (size_t) value_bytes(cells);
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
             core::ConversationKv k;
             k.format = cell_format();
-            k.page_size = 1;
-            k.cells = positions;
+            k.page_size = page_cells();
+            k.cells = cells;
             k.heads = kKvHeads;
             k.head_dim = kHeadDim;
             k.k.resize_for_overwrite(run);
-            k.v.resize_for_overwrite(run);
+            k.v.resize_for_overwrite(v_run);
             const auto down = [](const void* dev, core::ConversationBuffer& to) {
                 return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                     return basalt::core::device_copy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
@@ -1270,7 +1345,8 @@ public:
             if (!down(c.k, k.k) || !down(c.v, k.v)) return {model::Status::Error, "inkling2: reading a cache back failed"};
             kv.push_back(std::move(k));
         }
-        if (!dspark_.save_cells(kv, positions, stream_)) return {model::Status::Error, "inkling2: reading the drafter's cache back failed"};   // DSPARK HOOK
+        if (dspark_.on() && !dspark_.save_cells(kv, positions, stream_))   // DSPARK HOOK (none with --spec 1)
+            return {model::Status::Error, "inkling2: reading the drafter's cache back failed"};
         return {};
     }
 
@@ -1279,19 +1355,22 @@ public:
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
         cudaStreamSynchronize(stream_);
-        const size_t run = (size_t) positions * cell_bytes();
+        const int64_t cells = cells_up(positions);
+        const size_t run = (size_t) key_bytes(cells), v_run = (size_t) value_bytes(cells);
         size_t i = 0;
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
-            if (i >= kv.size() || kv[i].format != cell_format() || kv[i].cells != positions || kv[i].heads != kKvHeads ||
-                kv[i].k.size() < run || kv[i].v.size() < run)
+            if (i >= kv.size() || kv[i].format != cell_format() || kv[i].page_size != page_cells() || kv[i].cells != cells ||
+                kv[i].heads != kKvHeads ||
+                kv[i].k.size() < run || kv[i].v.size() < v_run)
                 return {model::Status::Error, "inkling2: a parked conversation has other caches"};
-            const auto up = [&](void* dev, const core::ConversationBuffer& from) {
-                return from.visit(0, run, [&](const uint8_t* p, size_t n, size_t at) {
+            const auto up = [&](void* dev, const core::ConversationBuffer& from, size_t bytes) {
+                return from.visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                     return basalt::core::device_copy((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice) == cudaSuccess;
                 });
             };
-            if (!up(c.k, kv[i].k) || !up(c.v, kv[i].v)) return {model::Status::Error, "inkling2: writing a cache back failed"};
+            if (!up(c.k, kv[i].k, run) || !up(c.v, kv[i].v, v_run))
+                return {model::Status::Error, "inkling2: writing a cache back failed"};
             ++i;
         }
         if (dspark_.on() && !dspark_.restore_cells(kv, i, positions, stream_))   // DSPARK HOOK
@@ -1346,7 +1425,7 @@ public:
         return {(int64_t) (sh.card + sh.peer), (int64_t) sh.all, 0, 0};
     }
     std::vector<CardExperts> experts_by_card() const override {
-        std::vector<CardExperts> out;   // each card its layers' (the layer split spills none)
+        std::vector<CardExperts> out;   // each card its layers' (the layer split spills none) plus promoted/loaned copies
         for (int c = 0; c < m_.cards(); ++c) {
             CardExperts ce{m_.card_device(c), 0, 0};
             for (int l = 0; l < g_.n_layers; ++l)
@@ -1354,8 +1433,15 @@ public:
                     ce.slots += g_.n_expert - m_.layer(l).n_spill;
                     ce.bytes += (uint64_t) (g_.n_expert - m_.layer(l).n_spill) * m_.layer(l).expert_stride;
                 }
+            if (c == 0) {
+                ce.slots += m_.card_copies();
+                ce.bytes += m_.card_copy_bytes();
+            }
             out.push_back(ce);
         }
+        if (m_.peer_experts())
+            out.push_back({m_.peer_device(), m_.peer_experts()->cache().slots(),
+                           (uint64_t) m_.peer_experts()->cache().mapped_bytes()});
         return out;
     }
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override {
@@ -1367,7 +1453,10 @@ public:
         const std::string n = std::to_string(expert_pairs() - m_.spill().spilled);
         uint64_t ram = 0;
         for (int l = 0; l < g_.n_layers; ++l) ram += (uint64_t) m_.layer(l).n_spill * m_.layer(l).expert_stride;
-        return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + (m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 " : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ") +
+        const char* kv = m_.cache_v_q4() ? (m_.cache_int8() ? " kv=i8v4 " : " kv=k8v4 ")
+                         : m_.cache_nvfp4() ? " kv=nvfp4 " : m_.cache_int8() ? " kv=int8 "
+                         : m_.cache_fp8() ? " kv=fp8 " : " kv=fp16 ";
+        return "expert_slots=" + n + " expert_slots_primary=" + n + " ram_experts_mib=" + std::to_string(ram >> 20) + kv +
                program::spill_words({0, expert_pairs(), 0});
     }
 
@@ -1445,7 +1534,8 @@ private:
         mn.kv_v = c.v;
         mn.kv_cap = c.cap;
         mn.kv_window = c.ring ? g_.window : 0;
-        mn.kv_cell = (int) ((size_t) kKvHeads * visit_row_bytes(c.ring));
+        mn.kv_cell = (int) (!c.ring && i8v4() ? kI8v4BlockBytes / kI8v4Block : (uint64_t) kKvHeads * visit_row_bytes(c.ring));
+        mn.kv_vcell = !c.ring && m_.cache_v_q4() ? (int) v_cell_bytes() : 0;
         mn.ring_k = c.k_ring;
         mn.ring_v = c.v_ring;
         mn.ring_a = c.a_ring;
@@ -1473,10 +1563,13 @@ private:
             ca.eps = g_.rms_eps;
             controllers(ca, 3, rows, k.stream);
         }
-        // the projections: one product over every row of the fused matrix when the three inputs are one
+        // the projections: one product over every row of the fused matrix when the three inputs are one (Q8_0 planes, or
+        // the pack's blocks on a card that keeps them, InklingModel::dense_planes: the same bits)
+        const bool planes = m_.dense_planes();
         AttnPrep ap;
         if (!full && !msgs) {
-            bk::native_q8_planes_mmvq(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
+            if (planes) bk::native_q8_planes_mmvq(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
+            else q8_0_rows(w.proj, x.xq_[0], x.y_, E, kProj, rows, k.stream);
             ap.yq = x.y_;
             ap.yk = x.y_ + kProjQ;
             ap.yv = x.y_ + kProjQ + kProjKV;
@@ -1491,7 +1584,8 @@ private:
             sg.n_out[0] = kProjQ, sg.n_out[1] = sg.n_out[2] = kProjKV;
             sg.x[0] = x.xq_[0], sg.x[1] = x.xq_[1], sg.x[2] = x.xq_[2];
             sg.y[0] = x.y_, sg.y[1] = yk, sg.y[2] = yv;
-            bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, rows, k.stream);
+            if (planes) bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, rows, k.stream);
+            else q8_0_rows_segments(w.proj, sg, E, rows, k.stream);
             ap.yq = x.y_;
             ap.yk = yk;
             ap.yv = yv;
@@ -1502,7 +1596,7 @@ private:
         // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
         // run (it starts once the projections are done)
         const int vi = (int) (&v - g_.visits.data());
-        const bool guess = rows <= kGuessRows;
+        const bool guess = rows <= kGuessRows && k.prefetch;
         const bool has_prev_guess = guess && k.guess_pf && vi > 0 && m_.card_of(g_.visits[(size_t) vi - 1].layer) == card;
         // On deep full-attention visits (>= 16K keys = 32..535 MB KV), prefetching before attention_window both contends
         // with attn_mma_kernel on SMs/DRAM and gets evicted from L2 by the KV sweep; deferring past attention_window lands
@@ -1539,6 +1633,7 @@ private:
         const bool use_nvfp4 = m_.cache_nvfp4() && !c.ring;
         ap.fp8 = use_fp8;
         ap.int8 = m_.cache_int8();
+        ap.v_q4 = m_.cache_v_q4() && !c.ring;
         ap.nvfp4 = use_nvfp4;
         ap.q = x.q_;
         ap.r = x.r_;
@@ -1555,6 +1650,7 @@ private:
         aa.cap = c.cap;
         aa.fp8 = use_fp8;
         aa.int8 = m_.cache_int8();
+        aa.v_q4 = ap.v_q4;
         aa.nvfp4 = use_nvfp4;
         aa.window = c.ring ? g_.window : 0;
         aa.scale = 1.0f / std::sqrt((float) kHeadDim);
@@ -1572,10 +1668,11 @@ private:
         }
         attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
         if (has_prev_guess && defer_guess) launch_guess_prefetch();
-        bk::native_q8_planes_mmvq(w.out, x.xo_, x.o_, kOutRows, E, rows, k.stream);
+        if (planes) bk::native_q8_planes_mmvq(w.out, x.xo_, x.o_, kOutRows, E, rows, k.stream);
+        else q8_0_rows(w.out, x.xo_, x.o_, kOutRows, E, rows, k.stream);
         // a wider window: the experts this visit took in the window before into L2 on the side stream, while the glue
         // before the experts runs (it starts once the output projection is done)
-        if (!guess && rows <= kDecodeRows) {
+        if (!guess && rows <= kDecodeRows && k.prefetch) {
             const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
             cudaEventRecord(k.ra_ev, k.stream);
             cudaStreamWaitEvent(k.ra_st, k.ra_ev, 0);
@@ -1593,11 +1690,16 @@ private:
         pa.boundary = g_.boundary(l);
         pa.resid = x.resid_;
         for (int i = 0; i < n_blocks; ++i) pa.blocks[pa.n_blocks++] = blocks[i];
+        const bool fast_experts = tile_experts_ && (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
         pa.query = w.ffn_query;
         pa.norm = w.ffn_norm;
         pa.eps = g_.rms_eps;
-        pa.xh = x.xh_;
-        pa.xh_bf16 = expert_input_bf16(w.gu_type);
+        if (fast_experts) {
+            pa.xh = x.xh_;
+            pa.xh_bf16 = expert_input_bf16(w.gu_type);
+        } else {
+            pa.q8 = x.xq_[0];
+        }
         float* nrm = guess ? x.nrm1_ + (size_t) vi * kGuessRows * E : x.nrm_;   // a visit's own rows: the next visit's guess reads them later
         pa.norm_out = nrm;
         if (msgs) pa.mix_out = x.mix_;
@@ -1609,8 +1711,12 @@ private:
             ca.down[0] = w.ctrl_down[3];
             ca.up[0] = w.ctrl_gf[3];
             ca.norm[0] = w.ffn_norm;
-            ca.xh = x.xh_;
-            ca.xh_bf16 = expert_input_bf16(w.gu_type);
+            if (fast_experts) {
+                ca.xh = x.xh_;
+                ca.xh_bf16 = expert_input_bf16(w.gu_type);
+            } else {
+                ca.q8[0] = x.xq_[0];
+            }
             ca.norm_out = nrm;
             ca.scratch = x.ctrl_scr_;
             ca.rank = g_.gate_rank;
@@ -1681,7 +1787,6 @@ private:
         mf.resid = x.resid_;
         mf.out = out;
         mf.tap = tap;
-        const bool fast_experts = (w.gu_type == 40 || w.gu_type == 46) && w.d_type == w.gu_type;
         if (fast_experts) {
             experts_gate_up(ec, k.stream);
             if (on_cpu) {   // the card's rows, the RAM experts' rows beside them, then the finish
@@ -1692,8 +1797,7 @@ private:
             } else {
                 experts_down(ec, mf, rows, k.stream);
             }
-        } else {   // Q8_0 / other native expert formats (e.g. DQ8 packs' layers 20-23)
-            bk::native_quantize_q8_1(nrm, x.xq_[0], (int) E, rows, k.stream);
+        } else {   // fused post-attn q8_1 input -> native_expert_grouped (Ada small-batch or Q8_0 layers)
             bk::native_expert_grouped(ec.L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_,
                                       std::min(ec.pairs, g_.n_expert), ec.pairs, x.xq_[0], x.ex_h_, x.ex_rows_, k.stream);
             if (on_cpu) {
@@ -1974,9 +2078,14 @@ private:
         }
         if (head <= 0) return;
         const size_t q8_row = (size_t) E / 32 * 36;   // the head's rows' q8_1 blocks follow the rows before them
+        const void* hq = (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row;
         float* lg = blog_;                            // solo and batch both write into shared blog_
-        bk::native_q8_planes_mmvq(m_.head(), (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row, lg, E, g_.n_vocab, head,
-                             stream_, g_.logit_softcap);
+        if (m_.dense_planes()) {
+            bk::native_q8_planes_mmvq(m_.head(), hq, lg, E, g_.n_vocab, head, stream_, g_.logit_softcap);
+        } else {
+            q8_0_rows(m_.head(), hq, lg, (int) E, g_.n_vocab, head, stream_);
+            if (g_.logit_softcap > 0.f) softcap(lg, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
+        }
     }
 
     // Admission to the CPU experts' windows (CpuExperts::enter): held from before a call's first window until the sync
@@ -2184,6 +2293,7 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    bool tile_experts_ = false;
 };
 
 }  // namespace

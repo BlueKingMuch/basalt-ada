@@ -1,0 +1,27 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "windows-ada",
+      "displayName": "Windows Ada Release (all models)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceParentDir}/${sourceDirName}-build",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "89",
+        "CMAKE_CUDA_COMPILER": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v13.2/bin/nvcc.exe",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "BASALT_MODELS": "qwen4exp;deepseek41;hy4flash;inkling2",
+        "BUILD_TESTING": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "windows-ada",
+      "configurePreset": "windows-ada",
+      "jobs": 8,
+      "targets": ["basalt", "basalt-vision"]
+    }
+  ]
+}

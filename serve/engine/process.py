@@ -315,10 +315,16 @@ class ProcessEngine:
         self.progress = None             # (read, total) prompt tokens, from PP lines
         self.silent_note = None
         self.last_err = None
-        try:                            # a release's BUILD.json gives its version
-            self.info["version"] = json.loads((Path(engine_bin).parent / "BUILD.json").read_text()).get("version")
-        except (OSError, ValueError):
-            self.info["version"] = None
+        self.info["version"] = None
+        for bjson in (Path(engine_bin).parent / "BUILD.json", Path(engine_bin).parent.parent / "BUILD.json"):
+            try:                            # a release's BUILD.json gives its version before READY
+                meta = json.loads(bjson.read_text(encoding="utf-8-sig"))
+                ver = meta.get("version") or meta.get("upstream_describe")
+                if ver:
+                    self.info["version"] = str(ver).lstrip("v")
+                    break
+            except (OSError, ValueError):
+                continue
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY
@@ -663,14 +669,24 @@ class ProcessEngine:
 
     def held_mib(self) -> int | None:
         """The RAM this engine's process holds besides file-backed pages: anonymous and shared memory from
-        /proc/PID/status; None where that is unreadable."""
+        /proc/PID/status, falling back to psutil private/RSS where /proc is absent; None when unreadable."""
         try:
             with open(f"/proc/{self.proc.pid}/status", encoding="ascii") as f:
                 kb = {k: int(v.split()[0]) for k, _, v in (line.partition(":") for line in f)
                       if k in ("RssAnon", "RssShmem")}
+            if len(kb) == 2:
+                return sum(kb.values()) >> 10
         except (OSError, AttributeError, ValueError, IndexError):
-            return None
-        return sum(kb.values()) >> 10 if len(kb) == 2 else None
+            pass
+        if self.proc is not None:
+            try:
+                import psutil
+                mi = psutil.Process(self.proc.pid).memory_info()
+                b = getattr(mi, "private", None)
+                return int(mi.rss if b is None else b) >> 20
+            except Exception:  # noqa: BLE001 - optional / process may have exited
+                pass
+        return None
 
     RESTART_RETRY_S = 15.0   # between restart() tries, for VRAM to be released
 

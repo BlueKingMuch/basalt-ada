@@ -573,23 +573,27 @@ void run_bench_planes(std::mt19937& rng) {
 
 int main(int argc, char** argv) {
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 12) {
-        std::printf("SKIP: requires Blackwell (sm_120+)\n");
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess || prop.major < 8) {
+        std::printf("SKIP: requires Ampere+ (sm_80+)\n");
         return 77;
     }
     std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     std::mt19937 rng(42);
-    test_case(rng, 1, 18, 64, false);
-    test_case(rng, 7, 66, 192, false);
-    test_case(rng, 63, 64, 128, true, 4);
-    test_case(rng, 65, 130, 320, true, 2);
-    test_case(rng, 130, 1056, 2304, false);
-    test_case(rng, 130, 2304, 3072, true);
-    test_case(rng, 257, 6552, 2304, false);
-    test_invariance_and_segmented(rng);
+    if (prop.major >= 12) {
+        test_case(rng, 1, 18, 64, false);
+        test_case(rng, 7, 66, 192, false);
+        test_case(rng, 63, 64, 128, true, 4);
+        test_case(rng, 65, 130, 320, true, 2);
+        test_case(rng, 130, 1056, 2304, false);
+        test_case(rng, 130, 2304, 3072, true);
+        test_case(rng, 257, 6552, 2304, false);
+        test_invariance_and_segmented(rng);
+    } else {
+        std::printf("SKIP prefill::q8 TMA tests: requires Blackwell (sm_120+)\n");
+    }
     test_q8_planes_mmvq_parity(rng);
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0) run_bench(rng);
+        if (std::strcmp(argv[i], "--bench") == 0 && prop.major >= 12) run_bench(rng);
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);
     }
     std::printf("ALL Q8 GEMM TESTS PASSED\n");

@@ -287,6 +287,7 @@ bool QfnRuntime::probe_adapt(const std::string& cmd, std::string& e) {
     while (conversations->size() > 0) (void) conversations->take(0);
     o.adapt_every = every;
     o.adapt_swaps = swaps_n;
+    o.adapt_swaps_set = true;
     o.adapt_decay = decay;
     o.adapt_decay_set = true;
     fast_decay = decay;

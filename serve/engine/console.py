@@ -241,8 +241,10 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
         c = cards.get(bus.get(g.get("index")), {})
         used, parts = g.get("mem_used"), None
         if c and isinstance(used, int):
-            kv = c["kv"] or 0
-            parts = {"experts": c["experts"], "kv": c["kv"], "other": max(0, used - c["experts"] - kv)}
+            exp_b = min(used, c["experts"])
+            kv_raw = c["kv"]
+            kv_b = None if kv_raw is None else min(max(0, used - exp_b), kv_raw)
+            parts = {"experts": exp_b, "kv": kv_b, "other": max(0, used - exp_b - (kv_b or 0))}
         gpus.append({**g, "expert_slots": c.get("expert_slots"), "h2d_gbps": c.get("h2d_gbps"), "vram_parts": parts})
     hw["gpus"] = gpus
     cores = hw.pop("cpu_cores", None)
@@ -254,5 +256,5 @@ def hardware_view(now: dict, static: dict, info: dict, cards: dict, l3: list[lis
     hw["ram_parts"] = None
     if isinstance(cached, int) and isinstance(used, int):
         experts = min(used, int(info.get("ram_experts_mib") or 0) << 20)
-        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": used - experts}
+        hw["ram_parts"] = {"experts": experts, "page_cache": cached, "other": max(0, used - experts)}
     return hw

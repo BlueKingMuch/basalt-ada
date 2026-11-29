@@ -2,7 +2,8 @@
 // NVFP4 planes: against a double-precision reference on the fp16-packed activations, each row of a window bitwise the
 // same whatever the window's rows (1..16) and whatever the other rows hold, the Add, AddBf16 and SwiGLU epilogues, a call of
 // several matrices, an F8 matrix with a scale per row (the head's; its leading rows alone too, as the block drafter reads
-// them), and the fused packs against rms_norm_rows / attn_gate followed by pack.
+// them), the leading rows of NVFP4 planes padded to 128 rows, and the fused packs against rms_norm_rows / attn_gate
+// followed by pack.
 // --bench: us per call and GB/s of weights, the weights rotated through copies larger than L2.  Exit 77 without a GPU.
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -514,6 +515,49 @@ void parity_row_scales(int64_t rows, int64_t K) {
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_rs); cudaFree(d_sc); cudaFree(d_rs1); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+// NVFP4 planes of more rows than the product reads (padded_rows, as Inkling's DFlash 2 head over its vocabulary): the first
+// `rows` alone, their scale plane named, bitwise the rows of the planes' full product (the same row tiles, so the same
+// slices), nothing past `rows` written, and the full product against the double reference
+void parity_padded(int64_t rows, int64_t K) {
+    const int64_t P = np::padded_rows(rows);
+    const Mat m = make_mat(wg::Format::Nvfp4, P, K);
+    const auto x = make_x(K);
+    uint8_t* d_w = up(m.bytes);
+    float* d_x = up(x);
+    float* d_sc = up(std::vector<float>{0.03f});
+    void* act;
+    cudaMalloc(&act, wg::act_bytes(K));
+    float *d_y, *d_y2;
+    cudaMalloc(&d_y, (size_t) R * P * 4);
+    cudaMalloc(&d_y2, (size_t) R * P * 4);
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = K;
+    c.m[0] = {d_w, P, d_sc, d_y, P};
+    need(c);
+    wg::pack(d_x, K, K, R, act, nullptr);
+    wg::gemm(c, act, R, ws, nullptr);
+    const auto yf = down(d_y, (size_t) R * P);
+    const auto hx = bf16_rows(act, (size_t) R * K);
+    const double worst = check_ref(m, hx, std::vector<float>(R, 1.0f), yf, P, 0.03, R);
+    c.m[0] = {d_w, rows, d_sc, d_y2, rows};
+    c.m[0].scales = d_w + np::scale_offset(P, K);
+    need(c);
+    cudaMemset(d_y2, 0xFF, (size_t) R * P * 4);
+    wg::gemm(c, act, R, ws, nullptr);
+    const auto yl = down(d_y2, (size_t) R * P);
+    int diff = 0;
+    for (int t = 0; t < R; ++t) diff += std::memcmp(&yl[(size_t) t * rows], &yf[(size_t) t * P], (size_t) rows * 4) != 0;
+    for (size_t i = (size_t) R * rows; i < yl.size(); ++i) diff += !std::isnan(yl[i]);
+    char name[64];
+    std::snprintf(name, sizeof name, "FP4 %lld of %lld rows", (long long) rows, (long long) P);
+    std::printf("%-24s vs double: max |err| / sum|w x| %.3g%s\n", name, worst, worst < 5e-5 ? "" : "  FAIL");
+    std::printf("%-24s leading rows == the full product's, none past: %s\n", name, diff ? "NO  FAIL" : "yes");
+    if (worst >= 5e-5) ++fails;
+    if (diff) ++fails;
+    cudaFree(d_w); cudaFree(d_x); cudaFree(d_sc); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
+}
+
 void bench_call(const char* name, wg::Format fmt, int64_t rows, int64_t K, bool swiglu) {
     const size_t wb = fmt == wg::Format::F8 ? (size_t) rows * K : fmt == wg::Format::Bf16 ? (size_t) rows * K * 2
                       : fmt == wg::Format::Q8 ? (size_t) rows * K / 32 * 34 : np::bytes(rows, K);
@@ -591,12 +635,15 @@ int main(int argc, char** argv) {
         bench_call("FP4 head 248320x5120", wg::Format::Nvfp4, 248320, 5120, false);
         bench_call("F8 head 248320x5120", wg::Format::F8, 248320, 5120, false);
         bench_call("Q8 gate 17408x5120", wg::Format::Q8, 17408, 5120, false);
+        bench_call("Q8 head 200058x2304", wg::Format::Q8, 200058, 2304, false);     // Inkling 2's head
+        bench_call("FP4 head 200064x2304", wg::Format::Nvfp4, 200064, 2304, false);   // and its padded NVFP4 planes
         return 0;
     }
     for (const Shape& sh : kShapes) parity(sh);
     parity_swiglu(17408, 5120);
     parity_multi();
     parity_row_scales(8192, 5120);
+    parity_padded(1000, 2304);
     parity_q8(5120, 5120);
     parity_packs();
     std::printf("%s\n", fails ? "FAILED" : "all passed");

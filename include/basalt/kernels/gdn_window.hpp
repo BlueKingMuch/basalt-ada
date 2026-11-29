@@ -6,7 +6,8 @@
 //
 // A window never writes the recurrent state, so a rejected draft never touches it and nothing is snapshotted.  Every
 // value is the one the per-stage kernels produce (the same operations on the same values in the same order), so a
-// token's outputs do not depend on T or its column.  Needs thread-block clusters.
+// token's outputs do not depend on T or its column.  Needs thread-block clusters, or compute capability 8.9 at width
+// 2560 (a block per head there).
 //
 // Geometry: state size 128; key and value heads, the block width (a multiple of 256 up to 5120) and the output
 // gate's activation (GdnGate) are the model's.  State layout [S rows][h_v][S cols] fp32, then the conv history
@@ -56,7 +57,7 @@ struct DecRecArgs {
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
 };
-/// The block widths dec_gdn_rec is built for.
+/// Whether the block width is built and the current device supports the recurrence's clusters.
 bool dec_gdn_rec_supported(int n_embd);
 /// The recurrence of tokens [0, n_tok) from the untouched state; one cluster of four blocks per value head (of the
 /// head map's value heads when a.nk > 0).
@@ -104,7 +105,7 @@ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
 /// The verify window's GDN block around native q8_1 + qkv/z/out projections, as run: dec_gdn_rec_split beside the z
 /// projection (z forked after the q8_1, beside qkv too), then dec_gdn_rec_norm.  Mode 1 is dec_gdn_rec after z, 2 forks
 /// z after qkv.
-inline constexpr int dec_gdnf_mode() { return 3; }
+inline int dec_gdnf_mode() { return dec_gdn_rec_supported(2560) ? 3 : 0; }
 
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);

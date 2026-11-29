@@ -402,29 +402,31 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
                                                                   uint32_t stop_value, GdnLazyPf pf) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int must = per_layer * must_layers;
-    uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
     __shared__ int s_i;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
-    const int n = min(__ldcg(a.n_keep), kVerifyMaxT);
-    for (;;) {
-        if (lead) {
-            const int c = (int) min(__ldcg(claim), (uint32_t) total);
-            const bool more = c < must || (stop != nullptr && ld_acquire(stop) != stop_value);
-            s_i = c < total && more ? (int) atomicAdd(claim, 1u) : total;
-        }
-        __syncthreads();
-        const int i = s_i;
-        __syncthreads();
-        if (i >= total) break;
-        const int l = i / per_layer, j = i - l * per_layer;
-        if (j < per_state) {
-            CommitPre<kVerifyMaxT> p;
-            commit_pre_load(a, per_layer, n, i, p);
-            commit_pre_run(a, per_layer, n, i, p);
-        } else {
-            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
-                              a.qkv + (size_t) l * a.h_stride, a.C, n,
-                              (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+    if (total > 0) {
+        uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
+        const int n = min(__ldcg(a.n_keep), kVerifyMaxT);
+        for (;;) {
+            if (lead) {
+                const int c = (int) min(__ldcg(claim), (uint32_t) total);
+                const bool more = c < must || (stop != nullptr && ld_acquire(stop) != stop_value);
+                s_i = c < total && more ? (int) atomicAdd(claim, 1u) : total;
+            }
+            __syncthreads();
+            const int i = s_i;
+            __syncthreads();
+            if (i >= total) break;
+            const int l = i / per_layer, j = i - l * per_layer;
+            if (j < per_state) {
+                CommitPre<kVerifyMaxT> p;
+                commit_pre_load(a, per_layer, n, i, p);
+                commit_pre_run(a, per_layer, n, i, p);
+            } else {
+                gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
+                                  a.qkv + (size_t) l * a.h_stride, a.C, n,
+                                  (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+            }
         }
     }
     // the next layer's weights into L2 while the combine waits for the pool (only when the layer has entries off CUDA0)
@@ -460,7 +462,12 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const uint64_t take = min(min(o1 - o, pf.n[r] - ro), (uint64_t) 32768);
             const char* src = (const char*) pf.p[r] + ro;
             if (take >= 16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
                 asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) (take & ~15ull)) : "memory");
+#else
+                for (uint64_t j = 0; j < (take & ~15ull); j += 128)
+                    asm volatile("prefetch.global.L2 [%0];" :: "l"(src + j));
+#endif
                 last = src + (take & ~15ull) - 16;
             }
             o += take;
@@ -471,7 +478,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
         }
         if (!tier_wait(ld_acquire(stop))) break;
     }
-    if (acc == 0x9e3779b9u) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
+    if (acc == 0x9e3779b9u && ctl != nullptr) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 
 // the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)

@@ -115,6 +115,8 @@ public:
         return ok;
     }
 
+    uint64_t device_bytes() const override { return allocated_bytes_ + ctx_.device_bytes(); }
+
     bool run(int il, int64_t pos0, int T, const float* x, float* out, void* stream, std::string& err) override {
         cudaStream_t st = (cudaStream_t) stream;
         if (pos0 + T > max_pos_ || T > cap_) {
@@ -387,6 +389,7 @@ private:
         if (cudaMalloc(&v, bytes) != cudaSuccess) return false;
         cudaMemset(v, 0, bytes);
         allocs_.push_back(v);
+        allocated_bytes_ += bytes;
         *p = (P*) v;
         return true;
     }
@@ -400,6 +403,7 @@ private:
     Fixed fixed_[2];
     void* stage_ = nullptr;
     std::vector<void*> allocs_;
+    uint64_t allocated_bytes_ = 0;
     void *xq_ = nullptr, *cws_ = nullptr, *iws_ = nullptr;
     float *kvraw_ = nullptr, *qr_ = nullptr, *q_ = nullptr, *attn_ = nullptr, *oa_ = nullptr, *mws_ = nullptr;
     int32_t *d_pos_buf_ = nullptr, *h_pos_ = nullptr;

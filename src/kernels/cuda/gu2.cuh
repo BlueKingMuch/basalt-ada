@@ -101,6 +101,57 @@ template<> struct Fmt2<19> {   // IQ1_S: 50-byte blocks (d, qs[32], qh[8] as 16-
     }
 };
 
+template<> struct Fmt2<29> {   // IQ1_M: 56-byte blocks (qs[32], qh[16], scales[8])
+    static constexpr int kGridWords = 2048;
+    using W = Split<29>::W;
+    __device__ static W load(const uint8_t* row, int k, const uint32_t* grid) {
+        const uint8_t* b = row + (k >> 3) * 56;
+        const int iqs = k & 7;
+        const uint32_t qs = int_at(b + 4 * iqs);
+        const uint32_t qh2 = __ldg((const unsigned short*) (b + 32 + 2 * iqs));
+        W r;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t qhl = qh2 >> (4 * p);
+            const uint32_t g = grid[((qs >> (8 * p)) & 0xffu) | ((qhl & 0x07u) << 8)];
+            r.g[2 * p + 0] = (int) (g & 0x0F0F0F0Fu);
+            r.g[2 * p + 1] = (int) ((g >> 4) & 0x0F0F0F0Fu);
+            r.delta[p] = -1.0f + IQ1M_DELTA - (int) (qhl & 0x08u) * (2.0f * IQ1M_DELTA / 0x08);
+        }
+        const uint32_t s01 = int_at(b + 48);
+        const uint32_t s23 = int_at(b + 52);
+        const uint16_t sc0 = (uint16_t) s01;
+        const uint16_t sc1 = (uint16_t) (s01 >> 16);
+        const uint16_t sc2 = (uint16_t) s23;
+        const uint16_t sc3 = (uint16_t) (s23 >> 16);
+        iq1m_scale_t scale;
+        scale.u16 = (sc0 >> 12) | ((sc1 >> 8) & 0x00F0) | ((sc2 >> 4) & 0x0F00) | (sc3 & 0xF000);
+        r.dw = __half2float(scale.f16);
+        const uint32_t pair = (iqs & 4) ? s23 : s01;
+        const int tmp = (int) ((pair >> (16 * ((iqs >> 1) & 1) + 6 * (iqs & 1))) & 0x3fu);
+        r.sc0 = 2 * ((tmp >> 0) & 0x07) + 1;
+        r.sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+        return r;
+    }
+    __device__ static void apply(const W& r, const block_q8_1* __restrict__ x, float& d, float& f) {
+        int sumi[2] = {0, 0};
+        float sumf[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int u0 = get_int_b4(x->qs, 2 * p + 0);
+            const int u1 = get_int_b4(x->qs, 2 * p + 1);
+            sumi[p >> 1] = ggml_cuda_dp4a(r.g[2 * p + 0], u0, sumi[p >> 1]);
+            sumi[p >> 1] = ggml_cuda_dp4a(r.g[2 * p + 1], u1, sumi[p >> 1]);
+            int sumy = 0;
+            sumy = ggml_cuda_dp4a(u0, 0x01010101, sumy);
+            sumy = ggml_cuda_dp4a(u1, 0x01010101, sumy);
+            sumf[p >> 1] += r.delta[p] * sumy;
+        }
+        d = r.dw * __low2float(x->ds);
+        f = (sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1;
+    }
+};
+
 template<> struct Fmt2<16> {   // IQ2_XXS: 66-byte blocks
     static constexpr int kGridWords = 512;
     using W = Split<16>::W;
@@ -311,6 +362,7 @@ __device__ __forceinline__ const uint32_t* table_grid() {
     else if constexpr (TY == 22) return (const uint32_t*) iq2s_grid;
     else if constexpr (TY == 18) return (const uint32_t*) iq3xxs_grid;
     else if constexpr (TY == 21) return (const uint32_t*) iq3s_grid;
+    else if constexpr (TY == 19 || TY == 29) return (const uint32_t*) iq1s_grid_gpu;
     else return nullptr;
 }
 
@@ -419,7 +471,7 @@ __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, in
 
 }  // namespace gu2
 
-template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22;
+template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22 || TG == 29;
 // the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
 template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
@@ -447,7 +499,7 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
     const int row = blockIdx.x * GU2_ROWS + 2 * warp;          // rows row, row + 1: both gate or both up
     if (row >= 2 * L.n_ff) return;
     for (int g = blockIdx.y; g < ng; g += gridDim.y)
-        gu2::pair_gu<TG, TU, KC>((const uint8_t*) grp_ptr[g], row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate,
+        gu2::pair_gu<TG, TU, KC>(global_at<const uint8_t>(grp_ptr[g]), row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate,
                                  up, s_grid, lane);
 }
 
@@ -473,6 +525,7 @@ __device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid
 }
 
 // swiglu_q8_1_entries_kernel's body after the wait
+template<bool Q5_DOWN>
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
                                                                       const float* __restrict__ up,
                                                                       const int32_t* __restrict__ grp_start,
@@ -485,7 +538,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
         const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
-        q8_1_store(h, hq, i);
+        q8_1_store<Q5_DOWN>(h, hq, i);
     }
 }
 
@@ -500,7 +553,7 @@ void launch_dependent_smem(void (*kernel)(KArgs...), dim3 grid, size_t smem, cud
     cfg.dynamicSmemBytes = smem;
     cfg.stream = s;
     cfg.attrs = at;
-    cfg.numAttrs = 1;
+    cfg.numAttrs = pdl_kernel_ok((const void*) kernel) ? 1 : 0;   // a card without griddepcontrol (Ada) launches in order
     (void) cudaLaunchKernelEx(&cfg, kernel, args...);   // an error stays for the caller's check
 }
 

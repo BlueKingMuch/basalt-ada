@@ -45,8 +45,29 @@ struct Range {
     int64_t pos0 = 0, hi = 0, window = 0, cap = 0, min_pos = 0;
     int causal = 1, base = 0, block = 0;
     const int32_t* pos_dev = nullptr;   // pos0 read from the device (a captured window)
+    const int32_t* meta_dev = nullptr;  // [anchor_tok, pos0] on device (captured gqa_window_attn_dev)
+    const int32_t* lo_dev = nullptr;    // [store_lo] on device (captured gqa_window_attn_dev)
 };
 __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ? (int64_t) *r.pos_dev : r.pos0; }
+// Resolve device-parameterized sliding-window range (called after pdl_wait so earlier writes to meta_dev/lo_dev are visible).
+// When meta_dev != nullptr, r.hi holds T and r.window holds max_window.
+__device__ __forceinline__ Range resolve_range(const Range& r) {
+    if (!r.meta_dev) return r;
+    Range out = r;
+    const int64_t pos0 = (int64_t) r.meta_dev[1];
+    const int64_t lo_s = (int64_t) r.lo_dev[0];
+    const int64_t max_window = r.window;
+    const int block = (pos0 - lo_s < max_window - 1) ? 1 : 0;
+    const int64_t win = block ? max((int64_t) 1, pos0 - lo_s + 1) : max_window;
+    const int64_t lo = max((int64_t) 0, pos0 - win + 1);
+    out.pos0 = pos0;
+    out.hi = pos0 + r.hi;
+    out.window = win;
+    out.block = block;
+    out.base = (int) (lo / CHUNK);
+    out.meta_dev = nullptr;
+    return out;
+}
 // A split cache (KvFar): true when cell c lives in the far buffers, `c` then its row there
 __device__ __forceinline__ bool kv_far(const KvFar& f, int64_t& c) {
     if (c < f.at) return false;
@@ -84,12 +105,12 @@ __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
 // split that holds one of its cells; the sums and their order are those of the full loop.
 template <int HD>
 __global__ void __launch_bounds__(HD) decode_merge_kernel(const float* part, int n_head, int gx, float* out, const float* gate_q,
-                                                          uint16_t* gated16, const DecSegs segs) {
+                                                          uint16_t* gated16, const __grid_constant__ DecSegs segs) {
     pdl_launch_dependents();
     pdl_wait();
     const int h = blockIdx.x, row = blockIdx.y, d = threadIdx.x;   // row: of the launch, t: of its segment
     const int k = seg_of(segs.row0, segs.n, row), t = row - segs.row0[k];
-    const Range& r = segs.r[k];
+    const Range r = resolve_range(segs.r[k]);
     const float* p = part + ((int64_t) row * n_head + h) * gx * (HD + 2);
     const int64_t chunks = (row_hi(r, t) + CHUNK - 1) / CHUNK - r.base;   // the row's chunks from the first split's
     const int used = (int) max((int64_t) 1, min((int64_t) gx, chunks));
@@ -167,7 +188,7 @@ template <int HD, bool I8, bool F4, int NTL>
 // three blocks an SM at head width 128)
 // F4 (with I8): the quantized cache is NVFP4 (KvInt8::fp4), each 8 values from 4 code bytes and their group's scale byte
 __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
-    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const DecSegs segs, int n_chunks, float scale, float* part_all) {
+    decode_mma_kernel(const float* q_all, int n_head, int n_kv, const __grid_constant__ DecSegs segs, int n_chunks, float scale, float* part_all) {
     constexpr int LD = HD + 8;          // padded rows (halves): ldmatrix without bank conflicts
     constexpr int NT = HD / 32;         // P V: a warp's 8-dim tiles
     constexpr int R = 16 * NTL;         // the block's rows
@@ -186,7 +207,9 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int kvh = blockIdx.y, gx = gridDim.x, G = n_head / n_kv;
     const int sk = seg_of(segs.tile0, segs.n, (int) blockIdx.z), row0 = segs.row0[sk], T = segs.row0[sk + 1] - row0;
-    const Range r = segs.r[sk];
+    const Range r_in = segs.r[sk];
+    if (r_in.meta_dev != nullptr) pdl_wait();
+    const Range r = resolve_range(r_in);
     const __half* kc = segs.kc[sk];
     const __half* vc = segs.vc[sk];
     const KvInt8 q8 = segs.q8[sk];
@@ -207,7 +230,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 const bool far_kv = kv_far(fr, ce);
                 const int64_t row = ce * n_kv + kvh;
                 if constexpr (F4) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                    const KvInt8 c8 = far_kv ? fr.q8 : q8;
                     const uint8_t* kb = reinterpret_cast<const uint8_t*>(c8.k) + row * (HD / 2) + d8 / 2;
                     const uint8_t* vb = reinterpret_cast<const uint8_t*>(c8.v) + row * (HD / 2) + d8 / 2;
                     kw = kv4_decode8(*reinterpret_cast<const uint32_t*>(kb),
@@ -215,7 +238,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                     vw = kv4_decode8(*reinterpret_cast<const uint32_t*>(vb),
                                      reinterpret_cast<const uint8_t*>(c8.vs)[row * (HD / 16) + d8 / 16]);
                 } else if constexpr (I8) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                    const KvInt8 c8 = far_kv ? fr.q8 : q8;
                     const float sk = __half2float(__ushort_as_half(c8.ks[row * (HD / 64) + d8 / 64]));
                     const float sv = __half2float(__ushort_as_half(c8.vs[row * (HD / 64) + d8 / 64]));
                     int8_t kb[8], vb[8];
@@ -257,13 +280,13 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
                 const bool far_kv = kv_far(fr, ce);
                 const int64_t row = ce * n_kv + kvh;
                 if constexpr (F4) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                    const KvInt8 c8 = far_kv ? fr.q8 : q8;
                     psk[j] = reinterpret_cast<const uint8_t*>(c8.ks)[row * (HD / 16) + d8 / 16];
                     psv[j] = reinterpret_cast<const uint8_t*>(c8.vs)[row * (HD / 16) + d8 / 16];
                     pk[j].x = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(c8.k) + row * (HD / 2) + d8 / 2);
                     pv[j].x = *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(c8.v) + row * (HD / 2) + d8 / 2);
                 } else if constexpr (I8) {
-                    const KvInt8& c8 = far_kv ? fr.q8 : q8;
+                    const KvInt8 c8 = far_kv ? fr.q8 : q8;
                     psk[j] = c8.ks[row * (HD / 64) + d8 / 64];
                     psv[j] = c8.vs[row * (HD / 64) + d8 / 64];
                     pk[j] = *reinterpret_cast<const uint2*>(c8.k + row * HD + d8);
@@ -331,7 +354,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
-    pdl_wait();
+    if (r_in.meta_dev == nullptr) pdl_wait();
     for (int idx = tid; idx < R * HD; idx += 128) {
         const int i = idx / HD, d = idx - i * HD, m = m0 + i;
         const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;
@@ -911,7 +934,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             const int key = chunk >> 4, c = chunk & 15;
             const bool ok = key < valid;
             int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
-            const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
+            const KvInt8 c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
             const int64_t src = (cell * n_kv + kvh) * HD + c * 16;
             const int dst = key * HD + ((c ^ (key & 7)) << 4);
             cp16(k_s + dst, c8.k + src, ok);
@@ -921,7 +944,7 @@ __global__ void __launch_bounds__(W * 32, 1) prompt_i8_kernel(const IO* __restri
             const int key = tid & (I8BC - 1);
             const bool ok = key < valid;
             int64_t cell = (int64_t) kb * I8BC + (ok ? key : 0);
-            const KvInt8& c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
+            const KvInt8 c8 = kv_far(far_kv, cell) ? far_kv.q8 : q8;
             const int64_t src = (cell * n_kv + kvh) * G4;
             if (tid < I8BC) cp8(ks_s + key * G4, c8.ks + src, ok);
             else cp8(vs_s + key * G4, c8.vs + src, ok);
@@ -1339,6 +1362,31 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     }
     if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8);
     else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream, q8);
+}
+
+void gqa_window_attn_dev(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                         int head_dim, const int32_t* meta_dev, const int32_t* lo_dev, int T, int64_t max_window,
+                         int64_t cap, float* scratch, int64_t scratch_cells, float* out, void* stream) {
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || max_window <= 0 ||
+        cap <= 0 || !meta_dev || !lo_dev || (head_dim != 128 && head_dim != 256)) {
+        basalt::log::error("basalt", "gqa_window_attn_dev: invalid arguments");
+        std::exit(1);
+    }
+    const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
+    const int64_t max_used = (max_window + T + 2 * CHUNK - 3) / CHUNK;
+    if (max_used > n_chunks) {
+        basalt::log::error("basalt", "gqa_window_attn_dev: the window passes its scratch");
+        std::exit(1);
+    }
+    Range r;
+    r.hi = T;
+    r.window = max_window;
+    r.cap = cap;
+    r.causal = 0;
+    r.meta_dev = meta_dev;
+    r.lo_dev = lo_dev;
+    if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
+    else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
 }
 
 void gqa_window_attn_segs(const float* q, int n_head, int n_kv, int head_dim, const GqaWindowSeg* segs, int n_seg,

@@ -517,6 +517,20 @@ static void test_schema_regressions() {
         CHECK(json_schema_to_gbnf(R"({"type":"string","pattern":"^a{5,2}$"})", err).empty() && !err.empty());
         CHECK(json_schema_to_gbnf(R"({"type":"string","pattern":"^a++$"})", err).empty() && !err.empty());
         CHECK(json_schema_to_gbnf(R"({"type":"string","pattern":"^a???$"})", err).empty() && !err.empty());
+
+        // An escaped final '$' is a literal: "^\$" (starts with a dollar sign, as pi-better-background-tasks writes
+        // its JSON paths) is not end-anchored and is taken as any string; after an even run of backslashes ("^a\\$")
+        // the '$' still anchors, so the pattern stays a constraint rather than the any-string fallback
+        auto dollar = build(R"({"type":"string","pattern":"^\\$"})");
+        CHECK(dollar && ok(dollar, "\"$.status\"") && ok(dollar, "\"x\""));
+        auto dollar_tail = build(R"({"type":"string","pattern":"^a\\$"})");
+        CHECK(dollar_tail && ok(dollar_tail, "\"a$\"") && ok(dollar_tail, "\"ab\""));
+        auto backslash = build(R"({"type":"string","pattern":"^a\\\\$"})");
+        CHECK(backslash && pre(backslash, "\"a") && !pre(backslash, "\"b"));
+        std::string dollar_tools = R"([{"name":"bg_task_watch","parameters":{"type":"object","properties":{
+            "success_when":{"anyOf":[{"type":"object","properties":{"type":{"const":"json_path_exists"},
+            "path":{"type":"string","pattern":"^\\$"}},"required":["type","path"]}]}},"required":["success_when"]}}])";
+        CHECK(!tool_call_gbnf(dollar_tools, ToolGrammarOptions{}, err).empty());
     }
 
     // R8-11 & R2C-2: visit_all_of cyclic $ref, prop.required, duplicate keys, single-branch & non-object allOf

@@ -29,7 +29,13 @@ void Verifier::refresh_ar() {
 
 bool Verifier::capture(int T, std::string& err) {
     cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    if (exec_t != nullptr) return true;
+    SoloBound& bound_t = ar_off_ ? exec_nr_bound_[T] : exec_bound_[T];
+    const SoloBound want = bound_of(*ss_);
+    if (exec_t != nullptr && bound_t == want) return true;
+    if (exec_t != nullptr) {
+        if (!wait_commit(err)) return false;
+        cudaStreamSynchronize(cs_);
+    }
     const bool pdl_try = basalt::kernels::pdl_requested() && !pdl_off_;
     // a window that does not capture or instantiate with programmatic dependent launch is captured again without it
     auto retry_plain = [&](const std::string& why) {
@@ -37,7 +43,8 @@ bool Verifier::capture(int T, std::string& err) {
                      why.c_str());
         (void) cudaGetLastError();
         pdl_off_ = true;
-        exec_t = nullptr;
+        if (exec_t) { cudaGraphExecDestroy(exec_t); exec_t = nullptr; }
+        bound_t = {};
         return capture(T, err);
     };
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
@@ -63,6 +70,18 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
+    if (exec_t != nullptr) {
+        cudaGraphExecUpdateResultInfo info{};
+        if (cudaGraphExecUpdate(exec_t, graph, &info) == cudaSuccess && info.result == cudaGraphExecUpdateSuccess) {
+            cudaGraphDestroy(graph);
+            bound_t = want;
+            return true;
+        }
+        (void) cudaGetLastError();
+        cudaGraphExecDestroy(exec_t);
+        exec_t = nullptr;
+        bound_t = {};
+    }
     const cudaError_t ie = cudaGraphInstantiateWithFlags(&exec_t, graph, cudaGraphInstantiateFlagUseNodePriority);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess) {
@@ -70,6 +89,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
         return false;
     }
+    bound_t = want;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
     if (pdl_try)

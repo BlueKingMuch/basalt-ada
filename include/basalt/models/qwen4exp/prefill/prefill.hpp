@@ -204,6 +204,15 @@ public:
     float* hand_buffer(int b) const;
     int64_t hand_rows() const;
 
+    /// DFlash 2 target feature tap for prefill chunks: packs rows overlapping the trailing `cap_rows` of each run.
+    void set_df2_tap(uint16_t* bf16_buf, int64_t cap_rows) {
+        df2_tap_bf16_ = bf16_buf;
+        df2_tap_cap_ = cap_rows;
+        df2_keep0_ = 0;
+    }
+    int64_t df2_keep0() const { return df2_keep0_; }
+    int64_t df2_tap_cap() const { return df2_tap_cap_; }
+
 
 private:
     struct Run;
@@ -220,6 +229,9 @@ private:
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
+    uint16_t* df2_tap_bf16_ = nullptr;
+    int64_t df2_tap_cap_ = 0;
+    int64_t df2_keep0_ = 0;
 
     std::string next_err_;
     std::future<bool> next_run_;

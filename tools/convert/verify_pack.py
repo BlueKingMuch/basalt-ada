@@ -6,12 +6,15 @@
   * its type, shape and size as the pack records them, and its bytes by SHA-256 against the source's;
   * nothing in the pack's indexes that the source lacks; the section and tensor alignments;
   * the tokenizer and metadata the engine reads (vocabulary size, chat template, license, tensor table).
+A tensor convert.py rounded to Q8_0 (meta.conversions.q8_0_from_float) is checked as its source rounded again, and an
+Engram table left in another file (meta.engram.external, --engram-strata) by its row count and that file's size.
 Writes nothing; returns True when everything agrees. Needs numpy.
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sys
 import time
@@ -83,6 +86,8 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     else:
         ggufs = [Path(p) for p in first_gguf]
         paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
+    eng = meta.get("engram") or {}
+    ext_table = "per_layer_token_embd.weight" if eng.get("external") else None   # its shard may hold only the header
     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
     # sizes its tensors, so this cannot wait for src.
     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
@@ -92,10 +97,13 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     # own section is truncation.
     copied = frozenset(meta.get("sections_from", {}).get("copied", ()))
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
+    if ext_table:
+        own = own | frozenset({ext_table})
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
+    requant = set(conv.get("q8_0_from_float", {}).get("tensors", []))
     file_map = np.memmap(pack, dtype=np.uint8, mode="r")
     print(f"{pack}: {len(m.names())} sections, {Path(pack).stat().st_size} bytes; source {len(paths)} GGUFs, {len(src.where)} tensors")
 
@@ -116,7 +124,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     # where each source tensor is: name -> (kind, args)
     # (the `gguf` section holds every tensor outside the experts and the own sections, so a float tensor is there and
-    # in the dense pool; any other second place is an error)
+    # in the dense pool, or in `gguf.q8_0` rounded; any other second place is an error)
     where: dict[str, list] = {}
 
     def place(name, loc):
@@ -124,7 +132,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             bad(f"{loc[0]} holds {name}, which the source does not have")
             return
         have = where.setdefault(name, [])
-        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}):
+        if have and {have[0][0], loc[0]} not in ({"dense", "gguf"}, {"mtp/dense", "gguf"}, {"dense", "gguf.q8_0"}):
             bad(f"{name} is stored twice ({have[0][0]} and {loc[0]})")
         else:
             have.append(loc)
@@ -174,7 +182,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where]
+    missing = [n for n in src.where if n not in where and n != ext_table]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 
@@ -200,7 +208,12 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             pass
         else:
             e = loc[3]
-            if e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
+            if name in requant:   # the source's floats rounded to Q8_0: 34 bytes per 32 values
+                if e["type_id"] != 8 or e.get("from") != t.type_name or [int(x) for x in e["shape"]] != [int(x) for x in t.shape] \
+                        or e["bytes"] != math.prod(int(x) for x in t.shape) // 32 * 34:
+                    bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes from {e.get('from')}, "
+                        f"the source is {t.type_name} {list(t.shape)}")
+            elif e["bytes"] != nb or e["type_id"] != t.type_id or [int(x) for x in e["shape"]] != [int(x) for x in t.shape]:
                 bad(f"{name}: meta.tensors says {e['type']} {e['shape']} {e['bytes']} bytes, the source {t.type_name} {list(t.shape)} {nb}")
             if loc[0] == "gguf" and loc[1] % TENSOR_ALIGN:
                 bad(f"{name}: offset {loc[1]} in gguf is not 4096 aligned")
@@ -226,8 +239,19 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
         a = sha(raw)
         t = src.where[name][1]
         conv_res = None
+        q = None
         for loc in where[name]:
-            if loc[0] in ("dense", "mtp/dense") and name in converted:
+            if loc[0] == "gguf.q8_0":   # its gguf.q8_0 copy is the source rounded again; the dense pool keeps the source bytes
+                if name not in requant:
+                    return name, False
+                if q is None:
+                    arr, ty = np.asarray(raw), t.type_name
+                    x = (arr.view(np.float32) if ty == "F32" else arr.view(np.float16).astype(np.float32) if ty == "F16"
+                         else S._bf16_to_f32(arr.view(np.uint16)))
+                    q = hashlib.sha256(S.q8_0(x)).hexdigest()
+                if q != pack_bytes_hash(name, loc):
+                    return name, False
+            elif loc[0] in ("dense", "mtp/dense") and name in converted:
                 if conv_res is None:
                     got = S.convert_tensor(name, t.type_name, raw, compat_bf16, arch)
                     if isinstance(got, str):
@@ -292,9 +316,19 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
             m.read("tokenizer/chat_template.jinja").decode("utf-8") != kv.get("tokenizer.chat_template"):
         bad("tokenizer/chat_template.jinja differs from the GGUF's template")
     if not meta.get("license", {}).get("text"):
-        bad("meta.license has no text")
-    eng = meta.get("engram")
-    if eng and eng["bytes"] != m.section(eng["section"])[1]:
+        if any(s.get("path") == "hf/LICENSE" for s in meta.get("sources", [])):
+            bad("meta.license has no text")
+        else:
+            print("  note: meta.license has no text (the --hf-dir had no LICENSE)")
+    if eng.get("external"):
+        t = src.where[ext_table][1]
+        p = Path(eng["external"])
+        pages = (eng["rows"] + eng["rows_per_page"] - 1) // eng["rows_per_page"]
+        if [int(x) for x in t.shape] != [eng["row_values"], eng["rows"]]:
+            bad(f"meta.engram has {eng['rows']} rows of {eng['row_values']}, the source table is {list(t.shape)}")
+        if not p.is_file() or p.stat().st_size < eng["file_offset"] + pages * eng["page_bytes"]:
+            bad(f"meta.engram.external {p} is missing or shorter than {eng['rows']} rows from byte {eng['file_offset']}")
+    elif eng and eng["bytes"] != m.section(eng["section"])[1]:
         bad(f"meta.engram says {eng['bytes']} bytes, section {eng['section']} is {m.section(eng['section'])[1]}")
 
     print(f"verify: {'OK' if not problems else str(len(problems)) + ' problems'} in {time.time() - t0:.0f} s")

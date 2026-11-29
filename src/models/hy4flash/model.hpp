@@ -80,6 +80,9 @@ public:
     bool cache_f32() const { return f32_; }
     /// --diag-rows: the rows of one forward call of a prompt (0: the largest the session takes).
     int diag_rows() const { return diag_rows_; }
+    /// --prefill-cpu-gbps, --prefill-cpu-row-us: the CPU pool's prices in a short prompt's split (0 / -1: the session's own).
+    double prefill_cpu_gbps() const { return prefill_cpu_gbps_; }
+    double prefill_cpu_row_us() const { return prefill_cpu_row_us_; }
     /// DFLY HOOK: the drafter's weights (null: none in the pack, or no drafting) and the verify window --spec asked for.
     const DflyWeights* dfly() const { return dfly_.get(); }
     int spec() const { return spec_; }
@@ -105,6 +108,7 @@ private:
     int device_ = 0, fd_ = -1;
     bool fp8_ = false, f32_ = false;
     int diag_rows_ = 0;
+    double prefill_cpu_gbps_ = 0, prefill_cpu_row_us_ = -1;
     mutable ImageEncoder vis_;   // [vision]
     std::unique_ptr<DflyWeights> dfly_;   // DFLY HOOK
     int spec_ = 0;

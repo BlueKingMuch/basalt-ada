@@ -1,7 +1,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "../cli/kv_batch.hpp"
 
@@ -128,9 +130,13 @@ int sessions(Context& context) {
         // --vision: this device's image-position table (the identity until a picture request), read by every rope
         // kernel its stage runs - set before any of its graphs is captured
         if (o.vision) {
-            if (cudaMalloc(&st.mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-                basalt::core::device_copy(st.mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                    cudaSuccess) {
+            const size_t slices = (size_t) (1 + std::max(o.batch, 0));
+            const size_t slice_bytes = mrope_host.size() * sizeof(int32_t);
+            bool ok = cudaMalloc(&st.mrope, slices * slice_bytes) == cudaSuccess;
+            for (size_t s = 0; ok && s < slices; ++s)
+                ok = basalt::core::device_copy(st.mrope + s * mrope_host.size(), mrope_host.data(), slice_bytes,
+                                               cudaMemcpyHostToDevice) == cudaSuccess;
+            if (!ok) {
                 basalt::log::error("basalt generate", "layer split, CUDA%d: the image position table failed", st.dev);
                 return 1;
             }
@@ -378,18 +384,54 @@ int sessions(Context& context) {
     if (!o.mtp.empty()) {
         if (o.spec < 2) o.mtp.clear();
         if (!o.mtp.empty()) mtp.set_prompt_len((int64_t) o.tokens.size());
-        if (o.batch > 0) mtp.set_stores(o.batch, slot_cap);   // a draft K/V per batch slot
+        if (o.batch > 0) {
+            mtp.set_stores(o.batch, slot_cap);   // a draft K/V per batch slot
+            if (o.vision) mtp.set_mrope_stride((int64_t) mrope_host.size() / 3);
+            if (!bslot_ss.empty()) {
+                std::vector<basalt::core::SessionState*> ptrs;
+                ptrs.reserve(bslot_ss[0].size());
+                for (const auto& u : bslot_ss[0]) ptrs.push_back(u.get());
+                mtp.set_slot_sessions(std::move(ptrs));
+            }
+        }
         // the draft layer is the canonical model's MTP head (512 experts) even when the target is pruned,
         // so it always sees the canonical geometry; `static` because MtpDrafter keeps a reference
         static const basalt::core::ModelGeometry draft_geometry{};
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
-        if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
-        mtp.set_ple_session(&ss);
+        if (!o.mtp.empty()) {
+            if (o.use_dflash2) {
+                basalt::core::FileRange df2_r;
+                if (!o.dflash2.empty()) {
+                    uint64_t sz = 0;
+                    if (!basalt::platform::file_size(o.dflash2, sz) || sz == 0) {
+                        basalt::log::error("basalt generate", "--dflash2 %s: missing or empty file", o.dflash2.c_str());
+                        return 1;
+                    }
+                    df2_r = basalt::core::FileRange(o.dflash2, 0, sz);
+                } else {
+                    df2_r = model_file.range("dflash2");
+                }
+                if (!mtp.load_dflash2(df2_r, draft_geometry, o.spec, *context.reads, err, o.mtp_window)) {
+                    basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+                    return 1;
+                }
+                context.after->push_back([&mtp](std::string& e) -> bool {
+                    return mtp.dflash2() ? mtp.dflash2()->finish(e) : true;
+                });
+            } else {
+                if (!mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss,
+                              pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) {
+                    basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+                    return 1;
+                }
+            }
+            mtp.set_ple_session(&ss);
+        }
     }
     kv_elastic_guard.reset();   // every later state: whole
     const bool mtp_on = !o.mtp.empty();
-    const basalt::core::QsaState* const mtp_kv = mtp_on ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
+    const basalt::core::QsaState* const mtp_kv = (mtp_on && !mtp.is_dflash2()) ? &mtp.kv_state() : nullptr;   // the draft layer's K/V, if any
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  Loaded first, the cache is sized around the native
     // head, and the head is not refused after the expert arena has registered tens of GiB of host pages, like the

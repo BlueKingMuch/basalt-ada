@@ -13,13 +13,20 @@ class _ProcInfo(ctypes.Structure):
 
 
 def _command(pid: int) -> str:
-    """The first words of a process's command line, else its pid alone."""
+    """The first words of a process's command line (or psutil fallback on Windows), else its pid alone."""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
             words = f.read().decode("utf-8", "replace").split("\0")
         return " ".join(w for w in words[:3] if w)[:80] or f"pid {pid}"
     except OSError:
-        return f"pid {pid}"
+        try:
+            import psutil
+            p = psutil.Process(pid)
+            words = p.cmdline()
+            text = " ".join(w for w in words[:3] if w)[:80] if words else p.name()
+            return text or f"pid {pid}"
+        except Exception:  # noqa: BLE001 - psutil optional or access denied
+            return f"pid {pid}"
 
 
 _NOT_AVAILABLE = 2**64 - 1      # NVML's answer for a process whose memory it cannot read (Windows, containers)

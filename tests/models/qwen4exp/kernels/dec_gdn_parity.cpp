@@ -863,7 +863,10 @@ int main(int argc, char** argv) {
     int dev = 0;
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, dev));
-    if (p.major < 9) { std::printf("dec_gdn_parity: needs thread-block clusters (compute capability %d.%d)\n", p.major, p.minor); return 77; }
+    if (!dec_gdn_rec_supported(N)) {   // clusters, or compute capability 8.9's block per head
+        std::printf("dec_gdn_parity: no GDN window kernel at width %d on this device (compute capability %d.%d)\n", N, p.major, p.minor);
+        return 77;
+    }
     std::printf("%s: %d SMs, L2 %d MB, smem/block opt-in %zu KB\n", p.name, p.multiProcessorCount, p.l2CacheSize >> 20,
                 p.sharedMemPerBlockOptin >> 10);
     cudaStream_t s;

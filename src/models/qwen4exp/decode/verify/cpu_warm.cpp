@@ -25,6 +25,15 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
     const uint8_t* R = c.rq.data() + (size_t) c.layer * c.n_expert * (c.n_embd / 2);
     const float* S = c.rs.data() + (size_t) c.layer * c.n_expert * NB;
     const __m128i lo4 = _mm_set1_epi8(0x0f), off = _mm_set1_epi8(8);
+    float dx[basalt::kernels::kVerifyMaxT * 128];
+    if (NB <= 128) {
+        for (int t = 0; t < pt; ++t)
+            for (int b = 0; b < NB; ++b) {
+                uint16_t dh;
+                std::memcpy(&dh, c.xq + ((size_t) t * NB + b) * 36, 2);
+                dx[t * NB + b] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)));
+            }
+    }
     for (int e = e0; e < e1; ++e) {
         if (stop.load(std::memory_order_relaxed)) return;
         __m256 acc[basalt::kernels::kVerifyMaxT];
@@ -39,12 +48,17 @@ BASALT_TARGET_AVX2_FMA_F16C void warm_logits(CpuWarm& c, int e0, int e1, const s
             const float sw = S[(size_t) e * NB + b];
             for (int t = 0; t < pt; ++t) {
                 const uint8_t* blk = c.xq + ((size_t) t * NB + b) * 36;   // block_q8_1: half d, half s, 32 x int8
-                uint16_t dh;
-                std::memcpy(&dh, blk, 2);
+                float dxf;
+                if (NB <= 128) dxf = dx[t * NB + b];
+                else {
+                    uint16_t dh;
+                    std::memcpy(&dh, blk, 2);
+                    dxf = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)));
+                }
                 const __m256i x = _mm256_loadu_si256((const __m256i*) (blk + 4));
                 const __m256i p = _mm256_add_epi32(_mm256_madd_epi16(wl, _mm256_cvtepi8_epi16(_mm256_castsi256_si128(x))),
                                                    _mm256_madd_epi16(wh, _mm256_cvtepi8_epi16(_mm256_extracti128_si256(x, 1))));
-                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(dh)))), acc[t]);
+                acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sw * dxf), acc[t]);
             }
         }
         for (int t = 0; t < pt; ++t) {
@@ -96,10 +110,22 @@ void warm_select(CpuWarm& c) {
             score[e] += w[j] / sum;
         }
     }
-    int best = -1;
-    for (int e = 0; e < NE; ++e)
-        if (score[e] > 0.0f && (best < 0 || score[e] > score[best])) best = e;
-    c.blob = best >= 0 ? c.src->resident_blob(c.layer, best) : nullptr;
+    int pick[CpuWarm::kMaxBlobs];
+    int np = 0;
+    for (int e = 0; e < NE; ++e) {
+        const float sc = score[e];
+        if (sc <= 0.0f) continue;
+        if (np == CpuWarm::kMaxBlobs && sc <= score[pick[np - 1]]) continue;
+        int j = np < CpuWarm::kMaxBlobs ? np++ : CpuWarm::kMaxBlobs - 1;
+        while (j > 0 && score[pick[j - 1]] < sc) { pick[j] = pick[j - 1]; --j; }
+        pick[j] = e;
+    }
+    int nb = 0;
+    for (int i = 0; i < np; ++i) {
+        const uint8_t* b = c.src->resident_blob(c.layer, pick[i]);
+        if (b != nullptr) c.blobs[nb++] = b;
+    }
+    c.n_blobs = nb;
 }
 
 void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
@@ -114,19 +140,25 @@ void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
             basalt::platform::cpu_relax();
         }
     }
-    // this worker's share of the blob, one load per line: the gate and up rows first (computed first), then the down
-    // rows, so a read the doorbell cuts short has warmed the start of the computation
-    if (c.blob == nullptr) return;
+    // each worker's share of the top ranked CPU-only blobs, in descending router weight: gate/up rows first, then down
+    // rows per blob, so a read cut short by the doorbell has warmed the highest-likelihood experts first
+    const int nb = c.n_blobs;
+    if (nb <= 0) return;
     uint64_t x = 0;
-    for (int part = 0; part < 2; ++part) {
-        const size_t r0 = part == 0 ? 0 : c.down_off, r1 = part == 0 ? c.down_off : c.bytes;
-        const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
-        const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
-        for (size_t o = b0; o < b1; o += 4096) {
-            if (stop.load(std::memory_order_relaxed)) { part = 2; break; }
-            const uint8_t* p = c.blob + o;
-            const size_t n = std::min<size_t>(4096, b1 - o);
-            for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+    const size_t down_off = c.down_off[(size_t) c.layer], bytes = c.bytes[(size_t) c.layer];
+    for (int bi = 0; bi < nb; ++bi) {
+        const uint8_t* blob = c.blobs[bi];
+        if (blob == nullptr) continue;
+        for (int part = 0; part < 2; ++part) {
+            const size_t r0 = part == 0 ? 0 : down_off, r1 = part == 0 ? down_off : bytes;
+            const size_t per = ((r1 - r0 + (size_t) W - 1) / (size_t) W + 63) & ~(size_t) 63;
+            const size_t b0 = std::min(r1, r0 + per * (size_t) w), b1 = std::min(r1, b0 + per);
+            for (size_t o = b0; o < b1; o += 4096) {
+                if (stop.load(std::memory_order_relaxed)) { part = 2; bi = nb; break; }
+                const uint8_t* p = blob + o;
+                const size_t n = std::min<size_t>(4096, b1 - o);
+                for (size_t q = 0; q + 8 <= n; q += 64) x += *(const volatile uint64_t*) (p + q);
+            }
         }
     }
     if (x == 0x9e3779b97f4a7c15ull) c.sink.fetch_add(x, std::memory_order_relaxed);   // keeps the loads

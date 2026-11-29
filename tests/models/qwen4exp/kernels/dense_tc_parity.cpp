@@ -124,7 +124,7 @@ std::vector<double> cpu_q8_0(const Case& c, const std::vector<uint8_t>& w, const
 }
 
 bool parity(const Case& c, cudaStream_t s) {
-    constexpr int TM = 8;
+    constexpr int TM = 12;
     std::mt19937 rng(777u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     const std::vector<uint8_t> w = make_weights(c, rng);
     std::vector<float> x((std::size_t) TM * c.n_in);
@@ -211,7 +211,7 @@ bool parity(const Case& c, cudaStream_t s) {
 // dense_tc_pair of a qkv and a z case: each output's T columns bitwise equal to the 8-column call, and its error
 // against native_mmvq
 bool pair_parity(const Case& a, const Case& b, cudaStream_t s) {
-    constexpr int TM = 8;
+    constexpr int TM = 12;
     std::mt19937 rng(4242u + (unsigned) a.type * 7u + (unsigned) b.type);
     const std::vector<uint8_t> wa = make_weights(a, rng), wb = make_weights(b, rng);
     std::vector<float> x((std::size_t) TM * a.n_in);
@@ -421,8 +421,10 @@ int main(int argc, char** argv) {
     int dev = 0, major = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
-    if (major < 9) {
-        std::printf("dense_tc needs thread-block clusters; skipped\n");
+    int minor = 0;
+    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+    if (major < 9 && !(major == 8 && minor == 9)) {
+        std::printf("dense_tc needs SM89 or newer; skipped\n");
         return 77;
     }
     cudaStream_t s;

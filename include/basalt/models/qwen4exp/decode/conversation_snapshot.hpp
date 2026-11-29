@@ -27,9 +27,10 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& state
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
 // The K/V up to `upto` of `from` into `to` (the same layout) without a host copy: what a save of `from` and a
-// restore of it into `to` leave there.
+// restore of it into `to` leave there. When `async` is true and both sessions hold device-resident pools
+// (`kv_mode == 0`), copies are queued asynchronously on the default stream and caller synchronizes.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g, int64_t upto,
-                          bool include_index, std::string& error);
+                          bool include_index, std::string& error, bool async = false);
 // Diagnostic read-back after a synchronized restore. Uses 64 KiB of stack
 // workspace, compares authoritative bytes and resident draft-ring pages, and
 // fingerprints the authoritative payload only. Never changes model state.
@@ -63,6 +64,11 @@ bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, Convers
                                            const SessionState& session, const ModelGeometry& g, std::string& error);
 bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, SessionState& session,
                                      const ModelGeometry& g, std::string& error);
+/// Copies the live running state directly from `from` into `to` on the current device (same layer carve) without a
+/// host checkpoint buffer, updating `to`'s indexer spare pooled row and PLE history tokens for `ids`. Queues copies
+/// asynchronously on the default stream (`nullptr`); caller synchronizes before use.
+bool conversation_state_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
+                             const ModelGeometry& g, std::string& error);
 
 struct ConversationView {
     const std::vector<int32_t>& ids;

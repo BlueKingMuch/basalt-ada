@@ -1,7 +1,8 @@
-"""The vision work folder: kept by an unload, removed at shutdown."""
+"""The vision work folder: kept by an unload, removed at shutdown, made again when something else removed it."""
 from __future__ import annotations
 
 import io
+import shutil
 import sys
 import tempfile
 import unittest
@@ -9,7 +10,37 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from serve.engine.errors import EngineError  # noqa: E402
 from serve.engine.vision import EngineVision, Vision  # noqa: E402
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"pixels"
+
+
+class Encodes:
+    """The encoder's side of ENC on both paths: each image file read, its embeddings written, one OK line each."""
+
+    def __init__(self):
+        self.images = []
+
+    def one(self, img, out):
+        self.images.append(img.read_bytes())
+        out.write_bytes(b"rows")
+        return "OK 7 2 2 5"
+
+    def encode_images(self, jobs):
+        return [self.one(img, out) for img, out in jobs]
+
+
+def sidecar(enc):
+    v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt"}, start=False)
+    v._enc = enc.one
+    return v
+
+
+def dynamic(enc):
+    v = EngineVision({})
+    v.attach(enc)
+    return v
 
 
 class WorkDir(unittest.TestCase):
@@ -92,6 +123,53 @@ class WorkDir(unittest.TestCase):
                     self.assertEqual(list(v.dir.glob("*.part")), [])
                 finally:
                     v.close()
+
+    def each_path(self):
+        for make in (sidecar, dynamic):
+            with self.subTest(path=make.__name__):
+                enc = Encodes()
+                v = make(enc)
+                try:
+                    yield v, enc
+                finally:
+                    v.close()
+
+    def test_a_folder_removed_while_the_server_waits_is_made_again(self):
+        # Windows' disk cleanup removes empty folders in %TEMP%: a server that waited hours for its first image lost its
+        # folder, and every image failed with FileNotFoundError until a restart
+        for v, enc in self.each_path():
+            shutil.rmtree(v.dir)
+            combined, counts = v.encode([PNG])
+            self.assertEqual((combined.read_bytes(), counts), (b"rows", [7]))
+            self.assertTrue(v.dir.is_dir())
+            # and again once images are cached: the embeddings went with the folder, so the image is encoded again
+            shutil.rmtree(v.dir)
+            combined, counts = v.encode([PNG])
+            self.assertEqual((combined.read_bytes(), counts), (b"rows", [7]))
+            self.assertEqual(enc.images, [PNG, PNG])
+            self.assertEqual(len(v.cache), 1)
+
+    def test_a_cached_embeddings_file_that_went_is_encoded_again(self):
+        for v, enc in self.each_path():
+            v.encode([PNG])
+            v.encode([PNG])                              # cached: not encoded again
+            self.assertEqual(enc.images, [PNG])
+            for f in v.dir.glob("*.sve"):
+                if not f.name.startswith("req-"):
+                    f.unlink()
+            combined, _ = v.encode([PNG])
+            self.assertEqual(combined.read_bytes(), b"rows")
+            self.assertEqual(enc.images, [PNG, PNG])
+            self.assertEqual(v.cache_bytes, len(b"rows"))
+
+    def test_a_work_file_that_cannot_be_written_is_the_servers_error(self):
+        # an OSError is the server's fault, an EngineError (a 500 with its text), not a connection dropped mid-request
+        for v, enc in self.each_path():
+            with mock.patch.object(Path, "write_bytes", side_effect=OSError(28, "No space left on device")):
+                with self.assertRaisesRegex(EngineError, "work files.*No space left"):
+                    v.encode([PNG])
+            self.assertEqual(v.pinned, {})               # the request's pins are given back
+            self.assertEqual(enc.images, [])
 
 
 if __name__ == "__main__":

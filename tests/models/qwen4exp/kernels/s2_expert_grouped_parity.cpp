@@ -264,10 +264,10 @@ void check_all() {
     const Fixture fx = make_blobs(12, rng);
     constexpr int K = 10;
 
-    // Activations for up to 8 tokens, device copies with and without the fp32 scales.
+    // Activations for up to 12 tokens, device copies with and without the fp32 scales.
     std::vector<uint8_t> x;
     std::vector<float> xs;
-    fill_x(x, xs, 8, rng);
+    fill_x(x, xs, 12, rng);
     uint8_t* d_x = dalloc<uint8_t>(x.size());
     float* d_xs = dalloc<float>(xs.size());
     up(d_x, x);
@@ -335,16 +335,16 @@ void check_all() {
         if (touched) ++g_fail;
     }
 
-    // ---- 4. moe_grouped_s2: 8 tokens x 10 entries in groups of 1..8, one group on a mapped host blob
+    // ---- 4. moe_grouped_s2: 12 tokens x 10 entries in groups of 1..12, one group on a mapped host blob
     {
-        const int T = 8, n = T * K;
+        const int T = 12, n = T * K;
         uint8_t* h_host = nullptr;
         uint8_t* d_host = nullptr;
         ck(cudaHostAlloc((void**) &h_host, BLOB, cudaHostAllocMapped), "host blob");
         std::memcpy(h_host, fx.hb(fx.nb - 1), BLOB);
         ck(cudaHostGetDevicePointer((void**) &d_host, h_host, 0), "host blob ptr");
-        // group sizes: 8, 1, 5, 2, 7, 3, 1, 6, 4, ... up to n entries
-        const int sizes[] = {8, 1, 5, 2, 7, 3, 1, 6, 4, 8, 1, 2, 3, 4, 5, 6, 7, 1, 1, 5};
+        // group sizes: 12, 9, 10, 11, 8, 1, 5, 2, 7, ... up to n entries
+        const int sizes[] = {12, 9, 10, 11, 8, 1, 5, 2, 7, 3, 1, 6, 4, 8, 1, 2, 3, 4, 5, 6};
         std::vector<int32_t> order(n);   // the output rows, in group order
         std::iota(order.begin(), order.end(), 0);
         std::shuffle(order.begin(), order.end(), rng);

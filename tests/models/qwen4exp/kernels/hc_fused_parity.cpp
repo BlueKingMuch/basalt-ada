@@ -66,13 +66,13 @@ int main(int argc, char** argv) {
         else pos.push_back(a);
     }
     const int iters = pos.size() > 0 ? std::atoi(pos[0].c_str()) : 200;
-    const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 8;
+    const int t_lo = pos.size() > 1 ? std::atoi(pos[1].c_str()) : 1, t_hi = pos.size() > 2 ? std::atoi(pos[2].c_str()) : 12;
     if (!K::hc_fused_supported()) {
         std::printf("hc_fused_parity: the fused read does not run on this device\n");
         return 1;
     }
     K::fused_gr_check();
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = 8;
+    const int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, TM = std::max(12, t_hi);
     std::mt19937 rng(11);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -184,7 +184,7 @@ int main(int argc, char** argv) {
 
         K::PdlScope ps(true);
         if (f == 0) {
-            K::FusedGrArgs a[TM];
+            K::FusedGrArgs a[K::kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 a[t].R = x.R + (size_t) t * D; a[t].R_out = x.R + (size_t) t * D; a[t].apply = apply;
                 a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
@@ -574,7 +574,7 @@ int main(int argc, char** argv) {
         Out so[NS];
         for (auto& x : so) alloc_out(x);
         std::mt19937 kr(5);
-        std::vector<std::vector<float>> first(8 * 8);
+        std::vector<std::vector<float>> first(12 * 8);
         long mism = 0, reads = 0;
         for (int base = 0; base < stress; base += NS) {
             int key[NS];
@@ -585,7 +585,7 @@ int main(int argc, char** argv) {
                 o[1] = saved;
             }
             for (int i = 0; i < NS; ++i) {
-                const int T = 1 + (int) (kr() % 8), seed = (int) (kr() % 8);
+                const int T = 1 + (int) (kr() % 12), seed = (int) (kr() % 8);
                 key[i] = (T - 1) * 8 + seed;
                 std::vector<float> r((size_t) T * D);
                 for (int t = 0; t < T; ++t)

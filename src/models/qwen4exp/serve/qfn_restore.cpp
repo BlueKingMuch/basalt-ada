@@ -1,4 +1,5 @@
 // src/models/qwen4exp/serve/qfn_restore.cpp - what restoring a conversation does to Flash-Next's sessions.
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 
@@ -21,6 +22,15 @@ bool QfnRequest::checkpoint_mount(const ConvCheckpoint& c) {
     for (size_t i = 0; i < runtime_.stages.size(); ++i) {
         const basalt::core::OnDevice on(runtime_.stages[i]->dev);
         if (!checkpoint_restore(c.stage_parts[i], runtime_.stages[i]->ss, runtime_.g)) return false;
+    }
+    if (runtime_.mtp_on && runtime_.mtp.is_dflash2() && runtime_.mtp.dflash2()) {
+        const int64_t upto = (int64_t) c.ids.size();
+        auto* df2 = runtime_.mtp.dflash2();
+        if (upto < df2->main_lo() || upto > df2->main_hi()) {
+            df2->restore_parked(c.ids.data(), upto);
+        } else {
+            df2->kv_restore(upto);
+        }
     }
     return true;
 }
@@ -155,7 +165,13 @@ Flow QfnRequest::restore_image() {
         // a snapshot that cannot be restored is dropped and the prompt read from the start
         bool restored = basalt::core::conversation_snapshot_restore(*incoming, *runtime_.rsp,
                 runtime_.g, runtime_.mtp_kv, runtime_.err) == basalt::core::ConversationRestore::restored;
-        if (restored && runtime_.mtp_on) runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
+        if (restored && runtime_.mtp_on) {
+            if (runtime_.mtp.is_dflash2() && runtime_.mtp.dflash2()) {
+                runtime_.mtp.dflash2()->restore_parked(incoming->live.ids.data(), (int64_t) incoming->live.ids.size());
+            } else {
+                runtime_.mtp.wrote(0, (int64_t) incoming->live.ids.size());
+            }
+        }
         int failed_stage = -1;
         for (size_t i = 0; restored && i < runtime_.stages.size(); ++i) {   // the later stages' parts
             const basalt::core::OnDevice on(runtime_.stages[i]->dev);
@@ -225,6 +241,7 @@ void QfnRequest::draft_begin() {
     // host copies and slots are always current (every writer writes both), so they need nothing
     if (runtime_.mtp_on) {
         if (resume > 0) runtime_.mtp.kv_restore(resume);
+        else if (runtime_.mtp.is_dflash2()) runtime_.mtp.kv_restore(0);
         runtime_.mtp.set_prompt_len(n);
         runtime_.mtp.begin_request(ids.data(), (int64_t) ids.size());
     }

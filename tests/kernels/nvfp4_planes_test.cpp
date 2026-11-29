@@ -1,5 +1,6 @@
 // tests/kernels/nvfp4_planes_test.cpp - kernels::nvfp4p::from_blocks: every value's E2M1 code and UE4M3 scale of a random
-// ggml NVFP4 matrix land where nvfp4_planes.hpp says, and dequantize to the same floats as artifact/dequant.hpp's blocks.
+// ggml NVFP4 matrix land where nvfp4_planes.hpp says, and dequantize to the same floats as artifact/dequant.hpp's blocks;
+// from_q8 into planes padded past its rows: byte for byte the planes of the matrix with zero rows appended.
 // Exit 77 without a GPU.
 #include "basalt/artifact/dequant.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -50,8 +51,41 @@ int main() {
     std::vector<uint8_t> back(blk.size());
     cudaMemcpy(back.data(), d_b2, back.size(), cudaMemcpyDeviceToHost);
     const bool round = back == blk;
-    const bool ok = bad == 0 && round && cudaGetLastError() == cudaSuccess;
     std::printf("nvfp4 planes from ggml blocks: %s (%d values differ); back to blocks: %s\n",
                 bad == 0 ? "same values" : "WRONG  FAIL", bad, round ? "bitwise" : "DIFFER  FAIL");
+
+    // from_q8 of qrows Q8_0 rows into planes of 256 rows (the rest zero) against from_q8 of those rows with zero rows
+    // appended up to 256 (zero rows leave the matrix's largest value, so its global scale, as it is)
+    const int64_t qrows = 200, prows = p::padded_rows(qrows), qK = 2304, qrow = qK / 32 * 34;
+    std::vector<uint8_t> q8((size_t) prows * qrow, 0);
+    for (int64_t r = 0; r < qrows; ++r)
+        for (int64_t b = 0; b < qK / 32; ++b) {
+            uint8_t* blk8 = &q8[(size_t) (r * qrow + b * 34)];
+            const uint16_t d = (uint16_t) (0x1400 + rng() % 0x0800);   // fp16 scales of about 1e-3 .. 4e-3
+            blk8[0] = (uint8_t) d;
+            blk8[1] = (uint8_t) (d >> 8);
+            for (int k = 0; k < 32; ++k) blk8[2 + k] = (uint8_t) rng();
+        }
+    void *d_q, *d_pa, *d_pb;
+    float *d_sa, *d_sb;
+    cudaMalloc(&d_q, q8.size());
+    cudaMalloc(&d_pa, p::bytes(prows, qK));
+    cudaMalloc(&d_pb, p::bytes(prows, qK));
+    cudaMalloc(&d_sa, 4);
+    cudaMalloc(&d_sb, 4);
+    cudaMemcpy(d_q, q8.data(), q8.size(), cudaMemcpyHostToDevice);
+    cudaMemset(d_pa, 0xA5, p::bytes(prows, qK));   // the pad rows must come out zero
+    p::from_q8(d_q, qrows, qK, d_pa, d_sa, nullptr, prows);
+    p::from_q8(d_q, prows, qK, d_pb, d_sb, nullptr);
+    std::vector<uint8_t> pa(p::bytes(prows, qK)), pb(pa.size());
+    float sa = 0, sb = 0;
+    cudaMemcpy(pa.data(), d_pa, pa.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(pb.data(), d_pb, pb.size(), cudaMemcpyDeviceToHost);
+    cudaMemcpy(&sa, d_sa, 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(&sb, d_sb, 4, cudaMemcpyDeviceToHost);
+    const bool padded = pa == pb && sa == sb;
+    std::printf("nvfp4 planes from %lld Q8_0 rows padded to %lld: %s\n", (long long) qrows, (long long) prows,
+                padded ? "bitwise the zero-row matrix's" : "DIFFER  FAIL");
+    const bool ok = bad == 0 && round && padded && cudaGetLastError() == cudaSuccess;
     return ok ? 0 : 1;
 }

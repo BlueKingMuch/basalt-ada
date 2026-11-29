@@ -50,6 +50,19 @@ int main() {
             CHECK(b >= 0 && b <= p);
             CHECK(p + f - b >= f);   // the CPU always takes every file-backed miss
         }
+    // the CPU taking misses first: one leaves a pair of misses to it, a large count all of them
+    CHECK(bus_count(2, 0, 1) == 0);
+    CHECK(bus_count(3, 0, 1) == 1);
+    CHECK(bus_count(4, 0, 1) == 1);
+    CHECK(bus_count(5, 0, 1) == 2);
+    CHECK(bus_count(4, 0, 99) == 0);
+    CHECK(bus_count(2, 1, 1) == 1);
+    for (int x = 0; x <= 3; ++x)
+        for (int p = 0; p <= 6; ++p)
+            for (int f = 0; f <= 6 - p; ++f) {
+                const int b = bus_count(p, f, x);
+                CHECK(b >= 0 && b <= p && b <= bus_count(p, f));
+            }
 
     // the second card's link: half the bus's misses, rounded down, when the bus has as many as the CPU
     CHECK(peer_bus_count(1, 0) == 0);

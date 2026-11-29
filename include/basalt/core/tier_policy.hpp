@@ -217,11 +217,14 @@ inline std::vector<int64_t> layer_slots(int64_t per_layer, const std::vector<flo
     return out;
 }
 
-/// Misses of a layer go half to the CPU (rounded up) and the rest to the bus; the file-backed ones can only go to the
-/// CPU. Returns how many of the `pinned` misses the bus fetches, given `file` file-backed misses.
-inline int bus_count(int pinned, int file) {
+/// The CPU takes `cpu_extra` of a layer's misses first, then half the rest (rounded up); the bus fetches the others. The
+/// file-backed ones can only go to the CPU. Returns how many of the `pinned` misses the bus fetches, given `file`
+/// file-backed misses.
+inline int bus_count(int pinned, int file, int cpu_extra = 0) {
     const int m = pinned + file;
-    const int cpu = (m + 1) / 2 > file ? (m + 1) / 2 : file;
+    const int x = cpu_extra < 0 ? 0 : cpu_extra < m ? cpu_extra : m;
+    const int half = x + (m - x + 1) / 2;
+    const int cpu = half > file ? half : file;
     const int n = m - cpu;
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }

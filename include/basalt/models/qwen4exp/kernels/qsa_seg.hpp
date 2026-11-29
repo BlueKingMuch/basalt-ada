@@ -29,6 +29,10 @@
 #include <cstdint>
 
 #ifdef __CUDACC__
+#include "basalt/kernels/global_ptr.cuh"
+#endif
+
+#ifdef __CUDACC__
 #define QSA_SEG_HD __host__ __device__
 #else
 #define QSA_SEG_HD
@@ -46,7 +50,7 @@ struct QsaSegSlot {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
-    int32_t max_cells = 0, pad = 0;
+    int32_t max_cells = 0, mrope_off = 0;
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
@@ -55,6 +59,22 @@ struct QsaSegSlot {
         return p;
     }
 };
+
+#ifdef __CUDACC__
+/// A slot read from the table with its pointers as global ones (through a pointer read from memory every access is a
+/// generic one: global_ptr.cuh). The host copy's are device-mapped (UVA) pinned memory, in the global window too; the
+/// map keeps its own.
+__device__ __forceinline__ QsaSegSlot qsa_slot_global(QsaSegSlot s) {
+    s.k_pool = global_ptr(s.k_pool); s.v_pool = global_ptr(s.v_pool); s.k_q = global_ptr(s.k_q); s.v_q = global_ptr(s.v_q);
+    s.k_scale = global_ptr(s.k_scale); s.v_scale = global_ptr(s.v_scale); s.page_table = global_ptr(s.page_table);
+    s.tail = global_ptr(s.tail); s.dead = global_ptr(s.dead); s.pooled = global_ptr(s.pooled);
+    s.tail_snap = global_ptr(s.tail_snap); s.block_pos = global_ptr(s.block_pos);
+    KvHostPools& h = s.host;
+    h.k_pool = global_ptr(h.k_pool); h.v_pool = global_ptr(h.v_pool); h.k_q = global_ptr(h.k_q); h.v_q = global_ptr(h.v_q);
+    h.k_scale = global_ptr(h.k_scale); h.v_scale = global_ptr(h.v_scale); h.k_q4 = global_ptr(h.k_q4); h.v_q4 = global_ptr(h.v_q4);
+    return s;
+}
+#endif
 
 struct QsaSeg {
     int32_t slot = 0;    ///< index into the layer's QsaSegSlot array

@@ -46,6 +46,29 @@ void select_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<
     if (root != best) checks.erase(checks.begin() + (std::ptrdiff_t) std::min(root, best));
 }
 
+/// Moves the selected slot checkpoints out of `checks` into `out` when the caller hands the conversation off.
+template <class Checkpoint, class IdsEqual>
+void move_slot_checkpoints(std::vector<Checkpoint>& checks, const std::vector<int32_t>& live,
+                           IdsEqual ids_equal, std::vector<Checkpoint>& out) {
+    size_t best = checks.size(), root = checks.size();
+    for (size_t i = 0; i < checks.size(); ++i) {
+        const Checkpoint& c = checks[i];
+        if (!c.ids.empty() && c.ids.size() <= live.size() && ids_equal(c.ids.data(), c.ids.size(), live.data())) {
+            if (best == checks.size() || c.ids.size() > checks[best].ids.size()) best = i;
+            if (root == checks.size() || c.ids.size() < checks[root].ids.size()) root = i;
+        }
+    }
+    if (root < checks.size() && root != best) out.push_back(std::move(checks[root]));
+    if (best < checks.size()) out.push_back(std::move(checks[best]));
+    if (root < checks.size() && best < checks.size() && root != best) {
+        const size_t hi = std::max(root, best), lo = std::min(root, best);
+        checks.erase(checks.begin() + (std::ptrdiff_t) hi);
+        checks.erase(checks.begin() + (std::ptrdiff_t) lo);
+    } else if (best < checks.size()) {
+        checks.erase(checks.begin() + (std::ptrdiff_t) best);
+    }
+}
+
 /// Moves an idle slot's checkpoints back into the solo chain without duplicating checkpoints already held there.
 template <class Checkpoint, class IdsEqual>
 void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint>& dst, IdsEqual ids_equal) {

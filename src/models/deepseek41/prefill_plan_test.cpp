@@ -41,8 +41,9 @@ int main() {
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
     // a short chunk's launches hold its rows only; the long ones are capped
-    CHECK(stage_rows(6, 256) == kShortChunk * 6 && stage_rows(6, 1024) == kShortChunk * 6);
+    CHECK(stage_rows(6, 256) == 256 * 6 && stage_rows(6, 1024) == kShortChunk * 6);
     CHECK(stage_rows(6, 2048) == 2048 * 6 && stage_rows(6, 16384) == kStageRows);
+    CHECK(stage_rows(6, kWideChunk) == kWideChunk);
     CHECK(fixed_bytes(d, 1024) < fixed_bytes(d, 4096));
 
     constexpr int kLong = 1 << 20;   // tokens of a prompt longer than any chunk
@@ -87,6 +88,52 @@ int main() {
         CHECK(workspace_bytes(a, 8192) - workspace_bytes(a, 4096) == per_token_bytes(a) * 4096);
         CHECK(plan_chunk(a, workspace_bytes(a, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk == kShortChunk);
         CHECK(plan_chunk(a, workspace_bytes(d, kShortChunk) + kShortMargin, kShortMargin, kShortChunk).chunk < kShortChunk);
+    }
+
+    // The wider main-card path holds every row even if all tokens choose one expert.
+    CHECK(stage_rows(6, 51235) >= 51235);
+    CHECK(single_chunk_cap(kWideChunk) == 0);
+    CHECK(single_chunk_cap(51235) == 51456);
+    CHECK(single_chunk_cap(kSingleChunkMax) >= kSingleChunkMax);
+    CHECK(single_chunk_cap(kSingleChunkMax + 1) == 0);
+    // Start-time/default planning remains 16K; only an explicit wide request can take 32K.
+    const uint64_t wide_room = chunk_bytes(d, kWideChunk, kLong) + kMargin;
+    CHECK(plan_chunk(d, wide_room, kMargin, kLong).chunk == kMaxChunk);
+    CHECK(plan_chunk(d, wide_room, kMargin, kLong, kWideChunk).chunk == kWideChunk);
+    CHECK(plan_chunk(d, wide_room - 1, kMargin, kLong, kWideChunk).chunk == kMaxChunk);
+    CHECK(plan_chunk(d, wide_room, kShortMargin, kShortChunk, kWideChunk).chunk == kShortChunk);
+
+    // a long read in the fewest passes the memory allows, evenly split
+    {
+        constexpr int kPrompt = 51235;
+        // plenty of memory: one pass up to the wide chunk, two even ones past it
+        Fit e = plan_even_chunk(d, 1024 * GiB, kMargin, 20000);
+        CHECK(e.chunk == 20224 && e.error.empty());
+        e = plan_even_chunk(d, 1024 * GiB, kMargin, kPrompt);
+        CHECK(e.chunk == even_cap(kPrompt, 2) && e.chunk == 25856);
+        // the memory of a 22,016-token chunk: three even passes, where the 16K planning took three full and a remainder
+        const uint64_t room = chunk_bytes(d, 22016, kPrompt) + kMargin;
+        e = plan_even_chunk(d, room, kMargin, kPrompt);
+        CHECK(e.chunk == 17152 && chunk_bytes(d, e.chunk, kPrompt) + kMargin <= room);
+        CHECK(plan_chunk(d, room, kMargin, kPrompt).chunk == kMaxChunk);
+        // a second card's prompt share bounds it at kMaxChunk: four even passes
+        e = plan_even_chunk(d, 1024 * GiB, kMargin, kPrompt, kMaxChunk);
+        CHECK(e.chunk == even_cap(kPrompt, 4) && e.chunk == 13056);
+        // nothing fits: the message names the memory
+        e = plan_even_chunk(d, 1 * GiB, kMargin, kPrompt);
+        CHECK(e.chunk == 0 && e.error.find("not enough free device memory") != std::string::npos);
+        // a short prompt takes its own size, rounded to the step
+        CHECK(plan_even_chunk(d, 24 * GiB, kMargin, 33).chunk == kMinChunk);
+        CHECK(plan_even_chunk(d, 24 * GiB, kMargin, 554).chunk == 768);
+        // one pass more when the planned workspaces did not fit after all, down to nothing
+        CHECK(next_even_cap(kPrompt, 17152) == even_cap(kPrompt, 4));
+        CHECK(next_even_cap(300, 512) == 256 && next_even_cap(200, 256) == 0);
+        // every capacity is a multiple of the step and holds its share
+        for (int t : {257, 4096, 16385, 32769, kPrompt, 100000})
+            for (int p = 1; p <= 8; ++p) {
+                const int c = even_cap(t, p);
+                CHECK(c % kCapStep == 0 && (int64_t) c * p >= t);
+            }
     }
 
     // give-back: a short context keeps what it has; a long one drops to the kept positions

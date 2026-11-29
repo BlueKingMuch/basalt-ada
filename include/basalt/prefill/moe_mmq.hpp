@@ -61,6 +61,16 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// A product over several experts launches over the column tiles their rows fill, packed into one list, instead of the
+    /// grid of every expert's worst case (most of whose blocks find no rows). A tile's arithmetic is the same; a product of
+    /// few tiles then tiles where the grid splits K over the SMs (stream-k with a fixup), so its sums come in another
+    /// order. Off: the grid.
+    bool pack = false;
+    /// Experts that are not all `expert_bytes` apart: with a table (device, n entries), expert e's matrix lies at
+    /// w_table[e] + w_off where its entry is not 0, and at its place from `w` where it is. The bytes a product reads past a
+    /// matrix (read_past_bytes) must be readable and finite there too.
+    const unsigned long long* w_table = nullptr;
+    size_t w_off = 0;
 };
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
@@ -76,6 +86,8 @@ public:
     Context(const Context&) = delete;
     Context& operator=(const Context&) = delete;
     void run(const Product& p, void* stream);
+    /// All retained device scratch in this context, counted at allocation.
+    uint64_t device_bytes() const;
 
 private:
     void* ctx_ = nullptr;
@@ -113,13 +125,22 @@ void gather_q2(const uint8_t* blob, void* gu_dst, void* d_dst, void* stream);
 /// gate_softcap) sigmoid(g) up_softcap tanh(u / up_softcap) of the tail-scaled g and u, the native kernels' expression,
 /// then the s_down factor), each row's expert for the tail (`row_expert`, in place of a search of `bounds`), and the
 /// bytes from one expert's tail to the next (`tail_stride`, 0: 16, packed), so the tails can be read in the blobs.
+/// `tail_table` (swiglu_quantize; device, an entry an expert): expert q's tail lies at tail_table[q] + tail_off where its
+/// entry is not 0, and at its place from `tail` where it is (Product::w_table's experts).
 struct SwigluForm {
     float gate_softcap = 0.0f, up_softcap = 0.0f;
     const int32_t* row_expert = nullptr;
     size_t tail_stride = 0;
+    const unsigned long long* tail_table = nullptr;
+    size_t tail_off = 0;
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
+/// swiglu of split GU rows straight into the q8_1 rows of a `ggml_type` product, the same bytes as swiglu and then
+/// quantize(h, nullptr, xq, ggml_type, n_ff, n_ff, rows) with no FP32 H between them. With a tail, form.row_expert names
+/// each row's expert (no search of bounds). n_ff a multiple of 4.
+void swiglu_quantize(const float* gu, void* xq, int ggml_type, int64_t rows, int64_t n_ff, void* stream,
+                     const float* tail = nullptr, const SwigluForm& form = {});
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

@@ -118,10 +118,16 @@ int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
                 const uint16_t d = (uint16_t) (0x2800 + (wr() & 0xff));
                 std::memcpy(&blob[b], &d, 2);
             }
+            constexpr int kFrozenT = 8;
             std::vector<std::vector<uint8_t>> act(MAXT, std::vector<uint8_t>(cpu::kNativeActBytes));
             std::vector<float> x(H);
-            for (int t = 0; t < MAXT; ++t) {
+            for (int t = 0; t < kFrozenT; ++t) {
                 for (auto& v : x) v = mode == 2 ? ((rng() & 1) ? 1.f : -1.f) : (float) ((int) (rng() % 2001) - 1000) / 400.f;
+                cpu::native_quant_act(f, x.data(), act[(size_t) t].data());
+            }
+            std::mt19937 rng_hi(999 + (unsigned) type * 13 + (unsigned) mode);
+            for (int t = kFrozenT; t < MAXT; ++t) {
+                for (auto& v : x) v = mode == 2 ? ((rng_hi() & 1) ? 1.f : -1.f) : (float) ((int) (rng_hi() % 2001) - 1000) / 400.f;
                 cpu::native_quant_act(f, x.data(), act[(size_t) t].data());
             }
             std::vector<std::vector<float>> one_ff(MAXT, std::vector<float>(FF)), one_d(MAXT, std::vector<float>(FF));
@@ -144,8 +150,10 @@ int frozen_rows(const char* build, GuFn gu, DotFn dot, bool print) {
                 gu(type, blob.data(), f.gu_row, f.up_off, H, ap, nt, fp, 0, FF);
                 dot(type, blob.data(), f.gu_row, H, ap, nt, dp, 0, FF);
                 for (int t = 0; t < nt; ++t) {
-                    fnv(h, fp[t], FF);
-                    fnv(h, dp[t], FF);
+                    if (nt <= kFrozenT) {
+                        fnv(h, fp[t], FF);
+                        fnv(h, dp[t], FF);
+                    }
                     tok_diff += (size_t) (std::memcmp(fp[t], one_ff[(size_t) t].data(), FF * 4) != 0) +
                                 (size_t) (std::memcmp(dp[t], one_d[(size_t) t].data(), FF * 4) != 0);
                 }

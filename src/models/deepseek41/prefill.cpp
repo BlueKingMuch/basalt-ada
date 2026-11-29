@@ -129,10 +129,17 @@ public:
             err = "positions must be consecutive from 0 (the session keeps one sequence)";
             return false;
         }
-        for (int off = 0; off < n; off += cap_) {
-            const int T = std::min(cap_, n - off);
+        // as many chunks as the capacity needs, the tokens split evenly over them: each chunk reads every expert it
+        // routes to once, so a short remainder costs about as much as a full chunk
+        const auto part = [this](int left) {
+            if (left <= 0) return 0;
+            const int chunks = (left + cap_ - 1) / cap_;
+            return (left + chunks - 1) / chunks;
+        };
+        for (int off = 0, T = 0; off < n; off += T) {
+            T = part(n - off);
             err_.clear();
-            const int next_T = std::min(cap_, n - off - T);
+            const int next_T = part(n - off - T);
             if (!chunk(tokens ? tokens + off : nullptr, embd ? embd + (size_t) off * g_.n_embd : nullptr, T, pos0 + off,
                        off, hist, tokens ? tokens + off + T : nullptr, next_T)) {
                 cudaStreamSynchronize(stream_);   // the layer ticks queued so far still point at this object
@@ -156,7 +163,7 @@ private:
         int64_t pos0 = -1;
         int T = 0;
         int set = -1;
-        std::vector<ngram::PleReader::Ticket> tickets;
+        std::vector<EngramReader::Ticket> tickets;
         std::vector<uint8_t> open;
     };
     uint8_t* raw(const EngramReads& r, size_t layer) const {
@@ -311,25 +318,39 @@ private:
                 if (en.layers[k] != il || embd) continue;   // picture rows get no Engram contribution
                 cur.open[k] = 0;
                 if (!m_.engram_reader().collect(cur.tickets[k], err)) return fail(err);
-                // dequantized kEngramRows tokens at a time into one host piece, each piece copied on
-                const size_t nr = (size_t) T * n_cols, piece = (size_t) prefillp::kEngramRows * n_cols;
-                float* const rows_f = host_->engram_rows.data();
-                for (size_t p0 = 0; p0 < nr; p0 += piece) {
-                    const size_t np = std::min(piece, nr - p0);
-                    auto dequant = [&](size_t r0, size_t r1) {
-                        for (size_t r = r0; r < r1; ++r)
-                            engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
-                    };
-                    {
-                        std::vector<std::thread> th;
-                        const size_t step = np / kEngramThreads + 1;
-                        for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
-                        dequant(0, std::min(np, step));
-                        for (std::thread& t : th) t.join();
+                const size_t nr = (size_t) T * n_cols;
+                if (en.type == kEngramExternalFp8 && en.row_bytes == 264 && en.row_values == 256) {
+                    // kv_dev_ is unused until the projection below; stage raw 264-byte rows directly there and dequantize on GPU
+                    const size_t kv_dev_bytes = (size_t) cap_ * 5 * n * sizeof(float);
+                    const size_t piece = std::max<size_t>(1, kv_dev_bytes / en.row_bytes);
+                    uint8_t* const raw_dev = reinterpret_cast<uint8_t*>(kv_dev_);
+                    for (size_t p0 = 0; p0 < nr; p0 += piece) {
+                        const size_t np = std::min(piece, nr - p0);
+                        DS_CUDA(cudaMemcpyAsync(raw_dev, raw(cur, k) + p0 * en.row_bytes, np * en.row_bytes,
+                                                cudaMemcpyHostToDevice, stream_));
+                        engram_dequant_ext_fp8(raw_dev, rows_all_ + p0 * 256, np, st);
                     }
-                    DS_CUDA(cudaMemcpyAsync(rows_all_ + p0 * 256, rows_f, np * 256 * sizeof(float),
-                                            cudaMemcpyHostToDevice, stream_));
-                    DS_CUDA(cudaStreamSynchronize(stream_));
+                } else {
+                    // dequantized kEngramRows tokens at a time into one host piece, each piece copied on
+                    const size_t piece = (size_t) prefillp::kEngramRows * n_cols;
+                    float* const rows_f = host_->engram_rows.data();
+                    for (size_t p0 = 0; p0 < nr; p0 += piece) {
+                        const size_t np = std::min(piece, nr - p0);
+                        auto dequant = [&](size_t r0, size_t r1) {
+                            for (size_t r = r0; r < r1; ++r)
+                                engram_row_f32(en.type, en.row_values, raw(cur, k) + (p0 + r) * en.row_bytes, rows_f + r * 256);
+                        };
+                        {
+                            std::vector<std::thread> th;
+                            const size_t step = np / kEngramThreads + 1;
+                            for (size_t r0 = step; r0 < np; r0 += step) th.emplace_back(dequant, r0, std::min(np, r0 + step));
+                            dequant(0, std::min(np, step));
+                            for (std::thread& t : th) t.join();
+                        }
+                        DS_CUDA(cudaMemcpyAsync(rows_all_ + p0 * 256, rows_f, np * 256 * sizeof(float),
+                                                cudaMemcpyHostToDevice, stream_));
+                        DS_CUDA(cudaStreamSynchronize(stream_));
+                    }
                 }
                 const DevTensor* kvw = m_.tensor(il, "engram_kv.weight");
                 const DevTensor* gw = m_.tensor(il, "engram_gate.weight");

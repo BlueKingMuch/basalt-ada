@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <random>
@@ -39,6 +40,8 @@ static const char* mma_plan_name(ink::Int8MmaPlan plan) {
     return "unknown";
 }
 
+// ROW: one scale for the row's 128 channels in both slots (--kv i8v4's full-visit keys)
+template <bool ROW>
 __global__ void encode_rows(const float* input, uint8_t* output, int rows) {
     const int row = blockIdx.x;
     const int lane = threadIdx.x;
@@ -47,7 +50,8 @@ __global__ void encode_rows(const float* input, uint8_t* output, int rows) {
     float v[4], scale[2];
 #pragma unroll
     for (int u = 0; u < 4; ++u) v[u] = input[(size_t) row * ink::kHeadDim + lane * 4 + u];
-    ink::prep::int8_scales(v, 1.f, lane, scale);
+    if constexpr (ROW) ink::prep::int8_scale_row(v, 1.f, scale);
+    else ink::prep::int8_scales(v, 1.f, lane, scale);
 #pragma unroll
     for (int u = 0; u < 4; ++u)
         ink::prep::store_kv(output + (size_t) row * ink::kKvInt8RowBytes, false, true,
@@ -64,8 +68,9 @@ static bool check_cuda(cudaError_t e, const char* what) {
 // (the fused kernel) and a full cache at each depth (prepare + split attention). us a call, and the K and V bytes one row
 // reads over that time (the cache's own bytes: every row of a window reads them, from L2 after the first).
 static bool bench_attention() {
-    struct Fmt { const char* name; bool fp8, int8; };
-    const Fmt fmts[] = {{"fp16", false, false}, {"e4m3", true, false}, {"int8", false, true}};
+    struct Fmt { const char* name; bool fp8, int8, v4; };
+    const Fmt fmts[] = {{"fp16", false, false, false}, {"e4m3", true, false, false}, {"int8", false, true, false},
+                        {"k8v4", true, false, true}, {"i8v4", false, true, true}};   // i8v4: full caches only (its rings are int8's)
     const int64_t depths[] = {0, 8192, 32768, 65536, 98304, kKeys100Ki, 120000, kKeysPartTail, 131072, 196608, 250000, 262144};
     const int widths[] = {1, 2, 3, 5, 6, 7, 8};
     int dev = 0;
@@ -92,18 +97,23 @@ static bool bench_attention() {
               alloc(&scr, ink::attention_decode_scratch(ink::kDecodeRows, 1 << 20), "scratch");
     cudaEvent_t t0{}, t1{};
     ok = ok && check_cuda(cudaEventCreate(&t0), "event") && check_cuda(cudaEventCreate(&t1), "event");
+    const char* only = std::getenv("BASALT_KV_BENCH_FMT");   // one format's lines alone
     for (const Fmt& f : fmts)
         for (const int64_t depth : depths) {
+            if (only != nullptr && std::strcmp(only, f.name) != 0) continue;
             if (!f.int8 && depth != 0 && depth != 8192 && depth != 65536 && depth != 131072 && depth != 262144) continue;
             const bool window = depth == 0;
+            if (window && f.int8 && f.v4) continue;
             const int64_t cap = window ? ink::kExtent + ink::kDecodeRows : depth;
             const size_t row_bytes = (size_t) ink::kv_cache_row_bytes(f.fp8, f.int8), cache = (size_t) cap * ink::kKvHeads * row_bytes;
+            const bool i8v4 = f.int8 && f.v4;   // a full cache only: its keys in blocks (kernels.hpp)
+            const size_t k_cache = i8v4 ? (size_t) ink::i8v4_key_bytes(cap) : cache;
             uint8_t *kc = nullptr, *vc = nullptr;
-            if (!ok || !check_cuda(cudaMalloc(&kc, cache), "k cache") || !check_cuda(cudaMalloc(&vc, cache), "v cache")) {
+            if (!ok || !check_cuda(cudaMalloc(&kc, k_cache), "k cache") || !check_cuda(cudaMalloc(&vc, cache), "v cache")) {
                 ok = false;
                 break;
             }
-            cudaMemset(kc, 0x11, cache);
+            cudaMemset(kc, 0x11, k_cache);
             cudaMemset(vc, 0x11, cache);
             for (const int rows : widths) {
                 const bool compare = f.int8 && depth >= 32768;
@@ -115,11 +125,11 @@ static bool bench_attention() {
                 ink::AttnPrep pa;
                 pa.yq = y; pa.yk = y + ink::kProjQ; pa.yv = y + ink::kProjQ + ink::kProjKV; pa.ldq = pa.ldk = pa.ldv = ink::kProj;
                 pa.pos = pos; pa.full = !window; pa.k_conv = taps; pa.v_conv = taps; pa.q_scale = qs; pa.r_scale = rs;
-                pa.k_ring = kr; pa.v_ring = vr; pa.k_cache = kc; pa.v_cache = vc; pa.cap = cap; pa.fp8 = f.fp8; pa.int8 = f.int8;
+                pa.k_ring = kr; pa.v_ring = vr; pa.k_cache = kc; pa.v_cache = vc; pa.cap = cap; pa.fp8 = f.fp8; pa.int8 = f.int8; pa.v_q4 = f.v4;
                 pa.q = q; pa.r = r; pa.sink = sink;
                 ink::AttnArgs aa;
                 aa.q = q; aa.r = r; aa.sink = sink; aa.rel_table = table; aa.pos = pos; aa.k_cache = kc; aa.v_cache = vc; aa.cap = cap;
-                aa.fp8 = f.fp8; aa.int8 = f.int8; aa.window = window ? ink::kExtent : 0; aa.gate = y + ink::kOffGate; aa.gate_ld = ink::kProj;
+                aa.fp8 = f.fp8; aa.int8 = f.int8; aa.v_q4 = f.v4; aa.window = window ? ink::kExtent : 0; aa.gate = y + ink::kOffGate; aa.gate_ld = ink::kProj;
                 aa.q8 = q8;
                 aa.min_full_keys = window ? 0 : p0 + 1;
                 const int64_t keys = window ? ink::kExtent : depth;
@@ -130,7 +140,9 @@ static bool bench_attention() {
                 cudaEventRecord(t1);
                 float ms = 0.f;
                 ok = check_cuda(cudaEventSynchronize(t1), "bench") && check_cuda(cudaEventElapsedTime(&ms, t0, t1), "bench");
-                const double us = (double) ms * 1000. / reps, kv = 2. * (double) keys * ink::kKvHeads * (double) row_bytes;
+                const size_t v_bytes = f.v4 && !window ? (size_t) ink::kVq4HeadBytes : row_bytes;   // a full k8v4 visit's values
+                const double k_row = i8v4 ? (double) ink::kI8v4BlockBytes / ink::kI8v4Block / ink::kKvHeads : (double) row_bytes;
+                const double us = (double) ms * 1000. / reps, kv = (double) keys * ink::kKvHeads * (k_row + (double) v_bytes);
                 std::printf("kv bench: %s %-7s %d rows: %8.1f us a window's attention, %6.0f GB/s of one row's K and V\n",
                             window ? "window ring" : "full cache ", f.name, rows, us, kv / us / 1000.);
                 if (window) continue;
@@ -661,6 +673,10 @@ static bool check_attention_mma(bool reduced) {
 static bool check_decode_graph(bool reduced) {
     constexpr int rows = 2, cap = 131072 + ink::kDecodeRows;
     const int replays = reduced ? 4 : 64;
+    // launch_pdl is the plain launch below compute capability 9.0: an Ada card's graph holds no PDL launches
+    int dev = 0, major = 0;
+    const bool pdl_card = cudaGetDevice(&dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9;
     struct Shape {
         int depth;
         bool tight;
@@ -786,7 +802,7 @@ static bool check_decode_graph(bool reduced) {
         std::printf("kv MMA graph: depth=%d T=%d replays=%d prime_span=%d identical=%d bound=%lld fewest=%lld finite=%d "
                     "pdl_launches=%ld\n", shape.depth, rows, replays, prime_span, identical, (long long) bucket,
                     (long long) fewest, finite, pdl_launches);
-        pass &= identical && finite && pdl_launches > 0;
+        pass &= identical && finite && (pdl_launches > 0 || !pdl_card);
     }
     if (stream) cudaStreamDestroy(stream);
     for (void* p : {(void*) dy, (void*) dtaps, (void*) dqs, (void*) drs, (void*) dkr, (void*) dvr, (void*) dtable, (void*) dq,
@@ -795,32 +811,13 @@ static bool check_decode_graph(bool reduced) {
     return ok && pass;
 }
 
-int main(int argc, char** argv) {
-    const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
-    const bool reduced = argc == 2 && std::strcmp(argv[1], "--reduced") == 0;
-    if (argc > 2 || (argc == 2 && !bench && !reduced)) {
-        std::fprintf(stderr, "usage: inkling2_kv_int8_parity [--bench | --reduced]\n");
-        return 2;
-    }
-
-    constexpr int rows = 257;
+// `rows` rows of `input` (on the card at di) encoded into dout, a scale a 64-channel group or with row_scale one a row,
+// against a CPU reference: the mismatches (a failed CUDA call counts as one), the error printed.
+static int check_rows(bool row_scale, const std::vector<float>& input, const float* di, uint8_t* dout, int rows) {
     constexpr size_t row_bytes = ink::kKvInt8RowBytes;
-    std::mt19937 rng(0x1a7e);
-    std::normal_distribution<float> dist(0.f, 0.35f);
-    std::vector<float> input((size_t) rows * ink::kHeadDim);
-    for (float& x : input) x = dist(rng);
-    for (int c = 0; c < ink::kHeadDim; ++c) input[c] = 0.f;
-    for (int c = 0; c < ink::kHeadDim; ++c) input[(size_t) (rows - 2) * ink::kHeadDim + c] = (c % 9 == 0) ? 1.25f : -0.015f;
-    std::copy_n(input.data(), ink::kHeadDim, input.data() + (size_t) (rows - 1) * ink::kHeadDim);
-
-    float *di = nullptr;
-    uint8_t* dout = nullptr;
-    if (!check_cuda(cudaMalloc(&di, input.size() * sizeof(float)), "allocate input") ||
-        !check_cuda(cudaMalloc(&dout, (size_t) rows * row_bytes), "allocate rows") ||
-        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "copy input") ||
-        !check_cuda(cudaMemset(dout, 0xa5, (size_t) rows * row_bytes), "poison rows")) return 1;
-
-    encode_rows<<<rows, 32>>>(di, dout, rows);
+    if (!check_cuda(cudaMemset(dout, 0xa5, (size_t) rows * row_bytes), "poison rows")) return 1;
+    if (row_scale) encode_rows<true><<<rows, 32>>>(di, dout, rows);
+    else encode_rows<false><<<rows, 32>>>(di, dout, rows);
     if (!check_cuda(cudaGetLastError(), "launch") || !check_cuda(cudaDeviceSynchronize(), "synchronize")) return 1;
 
     std::vector<uint8_t> got((size_t) rows * row_bytes);
@@ -832,7 +829,7 @@ int main(int argc, char** argv) {
         float scales[2]{};
         for (int g = 0; g < 2; ++g) {
             float m = 0.f;
-            for (int c = g * 64; c < (g + 1) * 64; ++c)
+            for (int c = row_scale ? 0 : g * 64; c < (row_scale ? ink::kHeadDim : (g + 1) * 64); ++c)
                 m = std::max(m, std::fabs(input[(size_t) r * ink::kHeadDim + c]));
             scales[g] = __half2float(__float2half_rn(m / 127.f));
             __half stored;
@@ -859,10 +856,39 @@ int main(int argc, char** argv) {
             if (got[(size_t) r * row_bytes + b] != 0) ++mismatches;
     }
     if (std::memcmp(got.data(), got.data() + (size_t) (rows - 1) * row_bytes, row_bytes) != 0) ++mismatches;
-    std::printf("kv_int8_parity: rows=%d width=%d row_bytes=%zu mismatches=%d max_abs=%.7g max_rel(|x|>=1e-2)=%.7g fp16_max_abs=%.7g fp16_max_rel(|x|>=1e-2)=%.7g\n",
-                rows, ink::kHeadDim, row_bytes, mismatches, max_abs, max_rel, fp16_max_abs, fp16_max_rel);
+    std::printf("kv_int8_parity%s: rows=%d width=%d row_bytes=%zu mismatches=%d max_abs=%.7g max_rel(|x|>=1e-2)=%.7g fp16_max_abs=%.7g fp16_max_rel(|x|>=1e-2)=%.7g\n",
+                row_scale ? " (one scale a row)" : "", rows, ink::kHeadDim, row_bytes, mismatches, max_abs, max_rel, fp16_max_abs,
+                fp16_max_rel);
+    return mismatches;
+}
 
-    bool ok = mismatches == 0 && check_attention_mma(reduced) && check_decode_graph(reduced);
+int main(int argc, char** argv) {
+    const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
+    const bool reduced = argc == 2 && std::strcmp(argv[1], "--reduced") == 0;
+    if (argc > 2 || (argc == 2 && !bench && !reduced)) {
+        std::fprintf(stderr, "usage: inkling2_kv_int8_parity [--bench]\n");
+        return 2;
+    }
+
+    constexpr int rows = 257;
+    constexpr size_t row_bytes = ink::kKvInt8RowBytes;
+    std::mt19937 rng(0x1a7e);
+    std::normal_distribution<float> dist(0.f, 0.35f);
+    std::vector<float> input((size_t) rows * ink::kHeadDim);
+    for (float& x : input) x = dist(rng);
+    for (int c = 0; c < ink::kHeadDim; ++c) input[c] = 0.f;
+    for (int c = 0; c < ink::kHeadDim; ++c) input[(size_t) (rows - 2) * ink::kHeadDim + c] = (c % 9 == 0) ? 1.25f : -0.015f;
+    std::copy_n(input.data(), ink::kHeadDim, input.data() + (size_t) (rows - 1) * ink::kHeadDim);
+
+    float *di = nullptr;
+    uint8_t* dout = nullptr;
+    if (!check_cuda(cudaMalloc(&di, input.size() * sizeof(float)), "allocate input") ||
+        !check_cuda(cudaMalloc(&dout, (size_t) rows * row_bytes), "allocate rows") ||
+        !check_cuda(basalt::core::device_copy(di, input.data(), input.size() * sizeof(float), cudaMemcpyHostToDevice), "copy input")) return 1;
+
+    const int group_mismatches = check_rows(false, input, di, dout, rows);   // a scale a 64-channel group (--kv int8)
+    const int row_mismatches = check_rows(true, input, di, dout, rows);      // one a row (i8v4's full-visit keys)
+    bool ok = group_mismatches + row_mismatches == 0 && check_attention_mma(reduced) && check_decode_graph(reduced);
     if (bench) {
         constexpr int bench_rows = 4096;
         constexpr int reps = 200;
@@ -874,11 +900,11 @@ int main(int argc, char** argv) {
         ok = ok && check_cuda(cudaMemset(bi, 0, (size_t) bench_rows * ink::kHeadDim * sizeof(float)), "clear bench input");
         ok = ok && check_cuda(cudaEventCreate(&start), "create start event") && check_cuda(cudaEventCreate(&stop), "create stop event");
         if (ok) {
-            encode_rows<<<bench_rows, 32>>>(bi, bo, bench_rows);
+            encode_rows<false><<<bench_rows, 32>>>(bi, bo, bench_rows);
             ok = check_cuda(cudaGetLastError(), "bench warm-up") && check_cuda(cudaDeviceSynchronize(), "bench warm-up sync");
         }
         if (ok) ok = check_cuda(cudaEventRecord(start), "record start");
-        for (int i = 0; ok && i < reps; ++i) encode_rows<<<bench_rows, 32>>>(bi, bo, bench_rows);
+        for (int i = 0; ok && i < reps; ++i) encode_rows<false><<<bench_rows, 32>>>(bi, bo, bench_rows);
         if (ok) ok = check_cuda(cudaEventRecord(stop), "record stop") && check_cuda(cudaEventSynchronize(stop), "wait stop");
         float ms = 0.f;
         if (ok) ok = check_cuda(cudaEventElapsedTime(&ms, start, stop), "elapsed time");

@@ -21,6 +21,7 @@
 #include "basalt/prefill/q8_gemm.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/model/multi_gpu.hpp"
+#include "models/inkling2/dflash2.hpp"
 #include "models/inkling2/loan_layout.hpp"
 #include "models/inkling2/prompt.hpp"
 #include "models/inkling2/walk.hpp"
@@ -87,12 +88,19 @@ const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
 namespace {
 // The cached keys and values of one visit of layer `layer` for `context` positions (a sliding-window layer: its ring).
 // Under --kv nvfp4, the fixed-size sliding-window rings stay in FP8 while the context-scaling full visits use NVFP4.
-uint64_t visit_cache_bytes(const Geometry& g, int layer, int64_t context, bool fp8, bool int8, bool nvfp4 = false) {
+// With k8v4 / i8v4, sliding-window rings stay fp8 / int8.
+uint64_t visit_cache_bytes(const Geometry& g, int layer, int64_t context, bool fp8, bool int8, bool nvfp4 = false,
+                           bool v_q4 = false) {
     const bool swa = g.swa[(size_t) layer];
     const bool use_fp8 = fp8 || (nvfp4 && swa);
     const bool use_nvfp4 = nvfp4 && !swa;
+    const uint64_t cells = (uint64_t) visit_cells(swa, (int64_t) g.window, context);
+    if (!swa && v_q4) {
+        if (int8) return (uint64_t) i8v4_key_bytes(context) + (uint64_t) kKvHeads * kVq4HeadBytes * cells;
+        return (uint64_t) kKvHeads * ((uint64_t) kv_cache_row_bytes(fp8, false, false) + (uint64_t) kVq4HeadBytes) * cells;
+    }
     const uint64_t per_pos = 2ull * kKvHeads * kv_cache_row_bytes(use_fp8, int8, use_nvfp4);
-    return per_pos * (uint64_t) visit_cells(swa, (int64_t) g.window, context);
+    return per_pos * cells;
 }
 }  // namespace
 
@@ -108,11 +116,23 @@ uint64_t session_bytes(const Geometry& g, int64_t context, bool fp8, bool int8, 
     return own;
 }
 
-uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card) {
-    const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) positions;
+uint64_t pool_bytes(const Geometry& g, int64_t positions, bool fp8, bool int8, bool nvfp4, uint64_t gran, int cut, int card,
+                    bool v_q4) {
+    auto whole = [&](uint64_t b) { return (b + gran - 1) / gran * gran; };
+    uint64_t per_visit = 0;
+    if (v_q4) {
+        const uint64_t up = int8 ? (uint64_t) ((positions + kI8v4Block - 1) / kI8v4Block * kI8v4Block) : (uint64_t) positions;
+        const uint64_t kb = int8 ? (uint64_t) i8v4_key_bytes(positions)
+                                 : (uint64_t) kKvHeads * (uint64_t) kv_cache_row_bytes(fp8, false, false) * up;
+        const uint64_t vb = (uint64_t) kKvHeads * (uint64_t) kVq4HeadBytes * up;
+        per_visit = whole(kb) + whole(vb);
+    } else {
+        const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) positions;
+        per_visit = 2 * whole(cells);
+    }
     uint64_t n = 0;
     for (const Visit& v : g.visits)
-        if (!g.swa[(size_t) v.layer] && (cut > 0 && v.layer >= cut ? 1 : 0) == card) n += 2 * ((cells + gran - 1) / gran * gran);
+        if (!g.swa[(size_t) v.layer] && (cut > 0 && v.layer >= cut ? 1 : 0) == card) n += per_visit;
     return n;
 }
 
@@ -219,7 +239,17 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     }
     cudaGetDevice(&device_);
     ldev_ = device_;
-    fp8_ = req.kv == "fp8";
+    {
+        int major = 0;
+        blackwell_ = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device_) == cudaSuccess && major == 12;
+    }
+    dense_planes_ = blackwell_ || [] {
+        const char* e = std::getenv("BASALT_INKLING_DENSE_PLANES");
+        return !(e != nullptr && e[0] == '0' && e[1] == '\0');
+    }();
+    fp8_ = req.kv == "fp8" || req.kv == "k8v4";
+    int8_ = req.kv == "int8" || req.kv == "i8v4";   // i8v4: int8 caches, a full visit's keys with one scale a row
+    v_q4_ = req.kv == "k8v4" || req.kv == "i8v4";
     nvfp4_ = req.kv == "nvfp4";
     const Geometry& g = pack_.geo;
     desc_.arch = "inkling2";
@@ -330,13 +360,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
             it.device = ldev_;
             reads.add(it);
         }
-        const uint64_t q_sc_b = prefill::q8::scale_plane_bytes(kProjQ, (int64_t) n_embd);
-        const uint64_t kv_sc_b = prefill::q8::scale_plane_bytes(kProjKV, (int64_t) n_embd);
-        const uint64_t o_sc_b = prefill::q8::scale_plane_bytes((int64_t) n_embd, 3072);
-        if (!(w.proj_q_sc_t = reinterpret_cast<uint16_t*>(device_buf(q_sc_b))) ||
-            !(w.proj_k_sc_t = reinterpret_cast<uint16_t*>(device_buf(kv_sc_b))) ||
-            !(w.proj_v_sc_t = reinterpret_cast<uint16_t*>(device_buf(kv_sc_b))) ||
-            !(w.out_sc_t = reinterpret_cast<uint16_t*>(device_buf(o_sc_b))))
+        // the planes' transposed scales for prefill::q8 (none where the projections stay Q8_0 blocks)
+        const uint64_t q_sc_b = dense_planes() ? prefill::q8::scale_plane_bytes(kProjQ, (int64_t) n_embd) : 0;
+        const uint64_t kv_sc_b = dense_planes() ? prefill::q8::scale_plane_bytes(kProjKV, (int64_t) n_embd) : 0;
+        const uint64_t o_sc_b = dense_planes() ? prefill::q8::scale_plane_bytes((int64_t) n_embd, 3072) : 0;
+        if (dense_planes() &&
+            (!(w.proj_q_sc_t = reinterpret_cast<uint16_t*>(device_buf(q_sc_b))) ||
+             !(w.proj_k_sc_t = reinterpret_cast<uint16_t*>(device_buf(kv_sc_b))) ||
+             !(w.proj_v_sc_t = reinterpret_cast<uint16_t*>(device_buf(kv_sc_b))) ||
+             !(w.out_sc_t = reinterpret_cast<uint16_t*>(device_buf(o_sc_b)))))
             return fail("out of device memory loading layer " + std::to_string(l) + " scale planes");
         dense += (uint64_t) kProj * kQ8Row + n_embd * (3072 / 32 * 34) + q_sc_b + 2 * kv_sc_b + o_sc_b;
         auto S = [&](const char* suffix, uint64_t floats) { return small(b + suffix, floats, reads, file, err); };
@@ -388,8 +420,9 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     }
     ldev_ = device_;
     cudaSetDevice(device_);
-    fp8_ = req.kv == "fp8";
-    int8_ = req.kv == "int8";
+    fp8_ = req.kv == "fp8" || req.kv == "k8v4";
+    int8_ = req.kv == "int8" || req.kv == "i8v4";
+    v_q4_ = req.kv == "k8v4" || req.kv == "i8v4";
     nvfp4_ = req.kv == "nvfp4";
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2)
@@ -428,10 +461,13 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         if (!core::vmm::supported()) return fail("the KV pool needs virtual memory management, which this card does not offer");
         const uint64_t gran = core::vmm::granularity();
         // DSPARK HOOK: a session's drafter beside its own buffers, its full layers' cells in the main card's pool
-        const auto own_on = [&](int c) { return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0); };
+        const auto own_on = [&](int c) {
+            return session_bytes(g, want, fp8_, int8_, nvfp4_, cut_, c) + (c == 0 && dspark_ ? dspark_session_bytes(pack_) : 0);
+        };
         // a pool of `positions` positions of one session (its granules rounded as `round` says)
         const auto one_on = [&](int c, int64_t positions, uint64_t round) {
-            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c) + (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
+            return pool_bytes(g, positions, fp8_, int8_, nvfp4_, round, cut_, c, v_q4_) +
+                   (c == 0 && dspark_ ? dspark_pool_bytes(pack_, positions, round, int8_) : 0);
         };
         // the least pool: one session at the whole context or every session at its first granule, whichever is more (the pool
         // takes what is left after the experts, and the card's idle room holds expert copies that give way as caches grow; a
@@ -441,7 +477,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                : (uint64_t) n_sess * one_on(c, want, gran);
         };
         // a position's bytes in card c's pool, granules aside
-        const auto per_on = [&](int c) { return one_on(c, 2, 1) - one_on(c, 1, 1); };
+        const auto per_on = [&](int c) { return std::max<uint64_t>(1, one_on(c, want, 1) / (uint64_t) want); };
         const uint64_t shared = shared_bytes(g, dspark_ != nullptr, true);
         // what card c keeps beside its pool: the sessions' own buffers, what they share and the spare
         const auto kept_on = [&](int c) {
@@ -458,7 +494,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                                                   " MiB on CUDA" + std::to_string(card_device(c)) + "; " + std::to_string(room >> 20) +
                                                   " MiB are left beside the weights and the slots' own buffers (about " +
                                                   std::to_string(per ? room / per : 0) + " positions" +
-                                                  (fp8_ || int8_ || nvfp4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
+                                                  (fp8_ || int8_ || nvfp4_ || v_q4_ ? ")" : "; --kv fp8 halves a position's bytes)")};
             }
             kv_pool_[c].set_budget(free_b - kept);
             return {};
@@ -739,6 +775,10 @@ model::Result InklingModel::load_experts(core::LoadPlan& reads, int file, uint64
             if (!full || basalt::core::device_copy(full, slot.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice) != cudaSuccess)
                 return fail("out of device memory loading layer " + std::to_string(l) + "'s expert slots");
             w.slot_full = full;
+            // the RAM slots' paid card copies by slot (publish_copy), what a prompt chunk's fp16 products read in place
+            if (!(w.slot_copy = reinterpret_cast<unsigned long long*>(device_buf((uint64_t) g.n_expert * 8))) ||
+                cudaMemset(w.slot_copy, 0, (size_t) g.n_expert * 8) != cudaSuccess)
+                return fail("out of device memory loading layer " + std::to_string(l) + "'s card copy table");
         }
         if (!(w.blob_table = reinterpret_cast<unsigned long long*>(device_buf(table.size() * 8))) ||
             basalt::core::device_copy(w.blob_table, table.data(), table.size() * 8, cudaMemcpyHostToDevice) != cudaSuccess)
@@ -765,7 +805,8 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
     // card already, so its room is what is free now)
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const bool fp8 = req.kv == "fp8", int8 = req.kv == "int8", nvfp4 = req.kv == "nvfp4";
+    const bool fp8 = req.kv == "fp8" || req.kv == "k8v4", int8 = req.kv == "int8" || req.kv == "i8v4";
+    const bool v_q4 = req.kv == "k8v4" || req.kv == "i8v4", nvfp4 = req.kv == "nvfp4";
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : 1;
     std::vector<int> visits((size_t) g.n_layers, 0);
     for (const Visit& v : g.visits) ++visits[(size_t) v.layer];
@@ -778,10 +819,22 @@ model::SplitSpec InklingModel::split_spec(const model::GpuCards& c) const {
                                prefill::q8::scale_plane_bytes((int64_t) g.n_embd, 3072);
         // a sliding-window visit's rings in every slot; a full visit's cells in the card's KV pool, at least one slot at the
         // whole context or every slot at one granule (with --kv-pool off, every slot at the whole context)
-        const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
-        const uint64_t full = (cells + gran - 1) / gran * gran;
-        const uint64_t kv = g.swa[(size_t) l] ? visit_cache_bytes(g, l, want, fp8, int8, nvfp4) * n_sess
-                                              : 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
+        uint64_t kv = 0;
+        if (g.swa[(size_t) l]) {
+            kv = visit_cache_bytes(g, l, want, fp8, int8, nvfp4, v_q4) * n_sess;
+        } else if (v_q4) {
+            auto whole = [&](uint64_t b) { return (b + gran - 1) / gran * gran; };
+            const uint64_t up = int8 ? (uint64_t) ((want + kI8v4Block - 1) / kI8v4Block * kI8v4Block) : (uint64_t) want;
+            const uint64_t kb = int8 ? (uint64_t) i8v4_key_bytes(want)
+                                     : (uint64_t) kKvHeads * (uint64_t) kv_cache_row_bytes(fp8, false, false) * up;
+            const uint64_t vb = (uint64_t) kKvHeads * (uint64_t) kVq4HeadBytes * up;
+            const uint64_t full = whole(kb) + whole(vb);
+            kv = req.kv_pool ? std::max(full, n_sess * 2 * gran) : n_sess * full;
+        } else {
+            const uint64_t cells = (uint64_t) kKvHeads * kv_cache_row_bytes(fp8, int8, nvfp4) * (uint64_t) want;
+            const uint64_t full = (cells + gran - 1) / gran * gran;
+            kv = 2 * (req.kv_pool ? std::max(full, n_sess * gran) : n_sess * full);
+        }
         s.layer.push_back((uint64_t) g.n_expert * kernels::native_expert_stride(el.gu_type, el.blob_bytes) + dense + (uint64_t) visits[(size_t) l] * kv);
     }
     const uint64_t slot_rest = session_bytes(g, want, fp8, int8, nvfp4, g.n_layers, 1);   // a slot's own beyond its caches (no layer on card 1)
@@ -918,7 +971,22 @@ std::string InklingModel::peer_main() const {
 }
 
 model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
-    {   // Convert loaded Q8_0 w.proj and w.out blocks in-place to wgemm::q8_planes + coalesced prefill scale planes.
+    if (int8_) {   // the INT8 MMA reader's plans on each card, at load (a card that keeps the Q8_0 blocks too)
+        for (int c = 0; c < cards(); ++c) {
+            if (const auto error = cudaSetDevice(card_device(c)); error != cudaSuccess) {
+                cudaSetDevice(device_);
+                return {model::Status::Error, std::string("inkling2: cannot select the layer's device: ") + cudaGetErrorString(error)};
+            }
+            try {
+                attention_decode_int8_init();
+            } catch (const std::runtime_error& error) {
+                cudaSetDevice(device_);
+                return {model::Status::Error, error.what()};
+            }
+        }
+        cudaSetDevice(device_);
+    }
+    if (dense_planes()) {   // Convert loaded Q8_0 w.proj and w.out blocks in-place to wgemm::q8_planes + coalesced prefill scale planes.
         const int64_t E = pack_.geo.n_embd;
         const size_t proj_b = (size_t) kProj * (size_t) (E / 32 * 34);
         const size_t out_b = (size_t) E * (size_t) (3072 / 32 * 34);
@@ -927,14 +995,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
             if (const auto error = cudaSetDevice(card_device(c)); error != cudaSuccess) {
                 cudaSetDevice(device_);
                 return {model::Status::Error, std::string("inkling2: cannot select the layer's device: ") + cudaGetErrorString(error)};
-            }
-            if (int8_) {
-                try {
-                    attention_decode_int8_init();
-                } catch (const std::runtime_error& error) {
-                    cudaSetDevice(device_);
-                    return {model::Status::Error, error.what()};
-                }
             }
             void* tmp = nullptr;
             if (cudaMalloc(&tmp, std::max(proj_b, out_b)) != cudaSuccess) {
@@ -949,11 +1009,13 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                 kernels::wgemm::q8_planes(w.out, E, 3072, tmp, nullptr);
                 basalt::core::device_copy(w.out, tmp, out_b, cudaMemcpyDeviceToDevice);
                 const uint16_t* proj_sc = reinterpret_cast<const uint16_t*>(w.proj + (size_t) kProj * (size_t) E);
-                prefill::q8::transpose_scales(proj_sc, kProjQ, E, w.proj_q_sc_t, nullptr);
-                prefill::q8::transpose_scales(proj_sc + (size_t) kRowK * nb_e, kProjKV, E, w.proj_k_sc_t, nullptr);
-                prefill::q8::transpose_scales(proj_sc + (size_t) kRowV * nb_e, kProjKV, E, w.proj_v_sc_t, nullptr);
+                if (blackwell()) {
+                    prefill::q8::transpose_scales(proj_sc, kProjQ, E, w.proj_q_sc_t, nullptr);
+                    prefill::q8::transpose_scales(proj_sc + (size_t) kRowK * nb_e, kProjKV, E, w.proj_k_sc_t, nullptr);
+                    prefill::q8::transpose_scales(proj_sc + (size_t) kRowV * nb_e, kProjKV, E, w.proj_v_sc_t, nullptr);
+                }
                 const uint16_t* out_sc = reinterpret_cast<const uint16_t*>(w.out + (size_t) E * 3072);
-                prefill::q8::transpose_scales(out_sc, E, 3072, w.out_sc_t, nullptr);
+                if (blackwell()) prefill::q8::transpose_scales(out_sc, E, 3072, w.out_sc_t, nullptr);
             }
             cudaDeviceSynchronize();
             cudaFree(tmp);
@@ -962,7 +1024,8 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
     }
     if (dspark_)   // DSPARK HOOK: the drafter's head folds, once the reads have landed
         if (model::Result r = dspark_->finish(head_, embd_dev_, embed_norm_, nullptr); !r.ok()) return r;
-    {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
+    if (dspark_ && dspark_->df2) dspark_->df2->head_planes = dense_planes();
+    if (dense_planes() || (dspark_ && !dspark_->df2)) {   // Repack lm_head from Q8_0 blocks to aligned q8_planes in-place (zero extra persistent VRAM).
         const int64_t V = pack_.geo.n_vocab, E = pack_.geo.n_embd;
         const size_t head_b = (size_t) V * (size_t) (E / 32 * 34);
         cudaSetDevice(device_);
@@ -1069,6 +1132,13 @@ uint64_t InklingModel::copy_stride(size_t pair) const {
     return layers_[pair / (size_t) geo().n_expert].expert_stride;
 }
 
+uint64_t InklingModel::card_copy_bytes() const {
+    uint64_t total = 0;
+    for (const size_t pair : copy_slots_) total += copy_stride(pair);
+    for (const size_t pair : loan_list_) total += copy_stride(pair);
+    return total;
+}
+
 const uint8_t* InklingModel::copy_source(size_t pair) const {
     const size_t ne = geo().n_expert, l = pair / ne, e = pair % ne;
     const LayerWeights& w = layers_[l];
@@ -1089,7 +1159,11 @@ bool InklingModel::join_placement() {
 bool InklingModel::publish_copy(size_t pair, const void* ptr) {
     const size_t ne = geo().n_expert, l = pair / ne, e = pair % ne;
     const unsigned long long addr = ptr ? (unsigned long long) ptr : 0;
-    if (basalt::core::device_copy(layers_[l].blob_table + e, &addr, sizeof(addr), cudaMemcpyHostToDevice) == cudaSuccess) return true;
+    const LayerWeights& w = layers_[l];
+    // the prompt's slot table too (a RAM slot; the second card's experts have no paid copy)
+    const bool slot_ok = !w.slot_copy || spill_.slot.empty() ||
+                         basalt::core::device_copy(w.slot_copy + spill_.slot[l][e], &addr, sizeof(addr), cudaMemcpyHostToDevice) == cudaSuccess;
+    if (slot_ok && basalt::core::device_copy(w.blob_table + e, &addr, sizeof(addr), cudaMemcpyHostToDevice) == cudaSuccess) return true;
     wedge();
     basalt::log::error("basalt inkling2", "an expert copy table update failed; restart the engine");
     return false;
@@ -1248,7 +1322,7 @@ uint64_t InklingModel::cpu_layers() const {
     return mask;
 }
 
-bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer) const {
+bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_peer, bool in_place) const {
     const LayerWeights& w = layers_[(size_t) l];
     if (wedged() || loaned() > 0) return false;   // a loan lives in the staging: a read takes it back first
     if (w.n_spill == 0) return true;
@@ -1263,7 +1337,14 @@ bool InklingModel::stage(int l, const uint8_t* want, void* stream, bool with_pee
                 has[(size_t) (s - keep)] = card[(size_t) (s - keep)] != nullptr;
             }
     const cudaStream_t st = (cudaStream_t) stream;
-    for (const StageOp& op : stage_plan(n, has.data(), want ? want + keep : nullptr, keep > 0)) {
+    const uint8_t* wanted = want ? want + keep : nullptr;
+    std::vector<uint8_t> ram_only;   // in place: the wanted slots without a copy (the products read the copies there)
+    if (in_place && layer_copies_[(size_t) l] > 0) {
+        ram_only.resize((size_t) w.n_spill);
+        for (int j = 0; j < w.n_spill; ++j) ram_only[(size_t) j] = (!wanted || wanted[j]) && !has[(size_t) j];
+        wanted = ram_only.data();
+    }
+    for (const StageOp& op : stage_plan(n, has.data(), wanted, keep > 0)) {
         uint8_t* dst = w.experts + (uint64_t) (keep + op.slot) * w.expert_stride;
         const cudaError_t e =
             op.kind == StageOp::Guard ? cudaMemsetAsync(dst, 0, kSlotGuard, st)

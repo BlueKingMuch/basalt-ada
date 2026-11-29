@@ -30,6 +30,27 @@ __device__ __forceinline__ void int8_scales(const float (&v)[4], float f, int la
     for (int m = 8; m; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
     scale[lane >> 4] = __half2float(__float2half_rn(a / 127.f));
 }
+// --kv i8v4: one scale for a full visit's key row (in both of `scale`), so the tensor cores' Q K^T takes one integer sum a
+// score
+__device__ __forceinline__ void int8_scale_row(const float (&v)[4], float f, float (&scale)[2]) {
+    float a = 0.f;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) a = fmaxf(a, fabsf(v[u] * f));
+    scale[0] = scale[1] = __half2float(__float2half_rn(warp_max(a) / 127.f));
+}
+// ... and the row of head g at cell c into i8v4's blocks (kernels.hpp): the lane's four values (channels 4 lane ..) as one
+// word of codes, rounded as store_kv rounds them, the scale s by lane 0
+__device__ __forceinline__ void store_i8v4(void* cache, int64_t c, int g, int lane, const float (&v)[4], float s) {
+    uint32_t w = 0;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int q = s > 0.f ? max(-127, min(127, __float2int_rn(v[u] / s))) : 0;
+        w |= (uint32_t) (q & 0xFF) << (8 * u);
+    }
+    uint8_t* base = static_cast<uint8_t*>(cache);
+    *reinterpret_cast<uint32_t*>(base + i8v4_row(c, g) + 4 * lane) = w;
+    if (lane == 0) *reinterpret_cast<__half*>(base + i8v4_scale(c, g)) = __float2half_rn(s);
+}
 
 __device__ __forceinline__ float tau_of(int p, float floor_, float alpha) {
     return 1.f + alpha * logf(fmaxf((float) (p + 1) / floor_, 1.f));
@@ -105,7 +126,8 @@ __device__ __forceinline__ void kv_row(const AttnPrep& a, int r, int pr, int g, 
     }
     ss = warp_sum(ss);
     f = w == 0 ? fminf(a.qk_clip / (sqrtf(ss) + 1e-6f), 1.f) : rsqrtf(ss / (float) kHeadDim + a.eps);
-    if (a.int8) int8_scales(val, f, lane, scale);
+    if (a.int8 && a.v_q4) int8_scale_row(val, f, scale);   // the keys (4-bit values take no INT8 scale)
+    else if (a.int8) int8_scales(val, f, lane, scale);
 }
 
 // kv_row for the n (1..N) consecutive rows r0.. at positions pr0.., every input loaded before the first sum (a row's older

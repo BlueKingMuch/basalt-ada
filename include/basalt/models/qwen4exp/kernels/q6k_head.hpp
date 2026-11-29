@@ -38,7 +38,7 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
 size_t q6k_vproxy_bytes(int64_t n);
 void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream);
 
-/// The two-stage verify head for 1..8 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
+/// The two-stage verify head for 1..16 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
 /// for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly (the bits of
 /// q6k_head_mmvq), however many there are, so a column's logits do not depend on the other columns.  The sampler's
 /// top-k list and the argmax come from the exact rows; the other rows keep their approximate logits, so

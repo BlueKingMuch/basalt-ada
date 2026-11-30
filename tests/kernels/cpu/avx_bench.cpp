@@ -93,10 +93,83 @@ double run_1t(const Op& op, uint8_t* blob, int reps) {
     return (double) op.bytes * reps / s / 1e9;
 }
 
+// `avx_bench pool N_EMBD N_FF GU_TYPE D_TYPE LIMIT [WORKERS]`: a decode layer's CPU share through the expert pool at a
+// model's geometry: batches of 1 to 8 cold experts (each pick another expert of an arena far larger than the caches), one
+// row each and two rows each, the batch's time from its start to its last row and the weight bytes read per second.
+int pool_bench(int argc, char** argv) {
+    if (argc < 7) {
+        std::printf("usage: avx_bench pool N_EMBD N_FF GU_TYPE D_TYPE LIMIT [WORKERS]\n");
+        return 1;
+    }
+    const int n_embd = std::atoi(argv[2]), n_ff = std::atoi(argv[3]), gu = std::atoi(argv[4]), dt = std::atoi(argv[5]);
+    const float limit = (float) std::atof(argv[6]);
+    const int workers = argc > 7 ? std::atoi(argv[7]) : (std::max)(1, (int) cpu::physical_cores(true).size());
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(gu, dt, n_embd, n_ff, f, err, limit)) {
+        std::printf("pool: %s\n", err.c_str());
+        return 1;
+    }
+    const size_t stride = (f.bytes + 4095) & ~size_t(4095);
+    const int NB = (int) ((size_t(3) << 30) / stride);   // 3 GiB of experts
+    std::vector<uint8_t> mem(stride * (size_t) NB + 4096);
+    uint8_t* base = (uint8_t*) (((uintptr_t) mem.data() + 4095) & ~uintptr_t(4095));
+    {
+        std::vector<uint8_t> gu_rows(f.down_off), d_rows(f.bytes - f.down_off);
+        fill(gu_rows, gu, ggml_type_size((ggml_type) gu), 11);
+        fill(d_rows, dt, ggml_type_size((ggml_type) dt), 12);
+        for (int e = 0; e < NB; ++e) {
+            std::memcpy(base + stride * (size_t) e, gu_rows.data(), gu_rows.size());
+            std::memcpy(base + stride * (size_t) e + f.down_off, d_rows.data(), d_rows.size());
+        }
+    }
+    constexpr int kMaxBatch = 8, kRows = 2;
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> x((size_t) n_embd);
+    std::vector<std::vector<uint8_t>> act(kRows, std::vector<uint8_t>(cpu::kNativeActBytes));
+    for (int t = 0; t < kRows; ++t) {
+        for (auto& v : x) v = nd(rng);
+        cpu::native_quant_act(f, x.data(), act[(size_t) t].data());
+    }
+    std::vector<std::vector<float>> out((size_t) kMaxBatch * kRows, std::vector<float>((size_t) n_embd));
+    cpu::ExpertPool pool(workers);
+    std::printf("pool: %s, %d workers + host, expert %.2f MB (gate/up type %d, down type %d, %d x %d, limit %g)\n",
+                cpu::cpu_name().c_str(), pool.workers(), f.bytes / 1e6, gu, dt, n_embd, n_ff, (double) limit);
+    int pick = 0;
+    auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+    for (int nt = 1; nt <= kRows; ++nt)
+        for (int nb = 1; nb <= kMaxBatch; ++nb) {
+            std::vector<cpu::ExpertJobMulti> jobs((size_t) nb);
+            std::vector<double> us;
+            for (int it = 0; it < 60; ++it) {
+                for (int e = 0; e < nb; ++e) {
+                    jobs[(size_t) e] = cpu::ExpertJobMulti{};
+                    jobs[(size_t) e].blob = base + stride * (size_t) (pick++ % NB);
+                    jobs[(size_t) e].nt = nt;
+                    for (int t = 0; t < nt; ++t) {
+                        jobs[(size_t) e].nact[t] = act[(size_t) t].data();
+                        jobs[(size_t) e].out[t] = out[(size_t) (e * kRows + t)].data();
+                    }
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                pool.start_split_multi_native(f, jobs.data(), nb);
+                pool.finish_split_multi_native();
+                us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+                std::this_thread::sleep_for(std::chrono::microseconds(300));   // the gap a layer's GPU work leaves
+            }
+            const double m = med(us);
+            std::printf("pool: %d experts x %d rows: %7.1f us a batch, %6.1f us an expert, %5.1f GB/s\n", nb, nt, m, m / nb,
+                        (double) nb * f.bytes / (m * 1e3));
+        }
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::string(argv[1]) == "pool") return pool_bench(argc, argv);
     if (argc > 1) NT = std::atoi(argv[1]);
     const int threads = argc > 2 ? std::atoi(argv[2]) : 14;
     const int E = argc > 3 ? std::atoi(argv[3]) : 96;

@@ -2,11 +2,12 @@
 //
 //     build/iq_exact_avx2_test [--bench]
 //
-// IQ1_S, IQ1_M and IQ2_XXS rows of the DeepSeek-V4.1 geometry (gate/up rows of 5120 values, down rows of 2304) on
-// random weights, on weights with every code bit set and every one clear, with saturating activations, for 1 to 8
-// tokens per call: every dot row and every gate/up row (SwiGLU limit 10 and none) must equal, bit for bit, what
-// native_gu_rows' ggml path computes from ggml's single-token AVX2 dot.  `--bench`: one thread's rate per format and
-// token count against the ggml dot, rows in cache and streamed from DRAM.
+// IQ1_S, IQ1_M, IQ2_XXS, IQ3_XXS and IQ4_XS rows of the DeepSeek-V4.1 geometry (gate/up rows of 5120 values, down rows
+// of 2304) and of Hy4-flash's (rows of 1536) on random weights, on weights with every code bit set and every one clear,
+// with saturating activations, for 1 to 8 tokens per call and row ranges that leave every pass width a remainder: every
+// dot row and every gate/up row (SwiGLU limit 10 and none) must equal, bit for bit, what native_gu_rows' ggml path
+// computes from ggml's single-token AVX2 dot.  `--bench`: one thread's rate per format and token count against the ggml
+// dot, rows in cache and streamed from DRAM.
 #include "basalt/ggml/ggml.h"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/iq_avx2.hpp"
@@ -19,6 +20,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace cpu = basalt::kernels::cpu;
@@ -55,10 +57,15 @@ double now_ms() {
 }
 
 // native_gu_rows' ggml path for one token and row (native_expert.cpp, gu_rows_ggml)
-float gu_ref(ggml_vec_dot_t dot, int n, const uint8_t* gr, const uint8_t* ur, const void* a, float limit) {
+float gu_ref(ggml_vec_dot_t dot, int n, const uint8_t* gr, const uint8_t* ur, const void* a, float limit,
+             float sg = 1.f, float su = 1.f, bool scaled = false) {
     float g = 0.f, u = 0.f;
     dot(n, &g, 0, gr, 0, a, 0, 1);
     dot(n, &u, 0, ur, 0, a, 0, 1);
+    if (scaled) {
+        g *= sg;
+        u *= su;
+    }
     if (limit > 0.f) {
         g = std::fmin(g, limit);
         u = std::fmax(std::fmin(u, limit), -limit);
@@ -76,14 +83,14 @@ int main(int argc, char** argv) {
         return 0;
     }
     int bad = 0;
-    for (const int type : {19, 29, 16}) {
+    for (const int type : {19, 29, 16, 18, 23}) {
         const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu_avx2((ggml_type) type);
         if (tr == nullptr || tr->vec_dot == nullptr || tr->vec_dot_type != GGML_TYPE_Q8_K) {
             std::printf("type %d: no AVX2 ggml dot against Q8_K\n", type);
             return 1;
         }
-        for (const int n : {5120, 2304}) {
-            const int R = 24;
+        for (const int n : {5120, 2304, 1536}) {
+            const int R = 27;   // odd: passes of four and of two rows both end in single rows
             const size_t row = ggml_row_size((ggml_type) type, n);
             size_t mismatches = 0, checked = 0;
             std::mt19937 rng(7 + (unsigned) type + (unsigned) n);
@@ -99,7 +106,8 @@ int main(int argc, char** argv) {
                 const void* ap[MAXT];
                 for (int t = 0; t < MAXT; ++t) ap[t] = act[(size_t) t].data();
                 // the reference: every token alone through ggml's dot
-                std::vector<float> dref((size_t) MAXT * R), gref((size_t) MAXT * R), gref0((size_t) MAXT * R);
+                constexpr float kSg = 0.73f, kSu = -1.19f;
+                std::vector<float> dref((size_t) MAXT * R), gref((size_t) MAXT * R), gref0((size_t) MAXT * R), grefs((size_t) MAXT * R);
                 for (int t = 0; t < MAXT; ++t)
                     for (int r = 0; r < R; ++r) {
                         float s = 0.f;
@@ -109,27 +117,35 @@ int main(int argc, char** argv) {
                                                           w.data() + (size_t) (R + r) * row, ap[t], kLimit);
                         gref0[(size_t) t * R + r] = gu_ref(tr->vec_dot, n, w.data() + (size_t) r * row,
                                                            w.data() + (size_t) (R + r) * row, ap[t], 0.f);
+                        grefs[(size_t) t * R + r] = gu_ref(tr->vec_dot, n, w.data() + (size_t) r * row,
+                                                           w.data() + (size_t) (R + r) * row, ap[t], kLimit, kSg, kSu, true);
                     }
                 for (int nt = 1; nt <= MAXT; ++nt) {
-                    std::vector<float> d((size_t) nt * R), g((size_t) nt * R), g0((size_t) nt * R);
+                    std::vector<float> d((size_t) nt * R), g((size_t) nt * R), g0((size_t) nt * R), gs((size_t) nt * R);
                     float* dp[MAXT];
                     float* gp[MAXT];
                     float* g0p[MAXT];
+                    float* gsp[MAXT];
                     for (int t = 0; t < nt; ++t) {
                         dp[t] = d.data() + (size_t) t * R;
                         gp[t] = g.data() + (size_t) t * R;
                         g0p[t] = g0.data() + (size_t) t * R;
+                        gsp[t] = gs.data() + (size_t) t * R;
                     }
-                    cpu::iq_exact_256_down_rows(type, w.data(), row, n, ap, nt, dp, 0, R);
-                    cpu::iq_exact_256_gu_rows(type, w.data(), row, (size_t) R * row, n, 1.f, 1.f, false, kLimit, ap, nt, gp, 0, R);
-                    cpu::iq_exact_256_gu_rows(type, w.data(), row, (size_t) R * row, n, 1.f, 1.f, false, 0.f, ap, nt, g0p, 0, R);
+                    for (const auto [a, b] : {std::pair<int, int>{0, 5}, {5, R}}) {   // two ranges: a call that starts past row 0
+                        cpu::iq_exact_256_down_rows(type, w.data(), row, n, ap, nt, dp, a, b);
+                        cpu::iq_exact_256_gu_rows(type, w.data(), row, (size_t) R * row, n, 1.f, 1.f, false, kLimit, ap, nt, gp, a, b);
+                        cpu::iq_exact_256_gu_rows(type, w.data(), row, (size_t) R * row, n, 1.f, 1.f, false, 0.f, ap, nt, g0p, a, b);
+                        cpu::iq_exact_256_gu_rows(type, w.data(), row, (size_t) R * row, n, kSg, kSu, true, kLimit, ap, nt, gsp, a, b);
+                    }
                     for (int t = 0; t < nt; ++t)
                         for (int r = 0; r < R; ++r) {
                             const size_t k = (size_t) t * R + r;
                             mismatches += std::memcmp(&d[k], &dref[k], 4) != 0;
                             mismatches += std::memcmp(&g[k], &gref[k], 4) != 0;
                             mismatches += std::memcmp(&g0[k], &gref0[k], 4) != 0;
-                            checked += 3;
+                            mismatches += std::memcmp(&gs[k], &grefs[k], 4) != 0;
+                            checked += 4;
                         }
                 }
             }
@@ -137,13 +153,13 @@ int main(int argc, char** argv) {
             bad += mismatches != 0;
         }
     }
-    if (bench) {
-        for (const int type : {19, 29, 16}) {
+    if (bench) {   // the limited layers' formats at their models' row widths: plain rows, then gate/up rows with the limit
+        for (const auto [type, n] : {std::pair<int, int>{19, 5120}, {29, 5120}, {16, 5120}, {18, 1536}, {23, 1536}}) {
             const ggml_type_traits_cpu* tr = ggml_get_type_traits_cpu_avx2((ggml_type) type);
-            const int n = 5120;
             const size_t row = ggml_row_size((ggml_type) type, n);
             for (const bool stream : {false, true}) {
-                const int R = stream ? (int) ((256u << 20) / row) : 32;   // 256 MiB streamed, or 32 rows in cache
+                const int R = (stream ? (int) ((256u << 20) / row) : 32) & ~1;   // 256 MiB streamed, or 32 rows in cache
+                const int H = R / 2;                                              // gate rows, then as many up rows
                 std::vector<uint8_t> w((size_t) R * row);
                 fill(w, type, 42, 0);
                 std::vector<std::vector<uint8_t>> act(4, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_K, n)));
@@ -159,7 +175,7 @@ int main(int argc, char** argv) {
                 float* op[4] = {out.data(), out.data() + R, out.data() + 2 * R, out.data() + 3 * R};
                 const int reps = stream ? 4 : 2000;
                 for (const int nt : {1, 2, 4}) {
-                    double best_g = 1e30, best_e = 1e30;
+                    double best_g = 1e30, best_e = 1e30, best_gg = 1e30, best_ge = 1e30;
                     for (int pass = 0; pass < 3; ++pass) {
                         double t0 = now_ms();
                         for (int k = 0; k < reps; ++k)
@@ -169,10 +185,21 @@ int main(int argc, char** argv) {
                         t0 = now_ms();
                         for (int k = 0; k < reps; ++k) cpu::iq_exact_256_down_rows(type, w.data(), row, n, ap, nt, op, 0, R);
                         best_e = std::fmin(best_e, now_ms() - t0);
+                        t0 = now_ms();
+                        for (int k = 0; k < reps; ++k)
+                            for (int r = 0; r < H; ++r)
+                                for (int t = 0; t < nt; ++t)
+                                    op[t][r] = gu_ref(tr->vec_dot, n, w.data() + (size_t) r * row, w.data() + (size_t) (H + r) * row, ap[t], kLimit);
+                        best_gg = std::fmin(best_gg, now_ms() - t0);
+                        t0 = now_ms();
+                        for (int k = 0; k < reps; ++k)
+                            cpu::iq_exact_256_gu_rows(type, w.data(), row, (size_t) H * row, n, 1.f, 1.f, false, kLimit, ap, nt, op, 0, H);
+                        best_ge = std::fmin(best_ge, now_ms() - t0);
                     }
                     const double bytes = (double) reps * R * row;
-                    std::printf("bench type %2d %s nt %d: ggml %6.2f GB/s, exact %6.2f GB/s of weights (x%.2f)\n", type,
-                                stream ? "DRAM " : "cache", nt, bytes / best_g / 1e6, bytes / best_e / 1e6, best_g / best_e);
+                    std::printf("bench type %2d n %4d %s nt %d: rows ggml %6.2f GB/s, exact %6.2f GB/s (x%.2f); gate/up ggml %6.2f GB/s, "
+                                "exact %6.2f GB/s of weights (x%.2f)\n", type, n, stream ? "DRAM " : "cache", nt, bytes / best_g / 1e6,
+                                bytes / best_e / 1e6, best_g / best_e, bytes / best_gg / 1e6, bytes / best_ge / 1e6, best_gg / best_ge);
                 }
             }
         }

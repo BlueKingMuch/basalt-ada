@@ -8,8 +8,9 @@
 // (iq_exact_avx2_test checks it).  The decode is leaner than ggml's too: grid rows load straight into vector registers,
 // a block's eight scales come from one vector expression, and the IQ1_S shift term sums its eight groups at once.
 //
-// Formats: IQ1_S (19), IQ1_M (29), IQ2_XXS (16).
+// Formats: IQ1_S (19), IQ1_M (29), IQ2_XXS (16) here; IQ3_XXS (18) and IQ4_XS (23) through iq_avx2's exact passes.
 #include "basalt/kernels/cpu/iq_exact_avx2.hpp"
+#include "basalt/kernels/cpu/iq_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -353,10 +354,17 @@ void dot_rows_k(int k, const uint8_t* w, size_t row_bytes, int nb, const void* c
 
 }  // namespace
 
-bool iq_exact_256_supported(int type) noexcept { return type == 19 || type == 29 || type == 16; }
+// IQ3_XXS (18) and IQ4_XS (23) take iq_avx2's exact multi-row passes.
+static constexpr bool takes_row_passes(int type) noexcept { return type == 18 || type == 23; }
+
+bool iq_exact_256_supported(int type) noexcept { return type == 19 || type == 29 || type == 16 || takes_row_passes(type); }
 
 void iq_exact_256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
                           bool scaled, float limit, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    if (takes_row_passes(type)) {
+        iq_exact_256_limit_gu_rows(type, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
+        return;
+    }
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int k = nt - t0 < 4 ? nt - t0 : 4;
@@ -371,6 +379,10 @@ void iq_exact_256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t u
 
 void iq_exact_256_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                             float* const* out, int r0, int r1) {
+    if (takes_row_passes(type)) {
+        iq_exact_256_rows(type, w, row_bytes, n, act, nt, out, r0, r1);
+        return;
+    }
     const int nb = n / QK_K;
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int k = nt - t0 < 4 ? nt - t0 : 4;

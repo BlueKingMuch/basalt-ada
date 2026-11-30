@@ -300,6 +300,8 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// The expert at place `r` of the layer's routing order (the profile's, the most routed first; the file's own without one).
+    int ranked(int layer, int r) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
@@ -414,7 +416,6 @@ private:
     std::string peer_main() const override;
     float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
-    int ranked(int layer, int r) const;
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
     void seed_copies(int64_t n, bool base_shares = false);

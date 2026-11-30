@@ -17,6 +17,7 @@
 #include <limits>
 
 #include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/swiglu.hpp"
 
 #define BASALT_IQ_VNNI 0
 #define BASALT_IQ_BMI2 0
@@ -107,6 +108,13 @@ void iq_exact_256_rows(int type, const uint8_t* w, size_t row_bytes, int n, cons
     static const bool vnni = cpu_avxvnni_ok();
     if (vnni) iq_exact_256_rows_vnni(type, w, row_bytes, n, act, nt, out, r0, r1);
     else iq_exact_256_rows_base(type, w, row_bytes, n, act, nt, out, r0, r1);
+}
+
+void iq_exact_256_limit_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su,
+                                bool scaled, float limit, const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    static const bool vnni = cpu_avxvnni_ok();
+    if (vnni) iq_exact_256_limit_gu_rows_vnni(type, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
+    else iq_exact_256_limit_gu_rows_base(type, blob, gu_row, up_off, n, sg, su, scaled, limit, act, nt, ff, r0, r1);
 }
 
 bool iq4nl256_fits(int n) noexcept { return n > 0 && n % QK4_NL == 0 && n / QK4_NL <= iq4nl_max_blocks; }

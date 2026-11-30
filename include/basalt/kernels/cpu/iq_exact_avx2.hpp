@@ -1,6 +1,6 @@
-// include/basalt/kernels/cpu/iq_exact_avx2.hpp - exact multi-token rows of IQ1_S, IQ1_M and IQ2_XXS experts in
-// 256-bit lanes: every token's result is bit for bit ggml-cpu's single-token AVX2 dot, the weights are decoded once for
-// up to four tokens.  For the limited-SwiGLU layers on CPUs without AVX-512, where the experts took ggml's dot.
+// include/basalt/kernels/cpu/iq_exact_avx2.hpp - exact multi-token rows of IQ1_S, IQ1_M, IQ2_XXS, IQ3_XXS and IQ4_XS
+// experts in 256-bit lanes: every token's result is bit for bit ggml-cpu's single-token AVX2 dot, the weights are decoded
+// once for up to four tokens.  For the limited-SwiGLU layers on CPUs without AVX-512, where the experts took ggml's dot.
 #pragma once
 
 #include <cstddef>

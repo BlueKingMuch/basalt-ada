@@ -53,6 +53,68 @@ __global__ void plain_partial_kernel(const float* __restrict__ x, const float* _
     }
 }
 
+// The same partials as plain_partial_kernel, every mix and kTok tokens a block: a thread's x float4s are read once for all
+// the mixes and its fn float4s once for the tokens. Each (token, split, mix) sum keeps plain_partial_kernel's order (a
+// thread's columns in order, the warp tree, then the warps in order from 0), so the bits are the same.
+constexpr int kTok = 8;
+constexpr int kMaxV = 2;       // float4 a thread holds per token: flat / kHcSplits / 4 <= kMaxV * kThreads
+constexpr int kTokMin = 64;    // tokens from which hc_mixes_plain takes this kernel
+template <int NM>
+__global__ void __launch_bounds__(kThreads) plain_partial_tok_kernel(const float* __restrict__ x, const float* __restrict__ fn,
+                                                                     int flat, float* __restrict__ ws) {
+    __shared__ float red[NM + 1][kTok][kThreads / 32];
+    const int split = blockIdx.x, t0 = blockIdx.y * kTok;
+    const int len = flat / kHcSplits, base = split * len, n4 = len / 4;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    float4 xv[kTok][kMaxV];
+#pragma unroll
+    for (int t = 0; t < kTok; ++t) {
+        float ss = 0.f;
+#pragma unroll
+        for (int c = 0; c < kMaxV; ++c) {
+            const int i = threadIdx.x + c * kThreads;
+            if (i < n4) {
+                const float4 a = reinterpret_cast<const float4*>(x + (size_t) (t0 + t) * flat + base)[i];
+                xv[t][c] = a;
+                ss = fmaf(a.x, a.x, ss); ss = fmaf(a.y, a.y, ss); ss = fmaf(a.z, a.z, ss); ss = fmaf(a.w, a.w, ss);
+            }
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) red[NM][t][warp] = ss;
+    }
+    for (int mix = 0; mix < NM; ++mix) {
+        const float4* wv = reinterpret_cast<const float4*>(fn + (size_t) mix * flat + base);
+        float4 w[kMaxV];
+#pragma unroll
+        for (int c = 0; c < kMaxV; ++c) {
+            const int i = threadIdx.x + c * kThreads;
+            if (i < n4) w[c] = wv[i];
+        }
+#pragma unroll
+        for (int t = 0; t < kTok; ++t) {
+            float dot = 0.f;
+#pragma unroll
+            for (int c = 0; c < kMaxV; ++c) {
+                const int i = threadIdx.x + c * kThreads;
+                if (i < n4) {
+                    const float4 a = xv[t][c];
+                    dot = fmaf(a.x, w[c].x, dot); dot = fmaf(a.y, w[c].y, dot); dot = fmaf(a.z, w[c].z, dot); dot = fmaf(a.w, w[c].w, dot);
+                }
+            }
+            dot = warp_sum(dot);
+            if (lane == 0) red[mix][t][warp] = dot;
+        }
+    }
+    __syncthreads();
+    for (int k = threadIdx.x; k < (NM + 1) * kTok; k += kThreads) {
+        const int t = k / (NM + 1), mix = k % (NM + 1);
+        float r = 0.f;
+#pragma unroll
+        for (int i = 0; i < kThreads / 32; ++i) r += red[mix][t][i];
+        ws[((size_t) (t0 + t) * kHcSplits + split) * (NM + 1) + mix] = r;
+    }
+}
+
 __device__ __forceinline__ float sigmoidf(float v) { return 1.f / (1.f + expf(-v)); }
 
 // One token, one warp: lane m owns mix m.
@@ -86,7 +148,17 @@ void hc_mixes_plain(const float* x, const float* hc_fn, const float* hc_scale, c
     const int flat = kHcMult * a.n_embd;
     if (flat % (kHcSplits * 4) || (n_mix != 8 && n_mix != 4)) throw std::invalid_argument("hc_mixes_plain: geometry");
     cudaStream_t st = (cudaStream_t) stream;
-    plain_partial_kernel<<<dim3(kHcSplits, n_mix, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, n_mix, workspace);
+    if (n_tokens >= kTokMin && flat / kHcSplits / 4 <= kMaxV * kThreads) {
+        const int full = n_tokens / kTok, rem = n_tokens - full * kTok;   // whole blocks, then the tail a token a block
+        if (n_mix == 8) plain_partial_tok_kernel<8><<<dim3(kHcSplits, full), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
+        else plain_partial_tok_kernel<4><<<dim3(kHcSplits, full), kThreads, 0, st>>>(x, hc_fn, flat, workspace);
+        if (rem)
+            plain_partial_kernel<<<dim3(kHcSplits, n_mix, rem), kThreads, 0, st>>>(
+                x + (size_t) full * kTok * flat, hc_fn, flat, n_mix,
+                workspace + (size_t) full * kTok * kHcSplits * (n_mix + 1));
+    } else {
+        plain_partial_kernel<<<dim3(kHcSplits, n_mix, n_tokens), kThreads, 0, st>>>(x, hc_fn, flat, n_mix, workspace);
+    }
     plain_coef_kernel<<<n_tokens, 32, 0, st>>>(workspace, hc_scale, hc_base, flat, n_mix, a.rms_eps, a.hc_eps,
                                                a.magnitude, coef, hc_plain_coef_stride(n_mix));
     if (!stream) cudaStreamSynchronize(nullptr);

@@ -91,6 +91,30 @@ inline float hsum8_ggml(__m256 v) {
     return _mm_cvtss_f32(r);
 }
 
+// A row's dot from its eight float lanes and the format's factor `k`. Exact: ggml's own steps, the factor after its sum
+// (the lanes were scaled without it); else the lanes carry the factor already.
+template <bool Exact>
+inline float row_sum(__m256 v, float k) {
+    if constexpr (Exact) return k * hsum8_ggml(v);
+    else return hsum8(v);
+}
+
+// A gate/up row's hidden value from its two dots. Exact: optional per-expert `sg`/`su` scales when `scaled` is set, then the
+// layer's SwiGLU as native_gu_rows' ggml path takes it (a `limit` > 0 caps the gate at it and clamps the up value to +-limit
+// first); else the plain SwiGLU.
+template <bool Exact>
+inline float gu_value(float g, float u, float sg, float su, bool scaled, float limit) {
+    if constexpr (Exact) {
+        if (scaled) {
+            g *= sg;
+            u *= su;
+        }
+        return swiglu(SwiGlu{limit, 0.f, 0.f, false}, g, u);
+    } else {
+        return (g / (1.f + std::exp(-g))) * u;
+    }
+}
+
 // The int16 products of a maddubs times a scale, summed in pairs into the int32 accumulator: one `madd` and one `add`,
 // or the single AVX-VNNI instruction that is exactly that (no saturation in either).
 inline __m256i iq_acc(__m256i acc, __m256i prod16, __m256i scale16) {
@@ -1126,9 +1150,11 @@ inline void iq4xs_unpack_scales(const uint8_t* blk, __m128i m4_128, __m128i sh_m
     _mm_store_si128((__m128i*) scl, _mm_sub_epi16(_mm_or_si128(lo4, hi2), sc_bias));
 }
 
-template <int R, int NT>
+// Exact (here and in the passes below): every row's float steps are ggml's single-token dot's, so each token's dot is that
+// dot bit for bit, and a gate/up row takes the layer's SwiGLU with `limit`.
+template <int R, int NT, bool Exact = false>
 inline void iq4xs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const block_q8_K* const* y,
-                          float* const* ff, int r) {
+                          float* const* ff, int r, float sg = 1.f, float su = 1.f, bool scaled = false, float limit = 0.f) {
     const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
     const __m256i abs_vals = _mm256_sign_epi8(values, values);
     const __m256i sgn_vals = _mm256_sign_epi8(_mm256_set1_epi8(1), values);
@@ -1209,16 +1235,12 @@ inline void iq4xs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, int
     }
 
     for (int t = 0; t < NT; ++t) {
-        const float g = hsum8(fg0[t]), u = hsum8(fu0[t]);
-        ff[t][r] = (g / (1.f + std::exp(-g))) * u;
-        if constexpr (R == 2) {
-            const float g_1 = hsum8(fg1[t]), u_1 = hsum8(fu1[t]);
-            ff[t][r + 1] = (g_1 / (1.f + std::exp(-g_1))) * u_1;
-        }
+        ff[t][r] = gu_value<Exact>(row_sum<Exact>(fg0[t], 1.f), row_sum<Exact>(fu0[t], 1.f), sg, su, scaled, limit);
+        if constexpr (R == 2) ff[t][r + 1] = gu_value<Exact>(row_sum<Exact>(fg1[t], 1.f), row_sum<Exact>(fu1[t], 1.f), sg, su, scaled, limit);
     }
 }
 
-template <int R, int NT>
+template <int R, int NT, bool Exact = false>
 inline void iq4xs_dot_pass(const uint8_t* w, size_t row_bytes, int nb, const block_q8_K* const* y, float* const* out,
                            int r) {
     const __m256i values = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kvalues_iq4nl));
@@ -1303,27 +1325,27 @@ inline void iq4xs_dot_pass(const uint8_t* w, size_t row_bytes, int nb, const blo
     }
 
     for (int t = 0; t < NT; ++t) {
-        out[t][r] = hsum8(f0[t]);
-        if constexpr (R > 1) out[t][r + 1] = hsum8(f1[t]);
-        if constexpr (R > 2) { out[t][r + 2] = hsum8(f2[t]); out[t][r + 3] = hsum8(f3[t]); }
+        out[t][r] = row_sum<Exact>(f0[t], 1.f);
+        if constexpr (R > 1) out[t][r + 1] = row_sum<Exact>(f1[t], 1.f);
+        if constexpr (R > 2) { out[t][r + 2] = row_sum<Exact>(f2[t], 1.f); out[t][r + 3] = row_sum<Exact>(f3[t], 1.f); }
     }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 void iq4xs_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                   float* const* ff, int r0, int r1) {
+                   float* const* ff, int r0, int r1, float sg = 1.f, float su = 1.f, bool scaled = false, float limit = 0.f) {
     const block_q8_K* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
     const int nb = n / QK_K;
     constexpr int R = NT <= 2 ? 2 : 1;
     int r = r0;
-    for (; r + R <= r1; r += R) iq4xs_gu_pass<R, NT>(blob, gu_row, up_off, nb, y, ff, r);
+    for (; r + R <= r1; r += R) iq4xs_gu_pass<R, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
     if constexpr (R > 1) {
-        for (; r < r1; ++r) iq4xs_gu_pass<1, NT>(blob, gu_row, up_off, nb, y, ff, r);
+        for (; r < r1; ++r) iq4xs_gu_pass<1, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
     }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 void iq4xs_dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
                     int r0, int r1) {
     const block_q8_K* y[NT];
@@ -1331,9 +1353,9 @@ void iq4xs_dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     const int nb = n / QK_K;
     constexpr int R = NT == 1 ? 4 : (NT <= 3 ? 2 : 1);
     int r = r0;
-    for (; r + R <= r1; r += R) iq4xs_dot_pass<R, NT>(w, row_bytes, nb, y, out, r);
+    for (; r + R <= r1; r += R) iq4xs_dot_pass<R, NT, Exact>(w, row_bytes, nb, y, out, r);
     if constexpr (R > 1) {
-        for (; r < r1; ++r) iq4xs_dot_pass<1, NT>(w, row_bytes, nb, y, out, r);
+        for (; r < r1; ++r) iq4xs_dot_pass<1, NT, Exact>(w, row_bytes, nb, y, out, r);
     }
 }
 
@@ -1408,13 +1430,14 @@ inline void iq3xxs_half_load(const uint32_t* grid, const uint8_t* q, __m256i fsb
     if constexpr (NT > 3) acci[3] = iq_acc(acci[3], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[3][i].qs + yoff)), sgn)), sc);
 }
 
-template <int R, int NT>
+template <int R, int NT, bool Exact = false>
 inline void iq3xxs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, int nb, const block_q8_K* const* y,
-                           float* const* ff, int r) {
+                           float* const* ff, int r, float sg = 1.f, float su = 1.f, bool scaled = false, float limit = 0.f) {
     const uint32_t* const grid = iq3xxs_grid;
     const __m256i bsel = _mm256_load_si256((const __m256i*) k_iq3xxs_bsel);
     const __m256i bhelp = _mm256_load_si256((const __m256i*) k_iq3xxs_bhelp);
     const __m256i one8 = _mm256_set1_epi8(1);
+    const float kd = Exact ? 1.f : Fmt32<18>::K;   // the format's factor on each block's scale, or after the row's sum
 
     const uint8_t* g0 = blob + (size_t) r * gu_row;
     const uint8_t* u0 = g0 + up_off;
@@ -1454,7 +1477,7 @@ inline void iq3xxs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, in
                     iq3xxs_half_load<NT>(grid, g0 + boff + 2 + 8 * H, fg0_h, shuf, bsel, one8, sg0[H], y, i, 32 * H, ag0);
                 }
             }
-            const float dxg0 = h2f(u16(g0 + boff)) * Fmt32<18>::K;
+            const float dxg0 = h2f(u16(g0 + boff)) * kd;
             for (int t = 0; t < NT; ++t)
                 fg0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxg0 * y[t][i].d), _mm256_cvtepi32_ps(ag0[t]), fg0[t]);
 
@@ -1467,7 +1490,7 @@ inline void iq3xxs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, in
                     iq3xxs_half_load<NT>(grid, u0 + boff + 2 + 8 * H, fu0_h, shuf, bsel, one8, su0[H], y, i, 32 * H, au0);
                 }
             }
-            const float dxu0 = h2f(u16(u0 + boff)) * Fmt32<18>::K;
+            const float dxu0 = h2f(u16(u0 + boff)) * kd;
             for (int t = 0; t < NT; ++t)
                 fu0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxu0 * y[t][i].d), _mm256_cvtepi32_ps(au0[t]), fu0[t]);
         } else {
@@ -1514,16 +1537,16 @@ inline void iq3xxs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, in
                 }
             }
 
-            const float dxg0 = h2f(u16(g0 + boff)) * Fmt32<18>::K;
-            const float dxu0 = h2f(u16(u0 + boff)) * Fmt32<18>::K;
+            const float dxg0 = h2f(u16(g0 + boff)) * kd;
+            const float dxu0 = h2f(u16(u0 + boff)) * kd;
             for (int t = 0; t < NT; ++t) {
                 const float yd = y[t][i].d;
                 fg0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxg0 * yd), _mm256_cvtepi32_ps(ag0[t]), fg0[t]);
                 fu0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxu0 * yd), _mm256_cvtepi32_ps(au0[t]), fu0[t]);
             }
             if constexpr (R == 2) {
-                const float dxg1 = h2f(u16(g1 + boff)) * Fmt32<18>::K;
-                const float dxu1 = h2f(u16(u1 + boff)) * Fmt32<18>::K;
+                const float dxg1 = h2f(u16(g1 + boff)) * kd;
+                const float dxu1 = h2f(u16(u1 + boff)) * kd;
                 for (int t = 0; t < NT; ++t) {
                     const float yd = y[t][i].d;
                     fg1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dxg1 * yd), _mm256_cvtepi32_ps(ag1[t]), fg1[t]);
@@ -1533,23 +1556,21 @@ inline void iq3xxs_gu_pass(const uint8_t* blob, size_t gu_row, size_t up_off, in
         }
     }
 
+    constexpr float K = Fmt32<18>::K;
     for (int t = 0; t < NT; ++t) {
-        const float g = hsum8(fg0[t]), u = hsum8(fu0[t]);
-        ff[t][r] = (g / (1.f + std::exp(-g))) * u;
-        if constexpr (R == 2) {
-            const float g_1 = hsum8(fg1[t]), u_1 = hsum8(fu1[t]);
-            ff[t][r + 1] = (g_1 / (1.f + std::exp(-g_1))) * u_1;
-        }
+        ff[t][r] = gu_value<Exact>(row_sum<Exact>(fg0[t], K), row_sum<Exact>(fu0[t], K), sg, su, scaled, limit);
+        if constexpr (R == 2) ff[t][r + 1] = gu_value<Exact>(row_sum<Exact>(fg1[t], K), row_sum<Exact>(fu1[t], K), sg, su, scaled, limit);
     }
 }
 
-template <int R, int NT>
+template <int R, int NT, bool Exact = false>
 inline void iq3xxs_dot_pass(const uint8_t* w, size_t row_bytes, int nb, const block_q8_K* const* y, float* const* out,
                             int r) {
     const uint32_t* const grid = iq3xxs_grid;
     const __m256i bsel = _mm256_load_si256((const __m256i*) k_iq3xxs_bsel);
     const __m256i bhelp = _mm256_load_si256((const __m256i*) k_iq3xxs_bhelp);
     const __m256i one8 = _mm256_set1_epi8(1);
+    const float kd = Exact ? 1.f : Fmt32<18>::K;
 
     const uint8_t* r0 = w + (size_t) r * row_bytes;
     const uint8_t* r1 = r0 + row_bytes;
@@ -1621,17 +1642,17 @@ inline void iq3xxs_dot_pass(const uint8_t* w, size_t row_bytes, int nb, const bl
             }
         }
 
-        const float dx0 = h2f(u16(r0 + boff)) * Fmt32<18>::K;
+        const float dx0 = h2f(u16(r0 + boff)) * kd;
         for (int t = 0; t < NT; ++t)
             f0[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx0 * y[t][i].d), _mm256_cvtepi32_ps(a0[t]), f0[t]);
         if constexpr (R > 1) {
-            const float dx1 = h2f(u16(r1 + boff)) * Fmt32<18>::K;
+            const float dx1 = h2f(u16(r1 + boff)) * kd;
             for (int t = 0; t < NT; ++t)
                 f1[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx1 * y[t][i].d), _mm256_cvtepi32_ps(a1[t]), f1[t]);
         }
         if constexpr (R > 2) {
-            const float dx2 = h2f(u16(r2 + boff)) * Fmt32<18>::K;
-            const float dx3 = h2f(u16(r3 + boff)) * Fmt32<18>::K;
+            const float dx2 = h2f(u16(r2 + boff)) * kd;
+            const float dx3 = h2f(u16(r3 + boff)) * kd;
             for (int t = 0; t < NT; ++t) {
                 const float yd = y[t][i].d;
                 f2[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx2 * yd), _mm256_cvtepi32_ps(a2[t]), f2[t]);
@@ -1640,14 +1661,15 @@ inline void iq3xxs_dot_pass(const uint8_t* w, size_t row_bytes, int nb, const bl
         }
     }
 
+    constexpr float K = Fmt32<18>::K;
     for (int t = 0; t < NT; ++t) {
-        out[t][r] = hsum8(f0[t]);
-        if constexpr (R > 1) out[t][r + 1] = hsum8(f1[t]);
-        if constexpr (R > 2) { out[t][r + 2] = hsum8(f2[t]); out[t][r + 3] = hsum8(f3[t]); }
+        out[t][r] = row_sum<Exact>(f0[t], K);
+        if constexpr (R > 1) out[t][r + 1] = row_sum<Exact>(f1[t], K);
+        if constexpr (R > 2) { out[t][r + 2] = row_sum<Exact>(f2[t], K); out[t][r + 3] = row_sum<Exact>(f3[t], K); }
     }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 void iq3xxs_dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
                      int r0, int r1) {
     const block_q8_K* y[NT];
@@ -1655,23 +1677,23 @@ void iq3xxs_dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* cons
     const int nb = n / QK_K;
     constexpr int R = NT == 1 ? 4 : (NT <= 3 ? 2 : 1);
     int r = r0;
-    for (; r + R <= r1; r += R) iq3xxs_dot_pass<R, NT>(w, row_bytes, nb, y, out, r);
+    for (; r + R <= r1; r += R) iq3xxs_dot_pass<R, NT, Exact>(w, row_bytes, nb, y, out, r);
     if constexpr (R > 1) {
-        for (; r < r1; ++r) iq3xxs_dot_pass<1, NT>(w, row_bytes, nb, y, out, r);
+        for (; r < r1; ++r) iq3xxs_dot_pass<1, NT, Exact>(w, row_bytes, nb, y, out, r);
     }
 }
 
-template <int NT>
+template <int NT, bool Exact = false>
 void iq3xxs_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                    float* const* ff, int r0, int r1) {
+                    float* const* ff, int r0, int r1, float sg = 1.f, float su = 1.f, bool scaled = false, float limit = 0.f) {
     if constexpr (NT <= 2) {
         const block_q8_K* y[NT];
         for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
         const int nb = n / QK_K;
         constexpr int R = 2;
         int r = r0;
-        for (; r + R <= r1; r += R) iq3xxs_gu_pass<R, NT>(blob, gu_row, up_off, nb, y, ff, r);
-        for (; r < r1; ++r) iq3xxs_gu_pass<1, NT>(blob, gu_row, up_off, nb, y, ff, r);
+        for (; r + R <= r1; r += R) iq3xxs_gu_pass<R, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
+        for (; r < r1; ++r) iq3xxs_gu_pass<1, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
     } else {
         constexpr int kTile = 16;
         float ub[NT][kTile];
@@ -1679,13 +1701,10 @@ void iq3xxs_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, co
         for (int t = 0; t < NT; ++t) up[t] = ub[t];
         for (int a = r0; a < r1; a += kTile) {
             const int b = a + kTile < r1 ? a + kTile : r1;
-            iq3xxs_dot_rows<NT>(blob, gu_row, n, act, ff, a, b);
-            iq3xxs_dot_rows<NT>(blob + up_off + (size_t) a * gu_row, gu_row, n, act, up, 0, b - a);
+            iq3xxs_dot_rows<NT, Exact>(blob, gu_row, n, act, ff, a, b);
+            iq3xxs_dot_rows<NT, Exact>(blob + up_off + (size_t) a * gu_row, gu_row, n, act, up, 0, b - a);
             for (int t = 0; t < NT; ++t)
-                for (int r = a; r < b; ++r) {
-                    const float g = ff[t][r], u = ub[t][r - a];
-                    ff[t][r] = (g / (1.f + std::exp(-g))) * u;
-                }
+                for (int r = a; r < b; ++r) ff[t][r] = gu_value<Exact>(ff[t][r], ub[t][r - a], sg, su, scaled, limit);
         }
     }
 }
@@ -1716,10 +1735,10 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
 
 template <int TY, int NT, int M, bool Exact = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
-    if constexpr (!Exact && TY == 23 && NT <= 4) {
-        iq4xs_dot_rows<NT>(w, row_bytes, n, act, out, r0, r1);
-    } else if constexpr (!Exact && TY == 18 && M == 0 && NT <= 4) {
-        iq3xxs_dot_rows<NT>(w, row_bytes, n, act, out, r0, r1);
+    if constexpr (TY == 23 && NT <= 4) {
+        iq4xs_dot_rows<NT, Exact>(w, row_bytes, n, act, out, r0, r1);
+    } else if constexpr (TY == 18 && M == 0 && NT <= 4) {
+        iq3xxs_dot_rows<NT, Exact>(w, row_bytes, n, act, out, r0, r1);
     } else {
         const block_q8_K* y[NT];
         for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
@@ -1758,6 +1777,31 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
                 case 7: gu_rows<TY, 7, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
                 case 8: gu_rows<TY, 8, M>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1); break;
                 default: break;
+            }
+        }
+    }
+}
+
+// The exact gate/up rows of IQ3_XXS and IQ4_XS for a layer with optional per-expert `sg`/`su` scales and SwiGLU `limit`
+// (0: none), four tokens at a time.
+template <int TY>
+void gu_rows_exact_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, bool scaled,
+                      float limit, const void* const* act, float* const* ff, int r0, int r1) {
+    for (int t0 = 0; t0 < nt; t0 += 4) {
+        const int k = nt - t0 < 4 ? nt - t0 : 4;
+        if constexpr (TY == 23) {
+            switch (k) {
+                case 1: iq4xs_gu_rows<1, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 2: iq4xs_gu_rows<2, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 3: iq4xs_gu_rows<3, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                default: iq4xs_gu_rows<4, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+            }
+        } else {
+            switch (k) {
+                case 1: iq3xxs_gu_rows<1, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 2: iq3xxs_gu_rows<2, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 3: iq3xxs_gu_rows<3, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                default: iq3xxs_gu_rows<4, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
             }
         }
     }
@@ -1931,6 +1975,13 @@ void BASALT_IQ_EXPORT(iq_exact_256_rows)(int type, const uint8_t* w, size_t row_
         case 23 * 4: dot_rows_nt<23, 0, true>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
+}
+
+void BASALT_IQ_EXPORT(iq_exact_256_limit_gu_rows)(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n,
+                                                  float sg, float su, bool scaled, float limit, const void* const* act,
+                                                  int nt, float* const* ff, int r0, int r1) {
+    if (type == 23) gu_rows_exact_nt<23>(nt, blob, gu_row, up_off, n, sg, su, scaled, limit, act, ff, r0, r1);
+    else if (type == 18) gu_rows_exact_nt<18>(nt, blob, gu_row, up_off, n, sg, su, scaled, limit, act, ff, r0, r1);
 }
 
 void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, int n, const void* const* hq, int nt, float* const* out,

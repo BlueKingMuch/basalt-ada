@@ -4,6 +4,7 @@
 #include "basalt/core/vmm.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/kernels/dense_ops.hpp"
+#include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/mhc.hpp"
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -232,6 +233,83 @@ void test_add_norm_rows() {
     cudaStreamDestroy(st);
 }
 
+// gather_rows_f32: the rows named, in the order named, and nothing beyond them
+void test_gather_rows() {
+    const int W = 1536, N = 300, R = 77;
+    const std::vector<float> x = randn((size_t) N * W);
+    std::vector<int32_t> rows(R);
+    for (int i = 0; i < R; ++i) rows[(size_t) i] = (i * 53 + 7) % N;
+    float *dx = dev(x), *dy = devf((size_t) (R + 1) * W);
+    int32_t* dr = dev(rows);
+    cudaMemset(dy, 0, (size_t) (R + 1) * W * 4);
+    bk::gather_rows_f32(dx, dr, R, W, dy, nullptr);
+    cudaDeviceSynchronize();
+    const std::vector<float> y = host(dy, (size_t) (R + 1) * W);
+    bool ok = true;
+    for (int i = 0; i < R; ++i) ok = ok && std::memcmp(&y[(size_t) i * W], &x[(size_t) rows[(size_t) i] * W], (size_t) W * 4) == 0;
+    for (int i = 0; i < W; ++i) ok = ok && y[(size_t) R * W + i] == 0.f;
+    std::printf("%-30s %s\n", "gather_rows_f32", ok ? "bitwise" : "FAIL");
+    failures += !ok;
+    cudaFree(dx); cudaFree(dy); cudaFree(dr);
+}
+
+// n floats on the device: a random megabyte repeated
+float* dev_tiled(size_t n, float s = 1.f) {
+    const size_t unit = std::min<size_t>(n, (size_t) 1 << 18);
+    const std::vector<float> h = randn(unit, s);
+    float* p = devf(n);
+    basalt::core::device_copy(p, h.data(), unit * 4, cudaMemcpyHostToDevice);
+    for (size_t have = unit; have < n; have *= 2) cudaMemcpy(p + have, p, std::min(have, n - have) * 4, cudaMemcpyDeviceToDevice);
+    return p;
+}
+
+template <class F> double launch_us(cudaStream_t st, int reps, F&& f) {
+    cudaEvent_t e0, e1;
+    cudaEventCreate(&e0);
+    cudaEventCreate(&e1);
+    f();
+    cudaEventRecord(e0, st);
+    for (int i = 0; i < reps; ++i) f();
+    cudaEventRecord(e1, st);
+    cudaEventSynchronize(e1);
+    float ms = 0;
+    cudaEventElapsedTime(&ms, e0, e1);
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    return 1000.0 * ms / reps;
+}
+
+// hc_mixes_plain over a prompt chunk's tokens (several a block) against the same tokens through the kernel of few tokens, bit for
+// bit: T tokens at once (whole blocks and a remainder) and in pieces of P, and its time at a chunk's tokens.
+void test_chunk_rows() {
+    const int E = 3072, T = 150, P = 50;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    bk::HcPlainArgs a;
+    for (int n_mix : {8, 4}) {
+        const int stride = bk::hc_plain_coef_stride(n_mix);
+        float *dx = dev(randn((size_t) T * 4 * E)), *dfn = dev(randn((size_t) n_mix * 4 * E, 0.02f)), *dbase = dev(randn(n_mix, 0.5f)),
+              *dscale = dev(std::vector<float>{0.7f, 0.3f});
+        float *ws = devf(bk::hc_plain_workspace_floats(T, n_mix)), *coef = devf((size_t) T * stride), *coef_p = devf((size_t) T * stride);
+        bk::hc_mixes_plain(dx, dfn, dscale, dbase, T, n_mix, a, ws, coef, st);
+        for (int t = 0; t < T; t += P)
+            bk::hc_mixes_plain(dx + (size_t) t * 4 * E, dfn, dscale, dbase, P, n_mix, a, ws, coef_p + (size_t) t * stride, st);
+        cudaStreamSynchronize(st);
+        const std::vector<float> ha = host(coef, (size_t) T * stride), hb = host(coef_p, (size_t) T * stride);
+        const bool ok = std::memcmp(ha.data(), hb.data(), ha.size() * 4) == 0;
+        std::printf("%-30s %s\n", n_mix == 8 ? "hc_mixes_plain 150 tokens" : "hc_mixes_plain 150 (head)", ok ? "bitwise" : "FAIL");
+        failures += !ok;
+        cudaFree(dx); cudaFree(dfn); cudaFree(dbase); cudaFree(dscale); cudaFree(ws); cudaFree(coef); cudaFree(coef_p);
+    }
+    const int R = 12288;
+    float *dx = dev_tiled((size_t) R * 4 * E), *dfn = dev_tiled((size_t) 8 * 4 * E, 0.02f), *dbase = dev(randn(8, 0.5f)),
+          *dscale = dev(std::vector<float>{0.7f, 0.3f});
+    float *ws = devf(bk::hc_plain_workspace_floats(R, 8)), *coef = devf((size_t) R * bk::kHcCoef);
+    std::printf("bench: hc_mixes_plain %d tokens %.0f us\n", R,
+                launch_us(st, 10, [&] { bk::hc_mixes_plain(dx, dfn, dscale, dbase, R, 8, a, ws, coef, st); }));
+    cudaFree(dx); cudaFree(dfn); cudaFree(dbase); cudaFree(dscale); cudaFree(ws); cudaFree(coef);
+    cudaStreamDestroy(st);
+}
 void test_router() {
     const int NE = 512, E = 3072, K = 16;
     std::vector<float> x = randn(E), gate = randn((size_t) NE * E, 0.05f), bias = randn(NE, 0.3f);
@@ -1827,6 +1905,8 @@ int main() {
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     test_hc();
     test_add_norm_rows();
+    test_chunk_rows();
+    test_gather_rows();
     test_gemv();
     test_mla();
     test_router();

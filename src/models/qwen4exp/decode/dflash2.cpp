@@ -75,7 +75,7 @@ bool read_bytes_at(const bc::FileRange& range, uint64_t rel_off, void* dst, size
 #if defined(_WIN32)
     ok = _fseeki64(f, (long long) (range.offset + rel_off), SEEK_SET) == 0;
 #else
-    ok = std::fseeko(f, (off_t) (range.offset + rel_off), SEEK_SET) == 0;
+    ok = ::fseeko(f, (off_t) (range.offset + rel_off), SEEK_SET) == 0;
 #endif
     if (ok) ok = std::fread(dst, 1, bytes, f) == bytes;
     std::fclose(f);
@@ -516,7 +516,7 @@ bool QwenDflash2::load(const bc::FileRange& range, const bc::ModelGeometry& g, i
 #if defined(_WIN32)
         const bool seek_ok = _fseeki64(f, (long long) (range.offset + rel_off), SEEK_SET) == 0;
 #else
-        const bool seek_ok = std::fseeko(f, (off_t) (range.offset + rel_off), SEEK_SET) == 0;
+        const bool seek_ok = ::fseeko(f, (off_t) (range.offset + rel_off), SEEK_SET) == 0;
 #endif
         if (!seek_ok || std::fread(host_buf.data(), 1, (size_t) expect_bytes, f) != (size_t) expect_bytes) {
             err = "dflash2: failed reading tensor " + name + " from " + range.path;

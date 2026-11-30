@@ -17,6 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import (  # noqa: E402
     CONFIG_VERSION,
+    ENGINE_PATH_FLAGS,
     ENGINE_VALUE_FORMS,
     ENTRY_OPTIONS,
     MODEL_OPTIONS,
@@ -332,6 +333,29 @@ class Precedence(unittest.TestCase):
         self.assertEqual(file_words + cli_words, ["--control-vector-layer-range", "4", "44",
                                                   "--control-vector-layer-range", "1", "2"])
 
+    def test_relative_engine_paths_resolve_to_config_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "sub" / "cfg.json"
+            cfg.parent.mkdir()
+            cfg.write_text(json.dumps({
+                "version": 2,
+                "models": [{"model": "../models/m.basalt"}],
+                "engine": {
+                    "ple-gguf": "../ple/ple.gguf",
+                    "expert-profile": "p.prof",
+                    "dflash2": "../models/d.dflash2",
+                    "control-vector-scaled": "esp/vec.gguf:1.0",
+                },
+            }), encoding="utf-8")
+            cf = load_config_file(str(cfg), build_parser())
+            m = cf.models[0]
+            self.assertEqual(Path(m.path), (Path(d) / "models" / "m.basalt").resolve())
+            self.assertEqual(flag_value(m.shared_words, "--ple-gguf"), str((Path(d) / "ple" / "ple.gguf").resolve()))
+            self.assertEqual(flag_value(m.shared_words, "--expert-profile"), str((cfg.parent / "p.prof").resolve()))
+            self.assertEqual(flag_value(m.shared_words, "--dflash2"), str((Path(d) / "models" / "d.dflash2").resolve()))
+            self.assertEqual(flag_value(m.shared_words, "--control-vector-scaled"),
+                             f"{(cfg.parent / 'esp' / 'vec.gguf').resolve()}:1.0")
+
     def test_negative_value_words(self):
         _, _, _, cli_words = parse(["--vram-reserve-mib", "-1", "--x=-2"])
         self.assertEqual(cli_words, ["--vram-reserve-mib", "-1", "--x", "-2"])
@@ -615,7 +639,11 @@ class EveryOption(unittest.TestCase):
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)
             self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
-            self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
+            if takes_value and flag[2:] in ENGINE_PATH_FLAGS:
+                self.assertEqual(file_words[:1], [flag], flag)
+                self.assertEqual(Path(file_words[1]).name, "5", flag)
+            else:
+                self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")
 

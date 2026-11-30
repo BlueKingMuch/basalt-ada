@@ -68,9 +68,27 @@ def split_engine_extras(extras: list[str]) -> list[str]:
 
 # engine flags that take several values, with their form; every other engine flag takes one
 ENGINE_VALUE_FORMS = {"control-vector-layer-range": ["start", "end"]}
+# engine flags whose values are file paths resolved relative to the config file's directory
+ENGINE_PATH_FLAGS = {
+    "ple-gguf",
+    "expert-profile",
+    "dflash2",
+    "dspark-file",
+    "vision-projector",
+    "control-vector",
+    "control-vector-scaled",
+}
 
 
-def engine_words(key: str, value) -> list[str]:
+def _resolve_engine_path(name: str, value: str, here: Path) -> str:
+    if name == "control-vector-scaled":
+        p, sep, scale = value.rpartition(":")
+        if sep and p and "/" not in scale and "\\" not in scale:
+            return f"{os.path.normpath(str(here / os.path.expanduser(p)))}:{scale}"
+    return os.path.normpath(str(here / os.path.expanduser(value)))
+
+
+def engine_words(key: str, value, here: Path | None = None) -> list[str]:
     """The engine words for one config entry: a switch is true (the flag) or false (nothing), a string or number is
     one value, and a flag that takes several values (`ENGINE_VALUE_FORMS`) is a list of exactly that many. ValueError
     otherwise."""
@@ -85,10 +103,15 @@ def engine_words(key: str, value) -> list[str]:
     elif isinstance(value, list):
         raise ValueError(f"{name} takes one value, got {json.dumps(value)}")
     items = value if isinstance(value, list) else [value]
+    out: list[str] = []
     for item in items:
         if isinstance(item, bool) or not isinstance(item, (str, int, float)) or str(item).strip() == "":
             raise ValueError(f"engine.{key}: expected a string or number, or true/false for a switch, not {value!r}")
-    return [flag, *(str(item) for item in items)]
+        s = str(item)
+        if here is not None and name in ENGINE_PATH_FLAGS:
+            s = _resolve_engine_path(name, s, here)
+        out.append(s)
+    return [flag, *out]
 
 
 @dataclass
@@ -215,7 +238,7 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
         elif name in known:
             raise ValueError(f'engine.{key}: a server option, set it under "server"')
         else:
-            shared_engine[name] = engine_words(key, value)
+            shared_engine[name] = engine_words(key, value, here)
     models: list[ModelEntry] = []
     for i, entry in enumerate(entries):
         where = f"models[{i}]"
@@ -230,12 +253,12 @@ def load_config_file(path: str, ap: argparse.ArgumentParser) -> ConfigFile:
             elif name in known:
                 raise ValueError(f'{where}.{key}: a server option, set it under "server"')
             else:
-                entry_engine[name] = engine_words(key, value)
+                entry_engine[name] = engine_words(key, value, here)
         argv = [w for k, words in shared_model.items() if k not in entry_model for w in words]
         argv += [w for words in entry_model.values() for w in words]
         s_words = [w for k, words in shared_engine.items() if k not in entry_engine for w in words]
         own_words = [w for words in entry_engine.values() for w in words]
-        models.append(ModelEntry(str(here / os.path.expanduser(entry["model"])), argv, s_words, own_words))
+        models.append(ModelEntry(os.path.normpath(str(here / os.path.expanduser(entry["model"]))), argv, s_words, own_words))
     return ConfigFile(server_argv, models)
 
 

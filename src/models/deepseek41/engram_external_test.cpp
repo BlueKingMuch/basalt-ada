@@ -1,3 +1,4 @@
+#include "basalt/core/external_path.hpp"
 #include "models/deepseek41/engram_reader.hpp"
 #include "models/deepseek41/engram_rows.hpp"
 #include <array>
@@ -81,6 +82,24 @@ int main(int argc,char** argv) {
         uint32_t ids[]={16,0,7};std::vector<uint8_t> raw(3*144);
         auto ticket=reader.issue(ids,3,raw.data());require(reader.collect(ticket,err),err.c_str());
         for(int i=0;i<3;++i)require(!std::memcmp(raw.data()+i*144,source[0].data()+tables[0].weights_offset+ids[i]*144,144),"native reader regression");
+    }
+    {
+        auto root=dir/"reloc";
+        auto ds_pack=root/"AI"/"Basalt-data"/"models"/"ds.basalt";
+        auto ds_ext=root/"AI"/"Basalt-data"/"models"/"ds.engram"/"engram-layers.1"/"engram-L1.safetensors";
+        auto hy_pack=root/"AI"/"Basalt-data"/"models"/"hy4.basalt";
+        auto hy_ext=root/"AI"/"Strata-data"/"models"/"Hy4-Flash-Strata"/"Hy4-Flash-Engram-Q8.strata";
+        std::filesystem::create_directories(ds_ext.parent_path());
+        std::filesystem::create_directories(hy_ext.parent_path());
+        { std::ofstream(ds_ext,std::ios::binary)<<"x"; std::ofstream(hy_ext,std::ios::binary)<<"y"; }
+        auto r1=basalt::core::resolve_external_path(ds_pack.string(),R"(Z:\old\AI\Basalt-data\models\ds.engram\engram-layers.1\engram-L1.safetensors)");
+        require(std::filesystem::equivalent(r1,ds_ext),"relocated DeepSeek external path not resolved");
+        auto r2=basalt::core::resolve_external_path(hy_pack.string(),R"(Z:\old\AI\Strata-data\models\Hy4-Flash-Strata\Hy4-Flash-Engram-Q8.strata)");
+        require(std::filesystem::equivalent(r2,hy_ext),"relocated Hy4 external path not resolved");
+        auto r3=basalt::core::resolve_external_path(hy_pack.string(),hy_ext.string());
+        require(r3==hy_ext.string(),"existing path should be returned unchanged");
+        auto r4=basalt::core::resolve_external_path(hy_pack.string(),R"(Z:\nonexistent\missing.strata)");
+        require(r4==R"(Z:\nonexistent\missing.strata)","missing path should remain unchanged");
     }
     if(argc==3) {
         std::vector<ExternalEngramTable> real={{argv[1],384006168,3072049576ull,232},

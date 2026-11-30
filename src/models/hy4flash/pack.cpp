@@ -1,5 +1,6 @@
 // src/models/hy4flash/pack.cpp - reads the Hy4-flash pack's meta section.
 #include "models/hy4flash/pack.hpp"
+#include "basalt/core/external_path.hpp"
 
 #include <cstdlib>
 #include <sstream>
@@ -230,7 +231,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         e.row_bytes = (uint32_t) rb;
         e.row_values = (int) rv;
         if (strata) {
-            e.path = ext->s;
+            e.path = core::resolve_external_path(path, ext->s);
             e.rows_per_page = (uint32_t) rppj->u64();
             e.scaled_rows = true;
         }

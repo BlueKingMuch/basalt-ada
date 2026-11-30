@@ -1,5 +1,6 @@
 // src/models/deepseek41/pack.cpp - reads the DeepSeek-V4.1 pack's meta section.
 #include "models/deepseek41/pack.hpp"
+#include "basalt/core/external_path.hpp"
 
 #include "models/deepseek41/engram_rows.hpp"
 
@@ -234,7 +235,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
                     err = path + ": missing external Engram file range";
                     return false;
                 }
-                e.external_fp8.push_back({file->s, rows->u64(), w->u64(), s->u64()});
+                e.external_fp8.push_back({core::resolve_external_path(path, file->s), rows->u64(), w->u64(), s->u64()});
             }
         } else {
             const Json* sec_j = ej->get("section");

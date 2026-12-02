@@ -383,7 +383,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
             return;
         }
     }
-    if (!avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) && iq1_256_fits((int) f.n_embd)) {
+    // AVX2 without AVX-512: for limited IQ1_S/IQ1_M layers, iq_exact_256 processes up to 4 tokens per pass and is
+    // 13-33% faster than iq1_256 for nt <= 4 (both bit-exact with ggml); at nt >= 5, iq1_256's 8-token pass wins.
+    const bool iq1_prefer_exact_256 =
+        nt <= 4 && f.swiglu_limit > 0.f && f.gate_softcap <= 0.f && iq_exact_256_supported(f.gu_type);
+    if (!iq1_prefer_exact_256 && !avx512 && avx2 && f.tail == 0 && nt >= 2 && iq1_256_supported(f.gu_type) &&
+        iq1_256_fits((int) f.n_embd)) {
         gu_rows_iq1_256(f, blob, act, nt, ff, r0, r1);
         return;
     }
@@ -464,7 +469,10 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     float sd = 1.f;
     if (f.tail) std::memcpy(&sd, blob + f.bytes - f.tail + 8, 4);
     static const bool avx512 = cpu_avx512_ok();
-    if (!avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) && iq1_256_fits(n)) {
+    const bool iq1_prefer_exact_256_d =
+        nt <= 4 && f.swiglu_limit > 0.f && iq_exact_256_supported(f.d_type) && n % 256 == 0;
+    if (!iq1_prefer_exact_256_d && !avx512 && cpu_avx2_ok() && !f.tail && nt >= 2 && iq1_256_supported(f.d_type) &&
+        iq1_256_fits(n)) {
         iq1_256_rows(f.d_type, blob + f.down_off, f.d_row, n, hq, nt, out, r0, r1);
         return;
     }

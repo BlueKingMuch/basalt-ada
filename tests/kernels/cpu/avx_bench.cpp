@@ -123,7 +123,8 @@ int pool_bench(int argc, char** argv) {
             std::memcpy(base + stride * (size_t) e + f.down_off, d_rows.data(), d_rows.size());
         }
     }
-    constexpr int kMaxBatch = 8, kRows = 2;
+    constexpr int kMaxBatch = 8;
+    const int kRows = argc > 8 ? std::max(1, std::min(8, std::atoi(argv[8]))) : 2;
     std::mt19937 rng(5);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t) n_embd);

@@ -1803,7 +1803,9 @@ bool ExpertTier::reclaim(std::string& err, bool restore_lent) {
         }
         const int64_t mapped = cache_.mapped_bytes(), lent = cache_.full_bytes() - mapped;
         const bool all = free_b >= free_floor_ + (uint64_t) lent;
-        const int64_t room = all ? lent : free_b > reserve_ + free_floor_ ? (int64_t) (free_b - reserve_ - free_floor_) : 0;
+        // partial_lend() runs only for a copies-only VMM arena (homes_.main == 0), where lend() and full reclaim both
+        // leave free_floor_ free rather than reserve_ (beside_homes) + free_floor_.
+        const int64_t room = all ? lent : free_b > free_floor_ ? (int64_t) (free_b - free_floor_) : 0;
         std::string e;
         const bool ok = cache_.grow(all ? INT64_MAX : mapped + room, e);
         count_live();

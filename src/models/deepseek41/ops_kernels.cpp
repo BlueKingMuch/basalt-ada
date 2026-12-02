@@ -431,48 +431,33 @@ public:
             }
         }
         std::string e;
-        bool refused = false;
         const uint64_t keep = tier_ ? tier_->free_floor() : 0;
         const auto back = [&] {
+            e.clear();
             for (int il = 0; il < g_.n_layers; ++il) {
                 if (pk_[(size_t) il].empty()) continue;
+                bool refused = false;
                 if (!pk_[(size_t) il].back(rows_of(il, positions), pool, nullptr, refused, e, keep)) return false;
             }
             backed_positions_ = positions;
             return true;
         };
         if (back()) return true;
-        if (refused) {
-            pool_short_ = true;
-            err = e.empty() ? "deepseek41: the KV pool has no room for " + std::to_string(positions) + " positions" : e;
-            return false;
-        }
         if (tier_) {
             cudaDeviceSynchronize();
             // the decode copies go back a row at a time, the last first, until the caches fit
-            while (tier_->release_row()) {
+            while (tier_->release_row())
                 if (back()) return true;
-                if (refused) break;
+            tier_->shrink();
+            if (back()) return true;
+            const int64_t before = tier_->slots();
+            tier_->lend_all();
+            if (tier_->slots() < before) {   // a prompt that already lent the tier stays in charge
+                lent_here_ = true;
+                basalt::log::warn("basalt deepseek41", "the compressed caches took the VRAM tier's slots at %lld positions",
+                                  (long long) positions);
             }
-            if (!refused) {
-                tier_->shrink();
-                if (back()) return true;
-            }
-            if (!refused) {
-                const int64_t before = tier_->slots();
-                tier_->lend_all();
-                if (tier_->slots() < before) {   // a prompt that already lent the tier stays in charge
-                    lent_here_ = true;
-                    basalt::log::warn("basalt deepseek41", "the compressed caches took the VRAM tier's slots at %lld positions",
-                                      (long long) positions);
-                }
-                if (back()) return true;
-            }
-        }
-        if (refused) {
-            pool_short_ = true;
-            err = e.empty() ? "deepseek41: the KV pool has no room for " + std::to_string(positions) + " positions" : e;
-            return false;
+            if (back()) return true;
         }
         err = "deepseek41: not enough free device memory for a context of " + std::to_string(positions) +
               " tokens (" + e + "); a smaller --max-context leaves more for the expert tier";

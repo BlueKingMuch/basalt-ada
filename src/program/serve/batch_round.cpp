@@ -19,7 +19,7 @@ struct SlotWin {
     int match = 0;
     std::vector<int32_t> win, out, history;
     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
-    Clock::time_point round0;
+    Clock::time_point round0, tw0, tw1;
     basalt::model::DecodeRequest d;
     // set by slot_window_accept: the accepted drafts, the rows the slot keeps, the tokens' line, the finish reason, the
     // drafts to start next
@@ -287,6 +287,15 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
         } else if (!w.from_sfx) {
             bpolicy->observe_chances(w.chance, T, a);
         }
+    }
+    if (FILE* f = draft_log(); f != nullptr && w.solo) {
+        const auto msd = [](Clock::time_point x, Clock::time_point y) {
+            return std::chrono::duration<double, std::milli>(y - x).count();
+        };
+        std::fprintf(f, "W %d %d %d %.3f %.3f %.3f", T, a, w.from_sfx ? 1 : 0, msd(w.round0, w.tw0), msd(w.tw0, w.tw1),
+                     msd(w.tw1, Clock::now()));
+        for (int i = 0; i < T - 1; ++i) std::fprintf(f, " %.4f", (double) w.chance[i]);
+        std::fputc('\n', f);
     }
     if (fin != nullptr) end_slot(b, fin);
     std::fflush(stdout);
@@ -750,7 +759,9 @@ bool Runtime::batch_round() {
             w.round0 = Clock::now();
             slot_window_begin(b, w, 1 << 20);
             stats_lookups_begin();
+            w.tw0 = Clock::now();
             if (const basalt::model::Result r = slot_session(b).decode_window(w.d); !r.ok()) return failed(r.message);
+            w.tw1 = Clock::now();
             if (!slot_window_finish(b, w)) return false;
             stats_lookups_end();
         }
@@ -812,6 +823,7 @@ bool Runtime::batch_round() {
             for (const size_t i : group) rq.push_back(wins[i].d);
             if (const basalt::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
         }
+        const Clock::time_point t1 = Clock::now();
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -821,6 +833,8 @@ bool Runtime::batch_round() {
         std::vector<int> dn;
         for (const size_t i : group) {
             wins[i].round0 = t0;
+            wins[i].tw0 = t0;
+            wins[i].tw1 = t1;
             wins[i].solo = group.size() == 1;
             if (!slot_window_accept(act[i], wins[i])) return false;
             kept.push_back(wins[i].kept);

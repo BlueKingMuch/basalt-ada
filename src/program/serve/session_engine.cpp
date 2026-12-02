@@ -734,8 +734,10 @@ public:
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<basalt::spec::SuffixDrafter> sfx;
     /// --draft-log FILE, opened once.
-    FILE* draft_log() {
-        static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
+    FILE* draft_log() override {
+        static FILE* const f = basalt::core::diagnostics().draft_log.empty()
+                                   ? nullptr
+                                   : basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
         return f;
     }
 

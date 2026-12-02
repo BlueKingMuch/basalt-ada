@@ -604,7 +604,9 @@ double prefill_wall_ts(const Done& d) {
 }
 // windows the draft log did not show are estimated as tokens minus accepted drafts
 double window_count(const Result& r) {
-    return r.win.present ? (double) r.win.windows : (double) std::max<long long>(r.d.generated - r.d.accepted, 1);
+    if (r.win.present) return (double) r.win.windows;
+    if (r.d.windows > 0) return (double) r.d.windows;
+    return (double) std::max<long long>(r.d.generated - r.d.accepted, 1);
 }
 
 struct KldGate {

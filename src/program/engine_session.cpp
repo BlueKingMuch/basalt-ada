@@ -211,6 +211,7 @@ bool Engine::slot_request(const std::string& keys, long long max_new, const std:
             d.decode_ms = std::atof(f[4].c_str());
             d.accepted = std::atoll(f[5].c_str());
             d.offered = std::atoll(f[6].c_str());
+            d.windows = std::atoll(f[7].c_str());
             d.ok = true;
             return true;
         } else if (line.rfind("ERR", 0) == 0) {

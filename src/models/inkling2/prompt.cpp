@@ -17,6 +17,7 @@
 #include "basalt/kernels/router.hpp"
 #include "basalt/kernels/row_norm.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/beside.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
 #include "basalt/models/inkling2/prompt_kernels.hpp"
 #include "basalt/prefill/moe_f16.hpp"
@@ -52,6 +53,7 @@ constexpr int kTypeMxfp8 = 46;
 constexpr int kOut = kHeads * kHeadDim;    // the attention output's width
 constexpr uint64_t kMmqSpare = 32ull << 20;   // MMQ's stream-k fixup pool
 constexpr int kRoutedRows = 1024;          // a chunk of at most this many rows stages only the RAM experts it routes to
+constexpr size_t kBesideSteps = 4;         // a chunk read beside decode windows takes the step budget every this many visits
 
 // BASALT_INKLING_ATTN_QK8=1: the far keys' Q K^T of the prompt attention on the 8-bit tensor cores of the cache's format:
 // E4M3 (AttnPromptArgs::qk_fp8, --kv fp8 and k8v4) or INT8 (qk_int8, --kv int8). The queries are rounded to that format;
@@ -505,6 +507,11 @@ public:
     model::Result read(const model::PrefillRequest& r, std::vector<int32_t>& hist, const std::vector<VisitCache>& caches,
                        DsparkHook& dspark, void* stream, const Prepare& prepare) override {
         bind(caches, dspark, stream);
+        beside_ = r.beside;
+        struct Alone {
+            bool& b;
+            ~Alone() { b = false; }
+        } alone{beside_};
         return run(r.tokens, nullptr, r.n_tokens, r.pos, r, hist, 0, prepare);
     }
 
@@ -611,10 +618,15 @@ private:
             tap_bind.orig_rows = ds_->tap_rows();
             ds_->use_tap(lane_[0].b.tap, chunk_);
         }
-        const int chunks = (n + chunk_ - 1) / chunk_;
-        const int per = (n + chunks - 1) / chunks;
+        const int per = model::prefill_chunk_rows(n, chunk_, r.chunk_rows);
+        if (per > chunk_) return {model::Status::Error, "inkling2: the resumed prompt chunk no longer fits"};
+        int paused = 0;
         for (int t0 = 0; go && t0 < n; t0 += per, ++k) {
             if (k > 0 && r.stop && r.stop()) break;
+            if (t0 > 0 && r.yield && r.yield->requested && r.yield->requested(t0, per)) {
+                paused = t0;
+                break;
+            }
             const int rows = std::min(per, n - t0);
             next_long_ = t0 + per < n && std::min(per, n - t0 - per) > kRoutedRows;
             if (!chunk(tokens ? tokens + t0 : nullptr, emb ? emb + (size_t) t0 * g_.n_embd : nullptr, rows, pos + t0, err))
@@ -635,6 +647,10 @@ private:
         if (!narrow(true)) return {model::Status::Error, "inkling2: a long prompt read's borrowed memory did not all come back"};
         guard.armed = false;
         if (r.progress && reported > 0) r.progress(reported);
+        if (paused > 0) {
+            r.yield->tokens = paused;
+            r.yield->chunk_rows = per;
+        }
         return {};
     }
     // A failed read: every stream it queued work on runs out before the staging, the chunk buffers or a card copy it reads
@@ -697,6 +713,9 @@ private:
             if (gi > 0) cross(segs_[gi - 1].card, sg, rows);
             for (size_t si = sg.s0; si < sg.s1; ++si) {
                 const Step& s = walk_.steps[si];
+                if (beside_ && si % kBesideSteps == 0)   // a slice's share of the step budget (model/beside.hpp)
+                    model::beside_take(((int64_t) rows * std::min<int64_t>(kBesideSteps, (int64_t) walk_.steps.size() - (int64_t) si) +
+                                        (int64_t) walk_.steps.size() - 1) / (int64_t) walk_.steps.size());
                 if (const int k = ds_->slot_of_visit(s.visit); k >= 0) {   // the drafter's features: the visit's input rows
                     if (cur_ == 0) cudaMemcpyAsync(ds_->tap(k), buf(s.hid), (size_t) rows * E * 4, cudaMemcpyDeviceToDevice, strm());
                     else tap_across(k, buf(s.hid), rows);
@@ -1025,7 +1044,7 @@ private:
             if (!ahead_) {   // else the copy stream stages it (stage_ahead) and the first product waits (staged_ready)
                 const uint8_t* want = nullptr;
                 if (rows <= kRoutedRows && !(want = routed(pairs))) return false;
-                if (!m_.stage(l, want, strm(), !peer, reads_in_place(w)) ||
+                if (!m_.stage(l, want, strm(), !peer, !beside_, reads_in_place(w)) ||
                     !ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, strm())))
                     return false;   // the guard after the last slot: spill.hpp
             }
@@ -1145,7 +1164,7 @@ private:
         const int l = g_.visits[(size_t) walk_.steps[(size_t) si].visit].layer;
         const LayerWeights& w = m_.layer(l);
         return ok(cudaEventRecord(k.freed, k.stream)) && ok(cudaStreamWaitEvent(k.copy, k.freed, 0)) &&
-               m_.stage(l, nullptr, k.copy, !m_.peer_runs(l), reads_in_place(w)) &&
+               m_.stage(l, nullptr, k.copy, !m_.peer_runs(l), !beside_, reads_in_place(w)) &&
                ok(cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, k.copy)) &&
                ok(cudaEventRecord(k.staged, k.copy));
     }
@@ -1196,7 +1215,7 @@ private:
     // expert's last matrix (mmq::read_past_bytes), and past a copy lies the next one, packed by upstream's placement and
     // often another layer's in another type: read as Q8_0 scales its bytes can be NaN. So MMQ's layers keep the staging,
     // as the FP4 and MXFP8 kernels (Blackwell) do. BASALT_INKLING_STAGE_COPIES=1 stages every copy.
-    bool reads_in_place(const LayerWeights& w) const { return w.slot_map && w.slot_copy && !stage_copies_on() && f16_experts(w); }
+    bool reads_in_place(const LayerWeights& w) const { return !beside_ && w.slot_map && w.slot_copy && !stage_copies_on() && f16_experts(w); }
     bool f16_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024; }
     // The NVFP4 (or, opted in, Q8_0) experts on the fp16 tensor cores (prefill/moe_f16): the input rows once as fp16 into xq's place, gate/up
     // with the tail-scaled softcapped SwiGLU into H (fp16, in h's place), down into the pairs' rows of gu (fp16), the sum.
@@ -1351,6 +1370,7 @@ private:
     InklingModel& m_;
     const Geometry& g_;
     int chunk_ = kPromptChunk;   // rows of one chunk forward
+    bool beside_ = false;        // the read runs beside decode windows: paced, its staging from RAM
     // the first card's arena when a long read may widen its chunk: the range, its two backings, the wide read's tap
     uint8_t* wide_va_ = nullptr;
     uint64_t narrow_bytes_ = 0, wide_bytes_ = 0;

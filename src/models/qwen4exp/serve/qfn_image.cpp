@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_image.cpp - a request's image positions and the quality gate's chunk.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
 #include "basalt/vision/mrope_positions.hpp"

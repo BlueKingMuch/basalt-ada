@@ -20,12 +20,18 @@ using Row = std::array<uint8_t, 264>;
 using Output = std::array<float, 256>;
 using Decode = void (*)(int, const uint8_t*, float*);
 
-__declspec(noinline) static void decode_base(int n, const uint8_t* row, float* out) {
+#ifdef _MSC_VER
+#define BASALT_TEST_NOINLINE __declspec(noinline)
+#else
+#define BASALT_TEST_NOINLINE __attribute__((noinline))
+#endif
+
+BASALT_TEST_NOINLINE static void decode_base(int n, const uint8_t* row, float* out) {
     basalt::models::deepseek41_reference::engram_row_f32(
         basalt::models::deepseek41_reference::kEngramExternalFp8, n, row, out);
 }
 
-__declspec(noinline) static void decode_candidate(int n, const uint8_t* row, float* out) {
+BASALT_TEST_NOINLINE static void decode_candidate(int n, const uint8_t* row, float* out) {
     engram_row_f32(kEngramExternalFp8, n, row, out);
 }
 

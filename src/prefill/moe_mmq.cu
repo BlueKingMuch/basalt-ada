@@ -390,11 +390,20 @@ void Context::run(const Product& p, void* stream) {
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
                         p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
                         1, 1, 0, 0, 0,
-                        p.max_rows, opt, p.pack, p.w_table, (int64_t) p.w_off};
+                        p.max_rows, opt, p.pack, p.w_table, (int64_t) p.w_off, (const char* const*) p.w_ptrs};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
     const cudaStream_t s = (cudaStream_t) stream;
     with_type(t, [&](auto c) { mul_mat_q_case<decltype(c)::value>(ctx, a, s); });
     ck(cudaGetLastError(), "mul_mat_q");
+}
+
+void swiglu_clamped_quantize(const float* gate, const float* up, void* xq, int d_type, int64_t rows, int64_t n_ff,
+                             float limit, void* stream, const ClampedTails* tails) {
+    if (rows <= 0) return;
+    const ClampedTails t = tails ? *tails : ClampedTails{};
+    swiglu_clamped_quantize_mmq_q8_1_cuda(gate, up, xq, (ggml_type) d_type, n_ff, pad512(n_ff), rows, limit,
+                                          t.ptrs, t.blobs, t.stride, t.tail_off, t.bounds, t.n, (cudaStream_t) stream);
+    ck(cudaGetLastError(), "swiglu_clamped_quantize");
 }
 
 void load(int t, int64_t w_rows) {

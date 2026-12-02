@@ -107,9 +107,13 @@ public:
 
     PreTokenizer pretokenizer() const override { return {"joyai-llm", pretok_joyai}; }
 
-    /// Peer: the second cards hold experts, each a contiguous block of layers.
+    /// Peer: the second cards hold experts, each a contiguous block of layers. Split: the layers divide between two cards.
     int max_slots() const override { return kMaxT; }   // one row each of a window
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 0, 0}; }
+    // the compressed caches always back from each card's pool (--kv-pool off is refused at the flags)
+    int pool_slots(const program::CommonOptions&) const override { return kMaxT; }
+    // a prompt reads on the serving thread with the windows between its chunks (Session::prefill_beside_rows)
+    bool reads_beside(const program::CommonOptions&) const override { return false; }
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer/split; peer_ada: prefill_ffn.cu builds for sm_89
 
     const char* model_name(const core::Json&) const override { return "DeepSeek-V4.1-Flash"; }
     const char* community_kv() const override { return "fp8"; }
@@ -131,7 +135,6 @@ public:
         else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
         else if (a == "--diag-drafter-gpu") o.drafter_device = std::atoi(args.next("--diag-drafter-gpu"));
         else if (a == "--diag-teacher") o.diag_teacher = true;
-        else if (a == "--diag-tier-frozen") o.diag_tier_frozen = true;
         else if (a == "--diag-memory-validate") core::diagnostics().exp["ds_memory_validate"] = 1;
         else if (a == "--draft-log") basalt::core::diagnostics().draft_log = args.next("--draft-log");
         else return false;
@@ -155,6 +158,10 @@ public:
             basalt::log::error("basalt deepseek41", "--ple-io %s: direct (the default) or ram", o.ple_io.c_str());
             return 2;
         }
+        if (!o.kv_pool) {
+            basalt::log::error("basalt deepseek41", "--kv-pool off: DeepSeek's caches always back from each card's KV pool");
+            return 2;
+        }
         if (o.draft_experts < 0 || o.draft_experts > 128 || o.draft_experts % 32 != 0) {
             basalt::log::error("basalt deepseek41", "--draft-experts %d: 32, 64, 96 or 128, or 0 for all", o.draft_experts);
             return 2;
@@ -175,14 +182,11 @@ public:
         // the pack's drafter offers a whole block (the window policy takes the rows that pay) unless --spec caps it;
         // a token file or --suffix-draft (with --no-dspark) can still draft in its place
         if (!o.spec_given) {
-            if (drafter) o.spec = kDsparkBlock + 1;
-            else if (!draft_on && o.suffix_draft > 0) o.spec = kDsparkBlock + 1;
-            else {
-                o.spec = 0;
-                if (opened && !has_dspark) basalt::log::info("basalt deepseek41", "no dspark/gguf section: plain decode");
-            }
+            o.spec = o.suffix_draft > 0 ? kMaxT : (drafter ? kDsparkBlock + 1 : 0);
+            if (opened && !has_dspark)
+                basalt::log::info("basalt deepseek41", "no dspark/gguf section: %s", o.spec >= 2 ? "prompt lookup" : "plain decode");
         }
-        const bool can_spec = drafter || !o.spec_oracle.empty() || (!draft_on && o.suffix_draft > 0);
+        const bool can_spec = drafter || !o.spec_oracle.empty() || o.suffix_draft > 0;
         if (o.spec >= 2 && !can_spec) {
             basalt::log::warn("basalt deepseek41", "--spec %d off: %s", o.spec,
                               draft_on ? "the pack has no dspark/gguf section" : "--no-dspark with --suffix-draft 0 leaves no drafter");

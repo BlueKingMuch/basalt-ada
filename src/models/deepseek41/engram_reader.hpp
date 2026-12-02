@@ -24,6 +24,7 @@ public:
     uint64_t ram_bytes() const;
     Ticket issue(const uint32_t* rows, size_t n, uint8_t* out);
     bool collect(Ticket ticket, std::string& err);
+    bool ready(Ticket ticket) const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

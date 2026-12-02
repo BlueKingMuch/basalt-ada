@@ -18,6 +18,8 @@ int vision(Context& context) {
     // is a mapping of the ORIGINAL second GGUF shard, the six weights are already loaded in the arena, and the
     // three buffers are the only allocation.
     const std::string& ple_path = o.ple_gguf.empty() ? o.model : o.ple_gguf;
+    // the hash and the table's per-head bias read the same head ranges
+    const basalt::kernels::PleConsts ple_consts = basalt::kernels::ple_artifact_consts();
     basalt::kernels::PleTable ple_table;
     std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
     float* ple_emb_dev = nullptr;
@@ -26,6 +28,7 @@ int vision(Context& context) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
+        pio.consts = ple_consts;
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
@@ -114,7 +117,7 @@ int vision(Context& context) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = basalt::kernels::ple_artifact_consts();
+        ss.ple.consts = ple_consts;
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

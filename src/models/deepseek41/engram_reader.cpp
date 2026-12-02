@@ -148,4 +148,18 @@ bool EngramReader::collect(Ticket ticket, std::string& err) {
     }
     return ok;
 }
+bool EngramReader::ready(Ticket ticket) const {
+    if (impl_->tables.empty()) return impl_->native.ready({ticket.id});
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    auto it = impl_->pending.find(ticket.id);
+    if (it == impl_->pending.end()) return true;
+    const auto& p = *it->second;
+    for (size_t j = 0; j < p.parts.size(); ++j) {
+        const auto& x = p.parts[j];
+        if (x.rows.empty()) continue;
+        const auto& t = *impl_->tables[j];
+        if (!t.weights.ready(x.wt) || !t.scales.ready(x.st)) return false;
+    }
+    return true;
+}
 }

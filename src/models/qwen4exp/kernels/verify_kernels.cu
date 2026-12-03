@@ -602,8 +602,8 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
                                             int64_t n, int code_bits, int code_bias, int group_elems,
                                             unsigned long long row_codes, unsigned long long row_groups,
                                             float* __restrict__ out) {
-    const int t = blockIdx.y;
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.x;
+    const int64_t i = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const unsigned long long token = (unsigned long long) tokens[t];
     const uint8_t* c = codes + token * row_codes;
@@ -618,8 +618,8 @@ __global__ void embedding_gather_dev_kernel(const uint8_t* __restrict__ codes, c
 }
 
 __global__ void broadcast_streams_kernel(const float* __restrict__ x, float* __restrict__ R, int64_t n, int hc) {
-    const int t = blockIdx.y;
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.x;
+    const int64_t i = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
     R[(size_t) t * n * hc + i] = x[(size_t) t * n + i % n];
 }
@@ -670,8 +670,8 @@ __global__ void rebase_ptrs_kernel(unsigned long long* ptr, const int32_t* n, un
 
 __global__ void add_streams_broadcast_kernel(const float* __restrict__ h, const float* __restrict__ e,
                                              float* __restrict__ R, int64_t n, int hc) {
-    const int t = blockIdx.y;
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.x;
+    const int64_t i = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
     if (i >= n * hc) return;
     R[(size_t) t * n * hc + i] = h[(size_t) t * n * hc + i] + e[(size_t) t * n + i % n];
 }
@@ -742,7 +742,8 @@ void rebase_ptrs(unsigned long long* ptr, const int32_t* n, uint8_t* base, int64
 }
 
 void add_streams_broadcast(const float* h, const float* e, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    add_streams_broadcast_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
+    if (n_tok <= 0) return;
+    add_streams_broadcast_kernel<<<dim3((unsigned) n_tok, (unsigned) ((n_embd * hc + 255) / 256)), 256, 0,
                                    (cudaStream_t) stream>>>(h, e, R, n_embd, hc);
     check("add_streams_broadcast");
 }
@@ -1215,14 +1216,16 @@ void word_copy_list(const WordCopyList& l, void* stream) {
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream) {
-    embedding_gather_dev_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) n_tok), 256, 0,
+    if (n_tok <= 0) return;
+    embedding_gather_dev_kernel<<<dim3((unsigned) n_tok, (unsigned) ((n + 255) / 256)), 256, 0,
                                   (cudaStream_t) stream>>>(codes, scales, offsets, tokens, n, code_bits, code_bias,
                                                            group_elems, row_codes, row_groups, out);
     check("embedding_gather_dev");
 }
 
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
-    broadcast_streams_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
+    if (n_tok <= 0) return;
+    broadcast_streams_kernel<<<dim3((unsigned) n_tok, (unsigned) ((n_embd * hc + 255) / 256)), 256, 0,
                                (cudaStream_t) stream>>>(x, R, n_embd, hc);
     check("broadcast_streams");
 }

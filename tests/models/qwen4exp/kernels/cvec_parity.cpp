@@ -7,6 +7,7 @@
 
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -255,6 +256,72 @@ int main() {
             ck(cudaFree(dr), "free the stage device's buffer");
         }
         ck(cudaSetDevice(0), "back to the first device");
+    }
+
+    // ---- 6. 65536-token chunk launches (exceeds CUDA's 65535 gridDim.y ceiling): cvec_apply + verify_kernels gather/broadcast
+    std::printf("65536-token gridDim.x\n");
+    {
+        constexpr int64_t T64 = 65536, N64 = 256, HC64 = 4, D64 = N64 * HC64;
+        std::vector<float> dir64((size_t) (L * N64), 0.0f), s64((size_t) L, 0.0f);
+        for (int64_t j = 0; j < N64; ++j) dir64[(size_t) (kLayer * N64 + j)] = 0.25f + 0.001f * (float) j;
+        s64[(size_t) kLayer] = 1.0f;
+        if (!k::cvec_upload(dir64, s64, /*add*/ 1, 4, 44, N64, HC64, err)) return 2;
+        float* dR64 = dalloc<float>((size_t) (T64 * D64));
+        float* dx64 = dalloc<float>((size_t) (T64 * N64));
+        ck(cudaMemset(dR64, 0, (size_t) (T64 * D64) * sizeof(float)), "zero dR64");
+        std::vector<float> x64((size_t) (T64 * N64), 0.0f);
+        for (int64_t r : {int64_t(0), int64_t(65534), int64_t(65535)})
+            for (int64_t j = 0; j < N64; ++j) x64[(size_t) (r * N64 + j)] = (float) (r % 13) + 0.5f * (float) j;
+        up(dx64, x64);
+        k::broadcast_streams(dx64, dR64, N64, (int) HC64, (int) T64, nullptr);
+        k::add_streams_broadcast(dR64, dx64, dR64, N64, (int) HC64, (int) T64, nullptr);
+        k::cvec_apply(dR64, kLayer, T64, D64, nullptr, 0, nullptr, 0, false, nullptr);
+        ck(cudaDeviceSynchronize(), "65536-token broadcast/add/cvec");
+        bool ok64 = true;
+        for (int64_t r : {int64_t(0), int64_t(65534), int64_t(65535)}) {
+            const auto row = down(dR64 + (size_t) r * D64, (size_t) D64);
+            for (int64_t c = 0; c < HC64; ++c)
+                for (int64_t j = 0; j < N64; ++j) {
+                    const float want = 2.0f * x64[(size_t) (r * N64 + j)] + dir64[(size_t) (kLayer * N64 + j)];
+                    if (row[(size_t) (c * N64 + j)] != want) ok64 = false;
+                }
+        }
+        check(ok64, "broadcast_streams + add_streams_broadcast + cvec_apply at T=65536");
+
+        // embedding_gather_dev at T=65536 (4-bit, group_elems=32, no offset)
+        constexpr int64_t V64 = 16;
+        constexpr int kBits = 4, kBias = -8, kGrp = 32;
+        const uint64_t row_codes = (uint64_t) (N64 / (8 / kBits));
+        const uint64_t row_groups = (uint64_t) (N64 / kGrp);
+        std::vector<uint8_t> codes((size_t) (V64 * row_codes));
+        std::vector<float> scales((size_t) (V64 * row_groups), 0.5f);
+        for (size_t i = 0; i < codes.size(); ++i) codes[i] = (uint8_t) ((i * 37 + 11) & 0xff);
+        std::vector<int32_t> tok64((size_t) T64);
+        for (int64_t r = 0; r < T64; ++r) tok64[(size_t) r] = (int32_t) (r % V64);
+        uint8_t* dcodes = dalloc<uint8_t>(codes.size());
+        float* dscales = dalloc<float>(scales.size());
+        int32_t* dtok64 = dalloc<int32_t>(tok64.size());
+        up(dcodes, codes); up(dscales, scales); up(dtok64, tok64);
+        k::embedding_gather_dev(dcodes, dscales, nullptr, dtok64, (int) T64, N64, kBits, kBias, kGrp, row_codes, row_groups,
+                                dx64, nullptr);
+        ck(cudaDeviceSynchronize(), "65536-token embedding_gather_dev");
+        bool ok_emb = true;
+        for (int64_t r : {int64_t(0), int64_t(65534), int64_t(65535)}) {
+            const auto row = down(dx64 + (size_t) r * N64, (size_t) N64);
+            const int32_t tok = tok64[(size_t) r];
+            for (int64_t j = 0; j < N64; ++j) {
+                const uint8_t b = codes[(size_t) tok * row_codes + (size_t) (j / 2)];
+                const int code = (b >> ((j % 2) * 4)) & 0xf;
+                const float want = (float) (code + kBias) * 0.5f;
+                if (row[(size_t) j] != want) ok_emb = false;
+            }
+        }
+        check(ok_emb, "embedding_gather_dev at T=65536");
+        ck(cudaFree(dcodes), "free dcodes");
+        ck(cudaFree(dscales), "free dscales");
+        ck(cudaFree(dtok64), "free dtok64");
+        ck(cudaFree(dx64), "free dx64");
+        ck(cudaFree(dR64), "free dR64");
     }
 
     std::printf(g_fail ? "cvec_parity: %d FAILED\n" : "cvec_parity: all passed\n", g_fail);

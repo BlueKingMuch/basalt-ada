@@ -1146,6 +1146,37 @@ int check_bf16_embd(cudaStream_t s) {
     std::printf("bf16 embedding: %lld gathered rows, %zu differ; dequant of %lld values, %zu differ in any bit\n",
                 (long long) NT, rows_differ, (long long) (V * H), values_differ);
     if (rows_differ || values_differ) ++failures;
+
+    // 65536-row gather: exceeds CUDA's 65535 gridDim.y ceiling and exercises multi-block gridDim.y (H_big / 256 == 2)
+    constexpr int64_t H_big = 512, V_big = 17, NT_big = 65536;
+    std::vector<uint16_t> tbig((size_t) (V_big * H_big));
+    for (auto& v : tbig) {
+        do v = (uint16_t) (rng() & 0xffff); while ((v & 0x7f80) == 0x7f80 && (v & 0x7f));
+    }
+    std::vector<int32_t> tok_big((size_t) NT_big);
+    for (int64_t r = 0; r < NT_big; ++r) tok_big[(size_t) r] = (int32_t) ((r * 7 + 3) % V_big);
+    void* dt_big = nullptr;
+    int32_t* dtok_big = nullptr;
+    float* dout_big = nullptr;
+    cudaMalloc(&dt_big, tbig.size() * 2);
+    cudaMalloc((void**) &dtok_big, tok_big.size() * 4);
+    cudaMalloc((void**) &dout_big, (size_t) (NT_big * H_big) * 4);
+    cudaMemcpy(dt_big, tbig.data(), tbig.size() * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dtok_big, tok_big.data(), tok_big.size() * 4, cudaMemcpyHostToDevice);
+    basalt::kernels::iq_embed_rows(kBf16, dt_big, (size_t) H_big * 2, dtok_big, NT_big, H_big, dout_big, s);
+    cudaStreamSynchronize(s);
+    size_t big_differ = 0;
+    std::vector<float> row_got((size_t) H_big);
+    for (int64_t r : {int64_t(0), int64_t(1), int64_t(32768), int64_t(65534), int64_t(65535)}) {
+        cudaMemcpy(row_got.data(), dout_big + (size_t) r * H_big, (size_t) H_big * 4, cudaMemcpyDeviceToHost);
+        for (int64_t d = 0; d < H_big; ++d) {
+            const float want = widen(tbig[(size_t) (tok_big[(size_t) r] * H_big + d)]);
+            if (std::memcmp(&row_got[(size_t) d], &want, 4) != 0) { ++big_differ; break; }
+        }
+    }
+    cudaFree(dt_big); cudaFree(dtok_big); cudaFree(dout_big);
+    std::printf("bf16 embedding 65536 rows: checked boundary rows, %zu differ\n", big_differ);
+    if (big_differ) ++failures;
     return failures;
 }
 

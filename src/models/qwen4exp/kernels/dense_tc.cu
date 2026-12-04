@@ -741,32 +741,31 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if constexpr (TYPE == 23) { t0 = tbl[0]; t1 = tbl[1]; t2 = tbl[2]; t3 = tbl[3]; }
     // the first chunk's column data while the tile lands
-    auto load_x = [&](XFrag (&xf)[CG], int c) {
+    auto load_x_cg = [&](XFrag& xfc, int c, int cg) {
+        const int cb = 8 * cg;
 #pragma unroll
-        for (int cg = 0; cg < CG; ++cg) {
-            const int cb = 8 * cg;
+        for (int k4 = 0; k4 < 4; ++k4) {
+            const int k = 16 * c + 4 * hb + k4;
+            xfc.b0[k4] = xfc.b1[k4] = 0;
+            if (cb + g < ncols) {
+                const uint8_t* xb = x + ((size_t) (cb + g) * nb32 + k) * kQ81;
+                xfc.b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
+                xfc.b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
+            }
 #pragma unroll
-            for (int k4 = 0; k4 < 4; ++k4) {
-                const int k = 16 * c + 4 * hb + k4;
-                xf[cg].b0[k4] = xf[cg].b1[k4] = 0;
-                if (cb + g < ncols) {
-                    const uint8_t* xb = x + ((size_t) (cb + g) * nb32 + k) * kQ81;
-                    xf[cg].b0[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 4) + t);
-                    xf[cg].b1[k4] = __ldg(reinterpret_cast<const unsigned int*>(xb + 20) + t);
-                }
-#pragma unroll
-                for (int e = 0; e < 2; ++e) {
-                    const int col = cb + 2 * t + e;
-                    xf[cg].d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
-                                                         x + ((size_t) col * nb32 + k) * kQ81)))
-                                                   : 0.0f;
-                }
+            for (int e = 0; e < 2; ++e) {
+                const int col = cb + 2 * t + e;
+                xfc.d8[k4][e] = col < ncols ? __low2float(__ldg(reinterpret_cast<const half2*>(
+                                                  x + ((size_t) col * nb32 + k) * kQ81)))
+                                            : 0.0f;
             }
         }
     };
-    XFrag xf[CG];
+    XFrag xf0;
     int c = wp >> 2;
-    if (c < nchunk) load_x(xf, c);
+    if constexpr (CG == 1) {
+        if (c < nchunk) load_x_cg(xf0, c, 0);
+    }
 #if __CUDA_ARCH__ >= 900
     {
         uint32_t done = 0;
@@ -786,14 +785,23 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, uint8_t* smem, const
     float acc[CG][4];
 #pragma unroll
     for (int cg = 0; cg < CG; ++cg) acc[cg][0] = acc[cg][1] = acc[cg][2] = acc[cg][3] = 0.0f;
-    for (; c < nchunk; c += NG) {
-        XFrag xn[CG];
-        if (c + NG < nchunk) load_x(xn, c + NG);
-        const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
+    if constexpr (CG == 1) {
+        for (; c < nchunk; c += NG) {
+            XFrag xn;
+            if (c + NG < nchunk) load_x_cg(xn, c + NG, 0);
+            const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
+            half_sb_terms<TYPE>(acc[0], p, n, t, xf0, t0, t1, t2, t3, grid);
+            xf0 = xn;
+        }
+    } else {
+        for (; c < nchunk; c += NG) {
+            const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
 #pragma unroll
-        for (int cg = 0; cg < CG; ++cg) {
-            half_sb_terms<TYPE>(acc[cg], p, n, t, xf[cg], t0, t1, t2, t3, grid);
-            xf[cg] = xn[cg];
+            for (int cg = 0; cg < CG; ++cg) {
+                XFrag xfc;
+                load_x_cg(xfc, c, cg);
+                half_sb_terms<TYPE>(acc[cg], p, n, t, xfc, t0, t1, t2, t3, grid);
+            }
         }
     }
     __syncthreads();   // the rows are read
@@ -1268,7 +1276,8 @@ template<int TYPE>
 void launch(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     const bool aligned = ((uintptr_t) w & 15) == 0;
     if (one_ok<TYPE>(w, n_in, n_out)) {
-        launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
+        if (n_in == 4096) launch_one<TYPE, 16>(w, x, y, n_in, n_out, ncols, s);
+        else launch_one<TYPE, 24>(w, x, y, n_in, n_out, ncols, s);
         return;
     }
     if constexpr (TYPE == 21) {
@@ -1363,15 +1372,28 @@ static void dense_tc_mid_out_tile(int type, const void* w, const void* x, float*
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
-    switch (type) {
-        case 8: launch_s<8, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s); break;
-        case 12: launch_one<12, 24>(w, x, y, n_in, n_out, ncols, s); break;
-        case 13: launch_one<13, 24>(w, x, y, n_in, n_out, ncols, s); break;
-        case 14: launch_one<14, 24>(w, x, y, n_in, n_out, ncols, s); break;
-        case 21: launch_one<21, 24>(w, x, y, n_in, n_out, ncols, s); break;
-        case 11: launch_one<11, 24>(w, x, y, n_in, n_out, ncols, s); break;
-        case 42: launch_one<42, 24>(w, x, y, n_in, n_out, ncols, s); break;
-        default: launch_one<23, 24>(w, x, y, n_in, n_out, ncols, s); break;
+    if (type == 8) {
+        launch_s<8, 3, 1, 2>(w, x, y, n_in, n_out, ncols, s);
+    } else if (n_in == 4096) {
+        switch (type) {
+            case 12: launch_one<12, 16>(w, x, y, n_in, n_out, ncols, s); break;
+            case 13: launch_one<13, 16>(w, x, y, n_in, n_out, ncols, s); break;
+            case 14: launch_one<14, 16>(w, x, y, n_in, n_out, ncols, s); break;
+            case 21: launch_one<21, 16>(w, x, y, n_in, n_out, ncols, s); break;
+            case 11: launch_one<11, 16>(w, x, y, n_in, n_out, ncols, s); break;
+            case 42: launch_one<42, 16>(w, x, y, n_in, n_out, ncols, s); break;
+            default: launch_one<23, 16>(w, x, y, n_in, n_out, ncols, s); break;
+        }
+    } else {
+        switch (type) {
+            case 12: launch_one<12, 24>(w, x, y, n_in, n_out, ncols, s); break;
+            case 13: launch_one<13, 24>(w, x, y, n_in, n_out, ncols, s); break;
+            case 14: launch_one<14, 24>(w, x, y, n_in, n_out, ncols, s); break;
+            case 21: launch_one<21, 24>(w, x, y, n_in, n_out, ncols, s); break;
+            case 11: launch_one<11, 24>(w, x, y, n_in, n_out, ncols, s); break;
+            case 42: launch_one<42, 24>(w, x, y, n_in, n_out, ncols, s); break;
+            default: launch_one<23, 24>(w, x, y, n_in, n_out, ncols, s); break;
+        }
     }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {

@@ -133,6 +133,8 @@ Options
   --name NAME        the model's name, reported by the server
   --compat-bf16      convert small projections stored in another form to BF16 (round-to-nearest-even, recorded in
                      meta.conversions)
+  --external-ple     omit per_layer_token_embd.weight from the pack (loaded at runtime via --ple-gguf) and accept
+                     shard 1 alone of a 2-shard split model
   --no-vision        leave out the vision projector
   --force            overwrite --out
 
@@ -392,12 +394,12 @@ class Job:
         self._report("hc8", len(data), time.time() - t)
 
 
-def source_paths(given) -> list[Path]:
+def source_paths(given, external_ple: bool = False) -> list[Path]:
     paths = [Path(p) for p in given]
     for p in paths:
         if not p.is_file():
             die(f"missing input: {p}")
-    return S.expand_shards(paths[0]) if len(paths) == 1 else paths
+    return S.expand_shards(paths[0], external_ple=external_ple) if len(paths) == 1 else paths
 
 
 def convert(a) -> None:
@@ -406,8 +408,9 @@ def convert(a) -> None:
         die(f"{out} exists (use --force to overwrite)")
     base = None
     dry = getattr(a, "dry_run", False)
+    ext_ple = bool(getattr(a, "external_ple", False))
     try:
-        paths = source_paths(a.gguf)
+        paths = source_paths(a.gguf, external_ple=ext_ple)
     except S.ConvertError as e:
         die(str(e))
     arch = A.for_architecture(source_architecture(paths[0]))
@@ -453,16 +456,12 @@ def convert(a) -> None:
     for p in side:
         if not p.is_file():
             die(f"missing input: {p}")
-    if a.draft_vocab and not a.mtp_source:
-        die("--draft-vocab needs --mtp-source")
-    if a.mtp_dense and not a.mtp_source:
-        die("--mtp-dense needs --mtp-source")
 
     err = None
     try:
         print("reading the source GGUFs ...", flush=True)
         model = S.SourceModel(paths, frozenset(arch.own_sections) if base is not None or engram_strata else frozenset(),
-                              size_of=lambda name, t: arch.own_section_bytes(name, t))
+                              size_of=lambda name, t: arch.own_section_bytes(name, t), external_ple=ext_ple)
         arch.split_source(model, {k: v for g in model.files for k, v in g.metadata.items()})
         if getattr(a, "external_engram_fp8", None):
             if arch.name != "deepseek41" or base is not None:
@@ -476,18 +475,57 @@ def convert(a) -> None:
         for k, v in arch.sampling_kv.items():
             kv.setdefault(k, v)
         hf_meta = arch.hf_meta(hf_dir) if hf_dir else {}
+        qwen_nextn = int(kv.get("qwen4exp.nextn_predict_layers", 0)) if arch.name == "qwen4exp" else 0
+        if qwen_nextn < 0 or qwen_nextn > 1:
+            raise S.ConvertError(f"qwen4exp.nextn_predict_layers = {qwen_nextn}; at most 1 draft layer is supported")
+        if qwen_nextn and a.mtp_source:
+            raise S.ConvertError("the source GGUF already carries a built-in next-n MTP layer; drop --mtp-source")
+        if a.draft_vocab and not a.mtp_source and not qwen_nextn:
+            raise S.ConvertError("--draft-vocab needs --mtp-source")
+        if a.mtp_dense and not a.mtp_source and not qwen_nextn:
+            raise S.ConvertError("--mtp-dense needs --mtp-source")
         mtp_ids = arch.mtp_layers(kv)
         in_mtp = lambda n: (m := re.match(r"blk\.(\d+)\.", n)) is not None and int(m.group(1)) in mtp_ids
         mtp_gguf = None
-        if mtp_ids:
+        mtp = None
+        if qwen_nextn:
+            n_backbone = int(kv["qwen4exp.block_count"]) - qwen_nextn
+            if n_backbone <= 0:
+                raise S.ConvertError(f"qwen4exp.block_count = {kv['qwen4exp.block_count']} with nextn = {qwen_nextn}")
+            kv["qwen4exp.block_count"] = n_backbone
+            kv.pop("qwen4exp.nextn_predict_layers", None)
+            for arr_key in ("qwen4exp.attention.recurrent_layers", "qwen4exp.attention.compress_ratios"):
+                if isinstance(kv.get(arr_key), list) and len(kv[arr_key]) == n_backbone + qwen_nextn:
+                    kv[arr_key] = kv[arr_key][:n_backbone]
+            mtp_prefix = f"blk.{n_backbone}."
+            tensors = [x for x in tensors if not x[0].startswith(mtp_prefix)]
+            if ext_ple:
+                tensors = [x for x in tensors if x[0] != "per_layer_token_embd.weight"]
+                if hasattr(arch, "check_external_ple"):
+                    arch.check_external_ple(model, kv)
+            dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not n.startswith(mtp_prefix))
+            expert_layers = sorted({int(n.split(".")[1]) for n in model.where
+                                    if S.is_expert(n) and int(n.split(".")[1]) < n_backbone})
+            experts = S.Experts(model, expert_layers) if expert_layers else None
+            if base is None:
+                mtp = S.GgufMtp(model, n_backbone, a.mtp_dense)
+        elif mtp_ids:
             # the drafter's layers come from the GGUF itself: its own dense pool and experts, the main sections without them
             # the drafter's float tensors move to mtp/dense; its quantized ones stay where every other quantized
             # tensor is served from, the `gguf` section, and are listed as kind-0 rows of mtp/dense.index
+            if ext_ple:
+                raise S.ConvertError(f"--external-ple is not supported for {arch.name}")
             tensors = [x for x in tensors if not in_mtp(x[0]) or x[4].type_name not in S.FLOAT]
             dense = S.Dense(model, a.compat_bf16, arch, only=lambda n: not in_mtp(n))
             experts = S.Experts(model, [l for l in range(min(mtp_ids)) if f"blk.{l}.ffn_gate_exps.weight" in model.where])
             mtp_gguf = (S.Dense(model, a.compat_bf16, arch, only=in_mtp), S.Experts(model, mtp_ids))
         else:
+            if ext_ple:
+                if not arch.side_sections:
+                    raise S.ConvertError(f"--external-ple is not supported for {arch.name}")
+                tensors = [x for x in tensors if x[0] != "per_layer_token_embd.weight"]
+                if hasattr(arch, "check_external_ple"):
+                    arch.check_external_ple(model, kv)
             dense = S.Dense(model, a.compat_bf16, arch)
             # the layers that hold routed experts (hy4flash's layer 0 is a dense FFN; dense models have none)
             expert_layers = sorted({int(n.split(".")[1]) for n in model.where if S.is_expert(n)})
@@ -497,7 +535,8 @@ def convert(a) -> None:
         requant = [x for x in tensors if rx is not None and rx.match(x[0]) and x[4].type_name in ("F32", "F16", "BF16")]
         if requant:
             tensors = [x for x in tensors if x not in requant]
-        mtp = S.Mtp(a.mtp_source, a.mtp_dense) if a.mtp_source else None
+        if a.mtp_source:
+            mtp = S.Mtp(a.mtp_source, a.mtp_dense)
         n_vocab = len(kv.get("tokenizer.ggml.tokens") or []) or None
         draft_vocab = S.draft_vocab_bytes(a.draft_vocab, n_vocab) if a.draft_vocab else None
         if base is not None:
@@ -621,7 +660,7 @@ def convert(a) -> None:
                     job.chunks("mtp/experts", iter(()), mtp.expert_bytes)
                 else:
                     import multiprocessing
-                    workers = max(1, min(getattr(a, "workers", 16), S.MTP_NE))
+                    workers = max(1, min(getattr(a, "workers", 16), getattr(mtp, "n_expert", S.MTP_NE)))
                     if workers > 1:
                         with multiprocessing.Pool(workers) as pool:
                             job.chunks("mtp/experts", mtp.expert_chunks(pool), mtp.expert_bytes)
@@ -659,10 +698,14 @@ def convert(a) -> None:
                                                         "tensors": sorted(requant_entries)}} if requant_entries else {})},
                 "license": arch.license(kv),
                 **arch.meta_extra(kv, {n: t for n, _, _, _, t in tensors}, own),
-                "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {"source_sha256": mtp.source_sha256(),
-                                                  "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
-                                                  "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
-                                                            if mtp.tuned else {"tuning": None})},
+                "mtp": base_meta.get("mtp") if base is not None else None if mtp is None else {
+                    "source_sha256": mtp.source_sha256(),
+                    "expert_format": "q2_0", "draft_vocab": draft_vocab is not None,
+                    "dense": ({"tuning": "self_distilled", "sha256": mtp.tuned_sha256}
+                              if mtp.tuned else {"tuning": None}),
+                    **({"from": mtp.from_tag} if getattr(mtp, "from_tag", None) else {}),
+                },
+                **({"ple": {"external": True}} if ext_ple else {}),
                 "vision": base_meta.get("vision") if base is not None else None if not vision else {"mmproj": "vision/mmproj", "mmproj_bytes": mmproj.stat().st_size,
                                                     "extra": [v[0] for v in vision_extra]},
                 **({"dspark": dspark_record(dspark)} if dspark else {}),
@@ -1233,6 +1276,9 @@ def main():
     ap.add_argument("--name")
     ap.add_argument("--compat-bf16", action="store_true",
                     help="convert small projections stored in another form to BF16 (rounds)")
+    ap.add_argument("--external-ple", action="store_true",
+                    help="with --gguf: omit per_layer_token_embd.weight from the pack (loaded at runtime via --ple-gguf) "
+                         "and accept shard 1 alone of a 2-shard split model")
     ap.add_argument("--external-engram-fp8", help="local root holding existing FP8 Engram safetensors (DeepSeek only)")
     ap.add_argument("--no-vision", action="store_true")
     ap.add_argument("--ple-q", choices=("iq4_nl", "q8_0"), default="q8_0",
@@ -1286,7 +1332,7 @@ def main():
         ap.error("--experts-mxfp8 goes with a gemma4 --checkpoint")
     a.trunk_bf16 = (a.trunk == "bf16")
     if a.into or a.roll_back or a.undo_dir:
-        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2:
+        if not a.into or not a.undo_dir or bool(a.dspark) + bool(a.dfly) + a.roll_back != 1 or a.out or a.gguf or a.sections_from or a.checkpoint or a.requant_dense_q6k or a.dflash2 or a.external_ple:
             ap.error("--into takes --undo-dir and one of --dspark, --dfly or --roll-back, and nothing else")
         if a.dfly:
             from dfly_attach import add_dfly
@@ -1312,13 +1358,13 @@ def main():
     if a.dspark and (a.checkpoint or a.requant_dense_q6k or a.sections_from):
         ap.error("--dspark goes with --gguf")
     if a.requant_dense_q6k:
-        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2:
+        if a.sections_from or a.gguf or a.dense_q8_0 or a.dry_run or a.dflash2 or a.external_ple:
             ap.error("--requant-dense-q6k takes only --checkpoint, --out, --workers and --force")
         requant_dense(a)
         return
     if a.exl3:
         if not a.sections_from or a.checkpoint or a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab \
-                or a.compat_bf16 or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
+                or a.compat_bf16 or a.external_ple or a.no_vision or a.stream_shards or a.drafter or a.head or a.dry_run or a.dflash2 \
                 or a.nvfp4 or a.hf_dir:
             ap.error("--exl3 takes --sections-from, --out, --dense-q8-0, --chat-template, --ngram-from-base, "
                      "--name, --workers and --force")
@@ -1329,7 +1375,7 @@ def main():
         from_exl3(a)
         return
     if a.sections_from and a.checkpoint:
-        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2:
+        if a.gguf or a.mmproj or a.mtp_source or a.draft_vocab or a.dry_run or a.dflash2 or a.external_ple:
             ap.error("--checkpoint with --sections-from takes only --out, --name, --mtp-dense, --dense-q8-0, "
                      "--stream-shards, --workers and --force")
         if not Path(a.checkpoint).is_dir():
@@ -1340,7 +1386,7 @@ def main():
         return
     if a.checkpoint:
         if a.gguf or a.mmproj or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dense_q8_0 or a.stream_shards \
-                or a.dry_run:
+                or a.dry_run or a.external_ple:
             ap.error("--checkpoint without --sections-from takes only --out, --name, --drafter, --dflash2, --head, "
                      "--experts-mxfp8, --mlp-nvfp4, --workers and --force")
         if a.drafter and not Path(a.drafter).is_dir():
@@ -1398,7 +1444,7 @@ def main():
     if not Path(a.gguf[0]).is_file():
         ap.error(f"missing input: {a.gguf[0]}")
     if a.nvfp4:
-        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark:
+        if a.sections_from or a.mtp_source or a.mtp_dense or a.draft_vocab or a.dspark or a.external_ple:
             ap.error("--nvfp4 takes --gguf, --hf-dir, --mmproj, --dfly, --dense-q6k, --name, --workers, --dry-run, --no-vision and --force")
         if source_architecture(Path(a.gguf[0])) != "hy_v4_flash" or not a.hf_dir:
             ap.error("--nvfp4 takes a hy_v4_flash BF16 GGUF and --hf-dir")

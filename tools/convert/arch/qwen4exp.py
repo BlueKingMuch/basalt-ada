@@ -75,6 +75,49 @@ class Qwen4Exp(Arch):
         model.where.clear()
         model.where.update(where)
 
+    def check_external_ple(self, model, kv):
+        """Verify all required backbone tensors are present when --external-ple omits shard 2's PLE table."""
+        from model_sections import ConvertError
+        if kv.get("general.architecture") != "qwen4exp":
+            if "token_embd.weight" not in model.where:
+                raise ConvertError("shard 1 lacks token_embd.weight")
+            return
+        n_layers = int(kv.get("qwen4exp.block_count", 0))
+        if n_layers <= 0:
+            raise ConvertError("missing or invalid qwen4exp.block_count")
+        need = ["token_embd.weight", "output.weight", "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight"]
+        rec = kv.get("qwen4exp.attention.recurrent_layers")
+        interval = int(kv.get("qwen4exp.full_attention_interval", 4))
+        has_experts = int(kv.get("qwen4exp.expert_count", 0)) > 0
+        ple_layers = {int(x) for x in (kv.get("qwen4exp.ple.layers") or ())}
+        for l in range(n_layers):
+            p = f"blk.{l}."
+            for half in ("attn", "ffn"):
+                for w in ("norm", "down", "up", "inject"):
+                    need.append(f"{p}hc_{half}_{w}.weight")
+            is_rec = bool(rec[l]) if isinstance(rec, list) and l < len(rec) else bool((l + 1) % interval)
+            if is_rec:
+                need += [f"{p}attn_qkv.weight", f"{p}attn_gate.weight", f"{p}ssm_a", f"{p}ssm_conv1d.weight",
+                         f"{p}ssm_dt.bias", f"{p}ssm_alpha.weight", f"{p}ssm_beta.weight", f"{p}ssm_norm.weight",
+                         f"{p}ssm_out.weight"]
+            else:
+                need += [f"{p}attn_q.weight", f"{p}attn_k.weight", f"{p}attn_v.weight", f"{p}attn_output.weight",
+                         f"{p}attn_q_norm.weight", f"{p}attn_k_norm.weight", f"{p}indexer.q_proj.weight",
+                         f"{p}indexer.k_proj.weight", f"{p}indexer.q_norm.weight", f"{p}indexer.k_norm.weight"]
+            if has_experts:
+                need += [f"{p}ffn_gate_inp.weight", f"{p}ffn_gate_exps.weight", f"{p}ffn_up_exps.weight",
+                         f"{p}ffn_down_exps.weight", f"{p}ffn_gate_inp_shexp.weight", f"{p}ffn_gate_shexp.weight",
+                         f"{p}ffn_up_shexp.weight", f"{p}ffn_down_shexp.weight"]
+            else:
+                need += [f"{p}ffn_gate.weight", f"{p}ffn_up.weight", f"{p}ffn_down.weight"]
+            if l in ple_layers:
+                need += [f"{p}ple_key.weight", f"{p}ple_value.weight", f"{p}ple_conv1d.weight",
+                         f"{p}ple_norm_conv.weight", f"{p}ple_norm_key.weight", f"{p}ple_norm_query.weight"]
+        missing = [n for n in need if n not in model.where]
+        if missing:
+            raise ConvertError(f"--external-ple: shard lacks {len(missing)} required backbone tensors: "
+                               + ", ".join(missing[:8]) + (f" ... and {len(missing) - 8} more" if len(missing) > 8 else ""))
+
     def license(self, kv):
         """The model's license, with its full text (the license requires it in every copy)."""
         lic = {"name": "Qwen Community License 1.0", "text": LICENSE_TEXT}
@@ -83,7 +126,11 @@ class Qwen4Exp(Arch):
         return lic
 
     def default_name(self, first_gguf, kv, sections_from=False):
-        tag = re.search(r"flash-next[-.](.+)$", gguf_stem(first_gguf), re.I)
+        stem = gguf_stem(first_gguf)
+        m = re.search(r"qwen4-35b-a3b(?:[-._ ]+(.+))?$", stem, re.I)
+        if m:
+            return f"Qwen4-35B-A3B {m.group(1)}" if m.group(1) else "Qwen4-35B-A3B"
+        tag = re.search(r"flash-next[-.](.+)$", stem, re.I)
         # the quant comes from the file name; without a tag the name carries none rather than a guessed one
         return f"Qwen3.8-Flash-Next {tag.group(1)}" if tag else "Qwen3.8-Flash-Next"
 

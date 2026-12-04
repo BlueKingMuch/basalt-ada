@@ -113,7 +113,9 @@ bool MtpDrafter::record_batch_catchup(int T, std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
-    const bool hcf = hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    const bool hcf = hc_fused_supported() &&
+                     (basalt::models::qwen4exp::shape_is_flash() ||
+                      basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     try {
         copy_i32x3_from_mapped(tok_, m_tok_, T, step_, m_step_, (int64_t) T * 4, pos_, m_pos_, (int64_t) T * NH, cs_);
         copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (2 * kQsaSegMaxRows) * 4, cs_);
@@ -179,7 +181,9 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, K = ss_->k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
-    const bool hcf = hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    const bool hcf = hc_fused_supported() &&
+                     (basalt::models::qwen4exp::shape_is_flash() ||
+                      basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     const QsaSegTable qt{d_qslots_, d_qrows_, d_qsegs_, S, S};
     qsa_dec_attn_seg(qcur_, qt, st_.kv_int8, ident_, step_, cap_, s, attn_scratch_, attn_, S, cs_, qfull_, attn32_,
                      (void*) xq_);
@@ -199,7 +203,9 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
         }
         if (hcf) {
             HcFusedArgs h = batch_hcf_args(fa, S, xn_);
-            if (g.n_expert == 512 && K == 10) {
+            if (g.norm_topk &&
+                ((basalt::models::qwen4exp::shape_is_flash() && g.n_expert == 512 && K == 10) ||
+                 (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape && g.n_expert == 256 && K == 8))) {
                 h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                 routed = true;
             }
@@ -341,7 +347,9 @@ bool MtpDrafter::record_batch_step(int S, std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
-    const bool hcf = hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
+    const bool hcf = hc_fused_supported() &&
+                     (basalt::models::qwen4exp::shape_is_flash() ||
+                      basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     const int64_t off = batch_max_t_ + kMtpBatchMaxS;
     try {
         copy_i32x3_from_mapped(tok_, m_tok_, S, step_, m_step_ + off * 4, (int64_t) S * 4, pos_, m_pos_ + off * NH,

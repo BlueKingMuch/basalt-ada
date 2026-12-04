@@ -14,9 +14,10 @@ constexpr bool dec_draft_par() { return true; }
 // Every hyper-connection read of those graphs (and the MLP read's router) as the one-kernel read, whose bits are
 // fused_gr_read_multi's.
 bool dec_draft_hcf() {
-    // the fused read is built for Flash-Next's widths
-    static const bool on = basalt::kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
-    return on;
+    // the fused read is built for Flash-Next's and A3B's widths
+    return basalt::kernels::hc_fused_supported() &&
+           (basalt::models::qwen4exp::shape_is_flash() ||
+            basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
 }
 
 // The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
@@ -233,7 +234,9 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             }
             if (par_ && dec_draft_hcf()) {   // the read with its write folded in, and the router when it is native
                 HcFusedArgs h = hcf_args(fa, T, xn_);
-                if (g.n_expert == 512 && K == 10) {
+                if (g.norm_topk &&
+                    ((basalt::models::qwen4exp::shape_is_flash() && g.n_expert == 512 && K == 10) ||
+                     (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape && g.n_expert == 256 && K == 8))) {
                     h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                     routed = true;
                 }

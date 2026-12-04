@@ -24,10 +24,7 @@ using basalt::kernels::q8_1_finite;
 using basalt::kernels::q8_1_quant;
 
 constexpr int kThreads = 256;
-constexpr int kPer = kDf2Width / kThreads;   // 10
 constexpr int kQ8Block = 34;
-constexpr int kHeadNb = kDf2Width / 32;      // 80
-constexpr int kQ8Row = kHeadNb * kQ8Block;
 constexpr int kTopChunk = 4096;
 
 struct Q81 {
@@ -97,60 +94,71 @@ __device__ __forceinline__ bool strict_better(float a, int ia, int ja, float b, 
 
 // ---- context tap gathering & fc Q8_0 slice split ----------------------------------------------------------------------
 
-// Grid (rows, 50): 256 threads/CTA (50 * 256 == 12800 == 5 * 2560; 10 CTAs per tap slot).
+// Grid (rows, 5 * (W / 256)): 256 threads/CTA.
+template <int W>
 __global__ void __launch_bounds__(256) pack_tap_bf16_kernel(const float* __restrict__ tap, int64_t tap_stride,
                                                             uint16_t* __restrict__ out) {
+    static_assert(W % 256 == 0, "W must be divisible by 256");
+    constexpr int kCtasPerSlot = W / 256;
     pdl_launch_dependents();
     pdl_wait();
     const int r = (int) blockIdx.x;
     const int by = (int) blockIdx.y;
-    const int slot = by / 10;
-    const int col = (by - slot * 10) * 256 + (int) threadIdx.x;
-    out[(int64_t) r * (kDf2Targets * kDf2Width) + (int64_t) by * 256 + (int) threadIdx.x] =
-        f2bf16(tap[(int64_t) slot * tap_stride + (int64_t) r * kDf2Width + col]);
+    const int slot = by / kCtasPerSlot;
+    const int col = (by - slot * kCtasPerSlot) * 256 + (int) threadIdx.x;
+    out[(int64_t) r * (kDf2Targets * W) + (int64_t) by * 256 + (int) threadIdx.x] =
+        f2bf16(tap[(int64_t) slot * tap_stride + (int64_t) r * W + col]);
 }
 
-// Grid (rows, 10): 256 threads/CTA (10 * 256 == 2560); averages hc streams of R([rows][hc][2560]) into slot's BF16 cols.
+// Grid (rows, W / 256): 256 threads/CTA; averages hc streams of R([rows][hc][W]) into slot's BF16 cols.
+template <int W>
 __global__ void __launch_bounds__(256) pack_prefill_tap_bf16_kernel(const float* __restrict__ R, int hc, int slot,
                                                                     uint16_t* __restrict__ dst) {
+    static_assert(W % 256 == 0, "W must be divisible by 256");
     const int r = (int) blockIdx.x;
     const int col = (int) blockIdx.y * 256 + (int) threadIdx.x;
-    const float* base = R + ((int64_t) r * hc) * kDf2Width + col;
+    const float* base = R + ((int64_t) r * hc) * W + col;
     float s = 0.f;
     if (hc == 4) {
-        s = 0.25f * ((base[0] + base[kDf2Width]) + (base[2 * kDf2Width] + base[3 * kDf2Width]));
+        s = 0.25f * ((base[0] + base[W]) + (base[2 * W] + base[3 * W]));
     } else {
-        for (int c = 0; c < hc; ++c) s += base[(int64_t) c * kDf2Width];
+        for (int c = 0; c < hc; ++c) s += base[(int64_t) c * W];
         s /= (float) hc;
     }
-    dst[(int64_t) r * (kDf2Targets * kDf2Width) + (int64_t) slot * kDf2Width + col] = f2bf16(s);
+    dst[(int64_t) r * (kDf2Targets * W) + (int64_t) slot * W + col] = f2bf16(s);
 }
 
-// Splits [2560][12800] Q8_0 (400 blocks/row) into 5 contiguous [2560][2560] Q8_0 submatrices (80 blocks/row).
+// Splits [W][5 * W] Q8_0 into 5 contiguous [W][W] Q8_0 submatrices.
+template <int W>
 __global__ void __launch_bounds__(256) split_fc_q8_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst) {
-    constexpr int kFullRowBlocks = kDf2Targets * kHeadNb;   // 400
+    static_assert(W % 32 == 0, "W must be divisible by 32");
+    constexpr int kHeadNb = W / 32;
+    constexpr int kFullRowBlocks = kDf2Targets * kHeadNb;
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= (int64_t) kDf2Width * kFullRowBlocks) return;
+    if (idx >= (int64_t) W * kFullRowBlocks) return;
     const int row = (int) (idx / kFullRowBlocks);
     const int blk = (int) (idx % kFullRowBlocks);
     const int part = blk / kHeadNb;
     const int pb = blk - part * kHeadNb;
     const uint8_t* s = src + idx * kQ8Block;
-    uint8_t* d = dst + (((int64_t) part * kDf2Width + row) * kHeadNb + pb) * kQ8Block;
+    uint8_t* d = dst + (((int64_t) part * W + row) * kHeadNb + pb) * kQ8Block;
 #pragma unroll
     for (int i = 0; i < 17; ++i) reinterpret_cast<uint16_t*>(d)[i] = reinterpret_cast<const uint16_t*>(s)[i];
 }
 
 // ---- block inputs (anchor FP32 embedding + mask FP32 embedding) -------------------------------------------------------
 
+template <int W>
 __global__ void __launch_bounds__(kThreads) block_inputs_batch_kernel(const float* __restrict__ anchor_emb,
                                                                       const float* __restrict__ mask_emb, int block,
                                                                       float* __restrict__ x) {
+    static_assert(W % kThreads == 0, "W must be divisible by kThreads");
+    constexpr int kPer = W / kThreads;
     pdl_launch_dependents();
     pdl_wait();
     const int t = (int) blockIdx.x, s = (int) blockIdx.y;
-    const float* src = (t == 0) ? (anchor_emb + (int64_t) s * kDf2Width) : mask_emb;
-    float* dst = x + ((int64_t) s * block + t) * kDf2Width;
+    const float* src = (t == 0) ? (anchor_emb + (int64_t) s * W) : mask_emb;
+    float* dst = x + ((int64_t) s * block + t) * W;
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
         const int c = (int) threadIdx.x + i * kThreads;
@@ -160,93 +168,105 @@ __global__ void __launch_bounds__(kThreads) block_inputs_batch_kernel(const floa
 
 // ---- dynamic 2-tap group-16 causal convolutions ----------------------------------------------------------------------
 
+template <int W>
 __global__ void __launch_bounds__(kThreads) conv2_pack_kernel(const float* __restrict__ z, const float* __restrict__ dyn,
                                                               int64_t ld_dyn, const float* __restrict__ base, int block,
                                                               uint16_t* __restrict__ act_bf16, float* __restrict__ y_opt) {
+    static_assert(W % kThreads == 0 && W % kDf2ConvGroup == 0, "W must divide kThreads and kDf2ConvGroup");
+    constexpr int kPer = W / kThreads;
+    constexpr int kConvGroups = W / kDf2ConvGroup;
     pdl_launch_dependents();
     pdl_wait();
     const int r = (int) blockIdx.x;
     const int t = r % block;
     const float* dr = dyn + (int64_t) r * ld_dyn;
-    const float* zr = z + (int64_t) r * kDf2Width;
-    const float* zp = zr - kDf2Width;
-    uint16_t* ar = act_bf16 + (int64_t) r * kDf2Width;
-    float* yr = y_opt ? y_opt + (int64_t) r * kDf2Width : nullptr;
+    const float* zr = z + (int64_t) r * W;
+    const float* zp = zr - W;
+    uint16_t* ar = act_bf16 + (int64_t) r * W;
+    float* yr = y_opt ? y_opt + (int64_t) r * W : nullptr;
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
         const int c = (int) threadIdx.x + i * kThreads;
         const int g = c / kDf2ConvGroup;
         float acc = __fmul_rn(base[c] + dr[g], zr[c]);
-        if (t > 0) acc = __fmaf_rn(base[kDf2Width + c] + dr[kDf2ConvGroups + g], zp[c], acc);
+        if (t > 0) acc = __fmaf_rn(base[W + c] + dr[kConvGroups + g], zp[c], acc);
         ar[c] = f2bf16(acc);
         if (yr) yr[c] = acc;
     }
 }
 
+template <int W>
 __global__ void __launch_bounds__(kThreads) conv2_add_kernel(const float* __restrict__ z, const float* __restrict__ dyn,
                                                              int64_t ld_dyn, const float* __restrict__ base, int block,
                                                              float* __restrict__ x) {
+    static_assert(W % kThreads == 0 && W % kDf2ConvGroup == 0, "W must divide kThreads and kDf2ConvGroup");
+    constexpr int kPer = W / kThreads;
+    constexpr int kConvGroups = W / kDf2ConvGroup;
     pdl_launch_dependents();
     pdl_wait();
     const int r = (int) blockIdx.x;
     const int t = r % block;
-    const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kDf2ConvGroups;
-    const float* b2 = base + 2 * kDf2Width;
-    const float* zr = z + (int64_t) r * kDf2Width;
-    const float* zp = zr - kDf2Width;
-    float* xr = x + (int64_t) r * kDf2Width;
+    const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kConvGroups;
+    const float* b2 = base + 2 * W;
+    const float* zr = z + (int64_t) r * W;
+    const float* zp = zr - W;
+    float* xr = x + (int64_t) r * W;
 #pragma unroll
     for (int i = 0; i < kPer; ++i) {
         const int c = (int) threadIdx.x + i * kThreads;
         const int g = c / kDf2ConvGroup;
         float acc = __fmul_rn(b2[c] + dr[g], zr[c]);
-        if (t > 0) acc = __fmaf_rn(b2[kDf2Width + c] + dr[kDf2ConvGroups + g], zp[c], acc);
+        if (t > 0) acc = __fmaf_rn(b2[W + c] + dr[kConvGroups + g], zp[c], acc);
         xr[c] += acc;
     }
 }
 
+template <int W>
 __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* __restrict__ z,
                                                                   const float* __restrict__ dyn, int64_t ld_dyn,
                                                                   const float* __restrict__ base, int block,
                                                                   float* __restrict__ x, const float* __restrict__ norm_w,
                                                                   float eps, uint16_t* __restrict__ act_bf16,
                                                                   float* __restrict__ xn_out) {
+    static_assert(W % 512 == 0 && W % kDf2ConvGroup == 0, "W must divide 512 and kDf2ConvGroup");
+    constexpr int kPer512 = W / 512;
+    constexpr int kConvGroups = W / kDf2ConvGroup;
     __shared__ float red[16];
     pdl_launch_dependents();
     const int tid = threadIdx.x;
-    const float* b2 = base + 2 * kDf2Width;
-    float wv[5], b0v[5], b1v[5];
+    const float* b2 = base + 2 * W;
+    float wv[kPer512], b0v[kPer512], b1v[kPer512];
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kPer512; ++j) {
         const int c = tid + j * 512;
         wv[j] = norm_w[c];
         b0v[j] = b2[c];
-        b1v[j] = b2[kDf2Width + c];
+        b1v[j] = b2[W + c];
     }
     pdl_wait();
     const int r = (int) blockIdx.x;
     const int t = r % block;
-    const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kDf2ConvGroups;
-    const float* zr = z + (int64_t) r * kDf2Width;
-    const float* zp = zr - kDf2Width;
-    float* xr = x + (int64_t) r * kDf2Width;
-    float xv[5];
+    const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kConvGroups;
+    const float* zr = z + (int64_t) r * W;
+    const float* zp = zr - W;
+    float* xr = x + (int64_t) r * W;
+    float xv[kPer512];
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kPer512; ++j) {
         const int c = tid + j * 512;
         const int g = c / kDf2ConvGroup;
         float acc = __fmul_rn(b0v[j] + dr[g], zr[c]);
-        if (t > 0) acc = __fmaf_rn(b1v[j] + dr[kDf2ConvGroups + g], zp[c], acc);
+        if (t > 0) acc = __fmaf_rn(b1v[j] + dr[kConvGroups + g], zp[c], acc);
         xv[j] = xr[c] + acc;
         xr[c] = xv[j];
         ss = fmaf(xv[j], xv[j], ss);
     }
-    const float inv = rsqrtf(block_sum512(ss, red) / (float) kDf2Width + eps);
-    uint16_t* ar = act_bf16 + (int64_t) r * kDf2Width;
-    float* yr = xn_out ? xn_out + (int64_t) r * kDf2Width : nullptr;
+    const float inv = rsqrtf(block_sum512(ss, red) / (float) W + eps);
+    uint16_t* ar = act_bf16 + (int64_t) r * W;
+    float* yr = xn_out ? xn_out + (int64_t) r * W : nullptr;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kPer512; ++j) {
         const int c = tid + j * 512;
         const float v = xv[j] * inv * wv[j];
         if (yr) yr[c] = v;
@@ -267,6 +287,7 @@ Df2RopeFreq make_df2_rope(float rope_base) {
     return r;
 }
 
+template <int H, int KVH>
 __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
     const float* __restrict__ q, const float* __restrict__ kb, const float* __restrict__ vb,
     const float* __restrict__ q_norm, const float* __restrict__ k_norm, float eps,
@@ -282,10 +303,10 @@ __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
     const int h = (int) blockIdx.y;
     const int d = threadIdx.x;
     const int lane = d & 31, warp = d >> 5;
-    const bool is_q = h < kDf2Heads;
-    const int head = is_q ? h : h - kDf2Heads;
-    const float xv = is_q ? q[((int64_t) r * kDf2Heads + head) * kDf2HeadDim + d]
-                          : kb[((int64_t) r * kDf2KvHeads + head) * kDf2HeadDim + d];
+    const bool is_q = h < H;
+    const int head = is_q ? h : h - H;
+    const float xv = is_q ? q[((int64_t) r * H + head) * kDf2HeadDim + d]
+                          : kb[((int64_t) r * KVH + head) * kDf2HeadDim + d];
     const float ws = warp_sum(xv * xv);
     if (lane == 0) red[warp] = ws;
     __syncthreads();
@@ -299,15 +320,16 @@ __global__ void __launch_bounds__(kDf2HeadDim) block_qk_prep_batch_kernel(
     __sincosf((float) p * rope.inv[pair], &sn, &cs);
     const float rot = (d < 64) ? (y_sh[pair] * cs - y_sh[pair + 64] * sn) : (y_sh[pair] * sn + y_sh[pair + 64] * cs);
     if (is_q) {
-        q_out[((int64_t) r * kDf2Heads + head) * kDf2HeadDim + d] = rot;
+        q_out[((int64_t) r * H + head) * kDf2HeadDim + d] = rot;
         return;
     }
     const int64_t cell = cap > 0 ? (int64_t) p % cap : (int64_t) p;
-    const int64_t dst_off = (cell * kDf2KvHeads + head) * kDf2HeadDim + d;
+    const int64_t dst_off = (cell * KVH + head) * kDf2HeadDim + d;
     kv.k[s][dst_off] = __half_as_ushort(__float2half_rn(rot));
-    kv.v[s][dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t) r * kDf2KvHeads + head) * kDf2HeadDim + d]));
+    kv.v[s][dst_off] = __half_as_ushort(__float2half_rn(vb[((int64_t) r * KVH + head) * kDf2HeadDim + d]));
 }
 
+template <int KVH>
 __global__ void __launch_bounds__(kDf2HeadDim) kv_commit_batch_kernel(
     const float* __restrict__ kb, const float* __restrict__ vb, const float* __restrict__ k_norm, float eps,
     const __grid_constant__ Df2RopeFreq rope, const int32_t* __restrict__ pos,
@@ -316,7 +338,7 @@ __global__ void __launch_bounds__(kDf2HeadDim) kv_commit_batch_kernel(
     __shared__ float red[kDf2HeadDim / 32];
     __shared__ float xs[kDf2HeadDim];
     const int t = (int) blockIdx.x, head = (int) blockIdx.y, d = (int) threadIdx.x;
-    const float x = kb[((int64_t) t * kDf2KvHeads + head) * kDf2HeadDim + d];
+    const float x = kb[((int64_t) t * KVH + head) * kDf2HeadDim + d];
     const float inv = rsqrtf(block_sum128(x * x, red) / (float) kDf2HeadDim + eps);
     float y = x * inv * k_norm[d];
     xs[d] = y;
@@ -329,42 +351,46 @@ __global__ void __launch_bounds__(kDf2HeadDim) kv_commit_batch_kernel(
     y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     const int sk = segs.at_d ? basalt::kernels::seg_of(*segs.at_d, t) : 0;
     const int64_t cell = cap > 0 ? (int64_t) p % cap : (int64_t) p;
-    const int64_t at = (cell * kDf2KvHeads + head) * kDf2HeadDim + d;
+    const int64_t at = (cell * KVH + head) * kDf2HeadDim + d;
     reinterpret_cast<__half*>(segs.k[sk])[at] = __float2half_rn(y);
-    reinterpret_cast<__half*>(segs.v[sk])[at] = __float2half_rn(vb[((int64_t) t * kDf2KvHeads + head) * kDf2HeadDim + d]);
+    reinterpret_cast<__half*>(segs.v[sk])[at] = __float2half_rn(vb[((int64_t) t * KVH + head) * kDf2HeadDim + d]);
 }
 
 // ---- fused draft-row RMSNorm + BF16 & Q8_1 packing -------------------------------------------------------------------
 
+template <int W>
 __global__ void __launch_bounds__(512) norm_draft_pack_kernel(const float* __restrict__ x, const float* __restrict__ w,
                                                               float eps, int block, int n_drafts,
                                                               uint16_t* __restrict__ act_bf16, Q81* __restrict__ hq,
                                                               float* __restrict__ hd_opt) {
+    static_assert(W % 512 == 0, "W must be divisible by 512");
+    constexpr int kPer512 = W / 512;
+    constexpr int kHeadNb = W / 32;
     pdl_launch_dependents();
     __shared__ float red[16];
-    __shared__ float row_sh[kDf2Width];
+    __shared__ float row_sh[W];
     const int tid = threadIdx.x;
-    float wv[5];
+    float wv[kPer512];
 #pragma unroll
-    for (int j = 0; j < 5; ++j) wv[j] = w[tid + j * 512];
+    for (int j = 0; j < kPer512; ++j) wv[j] = w[tid + j * 512];
     pdl_wait();
     const int out_r = (int) blockIdx.x;
     const int s = out_r / n_drafts;
     const int d = out_r - s * n_drafts;
-    const float* xr = x + ((int64_t) s * block + 1 + d) * kDf2Width;
-    float xv[5];
+    const float* xr = x + ((int64_t) s * block + 1 + d) * W;
+    float xv[kPer512];
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kPer512; ++j) {
         const int c = tid + j * 512;
         xv[j] = xr[c];
         ss = fmaf(xv[j], xv[j], ss);
     }
-    const float inv = rsqrtf(block_sum512(ss, red) / (float) kDf2Width + eps);
-    uint16_t* ar = act_bf16 ? act_bf16 + (int64_t) out_r * kDf2Width : nullptr;
-    float* hr = hd_opt ? hd_opt + (int64_t) out_r * kDf2Width : nullptr;
+    const float inv = rsqrtf(block_sum512(ss, red) / (float) W + eps);
+    uint16_t* ar = act_bf16 ? act_bf16 + (int64_t) out_r * W : nullptr;
+    float* hr = hd_opt ? hd_opt + (int64_t) out_r * W : nullptr;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kPer512; ++j) {
         const int c = tid + j * 512;
         const float v = xv[j] * inv * wv[j];
         if (ar) ar[c] = f2bf16(v);
@@ -376,7 +402,7 @@ __global__ void __launch_bounds__(512) norm_draft_pack_kernel(const float* __res
         const int warp = tid >> 5, lane = tid & 31;
         Q81* qr = hq + (int64_t) out_r * kHeadNb;
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
+        for (int j = 0; j < kPer512; ++j) {
             const int b = warp + j * 16;
             const float xi = row_sh[b * 32 + lane];
             const float amax = warp_max(fabsf(xi));
@@ -531,10 +557,14 @@ __global__ void __launch_bounds__(256) top16_part_kernel(const float* logits, in
     }
 }
 
+template <int W>
 __global__ void __launch_bounds__(512) top16_rescore_kernel(const float2* part, const float2* part_lse, int chunks,
                                                             const void* __restrict__ head_q8, bool head_planes,
                                                             const Q81* hq, int n_vocab, float cap, int32_t* cand_out,
                                                             float* tail_lse_out) {
+    static_assert(W % 32 == 0, "W must be divisible by 32");
+    constexpr int kHeadNb = W / 32;
+    constexpr int kQ8Row = kHeadNb * kQ8Block;
     __shared__ float all_v[64 * kDf2TopK];
     __shared__ int all_id[64 * kDf2TopK];
     __shared__ int cand64_id[kDf2Rescore];
@@ -767,97 +797,171 @@ __global__ void copy_words_kernel(int32_t* dst, const int32_t* src, int n_words)
 
 }  // namespace
 
-void dflash2_pack_tap_bf16(const float* tap, int64_t tap_stride, int rows, void* act_bf16, void* stream) {
+void dflash2_pack_tap_bf16(const float* tap, int64_t tap_stride, int rows, void* act_bf16, void* stream, int width) {
     if (rows <= 0) return;
-    launch_pdl(pack_tap_bf16_kernel, dim3((unsigned) rows, 50u), dim3(256), 0, (cudaStream_t) stream, tap, tap_stride,
-               static_cast<uint16_t*>(act_bf16));
+    if (width == 2560) {
+        launch_pdl(pack_tap_bf16_kernel<2560>, dim3((unsigned) rows, 50u), dim3(256), 0, (cudaStream_t) stream, tap,
+                   tap_stride, static_cast<uint16_t*>(act_bf16));
+    } else if (width == 2048) {
+        launch_pdl(pack_tap_bf16_kernel<2048>, dim3((unsigned) rows, 40u), dim3(256), 0, (cudaStream_t) stream, tap,
+                   tap_stride, static_cast<uint16_t*>(act_bf16));
+    } else {
+        throw std::runtime_error("dflash2_pack_tap_bf16: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("pack_tap_bf16");
 }
 
-void dflash2_pack_prefill_tap_bf16(const float* R, int hc, int rows, int slot, void* dst_bf16, void* stream) {
+void dflash2_pack_prefill_tap_bf16(const float* R, int hc, int rows, int slot, void* dst_bf16, void* stream, int width) {
     if (rows <= 0) return;
-    pack_prefill_tap_bf16_kernel<<<dim3((unsigned) rows, 10u), dim3(256), 0, (cudaStream_t) stream>>>(
-        R, hc, slot, static_cast<uint16_t*>(dst_bf16));
+    if (width == 2560) {
+        pack_prefill_tap_bf16_kernel<2560><<<dim3((unsigned) rows, 10u), dim3(256), 0, (cudaStream_t) stream>>>(
+            R, hc, slot, static_cast<uint16_t*>(dst_bf16));
+    } else if (width == 2048) {
+        pack_prefill_tap_bf16_kernel<2048><<<dim3((unsigned) rows, 8u), dim3(256), 0, (cudaStream_t) stream>>>(
+            R, hc, slot, static_cast<uint16_t*>(dst_bf16));
+    } else {
+        throw std::runtime_error("dflash2_pack_prefill_tap_bf16: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("pack_prefill_tap_bf16");
 }
 
-void dflash2_split_fc_q8(const void* fc_q8_full, void* fc_q8_parts, void* stream) {
-    constexpr int64_t total = (int64_t) kDf2Width * kDf2Targets * kHeadNb;
-    split_fc_q8_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        static_cast<const uint8_t*>(fc_q8_full), static_cast<uint8_t*>(fc_q8_parts));
+void dflash2_split_fc_q8(const void* fc_q8_full, void* fc_q8_parts, void* stream, int width) {
+    if (width == 2560) {
+        constexpr int64_t total = (int64_t) 2560 * kDf2Targets * (2560 / 32);
+        split_fc_q8_kernel<2560><<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(fc_q8_full), static_cast<uint8_t*>(fc_q8_parts));
+    } else if (width == 2048) {
+        constexpr int64_t total = (int64_t) 2048 * kDf2Targets * (2048 / 32);
+        split_fc_q8_kernel<2048><<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            static_cast<const uint8_t*>(fc_q8_full), static_cast<uint8_t*>(fc_q8_parts));
+    } else {
+        throw std::runtime_error("dflash2_split_fc_q8: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("split_fc_q8");
 }
 
 void dflash2_block_inputs_batch(const float* anchor_emb, const float* mask_emb, int block, int count, float* x,
-                                void* stream) {
+                                void* stream, int width) {
     if (count <= 0 || block <= 0) return;
-    launch_pdl(block_inputs_batch_kernel, dim3((unsigned) block, (unsigned) count), dim3(kThreads), 0,
-               (cudaStream_t) stream, anchor_emb, mask_emb, block, x);
+    if (width == 2560) {
+        launch_pdl(block_inputs_batch_kernel<2560>, dim3((unsigned) block, (unsigned) count), dim3(kThreads), 0,
+                   (cudaStream_t) stream, anchor_emb, mask_emb, block, x);
+    } else if (width == 2048) {
+        launch_pdl(block_inputs_batch_kernel<2048>, dim3((unsigned) block, (unsigned) count), dim3(kThreads), 0,
+                   (cudaStream_t) stream, anchor_emb, mask_emb, block, x);
+    } else {
+        throw std::runtime_error("dflash2_block_inputs_batch: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("block_inputs_batch");
 }
 
 void dflash2_conv2_pack(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count,
-                        void* act_bf16, float* y_opt, void* stream) {
+                        void* act_bf16, float* y_opt, void* stream, int width) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(conv2_pack_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn, ld_dyn, base,
-               block, static_cast<uint16_t*>(act_bf16), y_opt);
+    if (width == 2560) {
+        launch_pdl(conv2_pack_kernel<2560>, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn,
+                   ld_dyn, base, block, static_cast<uint16_t*>(act_bf16), y_opt);
+    } else if (width == 2048) {
+        launch_pdl(conv2_pack_kernel<2048>, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn,
+                   ld_dyn, base, block, static_cast<uint16_t*>(act_bf16), y_opt);
+    } else {
+        throw std::runtime_error("dflash2_conv2_pack: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("conv2_pack");
 }
 
 void dflash2_conv2_add(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block, int count,
-                       float* x, void* stream) {
+                       float* x, void* stream, int width) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(conv2_add_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn, ld_dyn, base,
-               block, x);
+    if (width == 2560) {
+        launch_pdl(conv2_add_kernel<2560>, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn,
+                   ld_dyn, base, block, x);
+    } else if (width == 2048) {
+        launch_pdl(conv2_add_kernel<2048>, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, z, dyn,
+                   ld_dyn, base, block, x);
+    } else {
+        throw std::runtime_error("dflash2_conv2_add: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("conv2_add");
 }
 
 void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dyn, const float* base, int block,
                                  int count, float* x, const float* norm_w, float eps, void* act_bf16, float* xn_out,
-                                 void* stream) {
+                                 void* stream, int width) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(conv2_add_norm_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z, dyn, ld_dyn,
-               base, block, x, norm_w, eps, static_cast<uint16_t*>(act_bf16), xn_out);
+    if (width == 2560) {
+        launch_pdl(conv2_add_norm_pack_kernel<2560>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z, dyn,
+                   ld_dyn, base, block, x, norm_w, eps, static_cast<uint16_t*>(act_bf16), xn_out);
+    } else if (width == 2048) {
+        launch_pdl(conv2_add_norm_pack_kernel<2048>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, z, dyn,
+                   ld_dyn, base, block, x, norm_w, eps, static_cast<uint16_t*>(act_bf16), xn_out);
+    } else {
+        throw std::runtime_error("dflash2_conv2_add_norm_pack: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("conv2_add_norm_pack");
 }
 
 void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* vb, const float* q_norm, const float* k_norm,
                                  float eps, float rope_base, const int32_t* meta, int block, int count, float* q_out,
-                                 const Df2BatchKv& kv, int64_t cap, void* stream) {
+                                 const Df2BatchKv& kv, int64_t cap, void* stream, int n_head, int n_head_kv) {
     const int rows = count * block;
     if (rows <= 0) return;
-    launch_pdl(block_qk_prep_batch_kernel, dim3((unsigned) rows, (unsigned) (kDf2Heads + kDf2KvHeads)),
-               dim3(kDf2HeadDim), 0, (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base),
-               meta, block, q_out, kv, cap);
+    if (n_head == 32 && n_head_kv == 8) {
+        launch_pdl(block_qk_prep_batch_kernel<32, 8>, dim3((unsigned) rows, 40u), dim3(kDf2HeadDim), 0,
+                   (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta, block, q_out,
+                   kv, cap);
+    } else if (n_head == 16 && n_head_kv == 2) {
+        launch_pdl(block_qk_prep_batch_kernel<16, 2>, dim3((unsigned) rows, 18u), dim3(kDf2HeadDim), 0,
+                   (cudaStream_t) stream, q, kb, vb, q_norm, k_norm, eps, make_df2_rope(rope_base), meta, block, q_out,
+                   kv, cap);
+    } else {
+        throw std::runtime_error("dflash2_block_qk_prep_batch: unsupported heads (" + std::to_string(n_head) + ", " +
+                                 std::to_string(n_head_kv) + ")");
+    }
     if (!stream) cudaDeviceSynchronize();
     check("block_qk_prep_batch");
 }
 
 void dflash2_norm_draft_pack(const float* x, const float* norm_w, float eps, int block, int count, int n_drafts,
-                             void* act_bf16, void* hq_q8_1, float* hd_opt, void* stream) {
+                             void* act_bf16, void* hq_q8_1, float* hd_opt, void* stream, int width) {
     const int rows = count * n_drafts;
     if (rows <= 0) return;
-    launch_pdl(norm_draft_pack_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, x, norm_w, eps, block,
-               n_drafts, static_cast<uint16_t*>(act_bf16), static_cast<Q81*>(hq_q8_1), hd_opt);
+    if (width == 2560) {
+        launch_pdl(norm_draft_pack_kernel<2560>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, x, norm_w,
+                   eps, block, n_drafts, static_cast<uint16_t*>(act_bf16), static_cast<Q81*>(hq_q8_1), hd_opt);
+    } else if (width == 2048) {
+        launch_pdl(norm_draft_pack_kernel<2048>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, x, norm_w,
+                   eps, block, n_drafts, static_cast<uint16_t*>(act_bf16), static_cast<Q81*>(hq_q8_1), hd_opt);
+    } else {
+        throw std::runtime_error("dflash2_norm_draft_pack: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("norm_draft_pack");
 }
 
 void dflash2_kv_commit_batch(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
-                             const int32_t* pos, const Df2CommitSegs& segs, int64_t cap, int rows, void* stream) {
+                             const int32_t* pos, const Df2CommitSegs& segs, int64_t cap, int rows, void* stream,
+                             int n_head_kv) {
     if (rows <= 0) return;
-    launch_pdl(kv_commit_batch_kernel, dim3((unsigned) rows, (unsigned) kDf2KvHeads), dim3(kDf2HeadDim), 0,
-               (cudaStream_t) stream, kb, vb, k_norm, eps, make_df2_rope(rope_base), pos, segs, cap);
+    if (n_head_kv == 8) {
+        launch_pdl(kv_commit_batch_kernel<8>, dim3((unsigned) rows, 8u), dim3(kDf2HeadDim), 0, (cudaStream_t) stream,
+                   kb, vb, k_norm, eps, make_df2_rope(rope_base), pos, segs, cap);
+    } else if (n_head_kv == 2) {
+        launch_pdl(kv_commit_batch_kernel<2>, dim3((unsigned) rows, 2u), dim3(kDf2HeadDim), 0, (cudaStream_t) stream,
+                   kb, vb, k_norm, eps, make_df2_rope(rope_base), pos, segs, cap);
+    } else {
+        throw std::runtime_error("dflash2_kv_commit_batch: unsupported n_head_kv " + std::to_string(n_head_kv));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("kv_commit_batch");
 }
@@ -868,7 +972,8 @@ size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab) {
 }
 
 void dflash2_top16(const float* logits, int n_vocab, float softcap, const void* head_q8, bool head_planes, const void* hq,
-                   int rows, void* scratch, size_t scratch_bytes, int32_t* cand_out, float* tail_lse_out, void* stream) {
+                   int rows, void* scratch, size_t scratch_bytes, int32_t* cand_out, float* tail_lse_out, void* stream,
+                   int width) {
     if (rows <= 0) return;
     const int chunks = (n_vocab + kTopChunk - 1) / kTopChunk;
     if (chunks > 64) throw std::runtime_error("dflash2_top16: n_vocab exceeds 262144");
@@ -878,8 +983,17 @@ void dflash2_top16(const float* logits, int n_vocab, float softcap, const void* 
     float2* part_lse = tail_lse_out ? part + (size_t) rows * chunks * kDf2TopK : nullptr;
     launch_pdl(top16_part_kernel, dim3((unsigned) rows, (unsigned) chunks), dim3(256), 0, (cudaStream_t) stream, logits,
                n_vocab, softcap, part, part_lse);
-    launch_pdl(top16_rescore_kernel, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part, part_lse, chunks,
-               head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, softcap, cand_out, tail_lse_out);
+    if (width == 2560) {
+        launch_pdl(top16_rescore_kernel<2560>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part,
+                   part_lse, chunks, head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, softcap, cand_out,
+                   tail_lse_out);
+    } else if (width == 2048) {
+        launch_pdl(top16_rescore_kernel<2048>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, part,
+                   part_lse, chunks, head_q8, head_planes, static_cast<const Q81*>(hq), n_vocab, softcap, cand_out,
+                   tail_lse_out);
+    } else {
+        throw std::runtime_error("dflash2_top16: unsupported width " + std::to_string(width));
+    }
     if (!stream) cudaDeviceSynchronize();
     check("top16");
 }

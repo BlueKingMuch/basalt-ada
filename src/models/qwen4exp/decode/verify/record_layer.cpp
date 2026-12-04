@@ -99,10 +99,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
-    float* const df2_tap =
-        (v_.df2_tap_ != nullptr && l >= 6 && l <= 46 && (l - 6) % 10 == 0)
-            ? (v_.df2_tap_ + (size_t) ((l - 6) / 10) * MT * N)
-            : nullptr;
+    int df2_slot = -1;
+    if (v_.df2_tap_ != nullptr) {
+        for (int k = 0; k < 5; ++k) {
+            if (v_.df2_targets_[(size_t) k] + 1 == l) {
+                df2_slot = k;
+                break;
+            }
+        }
+    }
+    float* const df2_tap = df2_slot >= 0 ? (v_.df2_tap_ + (size_t) df2_slot * MT * N) : nullptr;
     auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         FusedGrArgs fa[kVerifyMaxT];
         for (int t = 0; t < T; ++t) {
@@ -132,7 +138,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool router_hc = router_multi && NE == 512 && K == 10;   // the fused hc read's router is built for 512 experts, 10 picks
+    const bool router_hc = router_multi && g.norm_topk &&
+                           ((basalt::models::qwen4exp::shape_is_flash() && NE == 512 && K == 10) ||
+                            (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape && NE == 256 && K == 8));
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -143,7 +151,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     bool mid_out = false;
     MidChainArgs ma;
     if (dec_hc && read_q8 && router_multi && !is_qsa_layer(g, l) && !v_.prof_on_ && !gs_ring &&
-        v_.mid_max_t_ > 0 && N == 2560 && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+        v_.mid_max_t_ > 0 && (N == 2560 || N == 2048) && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
                         *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
@@ -190,10 +198,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT &&
+                           !is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kVerifySegMaxT &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
-            if (read_q8 && is_qsa_layer(g, l) && N == 2560 && n <= kVerifySegMaxT) {
+            if (read_q8 && is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];
                 h.next_early = st0.kv_int8 && !st0.kv_rot && !st0.kv_hybrid && !st0.kv_q4 &&
                                qsa_dec_fused_supported(s) &&

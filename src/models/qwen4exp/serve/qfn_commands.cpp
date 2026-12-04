@@ -146,6 +146,7 @@ QfnEngine::~QfnEngine() {
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
         if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
+        if (vis_own_buf_ != nullptr) { cudaFree(vis_own_buf_); vis_own_buf_ = nullptr; }
     }
     for (auto& st : stages) {
         const basalt::core::OnDevice on(st->dev);

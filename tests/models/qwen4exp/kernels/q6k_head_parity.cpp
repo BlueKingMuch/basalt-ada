@@ -29,10 +29,9 @@ void ck(cudaError_t e, const char* w) {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
-    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
-    const int n_in = 2560, MT = 12, blk = 210, bpr = n_in / 256;
+int run_for_nin(int rows, int iters, int n_in) {
+    std::printf("=== q6k_head_parity (n_in = %d) ===\n", n_in);
+    const int MT = 12, blk = 210, bpr = n_in / 256;
     const size_t wbytes = (size_t) rows * bpr * blk;
     std::mt19937 rng(5);
     std::vector<uint8_t> hw(wbytes);
@@ -328,13 +327,16 @@ int main(int argc, char** argv) {
         float* r_p = nullptr;
         ck(cudaMalloc(&r_id, 64), "rid"); ck(cudaMalloc(&r_p, 64), "rp");
         void* flush = nullptr;
-        ck(cudaMalloc(&flush, 512u << 20), "flush");
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        const size_t flush_b = std::min<size_t>(512u << 20, (free_b / 4) & ~size_t(4095));
+        if (flush_b > 0) ck(cudaMalloc(&flush, flush_b), "flush");
         for (int rep = 0; rep < 2; ++rep) {
             ck(cudaStreamSynchronize(s), "sync");
             float tot[3] = {0, 0, 0};
             for (int it = 0; it < 40; ++it)
                 for (int v = 0; v < 3; ++v) {
-                    ck(cudaMemsetAsync(flush, it, 512u << 20, s), "flush");
+                    if (flush) ck(cudaMemsetAsync(flush, it, flush_b, s), "flush");
                     cudaEventRecord(e0, s);
                     if (v == 0) k::q6k_proxy_top1(proxy, w2, xq1, rr, cap, d_map_i, d_id, d_p, scratch, s);
                     else if (v == 1) k::q6k_head_top1(w2, xq1, y1, n_in, rr, d_map_i, d_id, d_p, escratch, s);
@@ -398,6 +400,8 @@ int main(int argc, char** argv) {
                     known_bad ? "WRONG pick or probability" : "lowest row, 1 / rows", 10.0f * t_warm[0],
                     10.0f * t_warm[1], 10.0f * t_warm[2]);
         if (rep_bad || known_bad) fail = 1;
+        for (void* p : {w2, proxy, scratch, escratch, (void*) d_id, (void*) d_map_i, (void*) d_p, (void*) x1, xq1, (void*) r_id, (void*) r_p})
+            cudaFree(p);
     }
     // the draft head through a row map: a subset of distinct rows in shuffled order (as a draft vocabulary's base rows
     // then its added rows), read from the whole head, against the same rows gathered into a copy
@@ -499,6 +503,20 @@ int main(int argc, char** argv) {
         for (void* p : {(void*) d_map, (void*) d_map2, wg, pa, pb, scratch, xqm, (void*) ya, (void*) yb, (void*) ids, (void*) pr})
             cudaFree(p);
     }
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    cudaStreamDestroy(s);
+    for (void* p : {w, (void*) x, xq, (void*) y0, (void*) y1}) cudaFree(p);
+    std::printf("n_in %d: %s\n", n_in, fail ? "q6k_head_parity: FAIL" : "q6k_head_parity: OK (bitwise)");
+    return fail;
+}
+
+int main(int argc, char** argv) {
+    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 50;
+    int fail = 0;
+    fail |= run_for_nin(rows, iters, 2560);
+    fail |= run_for_nin(rows, iters, 2048);
     std::printf("%s\n", fail ? "q6k_head_parity: FAIL" : "q6k_head_parity: OK (bitwise)");
     return fail;
 }

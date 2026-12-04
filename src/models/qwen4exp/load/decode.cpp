@@ -1,3 +1,4 @@
+#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -75,7 +76,7 @@ int decode(Context& context) {
         ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
-        ver.set_df2_tap(mtp.is_dflash2());
+        ver.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             return fatal_start_error(err);
         }

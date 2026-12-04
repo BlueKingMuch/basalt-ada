@@ -801,7 +801,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(39) X(40) X(46) X(104)
-#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46) X(104)
+#define D_FMTS(X) X(10) X(11) X(12) X(13) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(46) X(104)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(39) X(40) X(46) X(104)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -1654,6 +1654,32 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
     }
 }
 
+// 16-lane sub-warp row dot for K = nb * ipb == 16 (TD == 42, Q2_0 with n_ff == 512):
+// 2 rows per warp (16 rows per 256-thread block), bitwise identical addition tree to row_dot_multi.
+template<int TY, int NC, bool EXACT_N = false>
+__device__ __forceinline__ void row_dot_16_sub16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
+                                                 int t, float (&s)[NC]) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    {
+        const int k = t, kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W w = S::load(row, kbx, iqs);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) s[c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            s[c] = __fadd_rn(s[c], 0.0f);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
 // 16-lane sub-warp row dot for K = nb * ipb == 20 (TD == 42, Q2_0 with n_ff == 640):
 // 2 rows per warp (16 rows per 256-thread block), bitwise identical addition tree to row_dot_multi.
 template<int TY, int NC, bool EXACT_N = false>
@@ -2366,234 +2392,15 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
     }
 }
 
-// native_down_kernel with the entries taken GRP_NC at a time.  DEP: launched as a programmatic dependent - the
-// block's first group's weight rows are prefetched into L2 before the wait (and, for IQ4_NL, loaded into registers).
-template<int TD, bool DEP = false, int KC = 0>
-__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                const int32_t* __restrict__ grp_start,
-                                                                const int32_t* __restrict__ n_groups,
-                                                                const int32_t* __restrict__ ent_dst,
-                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                                float* __restrict__ out) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
-    constexpr bool PRE = DEP && TD == 20;
-    // PRE: this thread's weight words for the block's first group are loaded before the wait (the weights do not
-    // depend on the previous kernel), so the first entry batch starts with them in registers
-    typename Split<TD>::W pre[5];
-    bool pre_ok = false;
-    if constexpr (DEP && PRE && TD == 20) {
-        if (L.n_ff == 640) {
-            const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
-            if (r < L.n_embd) {
-                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[blockIdx.y]) + L.down_off + (size_t) r * L.d_row;
-                using F = Fmt<TD>;
-                constexpr int ks[5] = { 0, 32, 16, 8, 24 };
-#pragma unroll
-                for (int i = 0; i < 5; ++i) {
-                    const int k = t + ks[i];
-                    pre[i] = Split<TD>::load(wr, k / F::ipb, F::step * (k % F::ipb));
-                }
-                pre_ok = true;
-            }
-        }
-    }
-    if constexpr (DEP) {
-        const int rows = L.n_ff == 640 ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
-        const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
-        const uint8_t* p = global_at<const uint8_t>(grp_ptr[blockIdx.y]) + L.down_off + (size_t) r0 * L.d_row;
-        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
-        pdl_wait();
-        pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
-    }
-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
-    const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
-    if constexpr (kDown40<TD>) {   // K = 40 calls per row either way: 8 lanes a row
-        if (hb == 20) {
-            const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
-            const int t = threadIdx.x & 7;
-            const bool valid_r = (r < L.n_embd);
-            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
-            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
-            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
-                const int e0 = grp_start[g], e1 = grp_start[g + 1];
-                [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-                for (int e = e0; e < e1; e += GRP_NC) {
-                    const int n = min(GRP_NC, e1 - e);
-                    const bool use_pre = PRE && pre_ok && g == blockIdx.y && e == e0;
-                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                    const int words = n * (20 * 9);
-                    __syncthreads();
-                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    __syncthreads();
-                    if (valid_r) {
-                        if (n == 1) {
-                            const int off1[1] = { 0 };
-                            float s1[1];
-                            if constexpr (PRE) {
-                                if (use_pre) row_dot_40_sub8<TD, 1, true, true>(wr, s_hq, off1, 1, t, s1, pre);
-                                else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                            } else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                            tail_scale<TD>(s1, sc);
-                            if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
-                        } else if (n == 2) {
-                            const int off2[2] = { 0, 20 };
-                            float s2[2];
-                            if constexpr (PRE) {
-                                if (use_pre) row_dot_40_sub8<TD, 2, true, true>(wr, s_hq, off2, 2, t, s2, pre);
-                                else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                            } else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                            tail_scale<TD>(s2, sc);
-                            if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
-                        } else {
-                            int off[GRP_NC];
-#pragma unroll
-                            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
-                            float s[GRP_NC];
-                            if constexpr (PRE) {
-                                if (use_pre) row_dot_40_sub8<TD, GRP_NC, false, true>(wr, s_hq, off, n, t, s, pre);
-                                else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-                            } else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-                            tail_scale<TD>(s, sc);
-#pragma unroll
-                            for (int c = 0; c < GRP_NC; ++c)
-                                if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
-                        }
-                    }
-                }
-            }
-            return;
-        }
-    } else if constexpr (TD == 42) {
-        if (hb == 20) {
-            const int r = blockIdx.x * 16 + (threadIdx.x >> 4);
-            const int t = threadIdx.x & 15;
-            const bool valid_r = (r < L.n_embd);
-            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
-            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
-            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
-                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
-                const int e0 = grp_start[g], e1 = grp_start[g + 1];
-                for (int e = e0; e < e1; e += GRP_NC) {
-                    const int n = min(GRP_NC, e1 - e);
-                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                    const int words = n * (20 * 9);
-                    __syncthreads();
-                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                    __syncthreads();
-                    if (valid_r) {
-                        if (n == 1) {
-                            const int off1[1] = { 0 };
-                            float s1[1];
-                            row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
-                            if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
-                        } else if (n == 2) {
-                            const int off2[2] = { 0, 20 };
-                            float s2[2];
-                            row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
-                            if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
-                        } else {
-                            int off[GRP_NC];
-#pragma unroll
-                            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
-                            float s[GRP_NC];
-                            row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
-#pragma unroll
-                            for (int c = 0; c < GRP_NC; ++c)
-                                if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
-                        }
-                    }
-                }
-            }
-            return;
-        }
-    }
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
-    const bool valid_r = (r < L.n_embd);
-    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
-    for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
-        const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
-        [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
-        if (hb == 20) {
-            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
-            for (int e = e0; e < e1; e += GRP_NC) {
-                const int n = min(GRP_NC, e1 - e);
-                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
-                const int words = n * (20 * 9);
-                __syncthreads();
-                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
-                __syncthreads();
-                if (valid_r) {
-                    if (n == 1) {
-                        const int off1[1] = { 0 };
-                        float s1[1];
-                        row_dot_multi<TD, 1, true, false, 0, DownSplit<TD>>(wr, s_hq, off1, 1, nb, lane, s1);
-                        tail_scale<TD>(s1, sc);
-                        if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
-                    } else if (n == 2) {
-                        const int off2[2] = { 0, 20 };
-                        float s2[2];
-                        row_dot_multi<TD, 2, true, false, 0, DownSplit<TD>>(wr, s_hq, off2, 2, nb, lane, s2);
-                        tail_scale<TD>(s2, sc);
-                        if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
-                    } else {
-                        int off[GRP_NC];
-#pragma unroll
-                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
-                        float s[GRP_NC];
-                        row_dot_multi<TD, GRP_NC, false, false, 0, DownSplit<TD>>(wr, s_hq, off, n, nb, lane, s);
-                        tail_scale<TD>(s, sc);
-#pragma unroll
-                        for (int c = 0; c < GRP_NC; ++c)
-                            if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
-                    }
-                }
-            }
-        } else if (valid_r) {
-            for (int e = e0; e < e1; e += GRP_NC) {
-                const int n = min(GRP_NC, e1 - e);
-                if (n == 1) {
-                    const int off1[1] = { e * hb };
-                    float s1[1];
-                    row_dot_multi<TD, 1, true, false, KC>(wr, hq, off1, 1, nb, lane, s1);
-                    tail_scale<TD>(s1, sc);
-                    if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
-                } else if (n == 2) {
-                    const int off2[2] = { e * hb, (e + 1) * hb };
-                    float s2[2];
-                    row_dot_multi<TD, 2, true, false, KC>(wr, hq, off2, 2, nb, lane, s2);
-                    tail_scale<TD>(s2, sc);
-                    if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
-                } else {
-                    int off[GRP_NC];
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
-                    float s[GRP_NC];
-                    row_dot_multi<TD, GRP_NC, false, false, KC, DownSplit<TD>>(wr, hq, off, n, nb, lane, s);
-                    tail_scale<TD>(s, sc);
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c)
-                        if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
-                }
-            }
-        }
-    }
-}
-
 // 8-lane sub-warp row dot for any K = nb * ipb calls: lane t of the eight stands for the warp lanes t, t + 8, t + 16
 // and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
 // the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
 // every lane busy (a K of 72, n_ff 2304, leaves 24 of 32 lanes idle in row_dot_multi's third pass).
 // KC > 0: K == KC at compile time (unrolled, as row_dot_multi's KC).
-template<int TY, int NC, bool EXACT_N = false, int KC = 0>
+template<int TY, int NC, bool EXACT_N = false, int KC = 0, typename S = Split<TY>, bool PRE = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
-                                             int K, int t, float (&s)[NC]) {
+                                             int K, int t, float (&s)[NC], const typename S::W* pw = nullptr) {
     using F = Fmt<TY>;
-    using S = Split<TY>;
     float a[4][NC];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -2601,7 +2408,7 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         for (int c = 0; c < NC; ++c) a[i][c] = 0.0f;
         const auto call = [&](int k) {
             const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-            const typename S::W w = S::load(row, kbx, iqs);
+            const typename S::W w = PRE ? pw[i] : S::load(row, kbx, iqs);
 #pragma unroll
             for (int c = 0; c < NC; ++c)
                 if (EXACT_N || c < n) a[i][c] += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
@@ -2623,13 +2430,280 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     }
 }
 
+// native_down_kernel with the entries taken GRP_NC at a time.  DEP: launched as a programmatic dependent - the
+// block's first group's weight rows are prefetched into L2 before the wait (and, for IQ4_NL, loaded into registers).
+template<int TD, bool DEP = false, int KC = 0>
+__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                const int32_t* __restrict__ grp_start,
+                                                                const int32_t* __restrict__ n_groups,
+                                                                const int32_t* __restrict__ ent_dst,
+                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                                float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    constexpr bool PRE = DEP && TD == 20;
+    // PRE: this thread's weight words for the block's first group are loaded before the wait (the weights do not
+    // depend on the previous kernel), so the first entry batch starts with them in registers
+    typename Split<TD>::W pre[5];
+    bool pre_ok = false;
+    if constexpr (DEP && PRE && TD == 20) {
+        if (L.n_ff == 640 || L.n_ff == 512) {
+            const int r = blockIdx.x * 32 + (threadIdx.x >> 3), t = threadIdx.x & 7;
+            if (r < L.n_embd) {
+                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[blockIdx.y]) + L.down_off + (size_t) r * L.d_row;
+                using F = Fmt<TD>;
+                if (L.n_ff == 640) {
+                    constexpr int ks[5] = { 0, 32, 16, 8, 24 };
+#pragma unroll
+                    for (int i = 0; i < 5; ++i) {
+                        const int k = t + ks[i];
+                        pre[i] = Split<TD>::load(wr, k / F::ipb, F::step * (k % F::ipb));
+                    }
+                } else {
+                    constexpr int ks[4] = { 0, 8, 16, 24 };
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const int k = t + ks[i];
+                        pre[i] = Split<TD>::load(wr, k / F::ipb, F::step * (k % F::ipb));
+                    }
+                }
+                pre_ok = true;
+            }
+        }
+    }
+    if constexpr (DEP) {
+        const int rows = (L.n_ff == 640 || L.n_ff == 512) ? (kDown40<TD> ? 32 : TD == 42 ? 16 : 8) : 8;
+        const int r0 = blockIdx.x * rows, nr = min(rows, (int) L.n_embd - r0);
+        const uint8_t* p = global_at<const uint8_t>(grp_ptr[blockIdx.y]) + L.down_off + (size_t) r0 * L.d_row;
+        for (int o = threadIdx.x * 128; o < nr * (int) L.d_row; o += 256 * 128)
+            asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
+        pdl_wait();
+        pdl_launch_dependents();   // the tail wait may start polling the tiers once every block is past its wait
+    }
+    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
+    const int nb = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk), hb = (int) (down_k(TD, L.n_ff) / 32);
+    if constexpr (kDown40<TD>) {   // K = 40 (hb 20) or 32 (hb 16) calls per row: 8 lanes a row
+        if (hb == 20 || hb == 16) {
+            const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+            const int t = threadIdx.x & 7;
+            const bool valid_r = (r < L.n_embd);
+            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
+                for (int e = e0; e < e1; e += GRP_NC) {
+                    const int n = min(GRP_NC, e1 - e);
+                    const bool use_pre = PRE && pre_ok && g == blockIdx.y && e == e0;
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+                    const int words = n * (hb * 9);
+                    __syncthreads();
+                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                    __syncthreads();
+                    if (valid_r) {
+                        if (hb == 20) {
+                            if (n == 1) {
+                                const int off1[1] = { 0 };
+                                float s1[1];
+                                if constexpr (PRE) {
+                                    if (use_pre) row_dot_40_sub8<TD, 1, true, true>(wr, s_hq, off1, 1, t, s1, pre);
+                                    else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                                } else row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                                tail_scale<TD>(s1, sc);
+                                if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                            } else if (n == 2) {
+                                const int off2[2] = { 0, 20 };
+                                float s2[2];
+                                if constexpr (PRE) {
+                                    if (use_pre) row_dot_40_sub8<TD, 2, true, true>(wr, s_hq, off2, 2, t, s2, pre);
+                                    else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                                } else row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                                tail_scale<TD>(s2, sc);
+                                if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                            } else {
+                                int off[GRP_NC];
+#pragma unroll
+                                for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 20;
+                                float s[GRP_NC];
+                                if constexpr (PRE) {
+                                    if (use_pre) row_dot_40_sub8<TD, GRP_NC, false, true>(wr, s_hq, off, n, t, s, pre);
+                                    else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                                } else row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                                tail_scale<TD>(s, sc);
+#pragma unroll
+                                for (int c = 0; c < GRP_NC; ++c)
+                                    if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                            }
+                        } else {
+                            if (n == 1) {
+                                const int off1[1] = { 0 };
+                                float s1[1];
+                                if constexpr (PRE) {
+                                    if (use_pre) row_dot_sub8<TD, 1, true, 32, DownSplit<TD>, true>(wr, s_hq, off1, 1, 32, t, s1, pre);
+                                    else row_dot_sub8<TD, 1, true, 32, DownSplit<TD>>(wr, s_hq, off1, 1, 32, t, s1);
+                                } else row_dot_sub8<TD, 1, true, 32, DownSplit<TD>>(wr, s_hq, off1, 1, 32, t, s1);
+                                tail_scale<TD>(s1, sc);
+                                if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                            } else if (n == 2) {
+                                const int off2[2] = { 0, 16 };
+                                float s2[2];
+                                if constexpr (PRE) {
+                                    if (use_pre) row_dot_sub8<TD, 2, true, 32, DownSplit<TD>, true>(wr, s_hq, off2, 2, 32, t, s2, pre);
+                                    else row_dot_sub8<TD, 2, true, 32, DownSplit<TD>>(wr, s_hq, off2, 2, 32, t, s2);
+                                } else row_dot_sub8<TD, 2, true, 32, DownSplit<TD>>(wr, s_hq, off2, 2, 32, t, s2);
+                                tail_scale<TD>(s2, sc);
+                                if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                            } else {
+                                int off[GRP_NC];
+#pragma unroll
+                                for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 16;
+                                float s[GRP_NC];
+                                if constexpr (PRE) {
+                                    if (use_pre) row_dot_sub8<TD, GRP_NC, false, 32, DownSplit<TD>, true>(wr, s_hq, off, n, 32, t, s, pre);
+                                    else row_dot_sub8<TD, GRP_NC, false, 32, DownSplit<TD>>(wr, s_hq, off, n, 32, t, s);
+                                } else row_dot_sub8<TD, GRP_NC, false, 32, DownSplit<TD>>(wr, s_hq, off, n, 32, t, s);
+                                tail_scale<TD>(s, sc);
+#pragma unroll
+                                for (int c = 0; c < GRP_NC; ++c)
+                                    if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    } else if constexpr (TD == 42) {
+        if (hb == 20 || hb == 16) {
+            const int r = blockIdx.x * 16 + (threadIdx.x >> 4);
+            const int t = threadIdx.x & 15;
+            const bool valid_r = (r < L.n_embd);
+            const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                for (int e = e0; e < e1; e += GRP_NC) {
+                    const int n = min(GRP_NC, e1 - e);
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+                    const int words = n * (hb * 9);
+                    __syncthreads();
+                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                    __syncthreads();
+                    if (valid_r) {
+                        if (n == 1) {
+                            const int off1[1] = { 0 };
+                            float s1[1];
+                            if (hb == 20) row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                            else row_dot_16_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                            if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                        } else if (n == 2) {
+                            const int off2[2] = { 0, hb };
+                            float s2[2];
+                            if (hb == 20) row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                            else row_dot_16_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                            if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                        } else {
+                            int off[GRP_NC];
+#pragma unroll
+                            for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * hb;
+                            float s[GRP_NC];
+                            if (hb == 20) row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                            else row_dot_16_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+#pragma unroll
+                            for (int c = 0; c < GRP_NC; ++c)
+                                if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                        }
+                    }
+                }
+            }
+            return;
+        }
+    }
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    const bool valid_r = (r < L.n_embd);
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {   // the group stride, as native_gu_kernel
+        const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
+        if (hb == 20 || hb == 16) {
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * hb);
+                const int words = n * (hb * 9);
+                __syncthreads();
+                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                __syncthreads();
+                if (valid_r) {
+                    if (n == 1) {
+                        const int off1[1] = { 0 };
+                        float s1[1];
+                        row_dot_multi<TD, 1, true, false, 0, DownSplit<TD>>(wr, s_hq, off1, 1, nb, lane, s1);
+                        tail_scale<TD>(s1, sc);
+                        if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                    } else if (n == 2) {
+                        const int off2[2] = { 0, hb };
+                        float s2[2];
+                        row_dot_multi<TD, 2, true, false, 0, DownSplit<TD>>(wr, s_hq, off2, 2, nb, lane, s2);
+                        tail_scale<TD>(s2, sc);
+                        if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+                    } else {
+                        int off[GRP_NC];
+#pragma unroll
+                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * hb;
+                        float s[GRP_NC];
+                        row_dot_multi<TD, GRP_NC, false, false, 0, DownSplit<TD>>(wr, s_hq, off, n, nb, lane, s);
+                        tail_scale<TD>(s, sc);
+#pragma unroll
+                        for (int c = 0; c < GRP_NC; ++c)
+                            if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                    }
+                }
+            }
+        } else if (valid_r) {
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                if (n == 1) {
+                    const int off1[1] = { e * hb };
+                    float s1[1];
+                    row_dot_multi<TD, 1, true, false, KC, DownSplit<TD>>(wr, hq, off1, 1, nb, lane, s1);
+                    tail_scale<TD>(s1, sc);
+                    if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = { e * hb, (e + 1) * hb };
+                    float s2[2];
+                    row_dot_multi<TD, 2, true, false, KC, DownSplit<TD>>(wr, hq, off2, 2, nb, lane, s2);
+                    tail_scale<TD>(s2, sc);
+                    if (lane < 2) out[(size_t) ent_dst[e + lane] * L.n_embd + r] = s2[lane];
+                } else {
+                    int off[GRP_NC];
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
+                    float s[GRP_NC];
+                    row_dot_multi<TD, GRP_NC, false, false, KC, DownSplit<TD>>(wr, hq, off, n, nb, lane, s);
+                    tail_scale<TD>(s, sc);
+#pragma unroll
+                    for (int c = 0; c < GRP_NC; ++c)
+                        if (c < n && lane == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                }
+            }
+        }
+    }
+}
+
 // native_down_multi_kernel's generic path with four rows a warp (32 a block) through row_dot_sub8, for a down row of
 // kDownSub8Calls calls (n_ff 2304 of 256-value blocks): the same bits.  DEP: launched as a programmatic dependent, the
 // block's first group's rows are prefetched into L2 before the wait.
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
+template<int TD> inline constexpr int kDownSub8MinBlocks = (TD == 8 || TD == 46) ? 1 : (TD == 12 || TD == 13 || TD == 39 || TD == 40) ? 2 : 3;
+template<int TD> inline constexpr bool kDownSub8Possible = TD == 8 || TD == 40 || TD == 46 || (!kDown40<TD> && TD != 42 && (Fmt<TD>::qk == 256 || TD == 39));
 template<int TD, bool DEP = false>
-__global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
+__global__ void __launch_bounds__(256, kDownSub8MinBlocks<TD>) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                const int32_t* __restrict__ grp_start,
                                                                const int32_t* __restrict__ n_groups,
                                                                const int32_t* __restrict__ ent_dst,
@@ -2646,10 +2720,55 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
         pdl_launch_dependents();
     }
     const int r = blockIdx.x * kDownSub8Rows + (threadIdx.x >> 3), t = threadIdx.x & 7;
-    if (r >= L.n_embd) return;   // whole 8-lane groups leave together: the shuffles stay within the group
+    const bool valid_r = (r < L.n_embd);
     const int K = (int) (down_k(TD, L.n_ff) / Fmt<TD>::qk) * Fmt<TD>::ipb, hb = (int) (down_k(TD, L.n_ff) / 32);
     constexpr int kSub8Kc = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0;   // n_ff 1152 (NVFP4, Q8_0): the unrolled row
-    const size_t w_off = L.down_off + (size_t) r * L.d_row;
+    constexpr int kSub8Kc512 = (512 % Fmt<TD>::qk == 0 && TD != 14) ? (512 / Fmt<TD>::qk) * Fmt<TD>::ipb : 0;
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    __shared__ uint32_t s_hq_buf[GRP_NC * 16 * 9];
+    if (hb == 16) {
+        const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+        for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+            const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
+            const int e0 = grp_start[g], e1 = grp_start[g + 1];
+            [[maybe_unused]] const float sc = expert_out_scale<TD>(grp_ptr[g], L, 2);
+            for (int e = e0; e < e1; e += GRP_NC) {
+                const int n = min(GRP_NC, e1 - e);
+                const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+                const int words = n * (16 * 9);
+                __syncthreads();
+                for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                __syncthreads();
+                if (valid_r) {
+                    if (n == 1) {
+                        const int off1[1] = { 0 };
+                        float s1[1];
+                        row_dot_sub8<TD, 1, true, kSub8Kc512, DownSplit<TD>>(wr, s_hq, off1, 1, K, t, s1);
+                        tail_scale<TD>(s1, sc);
+                        if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                    } else if (n == 2) {
+                        const int off2[2] = { 0, 16 };
+                        float s2[2];
+                        row_dot_sub8<TD, 2, true, kSub8Kc512, DownSplit<TD>>(wr, s_hq, off2, 2, K, t, s2);
+                        tail_scale<TD>(s2, sc);
+                        if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                    } else {
+                        int off[GRP_NC];
+#pragma unroll
+                        for (int c = 0; c < GRP_NC; ++c) off[c] = min(c, n - 1) * 16;
+                        float s[GRP_NC];
+                        row_dot_sub8<TD, GRP_NC, false, kSub8Kc512, DownSplit<TD>>(wr, s_hq, off, n, K, t, s);
+                        tail_scale<TD>(s, sc);
+#pragma unroll
+                        for (int c = 0; c < GRP_NC; ++c)
+                            if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if (!valid_r) return;   // whole 8-lane groups leave together: the shuffles stay within the group
     for (int g = blockIdx.y; g < ng; g += gridDim.y) {
         const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -2659,13 +2778,13 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
             if (n == 1) {
                 const int off1[1] = { e * hb };
                 float s1[1];
-                row_dot_sub8<TD, 1, true, kSub8Kc>(wr, hq, off1, 1, K, t, s1);
+                row_dot_sub8<TD, 1, true, kSub8Kc, DownSplit<TD>>(wr, hq, off1, 1, K, t, s1);
                 tail_scale<TD>(s1, sc);
                 if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
             } else if (n == 2) {
                 const int off2[2] = { e * hb, (e + 1) * hb };
                 float s2[2];
-                row_dot_sub8<TD, 2, true, kSub8Kc>(wr, hq, off2, 2, K, t, s2);
+                row_dot_sub8<TD, 2, true, kSub8Kc, DownSplit<TD>>(wr, hq, off2, 2, K, t, s2);
                 tail_scale<TD>(s2, sc);
                 if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
             } else {
@@ -2673,7 +2792,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c) off[c] = (e + min(c, n - 1)) * hb;
                 float s[GRP_NC];
-                row_dot_sub8<TD, GRP_NC, false, kSub8Kc>(wr, hq, off, n, K, t, s);
+                row_dot_sub8<TD, GRP_NC, false, kSub8Kc, DownSplit<TD>>(wr, hq, off, n, K, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
@@ -3312,10 +3431,11 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
-    if constexpr (kGu2Q2<TG>) {
-        if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L) || gu2_usable(L, 160))) {
+    if constexpr (kGu2Q2<TG> || TG == 23) {
+        if (allow_mma && g_gu2 && !g_old_kernels && (gu2_usable(L, 64) || gu2_usable(L, 80) || gu2_usable(L, 160))) {
             const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), grid.y);
-            if (gu2_usable(L)) native_gu2_kernel<TG><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            if (gu2_usable(L, 64)) native_gu2_kernel<TG, TG, 64><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            else if (gu2_usable(L, 80)) native_gu2_kernel<TG, TG, 80><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             return;
         }
@@ -3354,37 +3474,44 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
     } else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 
-// The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
-// through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152.
+// The rows native_down_sub8_kernel takes: n_ff 512 (16 q8_1 blocks, 32 rows/CTA) or kDownSub8Calls calls of a split
+// format that native_down_multi_kernel runs through its generic path: n_ff 2304 of 256-value blocks, or NVFP4 at n_ff 1152.
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (TD == 40) return L.n_ff == 1152;
-    else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;   // Q8_0 at 1152 x 2304: 144 calls
+    else if constexpr (TD == 8 || TD == 46) return L.n_ff == 1152 && L.n_embd == 2304;
     else if constexpr (kDown40<TD> || TD == 42) return false;
-    else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
+    else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff == 512 || (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls);
 }
 
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
                  float* out, bool dep = false) {
-    if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (g_old_kernels) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (!g_grouped_v1 && down_sub8<TD>(L)) {
-        const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
-        if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    if constexpr (!kSplit<TD>) {
+        native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        return;
     }
-    else if constexpr (TD == 39) {
+    if (g_old_kernels) {
+        native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+        return;
+    }
+    if constexpr (kDownSub8Possible<TD>) {
+        if (!g_grouped_v1 && down_sub8<TD>(L)) {
+            const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
+            if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return;
+        }
+    }
+    if constexpr (TD == 39) {
         if (!g_grouped_v1 && L.n_ff == 2048) {
             if (dep) launch_dependent(native_down_multi_kernel<39, true, 128>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             else native_down_multi_kernel<39, false, 128><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
             return;
         }
-        if (dep) launch_dependent(native_down_multi_kernel<39, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-        else native_down_multi_kernel<39><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
-    else if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    if (dep) launch_dependent(native_down_multi_kernel<TD, true>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
@@ -3866,7 +3993,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         const dim3 g2((unsigned) ((2 * L.n_ff + GU2_ROWS - 1) / GU2_ROWS), ggu.y);
         switch (L.gu_type * 100 + L.up_type) {
 #define GU_MIX_CASE(TG, TU) case TG * 100 + TU: \
-            native_gu2_kernel<TG, TU><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
+            if (gu2_usable(L, 64)) native_gu2_kernel<TG, TU, 64><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            else native_gu2_kernel<TG, TU, 80><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
+            break;
             GU_MIX(GU_MIX_CASE)
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
@@ -3938,7 +4067,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
-    const int d_rows = (!g_old_kernels && L.n_ff == 640) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+    const int d_rows = (!g_old_kernels && (L.n_ff == 640 || L.n_ff == 512)) ? (kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     if (!v1 && !g_old_kernels && L.d_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 32 == 0 && stream_usable()) {
         down_stream<40>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits

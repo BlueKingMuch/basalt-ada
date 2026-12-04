@@ -38,11 +38,10 @@ namespace {
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(2); }
 }
-constexpr int kNin = 2560, kBpr = 80, kBlk = 34, kMaxT = 12, kSplitMaxT = 8;
-constexpr size_t kRb = (size_t) kBpr * kBlk;
+constexpr int kBlk = 34, kMaxT = 12, kSplitMaxT = 8;
 
 // ggml's Q8_0 rounding of one row
-void quantize_row(const float* w, uint8_t* out) {
+void quantize_row(const float* w, int kBpr, uint8_t* out) {
     for (int b = 0; b < kBpr; ++b) {
         float amax = 0.0f;
         for (int l = 0; l < 32; ++l) amax = std::max(amax, std::fabs(w[b * 32 + l]));
@@ -52,7 +51,7 @@ void quantize_row(const float* w, uint8_t* out) {
         for (int l = 0; l < 32; ++l) out[(size_t) b * kBlk + 2 + l] = (uint8_t) (int8_t) std::lround(w[b * 32 + l] * id);
     }
 }
-double dot_ref(const uint8_t* row, const uint8_t* xq) {   // dequantized row . dequantized q8_1 column
+double dot_ref(const uint8_t* row, const uint8_t* xq, int kBpr) {   // dequantized row . dequantized q8_1 column
     double s = 0.0;
     for (int b = 0; b < kBpr; ++b) {
         __half dw, dx;
@@ -73,11 +72,12 @@ std::vector<int> top_ids(const float* y, int rows, int n) {
     return id;
 }
 bool same_bits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
-}  // namespace
 
-int main(int argc, char** argv) {
-    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
-    const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+int run_for_nin(int kNin, int rows, int iters) {
+    const int kBpr = kNin / 32;
+    const size_t kRb = (size_t) kBpr * kBlk;
+    std::printf("=== q80_vhead_parity n_in %d (rows %d) ===\n", kNin, rows);
+    (void) k::q80p_supported(kNin, 1);
     int fail = 0;
     // ---- the head and the columns
     std::mt19937_64 rng(35);
@@ -110,7 +110,7 @@ int main(int argc, char** argv) {
                 const double beta = (20.0 - 0.25 * i) * sw / xn[c];
                 for (int l = 0; l < kNin; ++l) wr[l] += (float) (beta * xs[(size_t) c * kNin + l]);
             }
-            quantize_row(wr.data(), &hw[(size_t) r * kRb]);
+            quantize_row(wr.data(), kBpr, &hw[(size_t) r * kRb]);
         }
     }
     cudaStream_t s;
@@ -154,7 +154,7 @@ int main(int argc, char** argv) {
     // ---- 2. the exact pass
     std::vector<float> one((size_t) kMaxT * rows);   // each column at one column
     for (int c = 0; c < kMaxT; ++c) {
-        k::native_mmvq(8, w8, (const uint8_t*) xq + (size_t) c * 80 * 36, y0, kNin, rows, 1, s);
+        k::native_mmvq(8, w8, (const uint8_t*) xq + (size_t) c * kBpr * 36, y0, kNin, rows, 1, s);
         ck(cudaMemcpyAsync(&one[(size_t) c * rows], y0, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "one");
     }
     ck(cudaStreamSynchronize(s), "one sync");
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < rows; r += 97) sample.push_back(r);
         for (int c = 0; c < kMaxT; ++c)
             for (int r : sample) {
-                const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * 80 * 36]);
+                const double ref = dot_ref(&hw[(size_t) r * kRb], &hxq[(size_t) c * kBpr * 36], kBpr);
                 const double e = std::fabs((double) one[(size_t) c * rows + r] - ref);
                 max_abs = std::max(max_abs, e);
                 max_rel = std::max(max_rel, e / std::max(1e-6, std::fabs(ref)));
@@ -218,7 +218,7 @@ int main(int argc, char** argv) {
         ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
         std::vector<float> first((size_t) kMaxT * rows);   // each column at one column
         for (int c = 0; c < kMaxT; ++c) {
-            k::q80p_vhead(wp, (const uint8_t*) xq + (size_t) c * 80 * 36, y1, kNin, rows, 1, kd, scratch, s);
+            k::q80p_vhead(wp, (const uint8_t*) xq + (size_t) c * kBpr * 36, y1, kNin, rows, 1, kd, scratch, s);
             ck(cudaMemcpyAsync(&first[(size_t) c * rows], y1, (size_t) rows * 4, cudaMemcpyDeviceToHost, s), "first");
         }
         ck(cudaStreamSynchronize(s), "first sync");
@@ -416,19 +416,27 @@ int main(int argc, char** argv) {
     }
 
     // ---- 5. cold microbench
+    if (iters <= 0) {
+        for (void* p : {w8, wp, xq, scratch, (void*) xf, (void*) y0, (void*) y1, (void*) kd}) cudaFree(p);
+        cudaStreamDestroy(s);
+        return fail;
+    }
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
     void* flush = nullptr;
-    ck(cudaMalloc(&flush, 256u << 20), "flush");
-    const double mb8 = (double) hw.size() / 1e6, mbs = (double) rows * 2080 / 1e6;
+    size_t free_b = 0, total_b = 0;
+    cudaMemGetInfo(&free_b, &total_b);
+    const size_t flush_b = std::min<size_t>(256u << 20, (free_b / 4) & ~size_t(4095));
+    if (flush_b > 0) ck(cudaMalloc(&flush, flush_b), "flush");
+    const double mb8 = (double) hw.size() / 1e6, mbs = (double) rows * (kBpr * 26) / 1e6;
     for (int nc = 1; nc <= kMaxT; ++nc) {
         float tot[5] = {0, 0, 0, 0, 0};
         for (int it = 0; it < iters; ++it)
             for (int v = 0; v < 5; ++v) {
                 const int K = v == 2 ? 1 : v == 3 ? 20 : 64;
                 if (v >= 2) ck(cudaMemcpyAsync(kd, &K, sizeof(int), cudaMemcpyHostToDevice, s), "k up");
-                ck(cudaMemsetAsync(flush, it, 256u << 20, s), "flush");
+                if (flush) ck(cudaMemsetAsync(flush, it, flush_b, s), "flush");
                 cudaEventRecord(e0, s);
                 if (v == 0) {
                     k::native_mmvq(8, w8, xq, y0, kNin, rows, nc, s);
@@ -483,7 +491,7 @@ int main(int argc, char** argv) {
                         k::q80p_vhead_post(xq, kNin, nc, kd, input, link, s);
                         k::q80p_vhead(wp, xq, y1, kNin, rows, nc, kd, scr0, s, r0, (unsigned*) link);
                     }
-                    ck(cudaMemsetAsync(flush, it, 256u << 20, s), "flush");
+                    if (flush) ck(cudaMemsetAsync(flush, it, flush_b, s), "flush");
                     cudaEventRecord(e0, s);
                     if (v == 0) {
                         k::q80p_vhead(wp, xq, y1, kNin, rows, nc, kd, scr0, s, r0);
@@ -521,6 +529,17 @@ int main(int argc, char** argv) {
         cudaFreeHost(input);
         cudaFreeHost(list);
     }
+    for (void* p : {w8, wp, xq, scratch, (void*) xf, (void*) y0, (void*) y1, (void*) kd, flush}) cudaFree(p);
+    cudaEventDestroy(e0); cudaEventDestroy(e1); cudaStreamDestroy(s);
+    return fail;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    const int rows = argc > 1 ? std::atoi(argv[1]) : 248320;
+    const int iters = argc > 2 ? std::atoi(argv[2]) : 5;
+    int fail = run_for_nin(2560, rows, iters);
+    fail |= run_for_nin(2048, std::min(rows, 20000), 0);
     std::printf("%s\n", fail ? "q80_vhead_parity: FAIL" : "q80_vhead_parity: OK");
     return fail;
 }

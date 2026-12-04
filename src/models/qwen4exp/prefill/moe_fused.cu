@@ -18,6 +18,7 @@
 // for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
 // activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -393,8 +394,8 @@ const DevInfo& dev_info() {
 
 bool built() { return true; }
 bool available() { return dev_info().cc >= 80; }
-// The fused prompt kernels run wherever they are available.
-bool enabled() { return available(); }
+// The Q2_0 fused prompt kernels hardcode Flash-Next's 2560 / 640 geometry.
+bool enabled() { return available() && basalt::models::qwen4exp::shape_is_flash(); }
 bool requested() { return available(); }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 64) * AB; }
@@ -430,6 +431,10 @@ void group(const int32_t* ids, int64_t n, int k, int n_expert, void* scratch, in
 void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src,
              void* ha, float* dm, void* stream) {
     if (b.e1 <= b.e0 || n <= 0) return;
+    if (!basalt::models::qwen4exp::shape_is_flash()) {
+        basalt::log::error("basalt", "prefill fused experts (Q2_0): only Flash-Next's 2560 / 640 shape is supported");
+        std::exit(1);
+    }
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);

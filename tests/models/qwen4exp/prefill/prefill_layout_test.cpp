@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 
@@ -25,23 +26,24 @@ namespace {
 namespace cpu = basalt::kernels::cpu;
 using basalt::prefill::Prefill;
 
-constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7;
+constexpr int kNvfp4 = 40, kQ4K = 12, kQ51 = 7, kIq4Xs = 23;
 
-bool load_layout(const std::string& mode, int64_t layers, std::string& err) {
+bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, std::string& err) {
     if (mode == "q2") return true;   // no layout: the IQ and Q2_0 packs'
     std::ostringstream t;
     t << "# experts v6: test\n";
     uint64_t off = 0;
-    for (int64_t l = 0; l < layers; ++l) {
+    for (int64_t l = 0; l < g.n_layers; ++l) {
         int gt = kNvfp4, dt = kNvfp4;
         if (mode == "kquant") { gt = kQ4K; dt = kQ51; }
         if (mode == "mixed" && l % 2 == 1) { gt = kQ4K; dt = kQ51; }
+        if (mode == "a3b") { gt = kIq4Xs; dt = kQ4K; }
         cpu::NativeFmt f;
-        if (!cpu::native_fmt(gt, dt, 2560, 640, f, err)) return false;
+        if (!cpu::native_fmt(gt, dt, (int) g.n_embd, (int) g.n_ff, f, err)) return false;
         t << l << ' ' << gt << ' ' << dt << ' ' << off << ' ' << f.bytes << '\n';
-        off += f.bytes * 512;
+        off += f.bytes * (uint64_t) g.n_expert;
     }
-    return cpu::expert_layout_load_text(t.str(), layers, 512, err, 2560, 640);
+    return cpu::expert_layout_load_text(t.str(), g.n_layers, g.n_expert, err, g.n_embd, g.n_ff);
 }
 }  // namespace
 
@@ -53,8 +55,26 @@ int main(int argc, char** argv) {
     }
     const std::string mode = argc > 1 ? argv[1] : "nvfp4";
     basalt::core::ModelGeometry g;
+    if (mode == "a3b") {
+        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+        g.n_layers = 40;
+        g.n_embd = 2048;
+        g.n_ff = 512;
+        g.n_expert = 256;
+        g.n_expert_used = 8;
+        g.hc_lr = 256;
+        g.ssm_v_heads = 32;
+        g.ssm_k_heads = 16;
+        g.ssm_conv_channels = 8192;
+        g.ssm_value_dim = 4096;
+        g.n_head = 16;
+        g.n_head_kv = 2;
+        g.head_dim = 256;
+        g.ple_layer = -1;
+        g.ple_dim = 0;
+    }
     std::string err;
-    if (!load_layout(mode, g.n_layers, err)) {
+    if (!load_layout(mode, g, err)) {
         std::printf("layout %s: %s\n", mode.c_str(), err.c_str());
         return 1;
     }

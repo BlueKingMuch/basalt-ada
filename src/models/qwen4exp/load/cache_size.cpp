@@ -157,7 +157,8 @@ int cache_size(Context& context) {
         }
         const int64_t reserve = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         const int64_t blob = (int64_t) cache_slot_bytes;
-        int64_t slots = ((int64_t) free_b - reserve) / blob;
+        const int64_t total_experts = g.n_layers * g.n_expert;
+        int64_t slots = std::min<int64_t>(((int64_t) free_b - reserve) / blob, total_experts);
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
         // a reserve raised to hold the late room says what was asked
@@ -172,7 +173,7 @@ int cache_size(Context& context) {
         // The batch slots' sessions came out of the same VRAM: say when that leaves the cache short of the expert set
         // (experts then swap in and out per token) or of half of what it would hold without them.
         if (slot_kv_cuda0 > 0) {
-            int64_t without = ((int64_t) free_b + (int64_t) slot_kv_cuda0 - reserve) / blob;
+            int64_t without = std::min<int64_t>(((int64_t) free_b + (int64_t) slot_kv_cuda0 - reserve) / blob, total_experts);
             if (!profile.empty()) without = std::min<int64_t>(without, (int64_t) profile.size());
             const bool swaps = !profile.empty() && o.expert_cache < (int64_t) profile.size() && without >= (int64_t) profile.size();
             if (without > 0 && (swaps || o.expert_cache * 2 < without))

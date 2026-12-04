@@ -153,6 +153,40 @@ int cache_fill(Context& context) {
         basalt::log::info("basalt generate", "pre-filled %lld of %lld slots from the profile (%.0f MB, read in the start's "
                              "pass; slot 0 verified after it)",
                      (long long) prefilled, (long long) (per_layer ? xcache.slots() : want), (double) fill_bytes / 1e6);
+    } else if (profile.empty() && srcp != nullptr && stages.empty() && xcache.slots() >= g.n_layers * g.n_expert) {
+        // Every expert fits on CUDA0 and no profile was given: pre-fill all n_layers * n_expert slots in one pass so
+        // prefill and decode run 100% VRAM-resident from the first token with zero cold misses.
+        std::vector<std::pair<int32_t, int32_t>> fill_pairs;
+        std::vector<int32_t> fill_slots;
+        fill_pairs.reserve((size_t) (g.n_layers * g.n_expert));
+        fill_slots.reserve((size_t) (g.n_layers * g.n_expert));
+        uint64_t fill_bytes = 0;
+        for (int32_t l = 0; l < (int32_t) g.n_layers; ++l) {
+            const uint64_t bb = basalt::kernels::cpu::expert_layout().blob_bytes(l);
+            for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                const int32_t slot = xcache.admit(l, e);
+                if (slot == basalt::core::kNotResident) break;
+                fill_pairs.emplace_back(l, e);
+                fill_slots.push_back(slot);
+                fill_bytes += bb;
+            }
+        }
+        cache_fill_bytes = fill_bytes;
+        if (!fill_pairs.empty()) {
+            if (!basalt::core::plan_cache_slots(*context.reads, *srcp, xcache, 0, fill_pairs.data(), fill_slots.data(),
+                                                (int64_t) fill_pairs.size(), err)) {
+                basalt::log::error("basalt generate", "full-cache pre-fill failed: %s", err.c_str());
+                return 1;
+            }
+            prefilled += (int64_t) fill_pairs.size();
+            context.after->push_back([&xcache, srcp](std::string& e) {
+                const basalt::core::OnDevice on(0);
+                return xcache.verify_slot(xcache.slot_of(0, 0), srcp->blob(0, 0), e,
+                                          (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(0));
+            });
+            basalt::log::info("basalt generate", "pre-filled all %lld expert slots (%.0f MB, 100%% VRAM-resident; slot 0 verified)",
+                              (long long) prefilled, (double) fill_bytes / 1e6);
+        }
     }
 
     for (auto& stp : stages) {

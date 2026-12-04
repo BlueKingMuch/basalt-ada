@@ -1,9 +1,10 @@
 // tests/models/qwen4exp/kernels/dflash2_parity.cpp - CPU reference parity for qwen4exp DFlash 2 kernels
-// (including zero-launch hc_fused / fused_gr tap_mean).
+// across both Flash-Next (2560, 32, 8) and Qwen4-35B-A3B (2048, 16, 2) geometries.
 
 #include "basalt/models/qwen4exp/kernels/dflash2_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -17,11 +18,11 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace basalt::models::qwen4exp;
 using basalt::kernels::FusedGrArgs;
-using basalt::kernels::HcFusedArgs;
 
 namespace {
 
@@ -60,9 +61,9 @@ void* dmalloc(size_t bytes) {
     return p;
 }
 
-bool check_close(const char* name, const std::vector<float>& got, const std::vector<float>& ref, float tol) {
+bool check_close(const std::string& name, const std::vector<float>& got, const std::vector<float>& ref, float tol) {
     if (got.size() != ref.size()) {
-        std::fprintf(stderr, "FAIL %s: size %zu vs %zu\n", name, got.size(), ref.size());
+        std::fprintf(stderr, "FAIL %s: size %zu vs %zu\n", name.c_str(), got.size(), ref.size());
         return false;
     }
     float max_diff = 0.f;
@@ -75,83 +76,82 @@ bool check_close(const char* name, const std::vector<float>& got, const std::vec
         }
     }
     if (!std::isfinite(max_diff) || max_diff > tol) {
-        std::fprintf(stderr, "FAIL %s: max_diff=%.6g > tol=%.6g at %zu (got=%.6g ref=%.6g)\n", name, max_diff, tol,
-                     bad_idx, got[bad_idx], ref[bad_idx]);
+        std::fprintf(stderr, "FAIL %s: max_diff=%.6g > tol=%.6g at %zu (got=%.6g ref=%.6g)\n", name.c_str(), max_diff,
+                     tol, bad_idx, got[bad_idx], ref[bad_idx]);
         return false;
     }
-    std::printf("PASS %-28s max_diff=%.6g\n", name, max_diff);
+    std::printf("PASS %-36s max_diff=%.6g\n", name.c_str(), max_diff);
     return true;
 }
 
-bool test_pack_and_split(std::mt19937& rng) {
+bool test_pack_and_split(std::mt19937& rng, int W) {
+    const std::string tag = "[" + std::to_string(W) + "]";
     std::uniform_real_distribution<float> dist(-2.f, 2.f);
     const int rows = 3, stride_rows = 5;
-    const int64_t tap_stride = (int64_t) stride_rows * kDf2Width;
+    const int64_t tap_stride = (int64_t) stride_rows * W;
     std::vector<float> tap((size_t) kDf2Targets * tap_stride);
     for (float& v : tap) v = dist(rng);
 
     float* d_tap = (float*) dmalloc(tap.size() * sizeof(float));
-    uint16_t* d_bf16 = (uint16_t*) dmalloc((size_t) rows * kDf2Targets * kDf2Width * sizeof(uint16_t));
+    uint16_t* d_bf16 = (uint16_t*) dmalloc((size_t) rows * kDf2Targets * W * sizeof(uint16_t));
     upload(d_tap, tap);
-    dflash2_pack_tap_bf16(d_tap, tap_stride, rows, d_bf16, nullptr);
-    auto got = download(d_bf16, (size_t) rows * kDf2Targets * kDf2Width);
+    dflash2_pack_tap_bf16(d_tap, tap_stride, rows, d_bf16, nullptr, W);
+    auto got = download(d_bf16, (size_t) rows * kDf2Targets * W);
     for (int r = 0; r < rows; ++r) {
         for (int s = 0; s < kDf2Targets; ++s) {
-            for (int c = 0; c < kDf2Width; ++c) {
-                const uint16_t exp = f2bf16_host(tap[(size_t) s * tap_stride + (size_t) r * kDf2Width + c]);
-                if (got[(size_t) r * kDf2Targets * kDf2Width + (size_t) s * kDf2Width + c] != exp) {
-                    std::fprintf(stderr, "FAIL pack_tap_bf16 mismatch\n");
+            for (int c = 0; c < W; ++c) {
+                const uint16_t exp = f2bf16_host(tap[(size_t) s * tap_stride + (size_t) r * W + c]);
+                if (got[(size_t) r * kDf2Targets * W + (size_t) s * W + c] != exp) {
+                    std::fprintf(stderr, "FAIL pack_tap_bf16%s mismatch\n", tag.c_str());
                     return false;
                 }
             }
         }
     }
-    std::printf("PASS %-28s exact\n", "pack_tap_bf16");
+    std::printf("PASS %-36s exact\n", ("pack_tap_bf16" + tag).c_str());
 
-    // Prefill tap average (4 streams -> slot BF16)
     const int hc = 4;
-    std::vector<float> R((size_t) rows * hc * kDf2Width);
+    std::vector<float> R((size_t) rows * hc * W);
     for (float& v : R) v = dist(rng);
     float* d_R = (float*) dmalloc(R.size() * sizeof(float));
     upload(d_R, R);
-    if (cudaMemset(d_bf16, 0, (size_t) rows * kDf2Targets * kDf2Width * 2) != cudaSuccess) std::abort();
-    for (int s = 0; s < kDf2Targets; ++s) dflash2_pack_prefill_tap_bf16(d_R, hc, rows, s, d_bf16, nullptr);
-    got = download(d_bf16, (size_t) rows * kDf2Targets * kDf2Width);
+    if (cudaMemset(d_bf16, 0, (size_t) rows * kDf2Targets * W * 2) != cudaSuccess) std::abort();
+    for (int s = 0; s < kDf2Targets; ++s) dflash2_pack_prefill_tap_bf16(d_R, hc, rows, s, d_bf16, nullptr, W);
+    got = download(d_bf16, (size_t) rows * kDf2Targets * W);
     for (int r = 0; r < rows; ++r) {
         for (int s = 0; s < kDf2Targets; ++s) {
-            for (int c = 0; c < kDf2Width; ++c) {
-                const float* p = &R[((size_t) r * hc) * kDf2Width + c];
-                const float mean = 0.25f * ((p[0] + p[kDf2Width]) + (p[2 * kDf2Width] + p[3 * kDf2Width]));
-                if (got[(size_t) r * kDf2Targets * kDf2Width + (size_t) s * kDf2Width + c] != f2bf16_host(mean)) {
-                    std::fprintf(stderr, "FAIL pack_prefill_tap_bf16 mismatch\n");
+            for (int c = 0; c < W; ++c) {
+                const float* p = &R[((size_t) r * hc) * W + c];
+                const float mean = 0.25f * ((p[0] + p[W]) + (p[2 * W] + p[3 * W]));
+                if (got[(size_t) r * kDf2Targets * W + (size_t) s * W + c] != f2bf16_host(mean)) {
+                    std::fprintf(stderr, "FAIL pack_prefill_tap_bf16%s mismatch\n", tag.c_str());
                     return false;
                 }
             }
         }
     }
-    std::printf("PASS %-28s exact\n", "pack_prefill_tap_bf16");
+    std::printf("PASS %-36s exact\n", ("pack_prefill_tap_bf16" + tag).c_str());
 
-    // Split fc Q8_0 (2560 x 12800 -> 5 * 2560 x 2560)
-    const size_t n_blocks = (size_t) kDf2Width * kDf2Targets * (kDf2Width / 32);
+    const int hb = W / 32;
+    const size_t n_blocks = (size_t) W * kDf2Targets * hb;
     std::vector<uint8_t> fc_src(n_blocks * 34);
     for (size_t i = 0; i < fc_src.size(); ++i) fc_src[i] = (uint8_t) (i * 131u + 7u);
     uint8_t* d_fc_src = (uint8_t*) dmalloc(fc_src.size());
     uint8_t* d_fc_dst = (uint8_t*) dmalloc(fc_src.size());
     upload(d_fc_src, fc_src);
-    dflash2_split_fc_q8(d_fc_src, d_fc_dst, nullptr);
+    dflash2_split_fc_q8(d_fc_src, d_fc_dst, nullptr, W);
     auto fc_got = download(d_fc_dst, fc_src.size());
-    constexpr int hb = kDf2Width / 32;
-    for (int row = 0; row < kDf2Width; ++row) {
+    for (int row = 0; row < W; ++row) {
         for (int p = 0; p < kDf2Targets; ++p) {
             const size_t s_off = ((size_t) row * kDf2Targets * hb + (size_t) p * hb) * 34;
-            const size_t d_off = (((size_t) p * kDf2Width + row) * hb) * 34;
+            const size_t d_off = (((size_t) p * W + row) * hb) * 34;
             if (std::memcmp(&fc_src[s_off], &fc_got[d_off], (size_t) hb * 34) != 0) {
-                std::fprintf(stderr, "FAIL split_fc_q8 mismatch\n");
+                std::fprintf(stderr, "FAIL split_fc_q8%s mismatch\n", tag.c_str());
                 return false;
             }
         }
     }
-    std::printf("PASS %-28s exact\n", "split_fc_q8");
+    std::printf("PASS %-36s exact\n", ("split_fc_q8" + tag).c_str());
 
     cudaFree(d_tap);
     cudaFree(d_bf16);
@@ -161,19 +161,29 @@ bool test_pack_and_split(std::mt19937& rng) {
     return true;
 }
 
-bool test_conv_and_norm(std::mt19937& rng) {
+bool test_conv_and_norm(std::mt19937& rng, int W) {
+    const std::string tag = "[" + std::to_string(W) + "]";
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
-    const int count = 2, block = kDf2Block, rows = count * block;
-    std::vector<float> z((size_t) rows * kDf2Width);
-    std::vector<float> dyn((size_t) rows * kDf2Dyn);
-    std::vector<float> base(4 * kDf2Width);
-    std::vector<float> x0((size_t) rows * kDf2Width), nw(kDf2Width);
+    const int count = 2, block = kDf2Block, rows = count * block, n_drafts = 5;
+    const int conv_groups = W / kDf2ConvGroup;
+    const int dyn_dim = 4 * conv_groups;
+
+    std::vector<float> anchor((size_t) count * W), mask(W);
+    std::vector<float> z((size_t) rows * W);
+    std::vector<float> dyn((size_t) rows * dyn_dim);
+    std::vector<float> base(4 * W);
+    std::vector<float> x0((size_t) rows * W), nw(W);
+    for (float& v : anchor) v = dist(rng);
+    for (float& v : mask) v = dist(rng);
     for (float& v : z) v = dist(rng);
     for (float& v : dyn) v = dist(rng);
     for (float& v : base) v = dist(rng);
     for (float& v : x0) v = dist(rng);
     for (float& v : nw) v = dist(rng);
 
+    float* d_anc = (float*) dmalloc(anchor.size() * 4);
+    float* d_msk = (float*) dmalloc(mask.size() * 4);
+    float* d_in = (float*) dmalloc(x0.size() * 4);
     float* d_z = (float*) dmalloc(z.size() * 4);
     float* d_dyn = (float*) dmalloc(dyn.size() * 4);
     float* d_base = (float*) dmalloc(base.size() * 4);
@@ -183,7 +193,11 @@ bool test_conv_and_norm(std::mt19937& rng) {
     float* d_y = (float*) dmalloc(x0.size() * 4);
     float* d_xn = (float*) dmalloc(x0.size() * 4);
     uint16_t* d_bf = (uint16_t*) dmalloc(x0.size() * 2);
+    void* d_hq = dmalloc((size_t) count * n_drafts * (W / 32) * 36);
+    float* d_hd = (float*) dmalloc((size_t) count * n_drafts * W * 4);
 
+    upload(d_anc, anchor);
+    upload(d_msk, mask);
     upload(d_z, z);
     upload(d_dyn, dyn);
     upload(d_base, base);
@@ -191,42 +205,67 @@ bool test_conv_and_norm(std::mt19937& rng) {
     upload(d_x2, x0);
     upload(d_nw, nw);
 
-    dflash2_conv2_pack(d_z, d_dyn, kDf2Dyn, d_base, block, count, d_bf, d_y, nullptr);
+    dflash2_block_inputs_batch(d_anc, d_msk, block, count, d_in, nullptr, W);
+    auto in_got = download(d_in, x0.size());
+    for (int s = 0; s < count; ++s) {
+        for (int t = 0; t < block; ++t) {
+            const float* exp = (t == 0) ? (&anchor[(size_t) s * W]) : mask.data();
+            if (std::memcmp(&in_got[((size_t) s * block + t) * W], exp, (size_t) W * 4) != 0) {
+                std::fprintf(stderr, "FAIL block_inputs_batch%s mismatch\n", tag.c_str());
+                return false;
+            }
+        }
+    }
+    std::printf("PASS %-36s exact\n", ("block_inputs_batch" + tag).c_str());
+
+    dflash2_conv2_pack(d_z, d_dyn, dyn_dim, d_base, block, count, d_bf, d_y, nullptr, W);
     auto y_got = download(d_y, x0.size());
     std::vector<float> y_ref(x0.size());
     for (int r = 0; r < rows; ++r) {
         const int t = r % block;
-        for (int c = 0; c < kDf2Width; ++c) {
+        for (int c = 0; c < W; ++c) {
             const int g = c / kDf2ConvGroup;
-            float acc = (base[c] + dyn[(size_t) r * kDf2Dyn + g]) * z[(size_t) r * kDf2Width + c];
+            float acc = (base[c] + dyn[(size_t) r * dyn_dim + g]) * z[(size_t) r * W + c];
             if (t > 0)
-                acc += (base[kDf2Width + c] + dyn[(size_t) r * kDf2Dyn + kDf2ConvGroups + g]) *
-                       z[(size_t) (r - 1) * kDf2Width + c];
-            y_ref[(size_t) r * kDf2Width + c] = acc;
+                acc += (base[W + c] + dyn[(size_t) r * dyn_dim + conv_groups + g]) * z[(size_t) (r - 1) * W + c];
+            y_ref[(size_t) r * W + c] = acc;
         }
     }
-    if (!check_close("conv2_pack", y_got, y_ref, 1e-6f)) return false;
+    if (!check_close("conv2_pack" + tag, y_got, y_ref, 1e-6f)) return false;
 
-    // Compare conv2_add vs fused conv2_add_norm_pack bitwise on residual x
-    dflash2_conv2_add(d_z, d_dyn, kDf2Dyn, d_base, block, count, d_x1, nullptr);
-    dflash2_conv2_add_norm_pack(d_z, d_dyn, kDf2Dyn, d_base, block, count, d_x2, d_nw, 1e-6f, d_bf, d_xn, nullptr);
+    dflash2_conv2_add(d_z, d_dyn, dyn_dim, d_base, block, count, d_x1, nullptr, W);
+    dflash2_conv2_add_norm_pack(d_z, d_dyn, dyn_dim, d_base, block, count, d_x2, d_nw, 1e-6f, d_bf, d_xn, nullptr, W);
     auto x1 = download(d_x1, x0.size()), x2 = download(d_x2, x0.size()), xn = download(d_xn, x0.size());
     if (x1 != x2) {
-        std::fprintf(stderr, "FAIL conv2_add vs conv2_add_norm_pack residual not bitwise equal!\n");
+        std::fprintf(stderr, "FAIL conv2_add vs conv2_add_norm_pack%s residual not bitwise equal!\n", tag.c_str());
         return false;
     }
-    std::printf("PASS %-28s bitwise\n", "conv2_add_vs_fused_norm");
+    std::printf("PASS %-36s bitwise\n", ("conv2_add_vs_fused_norm" + tag).c_str());
 
     std::vector<float> xn_ref(x0.size());
     for (int r = 0; r < rows; ++r) {
         double ss = 0.0;
-        for (int c = 0; c < kDf2Width; ++c) ss += (double) x1[(size_t) r * kDf2Width + c] * x1[(size_t) r * kDf2Width + c];
-        const float inv = (float) (1.0 / std::sqrt(ss / kDf2Width + 1e-6));
-        for (int c = 0; c < kDf2Width; ++c)
-            xn_ref[(size_t) r * kDf2Width + c] = x1[(size_t) r * kDf2Width + c] * inv * nw[c];
+        for (int c = 0; c < W; ++c) ss += (double) x1[(size_t) r * W + c] * x1[(size_t) r * W + c];
+        const float inv = (float) (1.0 / std::sqrt(ss / W + 1e-6));
+        for (int c = 0; c < W; ++c) xn_ref[(size_t) r * W + c] = x1[(size_t) r * W + c] * inv * nw[c];
     }
-    if (!check_close("conv2_add_norm_pack_xn", xn, xn_ref, 1e-5f)) return false;
+    if (!check_close("conv2_add_norm_pack_xn" + tag, xn, xn_ref, 1e-5f)) return false;
 
+    dflash2_norm_draft_pack(d_x1, d_nw, 1e-6f, block, count, n_drafts, d_bf, d_hq, d_hd, nullptr, W);
+    auto hd_got = download(d_hd, (size_t) count * n_drafts * W);
+    std::vector<float> hd_ref((size_t) count * n_drafts * W);
+    for (int s = 0; s < count; ++s) {
+        for (int d = 0; d < n_drafts; ++d) {
+            const int in_r = s * block + 1 + d;
+            const int out_r = s * n_drafts + d;
+            for (int c = 0; c < W; ++c) hd_ref[(size_t) out_r * W + c] = xn_ref[(size_t) in_r * W + c];
+        }
+    }
+    if (!check_close("norm_draft_pack" + tag, hd_got, hd_ref, 1e-5f)) return false;
+
+    cudaFree(d_anc);
+    cudaFree(d_msk);
+    cudaFree(d_in);
     cudaFree(d_z);
     cudaFree(d_dyn);
     cudaFree(d_base);
@@ -236,15 +275,127 @@ bool test_conv_and_norm(std::mt19937& rng) {
     cudaFree(d_y);
     cudaFree(d_xn);
     cudaFree(d_bf);
+    cudaFree(d_hq);
+    cudaFree(d_hd);
     return true;
 }
 
-bool test_qk_and_top_select(std::mt19937& rng) {
+bool test_qk_and_kv_commit(std::mt19937& rng, int H, int KVH) {
+    const std::string tag = "[" + std::to_string(H) + "x" + std::to_string(KVH) + "]";
+    std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
+    const int count = 2, block = kDf2Block, rows = count * block, cap = 64;
+    const int Q = H * kDf2HeadDim, KV = KVH * kDf2HeadDim;
+    const float eps = 1e-6f, rope_base = 10000000.0f;
+
+    std::vector<float> q((size_t) rows * Q), kb((size_t) rows * KV), vb((size_t) rows * KV);
+    std::vector<float> qn(kDf2HeadDim), kn(kDf2HeadDim);
+    for (float& v : q) v = dist(rng);
+    for (float& v : kb) v = dist(rng);
+    for (float& v : vb) v = dist(rng);
+    for (float& v : qn) v = 0.5f + std::fabs(dist(rng));
+    for (float& v : kn) v = 0.5f + std::fabs(dist(rng));
+    std::vector<int32_t> meta = {3, 10, 9, 30};
+
+    float* d_q = (float*) dmalloc(q.size() * 4);
+    float* d_kb = (float*) dmalloc(kb.size() * 4);
+    float* d_vb = (float*) dmalloc(vb.size() * 4);
+    float* d_qn = (float*) dmalloc(qn.size() * 4);
+    float* d_kn = (float*) dmalloc(kn.size() * 4);
+    int32_t* d_meta = (int32_t*) dmalloc(meta.size() * 4);
+    float* d_qout = (float*) dmalloc(q.size() * 4);
+    uint16_t* d_k0 = (uint16_t*) dmalloc((size_t) cap * KV * 2);
+    uint16_t* d_v0 = (uint16_t*) dmalloc((size_t) cap * KV * 2);
+    uint16_t* d_k1 = (uint16_t*) dmalloc((size_t) cap * KV * 2);
+    uint16_t* d_v1 = (uint16_t*) dmalloc((size_t) cap * KV * 2);
+    uint16_t* d_kc = (uint16_t*) dmalloc((size_t) cap * KV * 2);
+    uint16_t* d_vc = (uint16_t*) dmalloc((size_t) cap * KV * 2);
+    cudaMemset(d_k0, 0, (size_t) cap * KV * 2);
+    cudaMemset(d_v0, 0, (size_t) cap * KV * 2);
+    cudaMemset(d_k1, 0, (size_t) cap * KV * 2);
+    cudaMemset(d_v1, 0, (size_t) cap * KV * 2);
+    cudaMemset(d_kc, 0, (size_t) cap * KV * 2);
+    cudaMemset(d_vc, 0, (size_t) cap * KV * 2);
+
+    upload(d_q, q);
+    upload(d_kb, kb);
+    upload(d_vb, vb);
+    upload(d_qn, qn);
+    upload(d_kn, kn);
+    upload(d_meta, meta);
+
+    Df2BatchKv kv{};
+    kv.k[0] = d_k0;
+    kv.v[0] = d_v0;
+    kv.k[1] = d_k1;
+    kv.v[1] = d_v1;
+    dflash2_block_qk_prep_batch(d_q, d_kb, d_vb, d_qn, d_kn, eps, rope_base, d_meta, block, count, d_qout, kv, cap,
+                                nullptr, H, KVH);
+
+    // Commit first sequence's 8 rows via kv_commit_batch at positions 10..17 and verify bitwise match on K/V!
+    std::vector<int32_t> pos(block);
+    for (int t = 0; t < block; ++t) pos[t] = meta[1] + t;
+    int32_t* d_pos = (int32_t*) dmalloc(pos.size() * 4);
+    upload(d_pos, pos);
+    Df2CommitSegs segs{};
+    segs.k[0] = d_kc;
+    segs.v[0] = d_vc;
+    dflash2_kv_commit_batch(d_kb, d_vb, d_kn, eps, rope_base, d_pos, segs, cap, block, nullptr, KVH);
+
+    auto q_got = download(d_qout, q.size());
+    auto k0_got = download(d_k0, (size_t) cap * KV);
+    auto v0_got = download(d_v0, (size_t) cap * KV);
+    auto kc_got = download(d_kc, (size_t) cap * KV);
+    auto vc_got = download(d_vc, (size_t) cap * KV);
+    if (k0_got != kc_got || v0_got != vc_got) {
+        std::fprintf(stderr, "FAIL kv_commit_batch vs block_qk_prep_batch%s mismatch\n", tag.c_str());
+        return false;
+    }
+
+    std::vector<float> q_ref(q.size());
+    for (int r = 0; r < rows; ++r) {
+        const int s = r / block, t = r % block;
+        const int p = meta[2 * s + 1] + t;
+        for (int h = 0; h < H; ++h) {
+            const float* src = &q[((size_t) r * H + h) * kDf2HeadDim];
+            double ss = 0.0;
+            for (int d = 0; d < kDf2HeadDim; ++d) ss += (double) src[d] * src[d];
+            const float inv = (float) (1.0 / std::sqrt(ss / kDf2HeadDim + eps));
+            float normed[kDf2HeadDim];
+            for (int d = 0; d < kDf2HeadDim; ++d) normed[d] = src[d] * inv * qn[d];
+            for (int i = 0; i < 64; ++i) {
+                const float freq = (float) std::pow((double) rope_base, -2.0 * (double) i / (double) kDf2HeadDim);
+                const float ang = (float) p * freq;
+                const float cs = std::cos(ang), sn = std::sin(ang);
+                q_ref[((size_t) r * H + h) * kDf2HeadDim + i] = normed[i] * cs - normed[i + 64] * sn;
+                q_ref[((size_t) r * H + h) * kDf2HeadDim + i + 64] = normed[i] * sn + normed[i + 64] * cs;
+            }
+        }
+    }
+    if (!check_close("block_qk_prep_and_kv_commit" + tag, q_got, q_ref, 2e-5f)) return false;
+
+    cudaFree(d_q);
+    cudaFree(d_kb);
+    cudaFree(d_vb);
+    cudaFree(d_qn);
+    cudaFree(d_kn);
+    cudaFree(d_meta);
+    cudaFree(d_qout);
+    cudaFree(d_k0);
+    cudaFree(d_v0);
+    cudaFree(d_k1);
+    cudaFree(d_v1);
+    cudaFree(d_kc);
+    cudaFree(d_vc);
+    cudaFree(d_pos);
+    return true;
+}
+
+bool test_top_select(std::mt19937& rng, int W) {
+    const std::string tag = "[" + std::to_string(W) + "]";
     std::uniform_real_distribution<float> dist(-2.f, 2.f);
     const int count = 2, n_drafts = 4, n_vocab = 16384;
     const int rows = count * n_drafts;
 
-    // Top16 + select parity
     std::vector<float> logits((size_t) rows * n_vocab);
     std::vector<float> g((size_t) rows * kDf2Rank);
     std::vector<uint16_t> pred((size_t) n_vocab * kDf2Rank), succ((size_t) n_vocab * kDf2Rank);
@@ -272,7 +423,7 @@ bool test_qk_and_top_select(std::mt19937& rng) {
     upload(d_succ, succ);
     upload(d_meta, meta);
 
-    dflash2_top16(d_logits, n_vocab, 0.0f, nullptr, false, nullptr, rows, d_scr, sb, d_cand, d_lse, nullptr);
+    dflash2_top16(d_logits, n_vocab, 0.0f, nullptr, false, nullptr, rows, d_scr, sb, d_cand, d_lse, nullptr, W);
     dflash2_select(d_meta, 2, d_cand, d_lse, d_g, d_pred, d_succ, count, n_drafts, 0.0f, d_ids, n_drafts, d_conf,
                    n_drafts, nullptr);
     auto ids_got = download(d_ids, (size_t) count * n_drafts);
@@ -310,13 +461,14 @@ bool test_qk_and_top_select(std::mt19937& rng) {
                 if (!in16[v]) tail_sum += std::exp((double) logits[(size_t) r * n_vocab + v] - best);
             conf_ref[(size_t) r] = (float) (1.0 / (z + tail_sum));
             if (ids_got[(size_t) r] != bi) {
-                std::fprintf(stderr, "FAIL select id mismatch at (%d,%d): got %d vs %d\n", s, d, ids_got[(size_t) r], bi);
+                std::fprintf(stderr, "FAIL select%s id mismatch at (%d,%d): got %d vs %d\n", tag.c_str(), s, d,
+                             ids_got[(size_t) r], bi);
                 return false;
             }
             prev = bi;
         }
     }
-    if (!check_close("select_confidence", conf_got, conf_ref, 1e-4f)) return false;
+    if (!check_close("select_confidence" + tag, conf_got, conf_ref, 1e-4f)) return false;
 
     cudaFree(d_logits);
     cudaFree(d_g);
@@ -331,9 +483,13 @@ bool test_qk_and_top_select(std::mt19937& rng) {
     return true;
 }
 
-bool test_fused_gr_tap_mean(std::mt19937& rng) {
+bool test_fused_gr_tap_mean(std::mt19937& rng, int shape_idx) {
+    const int prev_shape = active_shape_index_ref();
+    active_shape_index_ref() = shape_idx;
+    const Shape& sh = active_shape();
+    const std::string tag = "[" + std::to_string(sh.embd) + "]";
     std::uniform_real_distribution<float> dist(-1.5f, 1.5f);
-    const int n_tok = 3, hc = 4, n_embd = kDf2Width, lr = 320, D = hc * n_embd;
+    const int n_tok = 3, hc = 4, n_embd = sh.embd, lr = sh.lr, D = hc * n_embd;
     std::vector<float> R((size_t) n_tok * D), bo((size_t) n_tok * n_embd), injp((size_t) n_tok * hc);
     std::vector<float> wn(D);
     std::vector<uint16_t> wd((size_t) lr * D), wu((size_t) D * lr), wi((size_t) hc * D);
@@ -389,6 +545,7 @@ bool test_fused_gr_tap_mean(std::mt19937& rng) {
     }
     basalt::kernels::fused_gr_read_multi(args.data(), n_tok, d_xn, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) std::abort();
+    active_shape_index_ref() = prev_shape;
     auto got = download(d_tap, (size_t) n_tok * n_embd);
 
     std::vector<float> ref((size_t) n_tok * n_embd);
@@ -402,7 +559,7 @@ bool test_fused_gr_tap_mean(std::mt19937& rng) {
             ref[(size_t) t * n_embd + d] = sr / (float) hc;
         }
     }
-    const bool ok = check_close("fused_gr_tap_mean", got, ref, 1e-5f);
+    const bool ok = check_close("fused_gr_tap_mean" + tag, got, ref, 1e-5f);
 
     cudaFree(d_R);
     cudaFree(d_bo);
@@ -434,9 +591,14 @@ int main() {
         return 77;
     }
     std::mt19937 rng(42);
-    if (!test_pack_and_split(rng)) return 1;
-    if (!test_conv_and_norm(rng)) return 1;
-    if (!test_qk_and_top_select(rng)) return 1;
-    if (!test_fused_gr_tap_mean(rng)) return 1;
+    for (const auto& [w, h, kvh, sh] : std::vector<std::tuple<int, int, int, int>>{
+             {kDf2Width, kDf2Heads, kDf2KvHeads, kFlashShape},
+             {kDf2WidthA3b, kDf2HeadsA3b, kDf2KvHeadsA3b, kA3bShape}}) {
+        if (!test_pack_and_split(rng, w)) return 1;
+        if (!test_conv_and_norm(rng, w)) return 1;
+        if (!test_qk_and_kv_commit(rng, h, kvh)) return 1;
+        if (!test_top_select(rng, w)) return 1;
+        if (!test_fused_gr_tap_mean(rng, sh)) return 1;
+    }
     return 0;
 }

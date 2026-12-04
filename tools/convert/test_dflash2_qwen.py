@@ -170,6 +170,18 @@ class Dflash2QwenConvertTest(unittest.TestCase):
         D.main(["--roll-back", str(basalt), "--undo-dir", str(undo_dir)])
         self.assertEqual(hashlib.sha256(basalt.read_bytes()).hexdigest(), orig_sha)
 
+    def test_validate_config_handles_null_num_target_layers_causal_true_and_2048_arch(self):
+        cfg = json.loads((self.ck / "config.json").read_text(encoding="utf-8"))
+        cfg["num_target_layers"] = None
+        cfg["is_causal"] = True
+        cfg["hidden_size"] = 2048
+        cfg["dflash_config"]["num_target_layers"] = None
+        cfg["dflash_config"]["target_layer_ids"] = [19, 23, 27, 31, 35]
+        meta = D._validate_config(cfg)
+        self.assertEqual(meta["arch"], "qwen4_moe")
+        self.assertEqual(meta["hidden_size"], 2048)
+        self.assertEqual(meta["targets"], [19, 23, 27, 31, 35])
+
 
 if __name__ == "__main__":
     unittest.main()

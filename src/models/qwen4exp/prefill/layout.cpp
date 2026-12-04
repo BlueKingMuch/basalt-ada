@@ -34,21 +34,20 @@ namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
 int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
-// Whether the fused experts' buffers apply: a streamed chunk of a pack the fused kernels cover.
+// Whether the fused experts' buffers apply: a chunk of a pack the fused kernels cover.
 bool fused_ring() {
-    if (!fused::enabled()) return false;
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
-    if (!lay.native) return true;
+    if (!lay.native) return fused::enabled();
+    if (!fused::requested()) return false;
     // EVERY layer: fused_layout() shrinks the MoE buffers to the fused path's needs, so a layer the native kernels do
     // not cover would run MMQ in them at the full chunk and overflow them.  A pack with such a layer keeps MMQ's
     // buffers; its covered layers still take the fused kernels.
-    static const bool all = [&lay] {
-        for (const auto& f : lay.fmt)
-            if (!fused::native_supported(f.gu_type, f.d_type, f.up_type)) return false;
-        return !lay.fmt.empty();
-    }();
-    return all;
+    for (const auto& f : lay.fmt)
+        if (!fused::native_supported(f.gu_type, f.d_type, f.up_type, (int) f.n_embd, (int) f.n_ff)) return false;
+    return !lay.fmt.empty();
 }
+
+int64_t resident_fused_min() { return std::min<int64_t>(256, stream_all_min()); }
 
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
 void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
@@ -140,13 +139,15 @@ const MmqPlan& mmq_plan() {
 }
 // The scale slots of a group buffer (see MMQ_SCALES)
 float* grp_scales(uint8_t* grp_d) { return (float*) (grp_d + MMQ_GROUP * mmq_plan().d_max + MMQ_TAIL); }
-// A layout whose chunks run the fused experts (a streamed chunk of stream_all_min() tokens or more).  Its GU, H and Xq hold only the fused path's grouping tables, int8 H and per-token
-// int8 activations, and Hq nothing: far less than MMQ's FP32 GU / H and per-slot q8_1 rows, which is what
-// lets a bigger chunk or ring fit in the slots the prompt path borrows.  A last chunk below stream_all_min() still runs
-// MMQ in the same buffers, so each keeps MMQ's size for stream_all_min() - 1 tokens.  `src`: the layout streams experts
-// (Prefill::init got an ExpertSource; without one no chunk takes the streamed walk, so no chunk is fused).
+// A layout whose chunks run the fused experts (a streamed chunk of stream_all_min() tokens or more, or an all-resident
+// chunk of resident_fused_min() tokens or more when `src` is false).  Its GU, H and Xq hold only the fused path's
+// grouping tables, int8 H and per-token int8 activations, and Hq nothing: far less than MMQ's FP32 GU / H and per-slot
+// q8_1 rows, which is what lets a bigger chunk or ring fit in the slots the prompt path borrows.  A last small chunk
+// below the fused threshold still runs MMQ in the same buffers, so each keeps MMQ's size for that threshold minus 1.
 bool fused_layout(size_t T, bool src) {
-    return src && fused_ring() && mmq_plan().any && ring_slots(T) > STAGE && (int64_t) T >= stream_all_min();
+    if (!fused_ring() || !mmq_plan().any) return false;
+    return src ? (ring_slots(T) > STAGE && (int64_t) T >= stream_all_min())
+               : ((int64_t) T >= resident_fused_min());
 }
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
@@ -197,7 +198,7 @@ size_t group_rows_cap(size_t T) {
     if (!(fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS)) return T * K;
     return std::min(T * K, std::max(T, (size_t) (FP4_MIN_TOKENS - 1) * K));
 }
-MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused, bool src = true) {
     if (fp4_fused) {
         const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
         const size_t gr = group_rows_cap(T);
@@ -219,7 +220,8 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T, n_expert)); hq = std::max(hq, fp4_h_bytes(gr)); }
         return {gr * 2 * FF, gr * FF, xq, hq};
     }
-    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
+    const int64_t min_t = src ? stream_all_min() : resident_fused_min();
+    const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, min_t - 1));   // MMQ's last small chunk
     return {std::max(ts * K * 2 * FF, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
             std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
@@ -252,9 +254,9 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.blk_off = p.tile_off + (n_expert + 1);
     return p;
 }
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+uint64_t moe_set_bytes_impl(size_t T, int64_t n_expert, bool fused, bool fp4_fused, bool src) {
     const MmqPlan& mp = mmq_plan();
-    const MoeBufs mb = moe_bufs(T, n_expert, fused, fp4_fused);
+    const MoeBufs mb = moe_bufs(T, n_expert, fused, fp4_fused, src);
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * n_expert, ok); a.take<float>(T * K, ok); a.take<int32_t>(T * K, ok); a.take<int32_t>(T * K, ok);
     a.take<int32_t>(T * K, ok);
@@ -269,6 +271,9 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
         a.take<uint8_t>(mb.hq, ok);
     }
     return a.used;
+}
+uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
+    return moe_set_bytes_impl(T, n_expert, fused, fp4_fused, true);
 }
 
 }
@@ -292,12 +297,13 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const bool fz = fused_layout(T, m.src != nullptr);
-        const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
-        const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
+        const bool has_src = m.src != nullptr;
+        const bool fz = fused_layout(T, has_src);
+        const bool fp4_fz = fp4_fused_layout(T, has_src);
+        const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz, has_src);
         const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
                                                                            m.attn_batch, s),
-                                          moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+                                          moe_set_bytes_impl(T, m.g->n_expert, fz, fp4_fz, has_src), hc_set_bytes(T)});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;

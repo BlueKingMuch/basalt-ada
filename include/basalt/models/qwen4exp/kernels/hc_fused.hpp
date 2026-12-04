@@ -41,10 +41,10 @@ struct HcFusedArgs {
     float* inject_out = nullptr;        ///< [T][hc] (when w_inject)
     float* mixed = nullptr;             ///< [T][n_embd]
     float* xn = nullptr;                ///< scratch [T][hc * n_embd]
-    const uint16_t* w_router = nullptr; ///< bf16 [512][n_embd], or null (no router)
-    float* logits = nullptr;            ///< [T][512]
-    int32_t* ids = nullptr;             ///< [T][10]
-    float* weights = nullptr;           ///< [T][10]
+    const uint16_t* w_router = nullptr; ///< bf16 [n_expert][n_embd], or null (no router)
+    float* logits = nullptr;            ///< [T][n_expert]
+    int32_t* ids = nullptr;             ///< [T][k]
+    float* weights = nullptr;           ///< [T][k]
     /// mixed's q8_1 rows (36-byte blocks, [T][n_embd / 32]), or null: written by the router items, or without a
     /// router by the up slices
     void* xq = nullptr;
@@ -69,7 +69,7 @@ struct HcFusedArgs {
     const int8_t* q_down = nullptr;
     const uint16_t* s_down = nullptr;   ///< f16 [hc_lr][hc * n_embd / 32]
     const int8_t* q_up = nullptr;
-    const uint16_t* s_up = nullptr;     ///< f16 [hc * n_embd][16] (hc_lr / 32 used)
+    const uint16_t* s_up = nullptr;     ///< f16 [hc * n_embd][srow] (hc_lr / 32 used)
     const int8_t* q_inject = nullptr;
     const uint16_t* s_inject = nullptr; ///< f16 [hc][hc * n_embd / 32]
     float* tap_mean = nullptr;          ///< optional [T, n_embd] mean over hc streams of R'

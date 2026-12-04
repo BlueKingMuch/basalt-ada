@@ -128,10 +128,21 @@ struct Prefill::Run::Chunk {
     // this chunk's stream - every non-resident expert of every layer, layer by layer in id order (entry
     // k lands in ring slot k % ring); a copy is issued once the entry `ring` before it is consumed (its slot's
     // `used` event recorded), so the copy stream never waits on an event that is not queued yet
+    static bool check_all_resident(const Impl& m, int64_t lb, int64_t le) {
+        if (m.ring_peer != nullptr || m.remote_dev >= 0 || m.cache == nullptr || m.host_res == nullptr ||
+            m.g == nullptr || m.g->dense())
+            return false;
+        const int64_t ne = m.g->n_expert;
+        for (int64_t l = lb; l < le; ++l)
+            for (int64_t e = 0; e < ne; ++e)
+                if (m.host_res[(size_t) (l * ne + e)] < 0) return false;
+        return true;
+    }
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
-    const bool stream_all = m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
+    const bool all_resident = ppc == nullptr && check_all_resident(m, LB, LE);
+    const bool stream_all = !all_resident && m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;
@@ -165,7 +176,7 @@ struct Prefill::Run::Chunk {
     } issuer_join{&a_stop, &issuer};
     const bool threaded_issue = stream_all;
     bool peer_async = false;
-    const int ahead_n = !stream_all && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
+    const int ahead_n = !stream_all && !all_resident && m.host_res != nullptr && m.cache != nullptr && m.src != nullptr &&
                                 m.guess_cap >= T * K
                             ? (m.ring - STAGE) / 2 : 0;
     int64_t guess_for = -1;   // the layer whose routing this layer's half guessed

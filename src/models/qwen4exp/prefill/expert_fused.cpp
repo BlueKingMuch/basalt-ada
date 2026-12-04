@@ -23,8 +23,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
     // third of the ring streamed: the next batch's blobs arrive while one computes.  An expert
     // the routing did not pick has no tiles; its ring slot is given back with its batch.
     const size_t per = (size_t) std::max(1, m.ring / 3);
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = stream_all ? seq_start[(size_t) l] : 0;
+    const size_t kend = stream_all ? seq_start[(size_t) l + 1] : 0;
     for (int32_t e = 0; e < m.g->n_expert;) {
         fused::Batch b;
         b.e0 = e;
@@ -49,7 +49,8 @@ bool Prefill::Run::Chunk::Experts::fused() {
         }
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];
-            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off, f.up_type, f.up_row};
+            const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off,
+                                       f.up_type, f.up_row, (int) f.n_embd, (int) f.n_ff};
             fused::experts_native(b, ng, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H,
                                   m.Dm, m.cs);
         } else {

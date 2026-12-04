@@ -82,7 +82,8 @@ int prefill(Context& context) {
                 return fatal_start_error(err);
             }
             if (mtp.is_dflash2()) {
-                prefill.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+                prefill.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap(),
+                                    mtp.dflash2()->targets());
             }
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
                 if (mtp.is_dflash2()) {

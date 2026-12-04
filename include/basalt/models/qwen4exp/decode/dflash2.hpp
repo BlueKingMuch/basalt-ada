@@ -52,6 +52,11 @@ struct Dflash2Meta {
     float rms_eps = 1e-6f;
     uint64_t data_offset = 0;
 
+    int q_dim() const { return n_head * head_dim; }
+    int kv_dim() const { return n_head_kv * head_dim; }
+    int conv_groups() const { return hidden_size / conv_group; }
+    int dyn_dim() const { return 4 * conv_groups(); }
+
     struct TensorInfo {
         std::string dtype;
         std::vector<int64_t> shape;
@@ -103,6 +108,8 @@ public:
     uint16_t* prefill_tap_bf16() const { return pf_tap_bf16_; }
     int64_t prefill_tap_cap() const { return ring_cap_; }
     int64_t sliding_window() const { return meta_.sliding_window; }
+    int hidden_size() const { return meta_.hidden_size; }
+    const std::vector<int>& targets() const { return meta_.targets; }
     bool commit_prefill_bf16(int row_off, int rows, int64_t cell0, std::string& err);
     bool prefill_ver_rows(int rows, int64_t cell0, std::string& err);
 
@@ -118,10 +125,10 @@ public:
 
 private:
     struct LayerWeights {
-        void* conv_a = nullptr;    // Q8 planes [640, 2560]
-        void* conv_f = nullptr;    // Q8 planes [640, 2560]
-        float* base_a = nullptr;   // F32 [2, 2, 2560]
-        float* base_f = nullptr;   // F32 [2, 2, 2560]
+        void* conv_a = nullptr;    // Q8 planes [dyn_dim, hidden_size]
+        void* conv_f = nullptr;    // Q8 planes [dyn_dim, hidden_size]
+        float* base_a = nullptr;   // F32 [2, 2, hidden_size]
+        float* base_f = nullptr;   // F32 [2, 2, hidden_size]
         float* attn_norm = nullptr;
         float* post_norm = nullptr;
         float* q_norm = nullptr;
@@ -203,17 +210,17 @@ private:
     void* fc_planes_ = nullptr;
     float* hidden_norm_ = nullptr;
     float* final_norm_ = nullptr;
-    void* sel_hidden_ = nullptr;   // BF16 [256, 2560]
+    void* sel_hidden_ = nullptr;   // BF16 [256, hidden_size]
     void* sel_pred_ = nullptr;     // BF16 [n_vocab, 256]
     void* sel_succ_ = nullptr;     // BF16 [n_vocab, 256]
-    float* mask_emb_ = nullptr;    // FP32 [2560] gathered in bind()
+    float* mask_emb_ = nullptr;    // FP32 [hidden_size] gathered in bind()
     std::vector<LayerWeights> layers_;
 
     std::vector<Store> stores_;
 
     // Execution scratch (allocated in bind()).
     void* exec_arena_ = nullptr;
-    uint16_t* pf_tap_bf16_ = nullptr;  // [ring_cap_, 5 * 2560] BF16 for prefill tap
+    uint16_t* pf_tap_bf16_ = nullptr;  // [ring_cap_, 5 * hidden_size] BF16 for prefill tap
     void* tap_bf16_ = nullptr;
     float* c_raw_ = nullptr;
     float* anchor_emb_ = nullptr;

@@ -69,17 +69,26 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
             basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-        if (half == 1 && owner.df2_tap_bf16_ != nullptr && l >= 5 && l <= 45 && (l - 5) % 10 == 0) {
+        int df2_slot = -1;
+        if (half == 1 && owner.df2_tap_bf16_ != nullptr) {
+            for (int k = 0; k < 5; ++k) {
+                if (owner.df2_targets_[(size_t) k] == l) {
+                    df2_slot = k;
+                    break;
+                }
+            }
+        }
+        if (df2_slot >= 0) {
             const int64_t r0 = std::max<int64_t>(0, owner.df2_keep0_ - p0);
             if (r0 < T) {
                 const int64_t off = std::max<int64_t>(0, p0 + r0 - owner.df2_keep0_);
                 const int64_t rows = std::min<int64_t>(T - r0, owner.df2_tap_cap_ - off);
                 if (rows > 0) {
                     basalt::models::qwen4exp::dflash2_pack_prefill_tap_bf16(
-                        m.R + (size_t) r0 * (size_t) D, (int) HC, (int) rows, (int) ((l - 5) / 10),
+                        m.R + (size_t) r0 * (size_t) D, (int) HC, (int) rows, df2_slot,
                         owner.df2_tap_bf16_ + (size_t) off * (size_t) basalt::models::qwen4exp::kDf2Targets *
-                                                  (size_t) basalt::models::qwen4exp::kDf2Width,
-                        m.cs);
+                                                  (size_t) g.n_embd,
+                        m.cs, (int) g.n_embd);
                 }
             }
         }

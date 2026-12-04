@@ -66,8 +66,9 @@ struct Prefill::Run::Chunk::Experts {
     decltype(Chunk::qsa_index)& qsa_index = chunk.qsa_index;
     decltype(Chunk::gdn_index)& gdn_index = chunk.gdn_index;
     decltype(Chunk::lay0)& lay0 = chunk.lay0;
-    decltype(Chunk::stream_all)& stream_all = chunk.stream_all;
     decltype(Chunk::ppc)& ppc = chunk.ppc;
+    decltype(Chunk::all_resident)& all_resident = chunk.all_resident;
+    decltype(Chunk::stream_all)& stream_all = chunk.stream_all;
     decltype(Chunk::seq)& seq = chunk.seq;
     decltype(Chunk::seq_start)& seq_start = chunk.seq_start;
     decltype(Chunk::consumed)& consumed = chunk.consumed;
@@ -99,8 +100,11 @@ struct Prefill::Run::Chunk::Experts {
     // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
     const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
-    const bool fused_nat = use_mmq && stream_all && lay.native && fused::native_supported(mmq_gt, mmq_dt, mmq_ut);
-    const bool fused_l = (use_mmq && stream_all && !lay.native && fused::enabled()) || fused_nat;
+    const bool can_fuse = stream_all || (all_resident && T >= std::min<int64_t>(256, stream_all_min()));
+    const bool fused_nat = use_mmq && can_fuse && lay.native &&
+                           fused::native_supported(mmq_gt, mmq_dt, mmq_ut,
+                                                   (int) lay.fmt[(size_t) l].n_embd, (int) lay.fmt[(size_t) l].n_ff);
+    const bool fused_l = (use_mmq && can_fuse && !lay.native && fused::enabled()) || fused_nat;
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
@@ -171,8 +175,9 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::qsa_index)& qsa_index = experts.qsa_index;
     decltype(Experts::gdn_index)& gdn_index = experts.gdn_index;
     decltype(Experts::lay0)& lay0 = experts.lay0;
-    decltype(Experts::stream_all)& stream_all = experts.stream_all;
     decltype(Experts::ppc)& ppc = experts.ppc;
+    decltype(Experts::all_resident)& all_resident = experts.all_resident;
+    decltype(Experts::stream_all)& stream_all = experts.stream_all;
     decltype(Experts::seq)& seq = experts.seq;
     decltype(Experts::seq_start)& seq_start = experts.seq_start;
     decltype(Experts::consumed)& consumed = experts.consumed;
@@ -210,7 +215,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* ids_h = grp_mapped ? m.grp_host : m.ids_host.data();
     int32_t* slot_h = grp_mapped ? m.grp_host + m.grp_tk : m.slot_host.data();
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
-    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
+    const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && !all_resident && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
     const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
     std::vector<char> on_peer;

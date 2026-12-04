@@ -6,6 +6,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 
@@ -30,42 +31,60 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int N = 2560;              // n_embd
-constexpr int HC = 4;                // streams
-constexpr int D = N * HC;            // 10240
-constexpr int LR = 320;              // hc_lr
-constexpr int NE = 512;              // experts
-constexpr int KT = 10;               // routed per token
-constexpr int MAXT = 12;             // tokens of one read (a tile)
-constexpr int kHcMaxWindow = 64;     // tokens of a window the read tiles
+struct HcFlash {
+    static constexpr int N = 2560;     // n_embd
+    static constexpr int HC = 4;       // streams
+    static constexpr int D = N * HC;   // 10240
+    static constexpr int LR = 320;     // hc_lr
+    static constexpr int NE = 512;     // experts
+    static constexpr int KT = 10;      // routed per token
+    static constexpr int NRT = 81;     // router items
+};
+
+struct HcA3b {
+    static constexpr int N = 2048;     // n_embd
+    static constexpr int HC = 4;       // streams
+    static constexpr int D = N * HC;   // 8192
+    static constexpr int LR = 256;     // hc_lr
+    static constexpr int NE = 256;     // experts
+    static constexpr int KT = 8;       // routed per token
+    static constexpr int NRT = 65;     // router items
+};
+
+constexpr int HC = 4;                  // streams
+constexpr int MAXT = 12;               // tokens of one read (a tile)
+constexpr int kHcMaxWindow = 64;       // tokens of a window the read tiles
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int NRT = 81;              // router items: the experts split over this many CTAs
-constexpr int SMEM = 98 * 1024;      // dynamic shared memory per CTA
-constexpr int RT_MAX_ROWS = (NE + NRT - 1) / NRT;   // router rows per router item
-static_assert(NE / NRT < RT_MAX_ROWS, "router item 0 has a spare row");
+constexpr int SMEM = 98 * 1024;        // dynamic shared memory per CTA
+template <class HS> constexpr int RT_MAX_ROWS_S = (HS::NE + HS::NRT - 1) / HS::NRT;
+static_assert(HcFlash::NE / HcFlash::NRT < RT_MAX_ROWS_S<HcFlash>, "Flash router item 0 has a spare row");
+static_assert(HcA3b::NE / HcA3b::NRT < RT_MAX_ROWS_S<HcA3b>, "A3B router item 0 has a spare row");
 
 // down items over half-streams (no norm tasks)
 constexpr int CN_HS = 2 * HC;                  // half-streams
-constexpr int CN_W = N / 2;                    // elements per half-stream
+template <class HS> constexpr int CN_W_S = HS::N / 2;   // elements per half-stream
 template <int T> constexpr int CN_RG_T = T <= 8 ? 32 : 16;   // w_down rows per item
-template <int T> constexpr int CN_G_T = LR / CN_RG_T<T>;     // row groups
-template <int T> constexpr int CN_ND_T = CN_G_T<T> * CN_HS + CN_HS;   // items: w_down's, then w_inject's
-constexpr int CN_ROWS = LR + HC;               // dot products per (token, half-stream): w_down's rows, then w_inject's
-constexpr int CN_SB = CN_W / 32 * 2;           // scale bytes per row and half-stream
-template <int T> constexpr int CN_WB_T = CN_RG_T<T> * CN_W;           // weight bytes in shared memory
-constexpr int CN_SWB = 4 * CN_SB;              // scale bytes per warp's four rows
+template <class HS, int T> constexpr int CN_G_ST = HS::LR / CN_RG_T<T>;     // row groups
+template <class HS, int T> constexpr int CN_ND_ST = CN_G_ST<HS, T> * CN_HS + CN_HS;   // items: w_down's, then w_inject's
+template <class HS> constexpr int CN_ROWS_S = HS::LR + HC;               // dot products per (token, half-stream)
+template <class HS> constexpr int CN_SB_S = CN_W_S<HS> / 32 * 2;         // scale bytes per row and half-stream
+template <class HS, int T> constexpr int CN_WB_ST = CN_RG_T<T> * CN_W_S<HS>;   // weight bytes in shared memory
+template <class HS> constexpr int CN_SWB_S = 4 * CN_SB_S<HS>;            // scale bytes per warp's four rows
 constexpr int CN_SWT = 384;                    // tensor copies: a warp's scales on their own 128-byte aligned run
-template <int T> constexpr int CN_XOFF_T = CN_WB_T<T> + WARPS * CN_SWT;   // x after the weights and scales
-constexpr int CN_MIN_NU = N / 32;              // up slices of 32 columns at most
-constexpr int CN_PART = MAXT * CN_HS * CN_ROWS;   // floats of the dot products
+template <class HS, int T> constexpr int CN_XOFF_ST = CN_WB_ST<HS, T> + WARPS * CN_SWT;   // x after weights and scales
+template <class HS> constexpr int CN_MIN_NU_S = HS::N / 32;              // up slices of 32 columns at most
+template <class HS> constexpr int CN_PART_S = MAXT * CN_HS * CN_ROWS_S<HS>;   // floats of the dot products
 constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
-static_assert(LR % CN_RG_T<8> == 0 && LR % CN_RG_T<MAXT> == 0 && CN_W % 256 == 0 &&
-              CN_XOFF_T<8> % 16 == 0 && CN_XOFF_T<MAXT> % 16 == 0 && CN_SWT >= CN_SWB && CN_SWT % 128 == 0 &&
-              CN_WB_T<8> % 128 == 0 && CN_WB_T<MAXT> % 128 == 0 && (4 * CN_W) % 128 == 0, "cn geometry");
-static_assert(CN_XOFF_T<8> + 8 * CN_W * 4 <= SMEM && CN_XOFF_T<MAXT> + MAXT * CN_W * 4 <= SMEM, "cn item fits");
-static_assert(32 * (4 * LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (LR + 8) + 3 * MAXT * 4 * 32) * 4 <= SMEM,
-              "an 8-bit mma up slice of 32 columns fits");
+template <class HS> constexpr bool cn_geom_ok() {
+    return HS::LR % CN_RG_T<8> == 0 && HS::LR % CN_RG_T<MAXT> == 0 && CN_W_S<HS> % 256 == 0 &&
+           CN_XOFF_ST<HS, 8> % 16 == 0 && CN_XOFF_ST<HS, MAXT> % 16 == 0 && CN_SWT >= CN_SWB_S<HS> &&
+           CN_SWT % 128 == 0 && CN_WB_ST<HS, 8> % 128 == 0 && CN_WB_ST<HS, MAXT> % 128 == 0 &&
+           (4 * CN_W_S<HS>) % 128 == 0 && CN_XOFF_ST<HS, 8> + 8 * CN_W_S<HS> * 4 <= SMEM &&
+           CN_XOFF_ST<HS, MAXT> + MAXT * CN_W_S<HS> * 4 <= SMEM &&
+           32 * (4 * HS::LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (HS::LR + 8) + 3 * MAXT * 4 * 32) * 4 <= SMEM;
+}
+static_assert(cn_geom_ok<HcFlash>() && cn_geom_ok<HcA3b>(), "cn and up slice geometry fit");
 
 // One q8_1 block (iq_kernels.cu's block_q8_1) and its q8_1_store: lane i holds value i of block ib.
 struct HcQ81 {
@@ -115,11 +134,11 @@ __device__ __forceinline__ bool up_q8_inline(const HcFusedArgs& a, int c0, int n
 
 // A read without a router that writes xq: per q8_1 block of a token row, the columns of the up slices done so far
 // (the slice that completes a block quantizes it for every token and zeroes its count)
-__device__ unsigned g_hc_q8cnt[4][N / 32];
+__device__ unsigned g_hc_q8cnt[4][HcFlash::N / 32];
 
 // The up slice's mixed columns are written: count them per q8_1 block, and the slice that completes a block writes its
 // q8_1 rows (on the stored values: the same bits as native_quantize_q8_1).
-template <int T>
+template <class HS, int T>
 __device__ void hc_up_q8(const HcFusedArgs& a, int c0, int nc, int tid, unsigned* __restrict__ cnt) {
     __shared__ int s_done[4];
     const int j0 = c0 / 32, nj = (c0 + nc - 1) / 32 - j0 + 1;   // nc <= 32 * 3 + 1
@@ -139,7 +158,7 @@ __device__ void hc_up_q8(const HcFusedArgs& a, int c0, int nc, int tid, unsigned
     for (int w = tid >> 5; w < nj * T; w += WARPS) {
         const int jj = w / T, k = w - jj * T;
         if (!s_done[jj]) continue;
-        const int q = k * (N / 32) + j0 + jj;
+        const int q = k * (HS::N / 32) + j0 + jj;
         hc_q8_1_store_native(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), static_cast<HcQ81*>(a.xq), q, tid & 31);
     }
 }
@@ -423,21 +442,22 @@ struct CnRows {
     const uint16_t* s;
     int row0, nrows, hs;
 };
-template <int T>
+template <class HS, int T>
 __device__ __forceinline__ CnRows cn_rows(const HcFusedArgs& a, int d) {
-    constexpr int RG = CN_RG_T<T>, G = CN_G_T<T>;
+    constexpr int RG = CN_RG_T<T>, G = CN_G_ST<HS, T>;
     if (d < G * CN_HS) {
         const int g = d / CN_HS;
-        return {a.q_down + (size_t) g * RG * D, a.s_down + (size_t) g * RG * (D / G8), g * RG, RG, d % CN_HS};
+        return {a.q_down + (size_t) g * RG * HS::D, a.s_down + (size_t) g * RG * (HS::D / G8), g * RG, RG, d % CN_HS};
     }
-    return {a.q_inject, a.s_inject, LR, HC, d - G * CN_HS};
+    return {a.q_inject, a.s_inject, HS::LR, HC, d - G * CN_HS};
 }
 // Warp w's rows [4 w, 4 w + 4) (weights and scales of the half-stream) by two tensor copies into shared memory on
 // bars[w], its scales at CN_SWT per warp; warps past the rows arrive alone.  False: no rows (no w_inject), the barriers
 // untouched.
-template <int T>
+template <class HS, int T>
 __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm) {
-    const CnRows w = cn_rows<T>(a, d);
+    constexpr int CN_W = CN_W_S<HS>, CN_SB = CN_SB_S<HS>;
+    const CnRows w = cn_rows<HS, T>(a, d);
     if (w.q == nullptr) return false;
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) {
@@ -445,79 +465,112 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
         return true;
     }
     if (lane == 0) {
-        const CUtensorMap* m = w.row0 < LR ? &tm[0] : &tm[2];
-        const int y = (w.row0 < LR ? w.row0 : 0) + 4 * warp;
+        const CUtensorMap* m = w.row0 < HS::LR ? &tm[0] : &tm[2];
+        const int y = (w.row0 < HS::LR ? w.row0 : 0) + 4 * warp;
         uint64_t* bar = &bars[warp];
         mbar_expect_tx(bar, 4 * (CN_W + CN_SB));
         tma_2d(smem + 4 * warp * CN_W, m, w.hs * (CN_W / 8), y, bar);
-        tma_2d(smem + CN_WB_T<T> + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
+        tma_2d(smem + CN_WB_ST<HS, T> + warp * CN_SWT, m + 1, w.hs * (CN_W / G8), y, bar);
     }
     return true;
 }
 // Compute capability 8.9: the same rows and scales at the same places by cp.async, the warp's lanes sharing the copies
 // (cn_dot waits on them); nothing when the item has no rows or the warp is past them.
-template <int T>
+template <class HS, int T>
 __device__ void cn_issue_cp(const HcFusedArgs& a, int d, int tid, char* smem) {
-    const CnRows w = cn_rows<T>(a, d);
+    constexpr int CN_W = CN_W_S<HS>, CN_SB = CN_SB_S<HS>;
+    const CnRows w = cn_rows<HS, T>(a, d);
     if (w.q == nullptr) return;
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) return;
     constexpr int QCH = CN_W / 16, SCH = CN_SB / 16;   // 16-byte chunks of a row's weights, of its scales
-    static_assert(CN_SB % 16 == 0 && (D / G8 * 2) % 16 == 0, "16-byte scale chunks");
+    static_assert(CN_SB % 16 == 0 && (HS::D / G8 * 2) % 16 == 0, "16-byte scale chunks");
     for (int c = lane; c < 4 * QCH; c += 32) {
         const int r = c / QCH, o = c - r * QCH;
-        hc_cp16(smem + (4 * warp + r) * CN_W + o * 16, w.q + (size_t) (4 * warp + r) * D + w.hs * CN_W + o * 16);
+        hc_cp16(smem + (4 * warp + r) * CN_W + o * 16, w.q + (size_t) (4 * warp + r) * HS::D + w.hs * CN_W + o * 16);
     }
     for (int c = lane; c < 4 * SCH; c += 32) {
         const int r = c / SCH, o = c - r * SCH;
-        hc_cp16(smem + CN_WB_T<T> + warp * CN_SWT + r * CN_SB + o * 16,
-                w.s + (size_t) (4 * warp + r) * (D / G8) + w.hs * (CN_W / G8) + o * 8);
+        hc_cp16(smem + CN_WB_ST<HS, T> + warp * CN_SWT + r * CN_SB + o * 16,
+                w.s + (size_t) (4 * warp + r) * (HS::D / G8) + w.hs * (CN_W / G8) + o * 8);
     }
     hc_cp_commit();
 }
 // x of the half-stream for every token into shared memory as two planes per token ([T][2][CN_W / 8] float4: floats 0-3,
 // then 4-7 of each chunk of eight); with `ss`, the half-stream's sum of R'^2 per token (thread order, then the warps in
 // order) into cns.
-template <int T>
+template <class HS, int T>
 __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss) {
-    constexpr int NV = CN_W / 4 / THREADS + 1;   // float4 per thread and token: tid, then THREADS + tid when in range
+    constexpr int CN_W = CN_W_S<HS>;
+    constexpr int NV = (CN_W / 4 + THREADS - 1) / THREADS;   // float4 per thread and token
     const int c = hs >> 1, lane = tid & 31, warp = tid >> 5;
-    float4 r[T][NV], bb[T][NV], g[NV];
-    float ip[T];   // every token's gate input first: no load waits inside the token loop
-#pragma unroll
-    for (int k = 0; k < T; ++k) ip[k] = a.apply ? a.inj_prev[k * HC + c] : 0.0f;
+    float4 g[NV];
 #pragma unroll
     for (int j = 0; j < NV; ++j) {
         const int e = 4 * (tid + THREADS * j);
-        const bool in = e < CN_W;
-        g[j] = in ? *reinterpret_cast<const float4*>(a.w_norm + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-        for (int k = 0; k < T; ++k) {
-            r[k][j] = in ? *reinterpret_cast<const float4*>(a.R + (size_t) k * D + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
-            bb[k][j] = in && a.apply ? *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * N + (hs & 1) * CN_W + e)
-                                     : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
+        g[j] = e < CN_W ? *reinterpret_cast<const float4*>(a.w_norm + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
     }
-    float4* X = reinterpret_cast<float4*>(smem + CN_XOFF_T<T>);
+    float4* X = reinterpret_cast<float4*>(smem + CN_XOFF_ST<HS, T>);
+    if constexpr (T <= 8) {
+        float4 r[T][NV], bb[T][NV];
+        float ip[T];   // every token's gate input first: no load waits inside the token loop
 #pragma unroll
-    for (int k = 0; k < T; ++k) {
-        const float gw = a.apply ? 2.0f * sigmoidf_(ip[k] / (float) HC) : 0.0f;
-        float sq = 0.0f;
+        for (int k = 0; k < T; ++k) ip[k] = a.apply ? a.inj_prev[k * HC + c] : 0.0f;
 #pragma unroll
         for (int j = 0; j < NV; ++j) {
-            const int e4 = tid + THREADS * j;
-            if (4 * e4 >= CN_W) continue;
-            float4 v = r[k][j];
-            if (a.apply) {
-                v.x = fmaf(bb[k][j].x, gw, v.x); v.y = fmaf(bb[k][j].y, gw, v.y);
-                v.z = fmaf(bb[k][j].z, gw, v.z); v.w = fmaf(bb[k][j].w, gw, v.w);
+            const int e = 4 * (tid + THREADS * j);
+            const bool in = e < CN_W;
+#pragma unroll
+            for (int k = 0; k < T; ++k) {
+                r[k][j] = in ? *reinterpret_cast<const float4*>(a.R + (size_t) k * HS::D + hs * CN_W + e) : make_float4(0.f, 0.f, 0.f, 0.f);
+                bb[k][j] = in && a.apply ? *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * HS::N + (hs & 1) * CN_W + e)
+                                         : make_float4(0.f, 0.f, 0.f, 0.f);
             }
-            sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
-            X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
         }
-        if (ss) {
-            const float s = warp_sum(sq);
-            if (lane == 0) part[k * WARPS + warp] = s;
+#pragma unroll
+        for (int k = 0; k < T; ++k) {
+            const float gw = a.apply ? 2.0f * sigmoidf_(ip[k] / (float) HC) : 0.0f;
+            float sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < NV; ++j) {
+                const int e4 = tid + THREADS * j;
+                if (4 * e4 >= CN_W) continue;
+                float4 v = r[k][j];
+                if (a.apply) {
+                    v.x = fmaf(bb[k][j].x, gw, v.x); v.y = fmaf(bb[k][j].y, gw, v.y);
+                    v.z = fmaf(bb[k][j].z, gw, v.z); v.w = fmaf(bb[k][j].w, gw, v.w);
+                }
+                sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
+            }
+            if (ss) {
+                const float s = warp_sum(sq);
+                if (lane == 0) part[k * WARPS + warp] = s;
+            }
+        }
+    } else {
+#pragma unroll 1
+        for (int k = 0; k < T; ++k) {
+            const float ip = a.apply ? a.inj_prev[k * HC + c] : 0.0f;
+            const float gw = a.apply ? 2.0f * sigmoidf_(ip / (float) HC) : 0.0f;
+            float sq = 0.0f;
+#pragma unroll
+            for (int j = 0; j < NV; ++j) {
+                const int e4 = tid + THREADS * j, e = 4 * e4;
+                if (e >= CN_W) continue;
+                float4 v = *reinterpret_cast<const float4*>(a.R + (size_t) k * HS::D + hs * CN_W + e);
+                if (a.apply) {
+                    const float4 bb = *reinterpret_cast<const float4*>(a.bo_prev + (size_t) k * HS::N + (hs & 1) * CN_W + e);
+                    v.x = fmaf(bb.x, gw, v.x); v.y = fmaf(bb.y, gw, v.y);
+                    v.z = fmaf(bb.z, gw, v.z); v.w = fmaf(bb.w, gw, v.w);
+                }
+                sq += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+                X[k * (CN_W / 4) + (e4 & 1) * (CN_W / 8) + (e4 >> 1)] = make_float4(v.x * g[j].x, v.y * g[j].y, v.z * g[j].z, v.w * g[j].w);
+            }
+            if (ss) {
+                const float s = warp_sum(sq);
+                if (lane == 0) part[k * WARPS + warp] = s;
+            }
         }
     }
     __syncthreads();
@@ -529,8 +582,9 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
 }
 // Warp w: rows 4 w .. 4 w + 3 against every token, lane L taking chunks L + 32 q, q ascending (one scale per chunk's dot
 // product); the sums of all (row, token) pairs reduced 16 at a time.
-template <int T>
+template <class HS, int T>
 __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp) {
+    constexpr int CN_W = CN_W_S<HS>, CN_SB = CN_SB_S<HS>, CN_ROWS = CN_ROWS_S<HS>;
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) return;
 #if HC_BULK
@@ -539,12 +593,12 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bar
     hc_cp_wait();   // the warp's own copies (cn_issue_cp)
     __syncwarp();
 #endif
-    const int soff = CN_WB_T<T> + warp * CN_SWT;
-    const float4* X = reinterpret_cast<const float4*>(smem + CN_XOFF_T<T>);
+    const int soff = CN_WB_ST<HS, T> + warp * CN_SWT;
+    const float4* X = reinterpret_cast<const float4*>(smem + CN_XOFF_ST<HS, T>);
     float acc[4 * T];
 #pragma unroll
     for (int i = 0; i < 4 * T; ++i) acc[i] = 0.0f;
-#pragma unroll
+#pragma unroll 1
     for (int q = 0; q < CN_W / 256; ++q) {
         const int j = lane + 32 * q;
         float4 x0[T], x1[T];
@@ -580,41 +634,70 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bar
 // An up item's lo (into lo_s, row stride ls) and rs (into rs_s) from the down items' sums; `out`: also the read's lo, rs
 // and inject outputs.  lbar non-null: cnp and cns are a copy in shared memory that completes on lbar (phase lph); on
 // compute capability 8.9 the copy is complete before the call (the caller's wait and barrier) and lbar only says so.
-template <int T, bool DBG>
+template <class HS, int T, bool DBG>
 __device__ void cn_lo(const HcFusedArgs& a, const float* cnp, const float* cns, int tid, float* lo_s, int ls,
                       float* rs_s, bool out, unsigned long long* dbg, int b, uint64_t* lbar, unsigned lph) {
+    constexpr int LR = HS::LR, CN_ROWS = CN_ROWS_S<HS>;
     constexpr int NI = (T * LR + THREADS - 1) / THREADS;
     const bool sm = lbar != nullptr;
     const auto ld = [sm](const float* q) { return sm ? *q : __ldcg(q); };
 #if HC_BULK
     if (sm) mbar_wait(lbar, lph);
 #endif
-    float p[NI][CN_HS];
+    if constexpr (T <= 8) {
+        float ps[NI][HC];
 #pragma unroll
-    for (int i = 0; i < NI; ++i) {
-        const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
+        for (int i = 0; i < NI; ++i) {
+            const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
 #pragma unroll
-        for (int h = 0; h < CN_HS; ++h)
-            p[i][h] = idx < T * LR ? ld(cnp + ((size_t) k * CN_HS + h) * CN_ROWS + row) : 0.0f;
-    }
-    if (tid < T * HC) {
-        const int k = tid / HC, c = tid - k * HC;
-        const float s = ld(cns + k * CN_HS + 2 * c) + ld(cns + k * CN_HS + 2 * c + 1);
-        rs_s[tid] = rsqrtf(s / (float) N + a.eps);
-    }
-    __syncthreads();
-    stamp<DBG>(dbg, b, 12, tid);
+            for (int c = 0; c < HC; ++c)
+                ps[i][c] = idx < T * LR ? ld(cnp + ((size_t) k * CN_HS + 2 * c) * CN_ROWS + row) +
+                                              ld(cnp + ((size_t) k * CN_HS + 2 * c + 1) * CN_ROWS + row)
+                                        : 0.0f;
+        }
+        if (tid < T * HC) {
+            const int k = tid / HC, c = tid - k * HC;
+            const float s = ld(cns + k * CN_HS + 2 * c) + ld(cns + k * CN_HS + 2 * c + 1);
+            rs_s[tid] = rsqrtf(s / (float) HS::N + a.eps);
+        }
+        __syncthreads();
+        stamp<DBG>(dbg, b, 12, tid);
 #pragma unroll
-    for (int i = 0; i < NI; ++i) {
-        const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
-        if (idx >= T * LR) continue;
-        float v = 0.0f;
+        for (int i = 0; i < NI; ++i) {
+            const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
+            if (idx >= T * LR) continue;
+            float v = 0.0f;
 #pragma unroll
-        for (int c = 0; c < HC; ++c) v = fmaf(rs_s[k * HC + c], p[i][2 * c] + p[i][2 * c + 1], v);
-        const float x = v / (float) HC;
-        const float l = x / (1.0f + __expf(-x));
-        lo_s[k * ls + row] = l;
-        if (out) a.lo[idx] = l;
+            for (int c = 0; c < HC; ++c) v = fmaf(rs_s[k * HC + c], ps[i][c], v);
+            const float x = v / (float) HC;
+            const float l = x / (1.0f + __expf(-x));
+            lo_s[k * ls + row] = l;
+            if (out) a.lo[idx] = l;
+        }
+    } else {
+        if (tid < T * HC) {
+            const int k = tid / HC, c = tid - k * HC;
+            const float s = ld(cns + k * CN_HS + 2 * c) + ld(cns + k * CN_HS + 2 * c + 1);
+            rs_s[tid] = rsqrtf(s / (float) HS::N + a.eps);
+        }
+        __syncthreads();
+        stamp<DBG>(dbg, b, 12, tid);
+#pragma unroll 1
+        for (int i = 0; i < NI; ++i) {
+            const int idx = tid + THREADS * i, k = idx / LR, row = idx - k * LR;
+            if (idx >= T * LR) continue;
+            float v = 0.0f;
+#pragma unroll
+            for (int c = 0; c < HC; ++c)
+                v = fmaf(rs_s[k * HC + c],
+                         ld(cnp + ((size_t) k * CN_HS + 2 * c) * CN_ROWS + row) +
+                             ld(cnp + ((size_t) k * CN_HS + 2 * c + 1) * CN_ROWS + row),
+                         v);
+            const float x = v / (float) HC;
+            const float l = x / (1.0f + __expf(-x));
+            lo_s[k * ls + row] = l;
+            if (out) a.lo[idx] = l;
+        }
     }
     stamp<DBG>(dbg, b, 14, tid);
     if (out && tid < T * HC) {
@@ -637,15 +720,16 @@ __device__ void cn_lo(const HcFusedArgs& a, const float* cnp, const float* cns, 
 struct UpSlice {
     int c0, nc;
 };
+template <class HS>
 __device__ __forceinline__ UpSlice up_slice(int u, int nu) {
-    const int c0 = u * N / nu, c1 = (u + 1) * N / nu;
+    const int c0 = u * HS::N / nu, c1 = (u + 1) * HS::N / nu;
     return {c0, c1 - c0};
 }
-constexpr int SU8 = 16;   // f16 per up row's scales (LR / G8 padded: a row's scales are a 16-byte aligned run)
+template <class HS> constexpr int SU8_S = ((HS::LR / G8) + 7) & ~7;   // f16 per up row's scales (hc8_make's srow)
 constexpr int UPG = 4;
-constexpr int UPGB8 = UPG * LR + 16;   // 8-bit rows in groups of UPG, 16 bytes after each group
-constexpr int LOS = LR + 8;   // the eight tokens' rows of one k-step on distinct banks per half-warp
-constexpr int NG8 = LR / G8;  // scale groups per up row
+template <class HS> constexpr int UPGB8_S = UPG * HS::LR + 16;   // 8-bit rows in groups of UPG, 16 bytes after each group
+template <class HS> constexpr int LOS_S = HS::LR + 8;   // eight tokens' rows of one k-step on distinct banks per half-warp
+template <class HS> constexpr int NG8_S = HS::LR / G8;  // scale groups per up row
 // Shared memory of an up CTA: [the slice (UPCM bytes, or the grouped rows when larger)][lo T x LOS][rp T x 4 x nc: R']
 // [px T x 4 x nc: R' * w_norm][g T x 4 x nc][the rows' scales 4 UPCM_SL x SU8 f16, 128-byte aligned]
 struct UpSmem {
@@ -656,12 +740,16 @@ struct UpSmem {
 // (eight consecutive slots are one conflict-free ldmatrix matrix); scales at slot * SU8.
 constexpr int UPCM_SL = 32;                    // row slots per stream
 constexpr int UPCM_CH = HC * UPCM_SL * 16;     // bytes per k-chunk
-constexpr int UPCM = LR / 16 * UPCM_CH;        // the slice's bytes
-__device__ __forceinline__ int up_w8_bytes(int nc) { return nc * UPGB8 > UPCM ? nc * UPGB8 : UPCM; }
+template <class HS> constexpr int UPCM_S = (HS::LR / 16) * UPCM_CH;   // the slice's bytes
+template <class HS>
+__device__ __forceinline__ int up_w8_bytes(int nc) {
+    return nc * UPGB8_S<HS> > UPCM_S<HS> ? nc * UPGB8_S<HS> : UPCM_S<HS>;
+}
+template <class HS>
 __device__ __forceinline__ UpSmem up_smem(char* smem, int nc, int T) {
     UpSmem u;
-    u.lo = reinterpret_cast<float*>(smem + (size_t) up_w8_bytes(nc));
-    u.rp = u.lo + T * LOS;
+    u.lo = reinterpret_cast<float*>(smem + (size_t) up_w8_bytes<HS>(nc));
+    u.rp = u.lo + T * LOS_S<HS>;
     u.px = u.rp + T * HC * nc;
     u.g = u.px + T * HC * nc;
     {   // aligned up to 128 bytes by an offset from u.g: a pointer made of the rounded number would be a generic one,
@@ -672,73 +760,76 @@ __device__ __forceinline__ UpSmem up_smem(char* smem, int nc, int T) {
     return u;
 }
 // Shared memory bytes an up item of nc columns uses (the slice's area, then UpSmem without the scales).
-template <int T>
+template <class HS, int T>
 __device__ __forceinline__ int up_smem_bytes(int nc) {
-    return 128 + 4 * UPCM_SL * SU8 * 2 + up_w8_bytes(nc) + (T * LOS + 3 * T * HC * nc) * 4;
+    return 128 + 4 * UPCM_SL * SU8_S<HS> * 2 + up_w8_bytes<HS>(nc) + (T * LOS_S<HS> + 3 * T * HC * nc) * 4;
 }
 
 // Thread 0: the slice's 8-bit rows (32 slots per stream from column c0; slots past the slice hold other columns or
 // zeros) and their scales in up_smem's chunk layout, completing on bar.
+template <class HS>
 __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar) {
-    mbar_expect_tx(bar, UPCM + HC * UPCM_SL * SU8 * 2);
+    mbar_expect_tx(bar, UPCM_S<HS> + HC * UPCM_SL * SU8_S<HS> * 2);
     tma_4d(smem, &tm[0], 0, sl.c0, 0, 0, bar);
     tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
 }
 // Compute capability 8.9, every thread: the same slice by cp.async (zeros for the slots past the matrix's last column,
 // as the tensor copy fills them).
+template <class HS>
 __device__ void hc_up_copy(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
-    constexpr int KC = LR / 16;    // 16-byte k-chunks of a row
-    constexpr int SC8 = SU8 / 8;   // 16-byte chunks of a row's scales
+    constexpr int SU8 = SU8_S<HS>;
+    constexpr int KC = HS::LR / 16;    // 16-byte k-chunks of a row
+    constexpr int SC8 = SU8 / 8;       // 16-byte chunks of a row's scales
     constexpr int NQ = HC * UPCM_SL * KC, NS = HC * UPCM_SL * SC8;
     for (int v = tid; v < NQ; v += THREADS) {
         const int kc = v % KC, t = v / KC, slot = t % UPCM_SL, c = t / UPCM_SL, col = sl.c0 + slot;
         void* const dst = smem + kc * UPCM_CH + 16 * (c * UPCM_SL + slot);
-        if (col < N) hc_cp16(dst, a.q_up + ((size_t) (c * N + col)) * LR + 16 * kc);
+        if (col < HS::N) hc_cp16(dst, a.q_up + ((size_t) (c * HS::N + col)) * HS::LR + 16 * kc);
         else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
     }
     for (int v = tid; v < NS; v += THREADS) {
         const int kc = v % SC8, t = v / SC8, slot = t % UPCM_SL, c = t / UPCM_SL, col = sl.c0 + slot;
         void* const dst = sc + (size_t) (c * UPCM_SL + slot) * SU8 + kc * 8;
-        if (col < N) hc_cp16(dst, a.s_up + ((size_t) (c * N + col)) * SU8 + kc * 8);
+        if (col < HS::N) hc_cp16(dst, a.s_up + ((size_t) (c * HS::N + col)) * SU8 + kc * 8);
         else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
     }
     hc_cp_commit();
 }
 
 // Before the down items are done: R' for the slice and R' * w_norm.
-template <int T>
+template <class HS, int T>
 __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<HS>(smem, nc, T);
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
-        const int i = c * N + sl.c0 + dd;
-        float rv = a.R[(size_t) k * D + i];
-        if (a.apply) rv = fmaf(a.bo_prev[(size_t) k * N + sl.c0 + dd], 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
+        const int i = c * HS::N + sl.c0 + dd;
+        float rv = a.R[(size_t) k * HS::D + i];
+        if (a.apply) rv = fmaf(a.bo_prev[(size_t) k * HS::N + sl.c0 + dd], 2.0f * sigmoidf_(a.inj_prev[k * HC + c] / (float) HC), rv);
         u.rp[idx] = rv;
         u.px[idx] = rv * a.w_norm[i];
     }
 }
 
 // R' of the slice to the read's R.
-template <int T>
+template <class HS, int T>
 __device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc, c0 = sl.c0;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<HS>(smem, nc, T);
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
         const int k = idx / (HC * nc), rem = idx - k * HC * nc, c = rem / nc, dd = rem - c * nc;
-        a.R_out[(size_t) k * D + c * N + c0 + dd] = u.rp[idx];
+        a.R_out[(size_t) k * HS::D + c * HS::N + c0 + dd] = u.rp[idx];
     }
 }
 // Optional mean over streams of R' for the slice, when a target tap layer begins.
-template <int T>
+template <class HS, int T>
 __device__ void hc_up_tap(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc, c0 = sl.c0;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<HS>(smem, nc, T);
     for (int idx = tid; idx < T * nc; idx += THREADS) {
         const int k = idx / nc, dd = idx - k * nc;
         const float* p = u.rp + (k * HC) * nc + dd;
-        a.tap_mean[(size_t) k * N + c0 + dd] = 0.25f * ((p[0] + p[nc]) + (p[2 * nc] + p[3 * nc]));
+        a.tap_mean[(size_t) k * HS::N + c0 + dd] = 0.25f * ((p[0] + p[nc]) + (p[2 * nc] + p[3 * nc]));
     }
 }
 // The 8-bit up rows on tensor cores: one ldmatrix.x4 of int8 rows covers a whole scale group (32 values) of the tile's
@@ -760,23 +851,24 @@ __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32
 }
 // The up rows on tensor cores: lo and rs come from the down items' sums (cn_lo; `out`: this item writes the read's lo,
 // rs and inject), the slice from up_smem's chunk layout with warp w on slots 16 w .. 16 w + 15.
-template <int T, bool DBG>
+template <class HS, int T, bool DBG>
 __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
                                 const float* cnp, const float* cns, bool out, uint64_t* lbar, unsigned lph) {
     static_assert(T <= MAXT, "at most MAXT tokens");
+    constexpr int LOS = LOS_S<HS>, SU8 = SU8_S<HS>, NG8 = NG8_S<HS>;
     const int lane = tid & 31, warp = tid >> 5, nc = sl.nc, c0 = sl.c0, g = lane >> 2, t4 = lane & 3;
-    const UpSmem u = up_smem(smem, nc, T);
+    const UpSmem u = up_smem<HS>(smem, nc, T);
     __shared__ float s_rsv8[MAXT * HC];
-    cn_lo<T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lbar, lph);
-    if (a.apply) hc_up_rout<T>(a, sl, tid, smem);
-    if (a.tap_mean != nullptr) hc_up_tap<T>(a, sl, tid, smem);
+    cn_lo<HS, T, DBG>(a, cnp, cns, tid, u.lo, LOS, s_rsv8, out, dbg, b, lbar, lph);
+    if (a.apply) hc_up_rout<HS, T>(a, sl, tid, smem);
+    if (a.tap_mean != nullptr) hc_up_tap<HS, T>(a, sl, tid, smem);
     __syncthreads();
     stamp<DBG>(dbg, b, 9, tid);
     constexpr int ks = 2 * UPCM_CH;   // bytes per k-step
     const unsigned addr = smem_u32(smem + (lane >> 4) * UPCM_CH + (16 * warp + (lane & 15)) * 16);
     const uint16_t* sc0 = u.sc + (16 * warp + g) * SU8;
     const uint16_t* sc1 = u.sc + (16 * warp + g + 8) * SU8;
-#pragma unroll
+#pragma unroll 1
     for (int c_base = 0; c_base < T; c_base += 8) {
         float rsr[2][HC];
 #pragma unroll
@@ -836,8 +928,8 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
         float s = 0.0f;
 #pragma unroll
         for (int c = 0; c < HC; ++c) s += u.g[(k * HC + c) * nc + col];
-        a.mixed[(size_t) k * N + c0 + col] = s / (float) HC;
-        if (q8i) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (N / 32) + c0 / 32, tid & 31);
+        a.mixed[(size_t) k * HS::N + c0 + col] = s / (float) HC;
+        if (q8i) hc_q8_1_store_native(s / (float) HC, static_cast<HcQ81*>(a.xq), k * (HS::N / 32) + c0 / 32, tid & 31);
     }
     stamp<DBG>(dbg, b, 5, tid);
 }
@@ -860,41 +952,52 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
 // order - thread t's pairs t + 256 j, two ordered FMAs each, the warp's xor tree, then the tree over the 8 warp sums
 // and 24 zeros - for every row and token at once; the xor trees run 16 values at a time (warp_sum16_ftz).
 // `sh`: one row more at wsm, the shared expert's gate input, whose dot gives gate_sh (shared_expert_multi's sigmoid).
-template <int T, int RMAX = RT_MAX_ROWS>
+template <class HS, int T, int RMAX = RT_MAX_ROWS_S<HS>>
 __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
                                float* partials /* [RMAX * T][WARPS] */, unsigned long long* lg64, unsigned tag,
                                bool sh) {
     const int lane = tid & 31, warp = tid >> 5, ne = e1 - e0, nr = ne + (sh ? 1 : 0);
-    constexpr int PAIRS = N / 2 / THREADS;   // 5
+    constexpr int PAIRS = HS::N / 2 / THREADS;
     constexpr int TG = T < 4 ? T : 4;        // tokens per pass
     constexpr int NV = RMAX * TG;            // values per lane per pass (28 at most: two rounds of 16)
     constexpr int ROUNDS = (NV + 15) / 16;
     static_assert(NV <= 32, "two rounds at most");
-    constexpr int TP = (T + TG - 1) / TG * TG;   // the passes' tokens, padded
-    float2 xa[TP][PAIRS];   // every pass's mixed loaded up front: later passes do not wait on loads
+    constexpr int TP = T <= 8 ? ((T + TG - 1) / TG * TG) : TG;
+    float2 xa[TP][PAIRS];
+    if constexpr (T <= 8) {
 #pragma unroll
-    for (int q = 0; q < TP; ++q)
+        for (int q = 0; q < TP; ++q)
 #pragma unroll
-        for (int j = 0; j < PAIRS; ++j)
-            xa[q][j] = q < T ? __ldcg(reinterpret_cast<const float2*>(a.mixed + (size_t) q * N) + tid + THREADS * j)
-                             : make_float2(0.f, 0.f);
-#pragma unroll
+            for (int j = 0; j < PAIRS; ++j)
+                xa[q][j] = q < T ? __ldcg(reinterpret_cast<const float2*>(a.mixed + (size_t) q * HS::N) + tid + THREADS * j)
+                                 : make_float2(0.f, 0.f);
+    }
+#pragma unroll 1
     for (int k0 = 0; k0 < T; k0 += TG) {
+        if constexpr (T > 8) {
+#pragma unroll
+            for (int q = 0; q < TG; ++q)
+#pragma unroll
+                for (int j = 0; j < PAIRS; ++j)
+                    xa[q][j] = k0 + q < T ? __ldcg(reinterpret_cast<const float2*>(a.mixed + (size_t) (k0 + q) * HS::N) + tid + THREADS * j)
+                                          : make_float2(0.f, 0.f);
+        }
         float acc[32];
 #pragma unroll
         for (int e = 0; e < RMAX; ++e) {
             uint32_t wr[PAIRS];
 #pragma unroll
             for (int j = 0; j < PAIRS; ++j)
-                wr[j] = e < nr ? reinterpret_cast<const uint32_t*>(wsm + (size_t) e * N)[tid + THREADS * j] : 0u;
+                wr[j] = e < nr ? reinterpret_cast<const uint32_t*>(wsm + (size_t) e * HS::N)[tid + THREADS * j] : 0u;
 #pragma unroll
             for (int q = 0; q < TG; ++q) {
                 float s = 0.0f;
+                const int qi = T <= 8 ? k0 + q : q;
 #pragma unroll
                 for (int j = 0; j < PAIRS; ++j) {
                     const float w0 = __uint_as_float(wr[j] << 16), w1 = __uint_as_float(wr[j] & 0xffff0000u);
-                    s = fma_ftz(w0, xa[k0 + q][j].x, s);
-                    s = fma_ftz(w1, xa[k0 + q][j].y, s);
+                    s = fma_ftz(w0, xa[qi][j].x, s);
+                    s = fma_ftz(w1, xa[qi][j].y, s);
                 }
                 acc[e * TG + q] = s;
             }
@@ -925,8 +1028,8 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
                 const float sum = warp_sum16_ftz(v, lane);
                 const int m = r * 16 + (lane >> 1), e = m / TG, q = m - e * TG;
                 if ((lane & 1) == 0 && m < NV && e < ne && k0 + q < T) {
-                    a.logits[(size_t) (k0 + q) * NE + e0 + e] = sum;
-                    st_tagged(lg64 + (size_t) (k0 + q) * NE + e0 + e, sum, tag);
+                    a.logits[(size_t) (k0 + q) * HS::NE + e0 + e] = sum;
+                    st_tagged(lg64 + (size_t) (k0 + q) * HS::NE + e0 + e, sum, tag);
                 } else if ((lane & 1) == 0 && m < NV && e == ne && sh && k0 + q < T) {
                     a.gate_sh[k0 + q] = __fdividef(1.0f, 1.0f + __expf(-sum));
                 }
@@ -936,39 +1039,40 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
     }
 }
 
-// native_router.cu `route` for token k, on one warp, selecting by candidates instead of ten argmax passes.  The ten
-// passes pick, in order, the largest p with ties to the lower expert - a total order - so the same ten come out of:
-// theta = the 10th largest of the 32 lane maxima (every expert of the top ten is at least theta), then every expert
-// at least theta ranked by counting.  `cand` is shared memory for 2 * 512 + 2 * 10 words.
+// native_router.cu `route` for token k, on one warp, selecting by candidates instead of KT argmax passes.  The KT
+// passes pick, in order, the largest p with ties to the lower expert - a total order - so the same KT come out of:
+// theta = the KT-th largest of the 32 lane maxima (every expert of the top KT is at least theta), then every expert
+// at least theta ranked by counting.  `cand` is shared memory for 2 * NE + 2 * KT words.
 // `tg` non-null: the logits come as tagged data (settled on `tag`) instead of plain floats from `logits`.
-template <bool DBG>
+template <class HS, bool DBG>
 __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                          unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag) {
-    float values[16];
+    constexpr int REG = HS::NE / 32, KT = HS::KT, NE = HS::NE;
+    float values[REG];
     if (tg != nullptr) {
-        unsigned long long w[16];
+        unsigned long long w[REG];
 #pragma unroll
-        for (int i = 0; i < 16; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
+        for (int i = 0; i < REG; ++i) w[i] = ld_tagged_raw(tg + lane + i * 32);
         tagged_settle(w, tag, [&](int i) { return tg + lane + i * 32; });
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __uint_as_float((unsigned) w[i]);
+        for (int i = 0; i < REG; ++i) values[i] = __uint_as_float((unsigned) w[i]);
     } else {
 #pragma unroll
-        for (int i = 0; i < 16; ++i) values[i] = __ldcg(logits + lane + i * 32);
+        for (int i = 0; i < REG; ++i) values[i] = __ldcg(logits + lane + i * 32);
     }
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max_ftz(maximum, values[i]);
+    for (int i = 0; i < REG; ++i) maximum = max_ftz(maximum, values[i]);
     maximum = warp_max_ftz(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < REG; ++i) {
         values[i] = expf_fast(sub_ftz(values[i], maximum));
         sum = add_ftz(sum, values[i]);
     }
     const float reciprocal = rcp_ftz(warp_sum_ftz(sum));
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < REG; ++i) {
         values[i] = mul_ftz(values[i], reciprocal);
         if (isnan(values[i])) values[i] = -FLT_MAX;
     }
@@ -979,9 +1083,9 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     float bv = values[0];
     int be = lane;
 #pragma unroll
-    for (int i = 1; i < 16; ++i)
+    for (int i = 1; i < REG; ++i)
         if (values[i] > bv) { bv = values[i]; be = lane + 32 * i; }
-    // theta: the lane maximum with exactly nine lane maxima before it
+    // theta: the lane maximum with exactly KT - 1 lane maxima before it
     int rank = 0;
 #pragma unroll
     for (int m = 0; m < 32; ++m) {
@@ -996,7 +1100,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     // the candidates (not before theta is false), compacted into shared memory as (value bits, expert)
     unsigned mine = 0;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < REG; ++i)
         if (!before(tv, te, values[i], lane + 32 * i)) mine |= 1u << i;
     const int cnt = __popc(mine);
     int off = cnt;
@@ -1008,7 +1112,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     const int total = __shfl_sync(0xffffffffu, off, 31);
     off -= cnt;
 #pragma unroll
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < REG; ++i)
         if (mine >> i & 1u) {
             cand[2 * off] = __float_as_uint(values[i]);
             cand[2 * off + 1] = (uint32_t) (lane + 32 * i);
@@ -1016,7 +1120,7 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
         }
     __syncwarp();
     stamp<DBG>(dbg, b, 13, lane);
-    // rank every candidate; ranks 0..9 are the selection in order
+    // rank every candidate; ranks 0..KT-1 are the selection in order
     float* top_v = reinterpret_cast<float*>(cand + 2 * NE);
     int* top_e = reinterpret_cast<int*>(cand + 2 * NE + KT);
     for (int c = lane; c < total; c += 32) {
@@ -1043,38 +1147,39 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     }
 }
 
-// One copy of the top-10's code for the item and its dry run, so the dry run loads the code the item runs.
-template <bool DBG>
+// One copy of the top-k's code for the item and its dry run, so the dry run loads the code the item runs.
+template <class HS, bool DBG>
 __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                                            unsigned long long* dbg, int b, const unsigned long long* tg,
                                            unsigned tag) {
-    hc_top10<DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
+    hc_top10<HS, DBG>(logits, ids, weights, lane, cand, dbg, b, tg, tag);
 }
 
 // ---------------------------------------------------------------- the kernel
-// The read is a queue of work items in dependency order: the down items, the up slices, the router rows, the top-10.
+// The read is a queue of work items in dependency order: the down items, the up slices, the router rows, the top-k.
 // A CTA claims one item at a time (in claim order) and waits only on items before its own, all of them claimed by
 // running CTAs, so the read finishes however few of its CTAs are resident.  The down items form R' and x of their
 // half-stream themselves and wait on nothing; the up slices wait on the down items, the router rows on the up slices,
-// and the top-10 item reads the tagged logits as they land.
-template <int T>
+// and the top-k item reads the tagged logits as they land.
+template <class HS, int T>
 struct Items {
     int nu, up, rt, t10, end;
     __device__ Items(int nb, int nu_, bool router) {
-        constexpr int ND = CN_ND_T<T>;
-        nu = nu_ > 0 ? nu_ : (nb - ND > CN_MIN_NU ? nb - ND : CN_MIN_NU);   // CTAs claim several items when the grid is smaller
+        constexpr int ND = CN_ND_ST<HS, T>, MIN_NU = CN_MIN_NU_S<HS>;
+        nu = nu_ > 0 ? nu_ : (nb - ND > MIN_NU ? nb - ND : MIN_NU);   // CTAs claim several items when the grid is smaller
         up = ND;
         rt = up + nu;
-        t10 = rt + (router ? NRT : 0);
+        t10 = rt + (router ? HS::NRT : 0);
         end = t10 + (router ? 1 : 0);
     }
 };
 
-constexpr int CAND_WORDS = 2 * NE + 2 * KT;   // hc_top10's shared memory per warp
+template <class HS> constexpr int CAND_WORDS_S = 2 * HS::NE + 2 * HS::KT;   // hc_top10's shared memory per warp
 
-template <int T, bool DBG>
+template <class HS, int T, bool DBG>
 __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_constant__ HcLaunch L) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    constexpr int CN_ROWS = CN_ROWS_S<HS>, RT_MAX_ROWS = RT_MAX_ROWS_S<HS>, CAND_WORDS = CAND_WORDS_S<HS>;
     extern __shared__ __align__(128) char smem[];
 #if HC_BULK
     __shared__ __align__(8) uint64_t bars[2];   // the up slice's copy, the router rows
@@ -1088,7 +1193,7 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
     const int b = blockIdx.x, tid = threadIdx.x, nb = L.nb;
     unsigned long long* dbg = L.dbg;
     HcSync* sy = &g_hc_sync[L.slot];
-    const Items<T> it(nb, L.nu, a.w_router != nullptr);
+    const Items<HS, T> it(nb, L.nu, a.w_router != nullptr);
     stamp<DBG>(dbg, b, 0, tid);
     if (tid == 0) {
 #if HC_BULK
@@ -1113,9 +1218,9 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
 #endif
     if (item < it.up) {    // the item's weights do not depend on the previous kernel
 #if HC_BULK
-        cn_bars = cn_issue<T>(a, item, tid, smem, dbars, tms);
+        cn_bars = cn_issue<HS, T>(a, item, tid, smem, dbars, tms);
 #else
-        cn_issue_cp<T>(a, item, tid, smem);
+        cn_issue_cp<HS, T>(a, item, tid, smem);
 #endif
         staged = true;
     }
@@ -1130,18 +1235,18 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             const int d = item;
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 1;
 #if HC_BULK
-            if (!staged) cn_bars = cn_issue<T>(a, d, tid, smem, dbars, tms);
+            if (!staged) cn_bars = cn_issue<HS, T>(a, d, tid, smem, dbars, tms);
 #else
-            if (!staged) cn_issue_cp<T>(a, d, tid, smem);
+            if (!staged) cn_issue_cp<HS, T>(a, d, tid, smem);
 #endif
-            const CnRows w = cn_rows<T>(a, d);
+            const CnRows w = cn_rows<HS, T>(a, d);
             if (w.q != nullptr) {
-                cn_x<T>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
+                cn_x<HS, T>(a, w.hs, tid, smem, s_ssp, L.cns, d < CN_HS);
                 stamp<DBG>(dbg, b, 2, tid);
 #if HC_BULK
-                cn_dot<T>(w, tid, smem, dbars, dn_ph, L.cnp);
+                cn_dot<HS, T>(w, tid, smem, dbars, dn_ph, L.cnp);
 #else
-                cn_dot<T>(w, tid, smem, nullptr, 0u, L.cnp);
+                cn_dot<HS, T>(w, tid, smem, nullptr, 0u, L.cnp);
 #endif
             }
 #if HC_BULK
@@ -1150,17 +1255,17 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             cta_signal(&sy->down.v, tid);
             stamp<DBG>(dbg, b, 3, tid);
         } else if (item < it.rt) {
-            const UpSlice sl = up_slice(item - it.up, it.nu);
+            const UpSlice sl = up_slice<HS>(item - it.up, it.nu);
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 2;
-            uint16_t* const sc8 = up_smem(smem, sl.nc, T).sc;
+            uint16_t* const sc8 = up_smem<HS>(smem, sl.nc, T).sc;
 #if HC_BULK
-            if (tid == 0) hc_up_tma(sl, smem, sc8, &tms[4], &bars[0]);   // ahead of R'
+            if (tid == 0) hc_up_tma<HS>(sl, smem, sc8, &tms[4], &bars[0]);   // ahead of R'
 #else
-            hc_up_copy(a, sl, tid, smem, sc8);   // ahead of R'
+            hc_up_copy<HS>(a, sl, tid, smem, sc8);   // ahead of R'
 #endif
-            hc_up_pre<T>(a, sl, tid, smem);
+            hc_up_pre<HS, T>(a, sl, tid, smem);
             // the down items' sums by two bulk copies once they are done (after the slice's shared memory)
-            const int lst_off = (((up_smem_bytes<T>(sl.nc) + 15) & ~15) + 127) & ~127;
+            const int lst_off = (((up_smem_bytes<HS, T>(sl.nc) + 15) & ~15) + 127) & ~127;
             const unsigned lst_p = (unsigned) (T * CN_HS * CN_ROWS * 4), lst_s = (unsigned) (T * CN_HS * 4);
             const bool lst = lst_off + (int) (lst_p + lst_s) <= SMEM;
             float* const lsm = reinterpret_cast<float*>(smem + lst_off);
@@ -1200,15 +1305,15 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             __syncthreads();
             stamp<DBG>(dbg, b, 2, tid);
 #if HC_BULK
-            hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
-                                    item == it.up, lst ? &lbar : nullptr, lo_ph);
+            hc_up_main_mma8<HS, T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
+                                        item == it.up, lst ? &lbar : nullptr, lo_ph);
             if (lst) lo_ph ^= 1u;
 #else   // non-null: the sums are the copy in shared memory, complete at the barrier above
-            hc_up_main_mma8<T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
-                                    item == it.up, lst ? reinterpret_cast<uint64_t*>(lsm) : nullptr, 0u);
+            hc_up_main_mma8<HS, T, DBG>(a, sl, tid, smem, dbg, b, lst ? lsm : L.cnp, lst ? lsm + T * CN_HS * CN_ROWS : L.cns,
+                                        item == it.up, lst ? reinterpret_cast<uint64_t*>(lsm) : nullptr, 0u);
 #endif
             if (a.xq != nullptr && a.w_router == nullptr && !up_q8_inline(a, sl.c0, sl.nc))
-                hc_up_q8<T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
+                hc_up_q8<HS, T>(a, sl.c0, sl.nc, tid, g_hc_q8cnt[L.slot]);
             if (a.w_router != nullptr) {   // nothing waits on it without a router
                 __syncthreads();
                 if (tid == 0) {
@@ -1221,49 +1326,50 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             }
             stamp<DBG>(dbg, b, 3, tid);
         } else if (item >= it.t10) {
-            // the top-10 once every router row has stored its logits: warp k takes token k
+            // the top-k once every router row has stored its logits: warp k takes token k
             if constexpr (DBG) if (tid == 0) dbg[b * 16 + 15] = 3;
             {   // a down CTA may claim the item: its code once on fixed logits while the router runs
                 const int warp = tid >> 5;
                 if (warp >= 1 && warp <= 3)
-                    hc_top10_item<DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * KT),
-                                       L.t10_scratch + (size_t) b * 2 * KT + KT, tid & 31,
-                                       reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0);
+                    hc_top10_item<HS, DBG>(L.t10_dummy, reinterpret_cast<int32_t*>(L.t10_scratch + (size_t) b * 2 * HS::KT),
+                                           L.t10_scratch + (size_t) b * 2 * HS::KT + HS::KT, tid & 31,
+                                           reinterpret_cast<uint32_t*>(smem) + (warp - 1) * CAND_WORDS, nullptr, b, nullptr, 0);
                 __syncthreads();
             }
             stamp<DBG>(dbg, b, 8, tid);
             const int warp = tid >> 5;
             uint32_t* cand = reinterpret_cast<uint32_t*>(smem) + warp * CAND_WORDS;
             for (int k = warp; k < T; k += WARPS) {
-                hc_top10_item<DBG>(a.logits + (size_t) k * NE, a.ids + (size_t) k * KT, a.weights + (size_t) k * KT, tid & 31,
-                                   cand, k == 0 ? dbg : nullptr, b, L.lg64 + (size_t) k * NE, tag);
+                hc_top10_item<HS, DBG>(a.logits + (size_t) k * HS::NE, a.ids + (size_t) k * HS::KT,
+                                       a.weights + (size_t) k * HS::KT, tid & 31, cand, k == 0 ? dbg : nullptr, b,
+                                       L.lg64 + (size_t) k * HS::NE, tag);
                 __syncwarp();
             }
             if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr + 1, tid);   // the ids are out
             __syncthreads();
             stamp<DBG>(dbg, b, 6, tid);
         } else {
-            const int r = item - it.rt, e0 = r * NE / NRT, e1 = (r + 1) * NE / NRT;
+            const int r = item - it.rt, e0 = r * HS::NE / HS::NRT, e1 = (r + 1) * HS::NE / HS::NRT;
             const bool sh = r == 0 && a.w_gate_sh != nullptr;   // item 0's spare row: the shared expert's gate input
-            char* const rt_p = smem + RT_MAX_ROWS * N * 2;
+            char* const rt_p = smem + RT_MAX_ROWS * HS::N * 2;
 #if HC_BULK
             if (tid == 0) {   // the rows into shared memory while the up slices run
-                const unsigned bytes = (unsigned) (e1 - e0) * N * 2;
-                mbar_expect_tx(&bars[1], bytes + (sh ? N * 2 : 0));
-                bulk_g2s(smem, a.w_router + (size_t) e0 * N, bytes, &bars[1]);
-                if (sh) bulk_g2s(smem + bytes, a.w_gate_sh, N * 2, &bars[1]);
+                const unsigned bytes = (unsigned) (e1 - e0) * HS::N * 2;
+                mbar_expect_tx(&bars[1], bytes + (sh ? HS::N * 2 : 0));
+                bulk_g2s(smem, a.w_router + (size_t) e0 * HS::N, bytes, &bars[1]);
+                if (sh) bulk_g2s(smem + bytes, a.w_gate_sh, HS::N * 2, &bars[1]);
             }
             cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);
             mbar_wait(&bars[1], rt_ph);
             rt_ph ^= 1u;
 #else
             {   // the rows into shared memory while the up slices run
-                constexpr int RQ = N * 2 / 16;   // 16-byte chunks of a row
+                constexpr int RQ = HS::N * 2 / 16;   // 16-byte chunks of a row
                 const int ne = e1 - e0;
                 for (int v = tid; v < (ne + (sh ? 1 : 0)) * RQ; v += THREADS) {
                     const int rr = v / RQ, o = v - rr * RQ;
-                    hc_cp16(smem + (size_t) rr * (N * 2) + o * 16,
-                            (rr < ne ? a.w_router + (size_t) (e0 + rr) * N : a.w_gate_sh) + o * 8);
+                    hc_cp16(smem + (size_t) rr * (HS::N * 2) + o * 16,
+                            (rr < ne ? a.w_router + (size_t) (e0 + rr) * HS::N : a.w_gate_sh) + o * 8);
                 }
                 hc_cp_commit();
             }
@@ -1271,11 +1377,11 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
             cta_wait(&sy->up.v, (unsigned) it.nu, tid, false);   // its barrier also publishes the rows
 #endif
             stamp<DBG>(dbg, b, 4, tid);
-            hc_router_rows<T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p), L.lg64,
-                              tag, sh);
+            hc_router_rows<HS, T>(a, reinterpret_cast<const uint16_t*>(smem), e0, e1, tid, reinterpret_cast<float*>(rt_p),
+                                  L.lg64, tag, sh);
             stamp<DBG>(dbg, b, 5, tid);
-            const int nq = T * (N / 32), q0 = r * nq / NRT, q1 = (r + 1) * nq / NRT;
-            if (a.xq != nullptr) {   // the item's share of mixed's q8_1 blocks, while the top-10 runs
+            const int nq = T * (HS::N / 32), q0 = r * nq / HS::NRT, q1 = (r + 1) * nq / HS::NRT;
+            if (a.xq != nullptr) {   // the item's share of mixed's q8_1 blocks, while the top-k runs
                 for (int q = q0 + (tid >> 5); q < q1; q += WARPS)
                     hc_q8_1_store(__ldcg(a.mixed + (size_t) q * 32 + (tid & 31)), static_cast<HcQ81*>(a.xq), q, tid & 31);
                 if (a.pub_ctr != nullptr) cta_signal(a.pub_ctr, tid);   // its share is out
@@ -1321,13 +1427,14 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
-constexpr KernelFn kKernels[2][MAXT] = {
-    {hc_fused_kernel<1, false>, hc_fused_kernel<2, false>, hc_fused_kernel<3, false>, hc_fused_kernel<4, false>,
-     hc_fused_kernel<5, false>, hc_fused_kernel<6, false>, hc_fused_kernel<7, false>, hc_fused_kernel<8, false>,
-     hc_fused_kernel<9, false>, hc_fused_kernel<10, false>, hc_fused_kernel<11, false>, hc_fused_kernel<12, false>},
-    {hc_fused_kernel<1, true>, hc_fused_kernel<2, true>, hc_fused_kernel<3, true>, hc_fused_kernel<4, true>,
-     hc_fused_kernel<5, true>, hc_fused_kernel<6, true>, hc_fused_kernel<7, true>, hc_fused_kernel<8, true>,
-     hc_fused_kernel<9, true>, hc_fused_kernel<10, true>, hc_fused_kernel<11, true>, hc_fused_kernel<12, true>}};
+template <class HS>
+constexpr KernelFn kKernelsS[2][MAXT] = {
+    {hc_fused_kernel<HS, 1, false>, hc_fused_kernel<HS, 2, false>, hc_fused_kernel<HS, 3, false>, hc_fused_kernel<HS, 4, false>,
+     hc_fused_kernel<HS, 5, false>, hc_fused_kernel<HS, 6, false>, hc_fused_kernel<HS, 7, false>, hc_fused_kernel<HS, 8, false>,
+     hc_fused_kernel<HS, 9, false>, hc_fused_kernel<HS, 10, false>, hc_fused_kernel<HS, 11, false>, hc_fused_kernel<HS, 12, false>},
+    {hc_fused_kernel<HS, 1, true>, hc_fused_kernel<HS, 2, true>, hc_fused_kernel<HS, 3, true>, hc_fused_kernel<HS, 4, true>,
+     hc_fused_kernel<HS, 5, true>, hc_fused_kernel<HS, 6, true>, hc_fused_kernel<HS, 7, true>, hc_fused_kernel<HS, 8, true>,
+     hc_fused_kernel<HS, 9, true>, hc_fused_kernel<HS, 10, true>, hc_fused_kernel<HS, 11, true>, hc_fused_kernel<HS, 12, true>}};
 
 unsigned long long* g_dbg = nullptr;
 int g_slot = 0;
@@ -1337,20 +1444,29 @@ int g_slot = 0;
 
 bool hc_fused_q8_rows_ok() { return true; }
 
-unsigned hc_fused_pub_arrivals() { return NRT; }
+unsigned hc_fused_pub_arrivals() {
+    return basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape
+               ? (unsigned) HcA3b::NRT
+               : (unsigned) HcFlash::NRT;
+}
 
 namespace {
+
+bool shape_hc_ok() {
+    const int si = basalt::models::qwen4exp::shape_index();
+    return si == basalt::models::qwen4exp::kFlashShape || si == basalt::models::qwen4exp::kA3bShape;
+}
 
 struct DevInfo {
     std::atomic<bool> checked{false};
     bool ok = false;
     bool bulk = false;   // compute capability 12: the kernel's copies are tensor copies on the read's maps
     int sms = 0;
-    float* t10 = nullptr;                 // [NE] fixed logits for the top-10's dry run, then [sms][2 * KT] float scratch
-    unsigned long long* lg = nullptr;     // [NSLOT][MAXT][NE] tagged router logits (zero: no tag)
-    float* cn = nullptr;                  // [NSLOT][MAXT * CN_HS * CN_ROWS + MAXT * CN_HS]
+    float* t10 = nullptr;                 // [HcFlash::NE] fixed logits for dry run, then [sms][2 * HcFlash::KT] scratch
+    unsigned long long* lg = nullptr;     // [NSLOT][MAXT][HcFlash::NE] tagged router logits (zero: no tag)
+    float* cn = nullptr;                  // [NSLOT][CN_SLOT_MAX]
 };
-constexpr size_t CN_SLOT = (size_t) CN_PART + CN_SSN;
+constexpr size_t CN_SLOT_MAX = (size_t) CN_PART_S<HcFlash> + CN_SSN;
 DevInfo g_dev[16];
 std::mutex g_dev_mu;
 
@@ -1372,19 +1488,22 @@ const DevInfo& dev_info() {
             cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
             d.sms = sms;
             d.bulk = major == 12;
+            constexpr int MAX_NE = HcFlash::NE, MAX_KT = HcFlash::KT;
             d.ok = (major == 12 || (major == 8 && minor == 9)) && optin >= SMEM + 1024 &&
-                   cudaMalloc((void**) &d.t10, ((size_t) NE + (size_t) sms * 2 * KT) * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT * 4) == cudaSuccess &&
-                   cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess &&
-                   cudaMemset(d.lg, 0, (size_t) NSLOT * MAXT * NE * 8) == cudaSuccess;
+                   cudaMalloc((void**) &d.t10, ((size_t) MAX_NE + (size_t) sms * 2 * MAX_KT) * 4) == cudaSuccess &&
+                   cudaMalloc((void**) &d.cn, (size_t) NSLOT * CN_SLOT_MAX * 4) == cudaSuccess &&
+                   cudaMalloc((void**) &d.lg, (size_t) NSLOT * MAXT * MAX_NE * 8) == cudaSuccess &&
+                   cudaMemset(d.lg, 0, (size_t) NSLOT * MAXT * MAX_NE * 8) == cudaSuccess;
             if (d.ok) {   // distinct logits with a few ties, so the dry run takes the usual path
-                std::vector<float> f(NE);
-                for (int e = 0; e < NE; ++e) f[e] = (float) (((e * 389) % NE) / 64.0 - 4.0 + (e % 97 == 0 ? 0.0 : 0.001));
-                d.ok = basalt::core::device_copy(d.t10, f.data(), NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                std::vector<float> f(MAX_NE);
+                for (int e = 0; e < MAX_NE; ++e) f[e] = (float) (((e * 389) % MAX_NE) / 64.0 - 4.0 + (e % 97 == 0 ? 0.0 : 0.001));
+                d.ok = basalt::core::device_copy(d.t10, f.data(), MAX_NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             }
             for (int t = 0; t < MAXT && d.ok; ++t)
-                d.ok = cudaFuncSetAttribute(kKernels[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
-                       cudaFuncSetAttribute(kKernels[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+                d.ok = cudaFuncSetAttribute(kKernelsS<HcFlash>[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+                       cudaFuncSetAttribute(kKernelsS<HcFlash>[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+                       cudaFuncSetAttribute(kKernelsS<HcA3b>[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+                       cudaFuncSetAttribute(kKernelsS<HcA3b>[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
         }
@@ -1589,7 +1708,7 @@ size_t hc8_bytes() {
     return g_hc8_bytes;
 }
 
-bool hc_fused_supported() { return dev_info().ok; }
+bool hc_fused_supported() { return shape_hc_ok() && dev_info().ok; }
 void hc_fused_init() { (void) dev_info(); }
 
 void hc_fused_set_debug(unsigned long long* dbg) { g_dbg = dbg; }
@@ -1632,6 +1751,7 @@ struct CnMaps {
     bool ok;
 };
 // The tensor maps of a read's 8-bit matrices; false when one failed.
+template <class HS>
 bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     static std::mutex mu;
     static std::unordered_map<const void*, CnMaps> cache;
@@ -1639,15 +1759,16 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
     auto it = cache.find(h.q_down);
     if (it == cache.end()) {
         CnMaps c{};
+        constexpr int CN_W = CN_W_S<HS>, SU8 = SU8_S<HS>;
         constexpr auto U64 = CU_TENSOR_MAP_DATA_TYPE_UINT64, U16 = CU_TENSOR_MAP_DATA_TYPE_UINT16;
-        c.ok = tmap_2d(&c.tm[0], h.q_down, U64, D / 8, LR, D, CN_W / 8, 4) &&
-               tmap_2d(&c.tm[1], h.s_down, U16, D / G8, LR, D / G8 * 2, CN_W / G8, 4) &&
-               (h.q_inject == nullptr || (tmap_2d(&c.tm[2], h.q_inject, U64, D / 8, HC, D, CN_W / 8, 4) &&
-                                          tmap_2d(&c.tm[3], h.s_inject, U16, D / G8, HC, D / G8 * 2, CN_W / G8, 4)));
+        c.ok = tmap_2d(&c.tm[0], h.q_down, U64, HS::D / 8, HS::LR, HS::D, CN_W / 8, 4) &&
+               tmap_2d(&c.tm[1], h.s_down, U16, HS::D / G8, HS::LR, HS::D / G8 * 2, CN_W / G8, 4) &&
+               (h.q_inject == nullptr || (tmap_2d(&c.tm[2], h.q_inject, U64, HS::D / 8, HC, HS::D, CN_W / 8, 4) &&
+                                          tmap_2d(&c.tm[3], h.s_inject, U16, HS::D / G8, HC, HS::D / G8 * 2, CN_W / G8, 4)));
         // q_up [HC][N][LR] as (16 bytes, column, stream, k-chunk) -> hc_up_tma's chunk layout; s_up [HC][N][SU8]
-        const cuuint64_t qd[4] = {2, N, HC, LR / 16}, qs[3] = {LR, (cuuint64_t) N * LR, 16};
-        const cuuint32_t qb[4] = {2, UPCM_SL, HC, LR / 16};
-        const cuuint64_t sd[3] = {SU8, N, HC}, ss[2] = {SU8 * 2, (cuuint64_t) N * SU8 * 2};
+        const cuuint64_t qd[4] = {2, HS::N, HC, HS::LR / 16}, qs[3] = {HS::LR, (cuuint64_t) HS::N * HS::LR, 16};
+        const cuuint32_t qb[4] = {2, UPCM_SL, HC, HS::LR / 16};
+        const cuuint64_t sd[3] = {SU8, HS::N, HC}, ss[2] = {SU8 * 2, (cuuint64_t) HS::N * SU8 * 2};
         const cuuint32_t sb[3] = {SU8, UPCM_SL, HC};
         c.ok = c.ok && tmap(&c.tm[4], h.q_up, U64, 4, qd, qs, qb) && tmap(&c.tm[5], h.s_up, U16, 3, sd, ss, sb);
         it = cache.emplace(h.q_down, c).first;
@@ -1657,6 +1778,7 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
 }
 
 
+template <class HS>
 static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
     if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
@@ -1675,7 +1797,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
     g_slot = (g_slot + 1) % NSLOT;
     L.dbg = g_dbg;
     L.t10_dummy = d.t10;
-    L.t10_scratch = d.t10 + NE;
+    L.t10_scratch = d.t10 + HcFlash::NE;
     L.early = a.next_early ? 1 : 0;
     // the 8-bit copies of the matrices; the prefetches then take the copies too
     {
@@ -1700,19 +1822,19 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
         }
         if (a.w_inject == nullptr) h.q_inject = nullptr;
     }
-    L.cnp = d.cn + (size_t) L.slot * CN_SLOT;
-    L.cns = L.cnp + CN_PART;
-    L.lg64 = d.lg + (size_t) L.slot * MAXT * NE;
+    L.cnp = d.cn + (size_t) L.slot * CN_SLOT_MAX;
+    L.cns = L.cnp + CN_PART_S<HS>;
+    L.lg64 = d.lg + (size_t) L.slot * MAXT * HcFlash::NE;
     if (d.bulk) {   // compute capability 8.9 copies the rows by cp.async and reads no maps
         CUtensorMap maps[6];
-        if (!cn_maps(L.a, maps)) {
+        if (!cn_maps<HS>(L.a, maps)) {
             basalt::log::error("basalt", "hc_fused_read: the tensor maps of the 8-bit matrices failed");
             std::exit(1);
         }
         std::memcpy(L.tm, maps, sizeof L.tm);
     }
-    L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU : 0;   // whole q8_1 blocks
-    launch_pdl(kKernels[g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
+    L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU_S<HS> : 0;   // whole q8_1 blocks
+    launch_pdl(kKernelsS<HS>[g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1724,9 +1846,10 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
 // A window of more tokens than a tile (MAXT: the tokens' x rows share one CTA's shared memory) runs as one read per tile
 // of MAXT tokens, each with its own counter set; every token's outputs are independent of the tile it is in.  The
 // published counts (pub_ctr) are one read's, so a wide window has none.
-void hc_fused_read(const HcFusedArgs& a, void* stream) {
+template <class HS>
+static void hc_fused_read_impl(const HcFusedArgs& a, void* stream) {
     if (a.T <= MAXT) {
-        hc_fused_read_tile(a, stream);
+        hc_fused_read_tile<HS>(a, stream);
         return;
     }
     if (a.T > kHcMaxWindow || a.pub_ctr != nullptr) {
@@ -1739,27 +1862,38 @@ void hc_fused_read(const HcFusedArgs& a, void* stream) {
         HcFusedArgs b = a;
         b.T = m;
         auto at = [&](auto*& p, size_t per) { if (p != nullptr) p += (size_t) t0 * per; };
-        at(b.R, (size_t) D);
-        at(b.R_out, (size_t) D);
-        at(b.bo_prev, (size_t) N);
+        at(b.R, (size_t) HS::D);
+        at(b.R_out, (size_t) HS::D);
+        at(b.bo_prev, (size_t) HS::N);
         at(b.inj_prev, (size_t) HC);
-        at(b.lo, (size_t) LR);
+        at(b.lo, (size_t) HS::LR);
         at(b.rs, (size_t) HC);
         at(b.inject_out, (size_t) HC);
-        at(b.mixed, (size_t) N);
-        at(b.tap_mean, (size_t) N);
-        at(b.xn, (size_t) D);
-        at(b.logits, (size_t) NE);
-        at(b.ids, (size_t) KT);
-        at(b.weights, (size_t) KT);
+        at(b.mixed, (size_t) HS::N);
+        at(b.tap_mean, (size_t) HS::N);
+        at(b.xn, (size_t) HS::D);
+        at(b.logits, (size_t) HS::NE);
+        at(b.ids, (size_t) HS::KT);
+        at(b.weights, (size_t) HS::KT);
         at(b.gate_sh, (size_t) 1);
-        if (b.xq != nullptr) b.xq = (char*) b.xq + (size_t) t0 * (N / 32) * sizeof(HcQ81);
-        if (b.xq_sh != nullptr) b.xq_sh = (char*) b.xq_sh + (size_t) t0 * (N / 32) * sizeof(HcQ81);
+        if (b.xq != nullptr) b.xq = (char*) b.xq + (size_t) t0 * (HS::N / 32) * sizeof(HcQ81);
+        if (b.xq_sh != nullptr) b.xq_sh = (char*) b.xq_sh + (size_t) t0 * (HS::N / 32) * sizeof(HcQ81);
         b.next_early = last && a.next_early;
         if (!last)
             for (int r = 0; r < 4; ++r) { b.pf[r] = nullptr; b.pf_bytes[r] = 0; }
-        hc_fused_read_tile(b, stream);
+        hc_fused_read_tile<HS>(b, stream);
     }
+}
+
+void hc_fused_read(const HcFusedArgs& a, void* stream) {
+    if (!shape_hc_ok()) {
+        basalt::log::error("basalt", "hc_fused_read: active shape not supported");
+        std::exit(1);
+    }
+    if (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape)
+        hc_fused_read_impl<HcA3b>(a, stream);
+    else
+        hc_fused_read_impl<HcFlash>(a, stream);
 }
 
 namespace {

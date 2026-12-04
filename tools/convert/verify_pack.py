@@ -81,13 +81,15 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
 
     m = ModelFile(pack)
     meta = json.loads(m.read("meta"))
+    eng = meta.get("engram") or {}
+    ple_meta = meta.get("ple") or {}
+    ext_ple = bool(ple_meta.get("external"))
     if isinstance(first_gguf, (str, Path)):
-        paths = S.expand_shards(Path(first_gguf))
+        paths = S.expand_shards(Path(first_gguf), external_ple=ext_ple)
     else:
         ggufs = [Path(p) for p in first_gguf]
-        paths = S.expand_shards(ggufs[0]) if len(ggufs) == 1 else ggufs
-    eng = meta.get("engram") or {}
-    ext_table = "per_layer_token_embd.weight" if eng.get("external") else None   # its shard may hold only the header
+        paths = S.expand_shards(ggufs[0], external_ple=ext_ple) if len(ggufs) == 1 else ggufs
+    ext_table = "per_layer_token_embd.weight" if (eng.get("external") or ext_ple) else None   # its shard may hold only the header
     # The arch read from the first shard's own metadata ahead of the SourceModel: the own-section row geometry below
     # sizes its tensors, so this cannot wait for src.
     arch = A.for_architecture(S.GGUFFile(paths[0]).metadata.get("general.architecture"))
@@ -99,7 +101,11 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     own = frozenset(name for name, section in arch.own_sections.items() if section in copied)
     if ext_table:
         own = own | frozenset({ext_table})
-    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t))
+    src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t), external_ple=ext_ple)
+    src_kv = {k: v for g in src.files for k, v in g.metadata.items()}
+    arch.split_source(src, src_kv)
+    qwen_nextn = int(src_kv.get("qwen4exp.nextn_predict_layers", 0)) if arch.name == "qwen4exp" else 0
+    mtp_converted_prefix = f"blk.{int(src_kv['qwen4exp.block_count']) - qwen_nextn}." if qwen_nextn else None
     conv = meta.get("conversions") or {}
     compat_bf16 = bool(conv.get("compat_bf16", False))
     converted = {r["name"]: r for r in conv.get("tensors", []) if isinstance(r, dict) and "name" in r}
@@ -182,7 +188,17 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
                 place(name, (pre + "dense", int(r[3]), int(r[4]), r[2]))
     for name, e in meta["tensors"].items():
         place(name, (e.get("section", "gguf"), e["offset"], e["bytes"], e))
-    missing = [n for n in src.where if n not in where and n != ext_table]
+    if ext_ple and "per_layer_token_embd.weight" in where:
+        bad("meta.ple.external is set, but per_layer_token_embd.weight is still in the pack")
+    if mtp_converted_prefix and "mtp/experts" in m.sections:
+        exp_gt = src.where.get(mtp_converted_prefix + "ffn_gate_exps.weight")
+        if exp_gt is not None:
+            eh, eff, ene = (int(d) for d in exp_gt[1].shape)
+            want_exp_b = ene * 3 * (eh * eff * 18 // 64)
+            if m.section("mtp/experts")[1] != want_exp_b:
+                bad(f"mtp/experts is {m.section('mtp/experts')[1]} bytes, expected {want_exp_b}")
+    missing = [n for n in src.where if n not in where and n != ext_table
+               and not (mtp_converted_prefix and n.startswith(mtp_converted_prefix))]
     if missing:
         bad(f"{len(missing)} source tensors are nowhere in the pack: {missing[:6]}")
 

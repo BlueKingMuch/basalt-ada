@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/wait_abort.hpp"
 
@@ -42,9 +43,10 @@ namespace K = basalt::kernels;
 #endif
 
 namespace {
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320, NE = 512, KT = 10, S = 128, HV = 48, HK = 16;
-constexpr int C = 2 * HK * S + HV * S, ZV = HV * S, NQ = 10240, NZ = 6144, NO_IN = 6144, TM = K::kMidChainMaxT;
-constexpr size_t XQ_BYTES = (size_t) TM * (ZV / 32) * 36;   // holds the read's rows and the recurrence's output rows
+int N = 2560, HC = 4, D = 10240, LR = 320, NE = 512, KT = 10;
+constexpr int S = 128, TM = K::kMidChainMaxT;
+int HV = 48, HK = 16, C = 10240, ZV = 6144, NQ = 10240, NZ = 6144, NO_IN = 6144;
+size_t XQ_BYTES = (size_t) TM * (6144 / 32) * 36;   // holds the read's rows and the recurrence's output rows
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_) { std::printf("CUDA %s @%d\n", cudaGetErrorString(e_), __LINE__); std::exit(1); } } while (0)
 
@@ -126,10 +128,23 @@ struct Bufs {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const int iters = argc > 1 ? std::atoi(argv[1]) : 20;
+    int iters = 20;
     int hold_ms = -1;
-    for (int i = 1; i + 1 < argc; ++i)
-        if (std::strcmp(argv[i], "--hold") == 0) hold_ms = std::atoi(argv[i + 1]);
+    bool a3b = false;
+    bool check_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--a3b") == 0) a3b = true;
+        else if (std::strcmp(argv[i], "--check-only") == 0) check_only = true;
+        else if (std::strcmp(argv[i], "--hold") == 0 && i + 1 < argc) hold_ms = std::atoi(argv[++i]);
+        else if (argv[i][0] != '-') iters = std::atoi(argv[i]);
+    }
+    if (a3b) {
+        basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;
+        N = 2048; D = N * HC; LR = 256; NE = 256; KT = 8;
+        HV = 32; HK = 16; C = 2 * HK * S + HV * S; ZV = HV * S;
+        NQ = C; NZ = ZV; NO_IN = ZV;
+        XQ_BYTES = (size_t) TM * (ZV / 32) * 36;
+    }
     K::hc_fused_init();
     K::mid_chain_init();
     if (!K::hc_fused_supported()) { std::printf("mid_chain_parity: no fused hc read on this device\n"); return 77; }
@@ -174,7 +189,8 @@ int main(int argc, char** argv) {
     auto make_layer = [&](int tq, int tz, int to, bool keep) {
         Layer w{};
         w.tq = tq; w.tz = tz; w.to = to;
-        auto hq = rand_type_host(tq, (size_t) NQ * 10, rng), hz = rand_type_host(tz, (size_t) NZ * 10, rng), ho = rand_type_host(to, (size_t) 2560 * (NO_IN / 256), rng);
+        auto hq = rand_type_host(tq, (size_t) NQ * (N / 256), rng), hz = rand_type_host(tz, (size_t) NZ * (N / 256), rng),
+             ho = rand_type_host(to, (size_t) N * (NO_IN / 256), rng);
         w.wq = upload(hq); w.wz = upload(hz); w.wo = upload(ho);
         if (keep) { w.hq = std::move(hq); w.hz = std::move(hz); w.ho = std::move(ho); }
         K::DecRecArgs& a = w.rec;
@@ -192,6 +208,19 @@ int main(int argc, char** argv) {
         a.qkv = b.qkv; a.x = b.mixed1; a.z = b.z; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = 1e-6f;
         a.h = b.hh; a.gate = b.gate; a.beta = b.beta; a.y = b.yrec; a.yq = b.yq;
         return w;
+    };
+    auto free_layer = [](Layer& w) {
+        if (w.wq) cudaFree(w.wq);
+        if (w.wz) cudaFree(w.wz);
+        if (w.wo) cudaFree(w.wo);
+        if (w.rec.state) cudaFree((void*) w.rec.state);
+        if (w.rec.conv_w) cudaFree((void*) w.rec.conv_w);
+        if (w.rec.dt) cudaFree((void*) w.rec.dt);
+        if (w.rec.ssm_a) cudaFree((void*) w.rec.ssm_a);
+        if (w.rec.gamma) cudaFree((void*) w.rec.gamma);
+        if (w.rec.w_alpha) cudaFree((void*) w.rec.w_alpha);
+        if (w.rec.w_beta) cudaFree((void*) w.rec.w_beta);
+        w = Layer{};
     };
     auto hcargs = [&](int ord, int T) {
         K::HcFusedArgs a;
@@ -235,7 +264,7 @@ int main(int argc, char** argv) {
         } else {
             K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, s);
             K::dec_gdn_rec(ra, T, s);
-            K::dense_tc(w.to, w.wo, ra.yq, b.bo2, NO_IN, 2560, T, s);
+            K::dense_tc_mid_out(w.to, w.wo, ra.yq, b.bo2, NO_IN, N, T, s);
         }
         K::hc_fused_read(hcargs(1, T), s);
     };
@@ -261,7 +290,6 @@ int main(int argc, char** argv) {
     int dev = 0, sms = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const bool big = sms >= 160;   // the output projection has its one-tile kernel
     int bad = 0;
     auto ref_names_n = [](size_t n) { return n + 1; };
 
@@ -337,15 +365,23 @@ int main(int argc, char** argv) {
                                                      {13, 12, 14}, {13, 13, 14}, {13, 14, 13}, {14, 12, 12}, {14, 13, 12}, {14, 13, 14}, {14, 14, 13}, {14, 23, 13}, {14, 23, 14}, {23, 14, 14},
                                                      {21, 21, 21}, {8, 8, 14}, {8, 8, 8}};
     std::vector<Layer> layers;
-    for (const auto& t : triples) layers.push_back(make_layer(t[0], t[1], t[2], (t[0] == 14 && t[1] == 14 && t[2] == 14) || (t[0] == 8 && t[1] == 8 && t[2] == 8)));
+    if (!check_only) {
+        for (const auto& t : triples) layers.push_back(make_layer(t[0], t[1], t[2], (t[0] == 14 && t[1] == 14 && t[2] == 14) || (t[0] == 8 && t[1] == 8 && t[2] == 8)));
+    }
+    auto make_tri_layer = [&](size_t l, bool keep) {
+        rng.seed(1000u + (unsigned) l);
+        return make_layer(triples[l][0], triples[l][1], triples[l][2], keep);
+    };
     // the device's grid with every triple; then smaller grids (the fewer-SM devices' split: tiles round-robin, several rec
     // heads and out tiles per CTA) with a few triples
-    for (const int gr : {0, 120, 84, 70, 48, 36, 20, 16}) for (size_t l = 0; l < layers.size(); ++l) {
-        const Layer& w = layers[l];
+    for (const int gr : {0, 120, 84, 70, 48, 36, 20, 16}) for (size_t l = 0; l < triples.size(); ++l) {
         grid = gr;
-        if (gr != 0 && l != 0 && l != 1 && l + 1 != layers.size()) continue;
-        if (gr != 0 && !K::mid_chain_supported(mid_args(w, 1, true))) continue;
-        if (!K::mid_chain_supported(mid_args(w, 1, true))) { std::printf("types %d/%d/%d: not supported by the mid chain\n", w.tq, w.tz, w.to); ++bad; continue; }
+        if (gr != 0 && l != 0 && l != 1 && l + 1 != triples.size()) continue;
+        Layer tmp_w{};
+        if (check_only) tmp_w = make_tri_layer(l, false);
+        const Layer& w = check_only ? tmp_w : layers[l];
+        if (gr != 0 && !K::mid_chain_supported(mid_args(w, 1, true))) { if (check_only) free_layer(tmp_w); continue; }
+        if (!K::mid_chain_supported(mid_args(w, 1, true))) { std::printf("types %d/%d/%d: not supported by the mid chain\n", w.tq, w.tz, w.to); ++bad; if (check_only) free_layer(tmp_w); continue; }
         for (int alias = 1; alias >= 0; --alias) {
             std::vector<std::vector<std::vector<uint8_t>>> got(TM + 1);
             size_t tot = 0;
@@ -354,13 +390,8 @@ int main(int argc, char** argv) {
             // the one-tile kernel's, takes the mid chain on the device's grid (a tile's bits do not depend on its CTA).  A
             // device without the one-tile output projection has another reduction order there: its comparison with today's
             // kernels covers what comes before the output projection, the CPU reference below the projection itself.
-            const bool unf = gr == 0 && (big || w.to != 21);
+            const bool unf = gr == 0;
             std::vector<bool> use(outs.size() + 2, true);
-            if (unf && !big)
-                for (size_t k = 0; k < outs.size(); ++k) {
-                    const std::string nm = outs[k].name;
-                    use[k] = nm == "mixed1" || nm == "qkv" || nm == "z" || nm == "h" || nm == "gate" || nm == "beta" || nm == "y";
-                }
             for (int T = 1; T <= TM; ++T) {
                 reset();
                 if (unf) run(w, T, alias, false, s);
@@ -387,6 +418,7 @@ int main(int argc, char** argv) {
             if (tot) { std::printf("  differing bytes by output:"); for (size_t k = 0; k < ref_names_n(outs.size()); ++k) std::printf(" %s %zu", k < outs.size() ? outs[k].name : "yq", perk[k]); std::printf("\n"); }
             bad += (int) (tot + prefix);
         }
+        if (check_only) free_layer(tmp_w);
     }
 
     grid = 0;
@@ -405,15 +437,12 @@ int main(int argc, char** argv) {
         };
         const int slots_perm[4] = {2, 0, 3, 1};
         size_t seg_ref_diff = 0, seg_solo_diff = 0;
-        for (const size_t li : {(size_t) 0, (size_t) 1, layers.size() - 2, layers.size() - 1}) {
-            const Layer& w = layers[li];
-            const bool unf = big || w.to != 21;
+        for (const size_t li : {(size_t) 0, (size_t) 1, triples.size() - 2, triples.size() - 1}) {
+            Layer tmp_w{};
+            if (check_only) tmp_w = make_tri_layer(li, false);
+            const Layer& w = check_only ? tmp_w : layers[li];
+            const bool unf = true;
             std::vector<bool> use(outs.size() + 2, true);
-            if (unf && !big)
-                for (size_t k = 0; k < outs.size(); ++k) {
-                    const std::string nm = outs[k].name;
-                    use[k] = nm == "mixed1" || nm == "qkv" || nm == "z" || nm == "h" || nm == "gate" || nm == "beta" || nm == "y";
-                }
             for (const size_t state_off : {(size_t) 0, gdn_fl}) for (int alias = 1; alias >= 0; --alias) {
                 for (const auto& lens : splits) {
                     int T = 0;
@@ -437,7 +466,7 @@ int main(int argc, char** argv) {
                             K::hc_fused_read(hcargs(0, T), s);
                             K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, s);
                             K::dec_gdn_rec_seg(ra, d_segs, state_off, T, T, s);
-                            K::dense_tc(w.to, w.wo, ra.yq, b.bo2, NO_IN, 2560, T, s);
+                            K::dense_tc_mid_out(w.to, w.wo, ra.yq, b.bo2, NO_IN, N, T, s);
                             K::hc_fused_read(hcargs(1, T), s);
                         }
                         CK(cudaStreamSynchronize(s));
@@ -488,6 +517,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (check_only) free_layer(tmp_w);
         }
         CK(cudaMemcpy(b.boM, boM_orig, (size_t) TM * N * 4, cudaMemcpyDeviceToDevice));
         CK(cudaFree(boM_orig));
@@ -498,8 +528,11 @@ int main(int argc, char** argv) {
         bad += (int) (seg_ref_diff + seg_solo_diff);
     }
     // the projections against a double-precision CPU reference (Q6_K, then the Q8_0 triple), from the q8_1 rows the kernels read
-    for (const size_t li : {(size_t) 0, layers.size() - 1}) for (const int T : {3, TM}) {
-        const Layer& w = layers[li];
+    for (const size_t li : {(size_t) 0, triples.size() - 1}) {
+        Layer tmp_w{};
+        if (check_only) tmp_w = make_tri_layer(li, true);
+        const Layer& w = check_only ? tmp_w : layers[li];
+        for (const int T : {3, TM}) {
         const bool q8 = w.tq == 8;
         const int sbb = q8 ? 272 : 210;
         reset(); run(w, T, true, true, s); CK(cudaStreamSynchronize(s));
@@ -539,11 +572,18 @@ int main(int argc, char** argv) {
             for (int r = 0; r < NQ; ++r) { e_q = std::max(e_q, std::fabs(y[r] - qkv[(size_t) t * C + r])); n_q = std::max(n_q, std::fabs(y[r])); }
             proj(w.hz, NZ, N, xq, t, y);
             for (int r = 0; r < NZ; ++r) { e_z = std::max(e_z, std::fabs(y[r] - z[(size_t) t * ZV + r])); n_z = std::max(n_z, std::fabs(y[r])); }
-            proj(w.ho, 2560, NO_IN, yq, t, y);
-            for (int r = 0; r < 2560; ++r) { e_o = std::max(e_o, std::fabs(y[r] - bo[(size_t) t * N + r])); n_o = std::max(n_o, std::fabs(y[r])); }
+            proj(w.ho, N, NO_IN, yq, t, y);
+            for (int r = 0; r < N; ++r) { e_o = std::max(e_o, std::fabs(y[r] - bo[(size_t) t * N + r])); n_o = std::max(n_o, std::fabs(y[r])); }
         }
         std::printf("CPU double reference (%s, T=%d, vs the q8_1 rows the kernel reads): max abs error qkv %.3g (max |y| %.3g), z %.3g (%.3g), out %.3g (%.3g)\n", q8 ? "Q8_0" : "Q6_K", T, e_q, n_q, e_z, n_z, e_o, n_o);
         if (e_q > 1e-3 * n_q || e_z > 1e-3 * n_z || e_o > 1e-3 * n_o) { std::printf("CPU reference: too far\n"); ++bad; }
+        }
+        if (check_only) free_layer(tmp_w);
+    }
+
+    if (check_only) {
+        std::printf(bad == 0 ? "mid_chain_parity: bitwise\n" : "mid_chain_parity: %d differing\n", bad);
+        return bad != 0;
     }
 
     // time per layer: hot (one layer repeated) and cold (distinct weights over more layers than L2 holds), in a graph of
@@ -556,7 +596,8 @@ int main(int argc, char** argv) {
         for (const int T : {3, 5, TM}) {
             const Layer& hot = tt == 8 ? layers.back() : layers[0];
             std::printf("%s triple, T=%d:\n", tt == 8 ? "Q8_0" : "Q6_K", T);
-            const double bytes = (double) NQ * 10 * sb_bytes(tt) + (double) NZ * 10 * sb_bytes(tt) + 2560.0 * (NO_IN / 256) * sb_bytes(tt);
+            const double bytes = (double) NQ * (N / 256) * sb_bytes(tt) + (double) NZ * (N / 256) * sb_bytes(tt) +
+                                 (double) N * (NO_IN / 256) * sb_bytes(tt);
             const double state_bytes = (double) S * HV * S * 4 + (double) C * 3 * 4;
             cudaEvent_t e0, e1;
             CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
@@ -569,7 +610,7 @@ int main(int argc, char** argv) {
                     K::DecRecArgs ra = w.rec; ra.yq = b.xq1;
                     K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, st);
                     K::dec_gdn_rec(ra, T, st);
-                    K::dense_tc(w.to, w.wo, b.xq1, b.bo2, NO_IN, 2560, T, st);
+                    K::dense_tc(w.to, w.wo, b.xq1, b.bo2, NO_IN, N, T, st);
                 } else if (m == kOldPair) {
                     K::dense_tc_pair(w.tq, w.wq, b.qkv, NQ, w.tz, w.wz, b.z, NZ, b.xq1, N, T, st);
                 } else if (m == kMid || m == kMidPair) {

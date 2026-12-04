@@ -72,8 +72,8 @@ def _validate_config(cfg: dict) -> dict:
     if cfg.get("architectures") != ["DFlash2DraftModel"]:
         raise S.ConvertError("checkpoint is not DFlash2DraftModel")
     dc = cfg.get("dflash_config") or {}
-    if cfg.get("is_causal") is not False:
-        raise S.ConvertError("expected non-causal DFlash2DraftModel (is_causal=false)")
+    if cfg.get("is_causal", False) not in (False, True):
+        raise S.ConvertError("expected boolean is_causal in DFlash2DraftModel config")
     layer_types = cfg.get("layer_types") or []
     n_layers = int(cfg["num_hidden_layers"])
     if len(layer_types) != n_layers or set(layer_types) != {"sliding_attention"}:
@@ -86,7 +86,7 @@ def _validate_config(cfg: dict) -> dict:
     if mode != "after_correction":
         raise S.ConvertError(f"unsupported selector_softcap_mode: {mode}")
 
-    n_target = int(cfg.get("num_target_layers", 48))
+    n_target = int(cfg.get("num_target_layers") or dc.get("num_target_layers") or 48)
     targets = [int(x) for x in dc.get("target_layer_ids") or []]
     if not targets or targets != sorted(set(targets)) or targets[0] < 0 or targets[-1] >= n_target:
         raise S.ConvertError(f"invalid target_layer_ids {targets} for num_target_layers={n_target}")
@@ -98,10 +98,11 @@ def _validate_config(cfg: dict) -> dict:
     rope = cfg.get("rope_parameters") or {}
     rope_theta = float(rope.get("rope_theta", cfg.get("rope_theta", 10000.0)))
     softcap = float(dc.get("final_logit_softcapping") or 0.0)
+    hidden_size = int(cfg["hidden_size"])
     return {
         "format": "basalt-dflash2",
         "version": 1,
-        "arch": "qwen3_5_moe",
+        "arch": "qwen4_moe" if hidden_size == 2048 else "qwen3_5_moe",
         "block_count": n_layers,
         "block_size": int(dc["block_size"]),
         "mask_token_id": mask_id,
@@ -115,7 +116,7 @@ def _validate_config(cfg: dict) -> dict:
         "head_count": int(cfg["num_attention_heads"]),
         "head_count_kv": int(cfg["num_key_value_heads"]),
         "head_dim": int(cfg["head_dim"]),
-        "hidden_size": int(cfg["hidden_size"]),
+        "hidden_size": hidden_size,
         "ffn_length": int(cfg["intermediate_size"]),
         "vocab_size": n_vocab,
         "rope_freq_base": rope_theta,

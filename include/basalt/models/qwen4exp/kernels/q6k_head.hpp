@@ -1,5 +1,5 @@
-// include/basalt/models/qwen4exp/kernels/q6k_head.hpp - the Q6_K x q8_1 GEMV of a wide head (the output projection) for 1..8
-// columns with n_in 2560, bitwise equal to native_mmvq (type 14, the exact layout): one warp per row holds what four
+// include/basalt/models/qwen4exp/kernels/q6k_head.hpp - the Q6_K x q8_1 GEMV of a wide head (the output projection) for 1..12
+// columns with n_in 2048 or 2560, bitwise equal to native_mmvq (type 14, the exact layout): one warp per row holds what four
 // warps did, a block reads the columns' activations once into shared memory for all its rows, and a warp loads its
 // next row's weights while it computes this one.
 #pragma once
@@ -21,10 +21,12 @@ size_t q6k_head_top1_scratch_bytes();
 bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int32_t* map,
                    int* out_id, float* out_prob, void* scratch, void* stream);
 
-/// The 2-bit copy of q5k_head.hpp packed from Q6_K head rows (n_in 2560, row r at r * 2100 bytes); its size is
-/// q5k_proxy_bytes(n_cap).  With `rows`, copy row r is packed from head row rows[r].
+/// The 2-bit copy of q5k_head.hpp packed from Q6_K head rows (n_in 2048 or 2560, row r at r * (n_in / 256) * 210 bytes);
+/// its size is px::bytes(n_cap, n_in).  With `rows`, copy row r is packed from head row rows[r].
 void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
                     const int32_t* rows = nullptr);
+void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
+                    const int32_t* rows, int n_in);
 
 /// q5k_proxy_top1 for Q6_K rows: the approximate pass over the 2-bit copy, the near-best rows rescored exactly (the
 /// same bits as q6k_head_top1's logits), the exact best is the pick.  `scratch`: q5k_proxy_scratch_bytes(n_cap).
@@ -32,11 +34,16 @@ void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, 
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
                     bool rows_by_map = false);
+bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
+                    bool rows_by_map, int n_in);
 
-/// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2560, n a multiple of 16), fitted as the draft
-/// copy (head_proxy.cuh) and laid out for int8 tensor-core scoring; q6k_vproxy_bytes(n) bytes.
+/// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2048 or 2560, n a multiple of 16), fitted as the
+/// draft copy (head_proxy.cuh) and laid out for int8 tensor-core scoring; q6k_vproxy_bytes(n[, n_in]) bytes.
 size_t q6k_vproxy_bytes(int64_t n);
+size_t q6k_vproxy_bytes(int64_t n, int n_in);
 void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream);
+void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream, int n_in);
 
 /// The two-stage verify head for 1..16 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
 /// for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly (the bits of

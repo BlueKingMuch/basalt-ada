@@ -87,7 +87,7 @@ int QfnEngine::init_verify() {
         for (int st = 0; st < n_stages; ++st) {
             stage_ver(st).set_route_tail_skip(o.route.tail_skip);
             stage_ver(st).set_route_prior(o.route.prior);
-            stage_ver(st).set_df2_tap(mtp.is_dflash2());
+            stage_ver(st).set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
             stage_ver(st).set_solo_max_t(solo_max_t);
             stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                     st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
@@ -149,8 +149,8 @@ int QfnEngine::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!fixed_experts(vs, gs.dev)) return 1;
-            ver_b.set_df2_tap(mtp.is_dflash2());
-            gs.ver_b.set_df2_tap(mtp.is_dflash2());
+            ver_b.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
+            gs.ver_b.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
             ver_b.set_solo_max_t(solo_max_t);
             gs.ver_b.set_solo_max_t(solo_max_t);
             if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, solo_max_t, err)) {
@@ -176,7 +176,7 @@ int QfnEngine::init_verify() {
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     ver.set_link_gbps(main_link_gbps);
-    ver.set_df2_tap(mtp.is_dflash2());
+    ver.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err)) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
@@ -188,12 +188,13 @@ int QfnEngine::init_verify() {
             return 1;
         }
         if (mtp.is_dflash2()) {
-            sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+            sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap(), mtp.dflash2()->targets());
             if (multi_gpu && !stages.empty())
-                stages.back()->sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+                stages.back()->sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap(),
+                                              mtp.dflash2()->targets());
         }
     }
-    if (pipe_on) ver_b.set_df2_tap(mtp.is_dflash2());
+    if (pipe_on) ver_b.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, solo_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;

@@ -1,6 +1,6 @@
 // src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
-// IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp.  Included by iq_kernels.cu (its
-// Split / Fmt / grid helpers).
+// IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2048, 2560 or 5120, two rows a warp.  Included by iq_kernels.cu
+// (its Split / Fmt / grid helpers).
 //
 // Bitwise native_gu_multi_kernel's: each lane sums the calls k = lane, lane + 32, ... of a row in that order (fused
 // multiply-adds of the block scale product and the integer sum, as the contracted `s += apply`), then the same
@@ -367,22 +367,26 @@ __device__ __forceinline__ const uint32_t* table_grid() {
 }
 
 // rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
-// from e: entry e + c's activation is xq + ent_tok[e + c] * KC (KC calls a row, one q8_1 block each: 80 or 160)
+// from e: entry e + c's activation is xq + ent_tok[e + c] * kc (KC calls a row, one q8_1 block each: 64, 80 or 160;
+// KC == 0 selects runtime kc in {64, 80})
 template<int TY, int NC, int KC>
 __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
-                                      float* __restrict__ dst, int n_ff, const uint32_t* grid, int lane) {
+                                      float* __restrict__ dst, int n_ff, const uint32_t* grid, int lane,
+                                      int kc_rt = KC) {
     using F = Fmt2<TY>;
+    const int kc = KC == 0 ? kc_rt : KC;
     const uint8_t* rowB = rowA + row_bytes;
     const block_q8_1* xc[NC];
 #pragma unroll
-    for (int c = 0; c < NC; ++c) xc[c] = xq + (size_t) ent_tok[e + min(c, n - 1)] * KC;
+    for (int c = 0; c < NC; ++c) xc[c] = xq + (size_t) ent_tok[e + min(c, n - 1)] * kc;
     float sA[NC], sB[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
+    static_assert(KC == 0 || KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
+    constexpr int kPasses = KC == 0 ? 2 : (KC / 32);
 #pragma unroll
-    for (int it = 0; it < KC / 32; ++it) {
+    for (int it = 0; it < kPasses; ++it) {
         const int k = lane + 32 * it;
         const typename F::W wa = F::load(rowA, k, grid);
         const typename F::W wb = F::load(rowB, k, grid);
@@ -397,18 +401,20 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
             }
         }
     }
-    if constexpr (KC % 32 != 0) {
-        const int k2 = KC - 16 + (lane & 15);
-        const typename F::W w2 = F::load(lane < 16 ? rowA : rowB, k2, grid);
+    if constexpr (KC == 0 || KC % 32 != 0) {
+        if (KC != 0 || kc == 80) {
+            const int k2 = (KC == 0 ? 80 : KC) - 16 + (lane & 15);
+            const typename F::W w2 = F::load(lane < 16 ? rowA : rowB, k2, grid);
 #pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            if (c < n) {
-                float d, f;
-                F::apply(w2, xc[c] + k2, d, f);
-                const float dB = __shfl_down_sync(0xffffffffu, d, 16), fB = __shfl_down_sync(0xffffffffu, f, 16);
-                if (lane < 16) {
-                    sA[c] = __fmaf_rn(d, f, sA[c]);
-                    sB[c] = __fmaf_rn(dB, fB, sB[c]);
+            for (int c = 0; c < NC; ++c) {
+                if (c < n) {
+                    float d, f;
+                    F::apply(w2, xc[c] + k2, d, f);
+                    const float dB = __shfl_down_sync(0xffffffffu, d, 16), fB = __shfl_down_sync(0xffffffffu, f, 16);
+                    if (lane < 16) {
+                        sA[c] = __fmaf_rn(d, f, sA[c]);
+                        sB[c] = __fmaf_rn(dB, fB, sB[c]);
+                    }
                 }
             }
         }
@@ -425,48 +431,49 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 }
 
 // gate/up rows row, row + 1 (0 .. 2 n_ff: both gate or both up rows) of the expert at `blob`, entries [e0, e1)
-template<int TY, int KC = 80>
+template<int TY, int KC = 80, int MAX_NC = (KC == 160 ? 3 : 6)>
 __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                      const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                      float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
     const bool is_up = row >= L.n_ff;
     const int r = is_up ? row - (int) L.n_ff : row;
     const int n_ff = (int) L.n_ff, rb = (int) (is_up ? L.up_row : L.gu_row);
+    const int kc_rt = (int) (L.n_embd / 32);
     const uint8_t* wr = blob + (is_up ? L.up_off : 0) + (size_t) r * rb;
     float* dst = is_up ? up : gate;
     for (int e = e0; e < e1;) {
         const int n = e1 - e;
-        if (n == 1) {
-            rows2<TY, 1, KC>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
+        if (n == 1 || MAX_NC == 1) {
+            rows2<TY, 1, KC>(wr, rb, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane, kc_rt);
             e += 1;
-        } else if (n == 2) {
-            rows2<TY, 2, KC>(wr, rb, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
-            e += 2;
-        } else if (n == 3) {
-            rows2<TY, 3, KC>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
-            e += 3;
+        } else if (n == 2 || MAX_NC == 2) {
+            const int m = min(n, 2);
+            rows2<TY, 2, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane, kc_rt);
+            e += m;
+        } else if (n == 3 || MAX_NC == 3) {
+            const int m = min(n, 3);
+            rows2<TY, 3, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane, kc_rt);
+            e += m;
         } else {
-            // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
-            constexpr int kNC = KC == 160 ? 3 : 6;
-            const int m = min(n, kNC);
-            rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
+            const int m = min(n, MAX_NC);
+            rows2<TY, MAX_NC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane, kc_rt);
             e += m;
         }
     }
 }
 
 // pair() for a layer with gate rows of TG and up rows of TU: the up rows read TU's grid from the device table
-template<int TG, int TU, int KC = 80>
+template<int TG, int TU, int KC = 80, int MAX_NC = (KC == 160 ? 3 : 6)>
 __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                         const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                         float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
     if constexpr (TG != TU) {
         if (row >= L.n_ff) {
-            pair<TU, KC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, table_grid<TU>(), lane);
+            pair<TU, KC, MAX_NC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, table_grid<TU>(), lane);
             return;
         }
     }
-    pair<TG, KC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
+    pair<TG, KC, MAX_NC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
 }
 
 }  // namespace gu2
@@ -505,8 +512,12 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
 
 // whether native_gu2_kernel<.., KC> takes L's gate/up rows: KC calls a row (32 KC values), an even n_ff, 4-byte
 // aligned rows
-__host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc = 80) {
-    return L.n_embd == 32 * kc && L.n_ff % 2 == 0 && L.gu_row % 4 == 0 && L.up_row % 4 == 0 && L.up_off % 4 == 0;
+__host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc) {
+    return (kc == 64 || kc == 80 || kc == 160) && L.n_embd == 32 * kc && L.n_ff % 2 == 0 && L.gu_row % 4 == 0 &&
+           L.up_row % 4 == 0 && L.up_off % 4 == 0;
+}
+__host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L) {
+    return gu2_usable(L, 64) || gu2_usable(L, 80);
 }
 
 // The layers whose gate and up rows differ in type, as (gate, up) pairs: the kernels are built for these mixes only.

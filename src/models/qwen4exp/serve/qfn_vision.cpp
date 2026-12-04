@@ -196,8 +196,8 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
 // missing meanwhile, and vis_detach gives each its expert back from RAM.
 bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
-    if (pf_parts.size() != 1 || pf_parts[0].first < 0 || !stages.empty()) {
-        e = "the in-engine image encoder needs one GPU's expert cache with a prompt lend region";
+    if (pf_parts.size() != 1 || !stages.empty()) {
+        e = "the in-engine image encoder needs one GPU's expert cache";
         return false;
     }
     if (vis_attached_tokens >= tokens) return true;
@@ -209,7 +209,29 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("device: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
-    const int64_t k = serve_loans::cache_slots_for(*p.cache, vis_enc.arena_bytes(tokens));
+    const uint64_t arena_b = vis_enc.arena_bytes(tokens);
+    if (p.first < 0) {
+        const basalt::core::OnDevice on0(0);
+        size_t fb = 0, tb = 0;
+        const uint64_t reserve = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (256ull << 20);
+        if (basalt::core::gpu_mem_info(&fb, &tb) == cudaSuccess && (uint64_t) fb >= arena_b + reserve) {
+            if (cudaMalloc(&vis_own_buf_, (size_t) arena_b) == cudaSuccess) {
+                std::string eerr;
+                if (!vis_enc.attach(vis_own_buf_, arena_b, (int) tokens, eerr)) {
+                    e = eerr.empty() ? "the encoder could not be placed" : eerr;
+                    vis_detach();
+                    return false;
+                }
+                vis_attached_tokens = tokens;
+                return true;
+            }
+            (void) cudaGetLastError();
+            vis_own_buf_ = nullptr;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    const int64_t k = serve_loans::cache_slots_for(*p.cache, arena_b);
     // the room: the cache's tail down to the first slot whose expert has no RAM copy to refill it from (never less than
     // the prompt path's loan region, which always has one)
     std::vector<uint8_t> in_ram;
@@ -217,9 +239,13 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
         in_ram.resize(host_res.size());
         for (size_t i = 0; i < host_res.size(); ++i)
             in_ram[i] = src.resident_blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
+    } else if (srcp != nullptr) {
+        in_ram.resize(host_res.size());
+        for (size_t i = 0; i < host_res.size(); ++i)
+            in_ram[i] = srcp->blob((int64_t) i / g.n_expert, (int64_t) i % g.n_expert) != nullptr;
     }
     const int64_t floor = basalt::program::image_lend_floor(host_res, in_ram, p.cache->slots());
-    const int64_t room = p.cache->slots() - std::min<int64_t>(floor, p.first);
+    const int64_t room = p.cache->slots() - (p.first >= 0 ? std::min<int64_t>(floor, p.first) : floor);
     if (k <= 0 || k > room) {
         e = "the image needs " + std::to_string((long long) k) + " expert-cache slots and " + std::to_string((long long) room) +
             " can be lent";
@@ -247,10 +273,15 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
 
 // the lent slots get their experts back from RAM, in the same slots, then the table goes up again
 void QfnEngine::vis_detach() {
-    if (pf_parts.empty()) return;
-    PfPart& p = pf_parts[0];
     if (vis_attached_tokens > 0) vis_enc.detach();
     vis_attached_tokens = 0;
+    if (vis_own_buf_ != nullptr) {
+        const basalt::core::OnDevice on0(0);
+        cudaFree(vis_own_buf_);
+        vis_own_buf_ = nullptr;
+    }
+    if (pf_parts.empty()) return;
+    PfPart& p = pf_parts[0];
     std::string e;
     for (const auto& [i, slot] : p.lent) {
         const uint8_t* b = srcp->blob(i / g.n_expert, i % g.n_expert);

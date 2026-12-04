@@ -198,12 +198,15 @@ bool parse_dflash2_header(const bc::FileRange& range, Dflash2Meta& meta, std::st
         meta.tensors.emplace_back(name, std::move(ti));
     }
 
-    if (meta.hidden_size != kDf2Width || meta.block_size != kDf2Block || meta.n_head != kDf2Heads ||
-        meta.n_head_kv != kDf2KvHeads || meta.head_dim != kDf2HeadDim || meta.ffn_length != kDf2FFN ||
+    const bool shape_fn = (meta.hidden_size == kDf2Width && meta.n_head == kDf2Heads &&
+                           meta.n_head_kv == kDf2KvHeads && meta.ffn_length == kDf2FFN);
+    const bool shape_a3b = (meta.hidden_size == kDf2WidthA3b && meta.n_head == kDf2HeadsA3b &&
+                            meta.n_head_kv == kDf2KvHeadsA3b && meta.ffn_length == kDf2FFNA3b);
+    if ((!shape_fn && !shape_a3b) || meta.block_size != kDf2Block || meta.head_dim != kDf2HeadDim ||
         meta.conv_group != kDf2ConvGroup || meta.conv_kernel != 2 || meta.selector_rank != kDf2Rank ||
         meta.selector_top_k != kDf2TopK || (int) meta.targets.size() != kDf2Targets || meta.n_layers < 1 ||
         meta.n_layers > kDf2MaxLayers) {
-        err = "dflash2: unsupported Qwen3.8 DFlash 2 checkpoint geometry";
+        err = "dflash2: unsupported Qwen DFlash 2 checkpoint geometry";
         return false;
     }
     return true;
@@ -221,7 +224,7 @@ bool use_exact_head() {
     return v && std::strcmp(v, "1") == 0;
 }
 
-void measure_wgemm_ws(int64_t n_vocab, bool q8_bb, size_t& max_partial, size_t& max_tickets) {
+void measure_wgemm_ws(const Dflash2Meta& meta, bool q8_bb, size_t& max_partial, size_t& max_tickets) {
     max_partial = 0;
     max_tickets = 0;
     auto need = [&](wg::Format fmt, int64_t K, std::initializer_list<int64_t> rows, wg::Epilogue epi) {
@@ -237,42 +240,46 @@ void measure_wgemm_ws(int64_t n_vocab, bool q8_bb, size_t& max_partial, size_t& 
         max_partial = std::max(max_partial, pf);
         max_tickets = std::max(max_tickets, tk);
     };
+    const int64_t W = meta.hidden_size;
+    const int64_t Q = meta.q_dim();
+    const int64_t KV = meta.kv_dim();
+    const int64_t FFN = meta.ffn_length;
+    const int64_t DYN = meta.dyn_dim();
     const wg::Format bb = q8_bb ? wg::Format::Q8 : wg::Format::Nvfp4;
-    need(wg::Format::Q8, kDf2Targets * kDf2Width, {kDf2Width}, wg::Epilogue::Store);
-    need(bb, kDf2Width, {kDf2KV, kDf2KV}, wg::Epilogue::Store);
-    need(wg::Format::Q8, kDf2Width, {kDf2Dyn}, wg::Epilogue::Store);
-    need(bb, kDf2Width, {kDf2Q, kDf2KV, kDf2KV}, wg::Epilogue::Store);
-    need(bb, kDf2Q, {kDf2Width}, wg::Epilogue::Store);
-    need(bb, kDf2Width, {kDf2FFN, kDf2FFN}, wg::Epilogue::SwiGLU);
-    need(bb, kDf2FFN, {kDf2Width}, wg::Epilogue::Store);
-    need(wg::Format::Bf16, kDf2Width, {kDf2Rank}, wg::Epilogue::Store);
-    (void) n_vocab;
+    need(wg::Format::Q8, kDf2Targets * W, {W}, wg::Epilogue::Store);
+    need(bb, W, {KV, KV}, wg::Epilogue::Store);
+    need(wg::Format::Q8, W, {DYN}, wg::Epilogue::Store);
+    need(bb, W, {Q, KV, KV}, wg::Epilogue::Store);
+    need(bb, Q, {W}, wg::Epilogue::Store);
+    need(bb, W, {FFN, FFN}, wg::Epilogue::SwiGLU);
+    need(bb, FFN, {W}, wg::Epilogue::Store);
+    need(wg::Format::Bf16, W, {kDf2Rank}, wg::Epilogue::Store);
 }
 
-void score_head_cols(const bc::NativeHead* head, const void* hq_q8_1, const float* hd_f32, float* logits, int64_t n_vocab,
-                     int total_cols, void* vhead_scr, void* stream) {
+void score_head_cols(const bc::NativeHead* head, int width, const void* hq_q8_1, const float* hd_f32, float* logits,
+                     int64_t n_vocab, int total_cols, void* vhead_scr, void* stream) {
     const bool exact = use_exact_head();
     const int type = head->type();
-    const size_t q81_row_bytes = (size_t) (kDf2Width / 32) * 36;
+    const size_t q81_row_bytes = (size_t) (width / 32) * 36;
     const bool use_vhead = !exact && type == 14 && head->vproxy() != nullptr && vhead_scr != nullptr &&
-                           bk::q6k_vhead_supported(kDf2Width, (int) n_vocab, std::min(16, total_cols));
+                           bk::q6k_vhead_supported(width, (int) n_vocab, std::min(16, total_cols));
     const int step = use_vhead ? 16 : 8;
     for (int c0 = 0; c0 < total_cols; c0 += step) {
         const int nc = std::min(step, total_cols - c0);
         const void* hq_c = static_cast<const uint8_t*>(hq_q8_1) + (size_t) c0 * q81_row_bytes;
         float* lc = logits + (size_t) c0 * (size_t) n_vocab;
         if (type == 13) {
-            const float* hdf = hd_f32 + (size_t) c0 * kDf2Width;
-            bk::native_q5_k_f32(head->weights(), hdf, nullptr, lc, kDf2Width, (int) n_vocab, nc, stream);
+            const float* hdf = hd_f32 + (size_t) c0 * width;
+            bk::native_q5_k_f32(head->weights(), hdf, nullptr, lc, width, (int) n_vocab, nc, stream);
         } else if (!exact && type == 14 && head->vproxy() != nullptr && vhead_scr != nullptr &&
-                   bk::q6k_vhead_supported(kDf2Width, (int) n_vocab, nc)) {
-            bk::q6k_vhead(head->vproxy(), head->weights(), hq_c, lc, kDf2Width, (int) n_vocab, nc, vhead_scr, stream);
-        } else if (type == 14 && bk::q6k_head_supported(kDf2Width, nc)) {
-            bk::q6k_head_mmvq(head->weights(), hq_c, lc, kDf2Width, (int) n_vocab, nc, stream);
-        } else if (head->planes() && bk::q80p_supported(kDf2Width, nc)) {
-            bk::q80p_mmvq(head->weights(), hq_c, lc, kDf2Width, (int) n_vocab, nc, stream);
+                   bk::q6k_vhead_supported(width, (int) n_vocab, nc)) {
+            bk::q6k_vhead(head->vproxy(), head->weights(), hq_c, lc, width, (int) n_vocab, nc, vhead_scr, stream);
+        } else if (type == 14 && bk::q6k_head_supported(width, nc)) {
+            bk::q6k_head_mmvq(head->weights(), hq_c, lc, width, (int) n_vocab, nc, stream);
+        } else if (head->planes() && bk::q80p_supported(width, nc)) {
+            bk::q80p_mmvq(head->weights(), hq_c, lc, width, (int) n_vocab, nc, stream);
         } else {
-            bk::native_mmvq(type, head->weights(), hq_c, lc, kDf2Width, (int) n_vocab, nc, stream);
+            bk::native_mmvq(type, head->weights(), hq_c, lc, width, (int) n_vocab, nc, stream);
         }
     }
 }
@@ -304,8 +311,14 @@ void carve_weights_and_kv(const Dflash2Meta& meta, int n_stores, int64_t ring_ca
         return nullptr;
     };
 
+    const int64_t W = meta.hidden_size;
+    const int64_t Q = meta.q_dim();
+    const int64_t KV = meta.kv_dim();
+    const int64_t FFN = meta.ffn_length;
+    const int64_t DYN = meta.dyn_dim();
+
     const Dflash2Meta::TensorInfo* fc_ti = find_t("dflash2.fc.weight");
-    void* fc_planes = bw.take_bytes(q8_bytes(kDf2Width, kDf2Targets * kDf2Width));
+    void* fc_planes = bw.take_bytes(q8_bytes(W, kDf2Targets * W));
     fc_off_out = fc_ti ? fc_ti->offset : 0;
     void* fc_raw = bt.take_bytes(fc_ti ? fc_ti->bytes : 0);
     if (fc_ti) tmp_loads.emplace_back("dflash2.fc.weight", fc_ti);
@@ -318,36 +331,36 @@ void carve_weights_and_kv(const Dflash2Meta& meta, int n_stores, int64_t ring_ca
         if (ti) direct_loads.emplace_back(name, p);
         return p;
     };
-    add_dir("dflash2.hidden_norm.weight", (uint64_t) kDf2Width * 4);
-    add_dir("dflash2.norm.weight", (uint64_t) kDf2Width * 4);
-    add_dir("dflash2.selector.hidden.weight", (uint64_t) kDf2Rank * kDf2Width * 2);
+    add_dir("dflash2.hidden_norm.weight", (uint64_t) W * 4);
+    add_dir("dflash2.norm.weight", (uint64_t) W * 4);
+    add_dir("dflash2.selector.hidden.weight", (uint64_t) kDf2Rank * W * 2);
     add_dir("dflash2.selector.pred", (uint64_t) meta.vocab_size * kDf2Rank * 2);
     add_dir("dflash2.selector.succ", (uint64_t) meta.vocab_size * kDf2Rank * 2);
-    bw.take<float>(kDf2Width);   // mask_emb_
+    bw.take<float>((uint64_t) W);   // mask_emb_
 
     for (int l = 0; l < meta.n_layers; ++l) {
         const std::string p = "dflash2.blk." + std::to_string(l) + ".";
-        add_dir(p + "attn_norm.weight", (uint64_t) kDf2Width * 4);
-        add_dir(p + "post_attention_norm.weight", (uint64_t) kDf2Width * 4);
+        add_dir(p + "attn_norm.weight", (uint64_t) W * 4);
+        add_dir(p + "post_attention_norm.weight", (uint64_t) W * 4);
         add_dir(p + "attn_q_norm.weight", (uint64_t) kDf2HeadDim * 4);
         add_dir(p + "attn_k_norm.weight", (uint64_t) kDf2HeadDim * 4);
-        add_dir(p + "attn_conv.base", (uint64_t) 4 * kDf2Width * 4);
-        add_dir(p + "ffn_conv.base", (uint64_t) 4 * kDf2Width * 4);
+        add_dir(p + "attn_conv.base", (uint64_t) 4 * W * 4);
+        add_dir(p + "ffn_conv.base", (uint64_t) 4 * W * 4);
 
         const auto* ca_ti = find_t(p + "attn_conv.weight");
-        bw.take_bytes(q8_bytes(kDf2Dyn, kDf2Width));
+        bw.take_bytes(q8_bytes(DYN, W));
         if (ca_ti) { bt.take_bytes(ca_ti->bytes); tmp_loads.emplace_back(p + "attn_conv.weight", ca_ti); }
         const auto* cf_ti = find_t(p + "ffn_conv.weight");
-        bw.take_bytes(q8_bytes(kDf2Dyn, kDf2Width));
+        bw.take_bytes(q8_bytes(DYN, W));
         if (cf_ti) { bt.take_bytes(cf_ti->bytes); tmp_loads.emplace_back(p + "ffn_conv.weight", cf_ti); }
 
         bw.take<float>(8);   // fp4_scale[7] aligned
         struct BbSpec { const char* s; int64_t r, c; };
         const BbSpec specs[7] = {
-            {"attn_q.weight", kDf2Q, kDf2Width},     {"attn_k.weight", kDf2KV, kDf2Width},
-            {"attn_v.weight", kDf2KV, kDf2Width},    {"attn_output.weight", kDf2Width, kDf2Q},
-            {"ffn_gate.weight", kDf2FFN, kDf2Width}, {"ffn_up.weight", kDf2FFN, kDf2Width},
-            {"ffn_down.weight", kDf2Width, kDf2FFN},
+            {"attn_q.weight", Q, W},       {"attn_k.weight", KV, W},
+            {"attn_v.weight", KV, W},      {"attn_output.weight", W, Q},
+            {"ffn_gate.weight", FFN, W},   {"ffn_up.weight", FFN, W},
+            {"ffn_down.weight", W, FFN},
         };
         for (const BbSpec& bs : specs) {
             const auto* ti = find_t(p + bs.s);
@@ -361,7 +374,7 @@ void carve_weights_and_kv(const Dflash2Meta& meta, int n_stores, int64_t ring_ca
     }
 
     const int total_stores = n_stores + 1;
-    const uint64_t layer_kv_elems = (uint64_t) ring_cap * kDf2KvHeads * kDf2HeadDim;
+    const uint64_t layer_kv_elems = (uint64_t) ring_cap * KV;
     for (int s = 0; s < total_stores; ++s) {
         for (int l = 0; l < meta.n_layers; ++l) {
             bw.take<uint16_t>(layer_kv_elems);
@@ -412,16 +425,20 @@ bool QwenDflash2::plan_bytes(const bc::FileRange& range, int n_stores, uint64_t&
     std::vector<std::pair<std::string, const Dflash2Meta::TensorInfo*>> tmp_loads;
     std::vector<std::pair<std::string, void*>> direct_loads;
     carve_weights_and_kv(meta, n_stores, cap, q8_bb, bw, bt, unused, tmp_loads, direct_loads);
-    // Persistent weights + KV + prefill tap buffer (~54 MiB). Temporary Q8 staging is freed in finish().
-    out = bw.used + align_up((uint64_t) cap * kDf2Targets * kDf2Width * 2ull, 256);
+    // Persistent weights + KV + prefill tap buffer. Temporary Q8 staging is freed in finish().
+    out = bw.used + align_up((uint64_t) cap * kDf2Targets * meta.hidden_size * 2ull, 256);
     return true;
 }
 
 bool QwenDflash2::load(const bc::FileRange& range, const bc::ModelGeometry& g, int max_t, bc::LoadPlan& reads,
                        std::string& err, int64_t window) {
-    (void) g;
     (void) reads;
     if (!parse_dflash2_header(range, meta_, err)) return false;
+    if (g.n_embd > 0 && (int64_t) meta_.hidden_size != g.n_embd) {
+        err = "dflash2: hidden_size " + std::to_string(meta_.hidden_size) + " does not match target model n_embd " +
+              std::to_string(g.n_embd);
+        return false;
+    }
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
     const bc::OnDevice on(device_);
     max_t_ = std::clamp(max_t, 2, kDf2Block);
@@ -579,19 +596,25 @@ bool QwenDflash2::load(const bc::FileRange& range, const bc::ModelGeometry& g, i
         return false;
     };
 
-    fc_planes_ = bw.take_bytes(q8_bytes(kDf2Width, kDf2Targets * kDf2Width));
-    if (!load_q8("dflash2.fc.weight", fc_planes_, kDf2Width, (int64_t) kDf2Targets * kDf2Width, nullptr, false))
+    const int64_t W = meta_.hidden_size;
+    const int64_t Q = meta_.q_dim();
+    const int64_t KV = meta_.kv_dim();
+    const int64_t FFN = meta_.ffn_length;
+    const int64_t DYN = meta_.dyn_dim();
+
+    fc_planes_ = bw.take_bytes(q8_bytes(W, kDf2Targets * W));
+    if (!load_q8("dflash2.fc.weight", fc_planes_, W, (int64_t) kDf2Targets * W, nullptr, false))
         return fail_cleanup();
 
-    hidden_norm_ = bw.take<float>(kDf2Width);
-    final_norm_ = bw.take<float>(kDf2Width);
-    sel_hidden_ = bw.take_bytes(kDf2Rank * kDf2Width * 2ull);
+    hidden_norm_ = bw.take<float>((uint64_t) W);
+    final_norm_ = bw.take<float>((uint64_t) W);
+    sel_hidden_ = bw.take_bytes((uint64_t) kDf2Rank * W * 2ull);
     sel_pred_ = bw.take_bytes((uint64_t) n_vocab_ * kDf2Rank * 2ull);
     sel_succ_ = bw.take_bytes((uint64_t) n_vocab_ * kDf2Rank * 2ull);
-    mask_emb_ = bw.take<float>(kDf2Width);
-    if (!load_direct("dflash2.hidden_norm.weight", hidden_norm_, (uint64_t) kDf2Width * 4) ||
-        !load_direct("dflash2.norm.weight", final_norm_, (uint64_t) kDf2Width * 4) ||
-        !load_direct("dflash2.selector.hidden.weight", sel_hidden_, (uint64_t) kDf2Rank * kDf2Width * 2) ||
+    mask_emb_ = bw.take<float>((uint64_t) W);
+    if (!load_direct("dflash2.hidden_norm.weight", hidden_norm_, (uint64_t) W * 4) ||
+        !load_direct("dflash2.norm.weight", final_norm_, (uint64_t) W * 4) ||
+        !load_direct("dflash2.selector.hidden.weight", sel_hidden_, (uint64_t) kDf2Rank * W * 2) ||
         !load_direct("dflash2.selector.pred", sel_pred_, (uint64_t) n_vocab_ * kDf2Rank * 2) ||
         !load_direct("dflash2.selector.succ", sel_succ_, (uint64_t) n_vocab_ * kDf2Rank * 2)) {
         return fail_cleanup();
@@ -601,35 +624,35 @@ bool QwenDflash2::load(const bc::FileRange& range, const bc::ModelGeometry& g, i
     for (int l = 0; l < meta_.n_layers; ++l) {
         LayerWeights& L = layers_[(size_t) l];
         const std::string p = "dflash2.blk." + std::to_string(l) + ".";
-        L.attn_norm = bw.take<float>(kDf2Width);
-        L.post_norm = bw.take<float>(kDf2Width);
+        L.attn_norm = bw.take<float>((uint64_t) W);
+        L.post_norm = bw.take<float>((uint64_t) W);
         L.q_norm = bw.take<float>(kDf2HeadDim);
         L.k_norm = bw.take<float>(kDf2HeadDim);
-        L.base_a = bw.take<float>(4 * kDf2Width);
-        L.base_f = bw.take<float>(4 * kDf2Width);
-        if (!load_direct(p + "attn_norm.weight", L.attn_norm, (uint64_t) kDf2Width * 4) ||
-            !load_direct(p + "post_attention_norm.weight", L.post_norm, (uint64_t) kDf2Width * 4) ||
+        L.base_a = bw.take<float>((uint64_t) 4 * W);
+        L.base_f = bw.take<float>((uint64_t) 4 * W);
+        if (!load_direct(p + "attn_norm.weight", L.attn_norm, (uint64_t) W * 4) ||
+            !load_direct(p + "post_attention_norm.weight", L.post_norm, (uint64_t) W * 4) ||
             !load_direct(p + "attn_q_norm.weight", L.q_norm, (uint64_t) kDf2HeadDim * 4) ||
             !load_direct(p + "attn_k_norm.weight", L.k_norm, (uint64_t) kDf2HeadDim * 4) ||
-            !load_direct(p + "attn_conv.base", L.base_a, (uint64_t) 4 * kDf2Width * 4) ||
-            !load_direct(p + "ffn_conv.base", L.base_f, (uint64_t) 4 * kDf2Width * 4)) {
+            !load_direct(p + "attn_conv.base", L.base_a, (uint64_t) 4 * W * 4) ||
+            !load_direct(p + "ffn_conv.base", L.base_f, (uint64_t) 4 * W * 4)) {
             return fail_cleanup();
         }
 
-        const uint64_t conv_b = q8_bytes(kDf2Dyn, kDf2Width);
+        const uint64_t conv_b = q8_bytes(DYN, W);
         L.conv_a = bw.take_bytes(conv_b);
-        if (!load_q8(p + "attn_conv.weight", L.conv_a, kDf2Dyn, kDf2Width, nullptr, false)) return fail_cleanup();
+        if (!load_q8(p + "attn_conv.weight", L.conv_a, DYN, W, nullptr, false)) return fail_cleanup();
 
         L.conv_f = bw.take_bytes(conv_b);
-        if (!load_q8(p + "ffn_conv.weight", L.conv_f, kDf2Dyn, kDf2Width, nullptr, false)) return fail_cleanup();
+        if (!load_q8(p + "ffn_conv.weight", L.conv_f, DYN, W, nullptr, false)) return fail_cleanup();
 
         L.fp4_scale = bw.take<float>(8);
         struct BbEntry { const char* s; void** dst; int64_t r, c; int sc_idx; };
         const BbEntry entries[7] = {
-            {"attn_q.weight", &L.wq, kDf2Q, kDf2Width, 0},       {"attn_k.weight", &L.wk, kDf2KV, kDf2Width, 1},
-            {"attn_v.weight", &L.wv, kDf2KV, kDf2Width, 2},      {"attn_output.weight", &L.wo, kDf2Width, kDf2Q, 3},
-            {"ffn_gate.weight", &L.gate, kDf2FFN, kDf2Width, 4}, {"ffn_up.weight", &L.up, kDf2FFN, kDf2Width, 5},
-            {"ffn_down.weight", &L.down, kDf2Width, kDf2FFN, 6},
+            {"attn_q.weight", &L.wq, Q, W, 0},         {"attn_k.weight", &L.wk, KV, W, 1},
+            {"attn_v.weight", &L.wv, KV, W, 2},        {"attn_output.weight", &L.wo, W, Q, 3},
+            {"ffn_gate.weight", &L.gate, FFN, W, 4},   {"ffn_up.weight", &L.up, FFN, W, 5},
+            {"ffn_down.weight", &L.down, W, FFN, 6},
         };
         for (const BbEntry& e : entries) {
             const uint64_t src_b = q8_bytes(e.r, e.c);
@@ -641,7 +664,7 @@ bool QwenDflash2::load(const bc::FileRange& range, const bc::ModelGeometry& g, i
     }
 
     const int total_stores = n_stores_ + 1;
-    const uint64_t layer_kv_elems = (uint64_t) ring_cap_ * kDf2KvHeads * kDf2HeadDim;
+    const uint64_t layer_kv_elems = (uint64_t) ring_cap_ * KV;
     stores_.resize((size_t) total_stores);
     for (int s = 0; s < total_stores; ++s) {
         stores_[(size_t) s].layers.resize((size_t) meta_.n_layers);
@@ -667,7 +690,7 @@ bool QwenDflash2::finish(std::string& err) {
         return false;
     }
     try {
-        wg::q8_planes(fc_q8_raw_, kDf2Width, (int64_t) kDf2Targets * kDf2Width, fc_planes_, cs_);
+        wg::q8_planes(fc_q8_raw_, meta_.hidden_size, (int64_t) kDf2Targets * meta_.hidden_size, fc_planes_, cs_);
         for (const PendingQ8& p : pending_q8_) {
             if (p.as_nvfp4) {
                 bk::nvfp4p::from_q8(p.src_q8, p.rows, p.cols, p.dst_planes, p.fp4_scale, cs_);
@@ -693,33 +716,38 @@ bool QwenDflash2::finish(std::string& err) {
 
 uint64_t QwenDflash2::bind_bytes(int head_type, int64_t n_vocab) const {
     if (n_vocab <= 0) n_vocab = n_vocab_;
+    const int64_t W = meta_.hidden_size;
+    const int64_t Q = meta_.q_dim();
+    const int64_t KV = meta_.kv_dim();
+    const int64_t FFN = meta_.ffn_length;
+    const int64_t DYN = meta_.dyn_dim();
     const int max_slots = std::max(1, std::min(kChunkSlots, n_stores_ > 0 ? n_stores_ : 1));
     const int max_rows = std::max(kSoloCommitMax, max_slots * kDf2Block);
     const int draft_cols = std::max(kDf2Drafts, max_slots * kDf2Drafts);
     size_t pf_ws = 0, tk_ws = 0;
-    measure_wgemm_ws(n_vocab, q8_backbone_, pf_ws, tk_ws);
+    measure_wgemm_ws(meta_, q8_backbone_, pf_ws, tk_ws);
     const int64_t att_cells = ring_cap_ + kDf2Block + 64;
-    const size_t att_floats = bk::gqa_decode_scratch_floats(att_cells, max_rows, kDf2Heads, kDf2HeadDim);
+    const size_t att_floats = bk::gqa_decode_scratch_floats(att_cells, max_rows, meta_.n_head, kDf2HeadDim);
 
     Bump b;
-    b.take<uint16_t>((uint64_t) ring_cap_ * kDf2Targets * kDf2Width);   // pf_tap_bf16_
-    b.take<uint16_t>((uint64_t) kSoloCommitMax * kDf2Targets * kDf2Width);
-    b.take<float>((uint64_t) max_rows * kDf2Width);   // c_raw
-    b.take<float>((uint64_t) max_slots * kDf2Width);  // anchor_emb
-    b.take<float>((uint64_t) max_rows * kDf2Width);   // x
-    b.take<float>((uint64_t) max_rows * kDf2Width);   // xn
-    b.take<float>((uint64_t) max_rows * kDf2Width);   // z
-    b.take<float>((uint64_t) max_rows * kDf2Dyn);     // dyn
-    b.take_bytes(wg::act_bytes(kDf2Width));
-    b.take_bytes(wg::act_bytes(kDf2Q));
-    b.take_bytes(wg::act_bytes(kDf2FFN));
-    b.take<float>((uint64_t) max_rows * kDf2Q);
-    b.take<float>((uint64_t) max_rows * kDf2Q);
-    b.take<float>((uint64_t) max_rows * kDf2KV);
-    b.take<float>((uint64_t) max_rows * kDf2KV);
-    b.take<float>((uint64_t) max_rows * kDf2Q);
+    b.take<uint16_t>((uint64_t) ring_cap_ * kDf2Targets * W);   // pf_tap_bf16_
+    b.take<uint16_t>((uint64_t) kSoloCommitMax * kDf2Targets * W);
+    b.take<float>((uint64_t) max_rows * W);    // c_raw
+    b.take<float>((uint64_t) max_slots * W);   // anchor_emb
+    b.take<float>((uint64_t) max_rows * W);    // x
+    b.take<float>((uint64_t) max_rows * W);    // xn
+    b.take<float>((uint64_t) max_rows * W);    // z
+    b.take<float>((uint64_t) max_rows * DYN);  // dyn
+    b.take_bytes(wg::act_bytes(W));
+    b.take_bytes(wg::act_bytes(Q));
+    b.take_bytes(wg::act_bytes(FFN));
+    b.take<float>((uint64_t) max_rows * Q);
+    b.take<float>((uint64_t) max_rows * Q);
+    b.take<float>((uint64_t) max_rows * KV);
+    b.take<float>((uint64_t) max_rows * KV);
+    b.take<float>((uint64_t) max_rows * Q);
     b.take<float>(att_floats);
-    b.take_bytes(bk::native_q8_1_bytes(kDf2Width, draft_cols));
+    b.take_bytes(bk::native_q8_1_bytes((int) W, draft_cols));
     b.take<float>((uint64_t) draft_cols * (uint64_t) n_vocab);
     b.take_bytes(dflash2_top16_scratch_bytes(draft_cols, (int) n_vocab));
     if (head_type == 14) b.take_bytes(bk::q6k_vhead_scratch_bytes());
@@ -762,35 +790,43 @@ bool QwenDflash2::bind(const bc::WeightTable& wt, const bc::NativeHead* head, st
     }
 
     if (!exec_arena_) {
+        const int64_t W = meta_.hidden_size;
+        const int64_t Q = meta_.q_dim();
+        const int64_t KV = meta_.kv_dim();
+        const int64_t FFN = meta_.ffn_length;
+        const int64_t DYN = meta_.dyn_dim();
         max_slots_ = std::max(1, std::min(kChunkSlots, n_stores_ > 0 ? n_stores_ : 1));
         max_rows_ = std::max(kSoloCommitMax, max_slots_ * kDf2Block);
         const int draft_cols = std::max(kDf2Drafts, max_slots_ * kDf2Drafts);
-        measure_wgemm_ws(n_vocab_, q8_backbone_, ws_partial_floats_, ws_tickets_n_);
+        measure_wgemm_ws(meta_, q8_backbone_, ws_partial_floats_, ws_tickets_n_);
         att_cells_ = ring_cap_ + kDf2Block + 64;
-        const size_t att_floats = bk::gqa_decode_scratch_floats(att_cells_, max_rows_, kDf2Heads, kDf2HeadDim);
+        const size_t att_floats = bk::gqa_decode_scratch_floats(att_cells_, max_rows_, meta_.n_head, kDf2HeadDim);
         top_scr_bytes_ = dflash2_top16_scratch_bytes(draft_cols, (int) n_vocab_);
         head_type_scr_ = head_->type();
-        vhead_scr_bytes_ = (head_type_scr_ == 14 && head_->vproxy() != nullptr) ? bk::q6k_vhead_scratch_bytes() : 0;
+        vhead_scr_bytes_ = (head_type_scr_ == 14 && head_->vproxy() != nullptr &&
+                            bk::q6k_vhead_supported((int) W, (int) n_vocab_, std::min(16, draft_cols)))
+                               ? bk::q6k_vhead_scratch_bytes()
+                               : 0;
 
         auto carve_exec = [&](Bump& b) {
-            pf_tap_bf16_ = b.take<uint16_t>((uint64_t) ring_cap_ * kDf2Targets * kDf2Width);
-            tap_bf16_ = b.take_bytes((uint64_t) kSoloCommitMax * kDf2Targets * kDf2Width * 2ull);
-            c_raw_ = b.take<float>((uint64_t) max_rows_ * kDf2Width);
-            anchor_emb_ = b.take<float>((uint64_t) max_slots_ * kDf2Width);
-            x_ = b.take<float>((uint64_t) max_rows_ * kDf2Width);
-            xn_ = b.take<float>((uint64_t) max_rows_ * kDf2Width);
-            z_ = b.take<float>((uint64_t) max_rows_ * kDf2Width);
-            dyn_ = b.take<float>((uint64_t) max_rows_ * kDf2Dyn);
-            act_a_ = b.take_bytes(wg::act_bytes(kDf2Width));
-            act_q_ = b.take_bytes(wg::act_bytes(kDf2Q));
-            act_h_ = b.take_bytes(wg::act_bytes(kDf2FFN));
-            q_ = b.take<float>((uint64_t) max_rows_ * kDf2Q);
-            qr_ = b.take<float>((uint64_t) max_rows_ * kDf2Q);
-            kb_ = b.take<float>((uint64_t) max_rows_ * kDf2KV);
-            vb_ = b.take<float>((uint64_t) max_rows_ * kDf2KV);
-            attn_ = b.take<float>((uint64_t) max_rows_ * kDf2Q);
+            pf_tap_bf16_ = b.take<uint16_t>((uint64_t) ring_cap_ * kDf2Targets * W);
+            tap_bf16_ = b.take_bytes((uint64_t) kSoloCommitMax * kDf2Targets * W * 2ull);
+            c_raw_ = b.take<float>((uint64_t) max_rows_ * W);
+            anchor_emb_ = b.take<float>((uint64_t) max_slots_ * W);
+            x_ = b.take<float>((uint64_t) max_rows_ * W);
+            xn_ = b.take<float>((uint64_t) max_rows_ * W);
+            z_ = b.take<float>((uint64_t) max_rows_ * W);
+            dyn_ = b.take<float>((uint64_t) max_rows_ * DYN);
+            act_a_ = b.take_bytes(wg::act_bytes(W));
+            act_q_ = b.take_bytes(wg::act_bytes(Q));
+            act_h_ = b.take_bytes(wg::act_bytes(FFN));
+            q_ = b.take<float>((uint64_t) max_rows_ * Q);
+            qr_ = b.take<float>((uint64_t) max_rows_ * Q);
+            kb_ = b.take<float>((uint64_t) max_rows_ * KV);
+            vb_ = b.take<float>((uint64_t) max_rows_ * KV);
+            attn_ = b.take<float>((uint64_t) max_rows_ * Q);
             att_scr_ = b.take<float>(att_floats);
-            hq_ = b.take_bytes(bk::native_q8_1_bytes(kDf2Width, draft_cols));
+            hq_ = b.take_bytes(bk::native_q8_1_bytes((int) W, draft_cols));
             logits_ = b.take<float>((uint64_t) draft_cols * (uint64_t) n_vocab_);
             top_scr_ = b.take_bytes(top_scr_bytes_);
             vhead_scr_ = vhead_scr_bytes_ > 0 ? b.take_bytes(vhead_scr_bytes_) : nullptr;
@@ -934,7 +970,7 @@ void QwenDflash2::park_store(int store_id, const int32_t* ids, int64_t n) {
 
     const bc::OnDevice on(device_);
     const int64_t count = hi - lo;
-    const size_t row_elems = (size_t) kDf2KvHeads * kDf2HeadDim;
+    const size_t row_elems = (size_t) meta_.kv_dim();
     const size_t row_bytes = row_elems * sizeof(uint16_t);
     const size_t layer_bytes = (size_t) count * row_bytes;
 
@@ -1024,7 +1060,7 @@ void QwenDflash2::restore_parked(const int32_t* ids, int64_t upto) {
     }
 
     const bc::OnDevice on(device_);
-    const size_t row_elems = (size_t) kDf2KvHeads * kDf2HeadDim;
+    const size_t row_elems = (size_t) meta_.kv_dim();
     const size_t row_bytes = row_elems * sizeof(uint16_t);
     const size_t layer_bytes = (size_t) (match->hi - match->lo) * row_bytes;
     const int64_t s0 = lo % ring_cap_;
@@ -1107,6 +1143,8 @@ void QwenDflash2::window_range(int id, int64_t pos, int64_t& win, bool& block_wi
 
 void QwenDflash2::solo_commit_rows(int id, int row0, int rows, int64_t pos0, void* stream, int pos_off) {
     if (rows <= 0) return;
+    const int W = meta_.hidden_size;
+    const int64_t KV = meta_.kv_dim();
     bk::PdlScope pdl(true);
     const cudaStream_t st = (cudaStream_t) stream;
     const wg::Workspace ws{static_cast<float*>(ws_partial_), ws_tickets_, ws_partial_floats_, ws_tickets_n_};
@@ -1128,30 +1166,30 @@ void QwenDflash2::solo_commit_rows(int id, int row0, int rows, int64_t pos0, voi
         for (int s_off = 0; s_off < span; s_off += kSoloCommitMax) {
             const int r0 = span0 + s_off;
             const int n = std::min(kSoloCommitMax, span - s_off);
-            dflash2_pack_tap_bf16(ver_tap_ + (size_t) (row0 + r0) * kDf2Width, ver_tap_stride_ * kDf2Width, n, tap_bf16_, st);
+            dflash2_pack_tap_bf16(ver_tap_ + (size_t) (row0 + r0) * W, ver_tap_stride_ * W, n, tap_bf16_, st, W);
 
             wg::Call fc;
             fc.fmt = wg::Format::Q8;
-            fc.K = kDf2Targets * kDf2Width;
-            fc.m[0] = mat(fc_planes_, kDf2Width, nullptr, c_raw_, kDf2Width);
+            fc.K = (int64_t) kDf2Targets * W;
+            fc.m[0] = mat(fc_planes_, W, nullptr, c_raw_, W);
             wg::gemm(fc, tap_bf16_, n, ws, st);
-            wg::norm_pack(c_raw_, hidden_norm_, meta_.rms_eps, kDf2Width, n, act_a_, nullptr, st);
+            wg::norm_pack(c_raw_, hidden_norm_, meta_.rms_eps, W, n, act_a_, nullptr, st);
 
             for (int l = 0; l < meta_.n_layers; ++l) {
                 const LayerWeights& L = layers_[(size_t) l];
                 wg::Call kv;
                 kv.fmt = q8_backbone_ ? wg::Format::Q8 : wg::Format::Nvfp4;
-                kv.K = kDf2Width;
+                kv.K = W;
                 kv.n = 2;
-                kv.m[0] = mat(L.wk, kDf2KV, q8_backbone_ ? nullptr : L.fp4_scale + 1, kb_, kDf2KV);
-                kv.m[1] = mat(L.wv, kDf2KV, q8_backbone_ ? nullptr : L.fp4_scale + 2, vb_, kDf2KV);
+                kv.m[0] = mat(L.wk, KV, q8_backbone_ ? nullptr : L.fp4_scale + 1, kb_, KV);
+                kv.m[1] = mat(L.wv, KV, q8_backbone_ ? nullptr : L.fp4_scale + 2, vb_, KV);
                 wg::gemm(kv, act_a_, n, ws, st);
 
                 Df2CommitSegs segs;
                 segs.k[0] = store.layers[(size_t) l].k;
                 segs.v[0] = store.layers[(size_t) l].v;
                 dflash2_kv_commit_batch(kb_, vb_, L.k_norm, meta_.rms_eps, meta_.rope_freq_base, pos_d_ + pos_off + s_off,
-                                        segs, ring_cap_, n, st);
+                                        segs, ring_cap_, n, st, meta_.n_head_kv);
             }
         }
         span0 += span;
@@ -1163,6 +1201,8 @@ void QwenDflash2::solo_commit_rows(int id, int row0, int rows, int64_t pos0, voi
 bool QwenDflash2::commit_prefill_bf16(int row_off, int rows, int64_t cell0, std::string& err) {
     if (rows <= 0) return true;
     const bc::OnDevice on(device_);
+    const int W = meta_.hidden_size;
+    const int64_t KV = meta_.kv_dim();
     const int keep = (int) std::min<int64_t>(rows, ring_cap_);
     const int skip = rows - keep;
     const int64_t pos0 = cell0 + skip;
@@ -1178,30 +1218,30 @@ bool QwenDflash2::commit_prefill_bf16(int row_off, int rows, int64_t cell0, std:
         dflash2_copy_words(pos_d_, pos_m_, keep, cs_);
         for (int r0 = 0; r0 < keep; r0 += kSoloCommitMax) {
             const int n = std::min(kSoloCommitMax, keep - r0);
-            const void* src_bf16 = pf_tap_bf16_ + (size_t) (row_off + skip + r0) * kDf2Targets * kDf2Width;
+            const void* src_bf16 = pf_tap_bf16_ + (size_t) (row_off + skip + r0) * kDf2Targets * W;
 
             wg::Call fc;
             fc.fmt = wg::Format::Q8;
-            fc.K = kDf2Targets * kDf2Width;
-            fc.m[0] = mat(fc_planes_, kDf2Width, nullptr, c_raw_, kDf2Width);
+            fc.K = (int64_t) kDf2Targets * W;
+            fc.m[0] = mat(fc_planes_, W, nullptr, c_raw_, W);
             wg::gemm(fc, src_bf16, n, ws, cs_);
-            wg::norm_pack(c_raw_, hidden_norm_, meta_.rms_eps, kDf2Width, n, act_a_, nullptr, cs_);
+            wg::norm_pack(c_raw_, hidden_norm_, meta_.rms_eps, W, n, act_a_, nullptr, cs_);
 
             for (int l = 0; l < meta_.n_layers; ++l) {
                 const LayerWeights& L = layers_[(size_t) l];
                 wg::Call kv;
                 kv.fmt = q8_backbone_ ? wg::Format::Q8 : wg::Format::Nvfp4;
-                kv.K = kDf2Width;
+                kv.K = W;
                 kv.n = 2;
-                kv.m[0] = mat(L.wk, kDf2KV, q8_backbone_ ? nullptr : L.fp4_scale + 1, kb_, kDf2KV);
-                kv.m[1] = mat(L.wv, kDf2KV, q8_backbone_ ? nullptr : L.fp4_scale + 2, vb_, kDf2KV);
+                kv.m[0] = mat(L.wk, KV, q8_backbone_ ? nullptr : L.fp4_scale + 1, kb_, KV);
+                kv.m[1] = mat(L.wv, KV, q8_backbone_ ? nullptr : L.fp4_scale + 2, vb_, KV);
                 wg::gemm(kv, act_a_, n, ws, cs_);
 
                 Df2CommitSegs segs;
                 segs.k[0] = store.layers[(size_t) l].k;
                 segs.v[0] = store.layers[(size_t) l].v;
-                dflash2_kv_commit_batch(kb_, vb_, L.k_norm, meta_.rms_eps, meta_.rope_freq_base, pos_d_ + r0, segs, ring_cap_,
-                                        n, cs_);
+                dflash2_kv_commit_batch(kb_, vb_, L.k_norm, meta_.rms_eps, meta_.rope_freq_base, pos_d_ + r0, segs,
+                                        ring_cap_, n, cs_, meta_.n_head_kv);
             }
         }
         check_cuda("commit_prefill_bf16");
@@ -1236,6 +1276,11 @@ bool QwenDflash2::prefill_ver_rows(int rows, int64_t cell0, std::string& err) {
 
 void QwenDflash2::solo_stage(int k, int n, int store_id, int64_t pos, void* stream) {
     (void) pos;
+    const int W = meta_.hidden_size;
+    const int64_t Q = meta_.q_dim();
+    const int64_t KV = meta_.kv_dim();
+    const int64_t FFN = meta_.ffn_length;
+    const int64_t DYN = meta_.dyn_dim();
     bk::PdlScope pdl(true);
     const wg::Workspace ws{static_cast<float*>(ws_partial_), ws_tickets_, ws_partial_floats_, ws_tickets_n_};
     const wg::Format bb = q8_backbone_ ? wg::Format::Q8 : wg::Format::Nvfp4;
@@ -1244,47 +1289,47 @@ void QwenDflash2::solo_stage(int k, int n, int store_id, int64_t pos, void* stre
     };
 
     if (k == 0) {
-        dflash2_block_inputs_batch(anchor_emb_, mask_emb_, kDf2Block, 1, x_, stream);
-        wg::norm_pack(x_, layers_[0].attn_norm, meta_.rms_eps, kDf2Width, kDf2Block, act_a_, xn_, stream);
+        dflash2_block_inputs_batch(anchor_emb_, mask_emb_, kDf2Block, 1, x_, stream, W);
+        wg::norm_pack(x_, layers_[0].attn_norm, meta_.rms_eps, W, kDf2Block, act_a_, xn_, stream);
     } else {
         const LayerWeights& L = layers_[(size_t) k - 1];
         const float* sc = q8_backbone_ ? nullptr : L.fp4_scale;
-        wg::pack(attn_, kDf2Q, kDf2Q, kDf2Block, act_q_, stream);
+        wg::pack(attn_, Q, Q, kDf2Block, act_q_, stream);
         wg::Call o;
         o.fmt = bb;
-        o.K = kDf2Q;
-        o.m[0] = mat(L.wo, kDf2Width, sc ? sc + 3 : nullptr, z_, kDf2Width);
+        o.K = Q;
+        o.m[0] = mat(L.wo, W, sc ? sc + 3 : nullptr, z_, W);
         wg::gemm(o, act_q_, kDf2Block, ws, stream);
-        dflash2_conv2_add_norm_pack(z_, dyn_, kDf2Dyn, L.base_a, kDf2Block, 1, x_, L.post_norm, meta_.rms_eps, act_a_,
-                                    xn_, stream);
+        dflash2_conv2_add_norm_pack(z_, dyn_, DYN, L.base_a, kDf2Block, 1, x_, L.post_norm, meta_.rms_eps, act_a_,
+                                    xn_, stream, W);
 
         wg::Call cf;
         cf.fmt = wg::Format::Q8;
-        cf.K = kDf2Width;
-        cf.m[0] = mat(L.conv_f, kDf2Dyn, nullptr, dyn_, kDf2Dyn);
+        cf.K = W;
+        cf.m[0] = mat(L.conv_f, DYN, nullptr, dyn_, DYN);
         wg::gemm(cf, act_a_, kDf2Block, ws, stream);
-        dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_f, kDf2Block, 1, act_a_, nullptr, stream);
+        dflash2_conv2_pack(xn_, dyn_, DYN, L.base_f, kDf2Block, 1, act_a_, nullptr, stream, W);
 
         wg::Call gu;
         gu.fmt = bb;
-        gu.K = kDf2Width;
+        gu.K = W;
         gu.n = 2;
         gu.epi = wg::Epilogue::SwiGLU;
-        gu.m[0] = mat(L.gate, kDf2FFN, sc ? sc + 4 : nullptr, nullptr, kDf2FFN);
-        gu.m[1] = mat(L.up, kDf2FFN, sc ? sc + 5 : nullptr, nullptr, kDf2FFN);
+        gu.m[0] = mat(L.gate, FFN, sc ? sc + 4 : nullptr, nullptr, FFN);
+        gu.m[1] = mat(L.up, FFN, sc ? sc + 5 : nullptr, nullptr, FFN);
         gu.act_out = act_h_;
         wg::gemm(gu, act_a_, kDf2Block, ws, stream);
 
         wg::Call dn;
         dn.fmt = bb;
-        dn.K = kDf2FFN;
-        dn.m[0] = mat(L.down, kDf2Width, sc ? sc + 6 : nullptr, z_, kDf2Width);
+        dn.K = FFN;
+        dn.m[0] = mat(L.down, W, sc ? sc + 6 : nullptr, z_, W);
         wg::gemm(dn, act_h_, kDf2Block, ws, stream);
         if (k < meta_.n_layers) {
-            dflash2_conv2_add_norm_pack(z_, dyn_, kDf2Dyn, L.base_f, kDf2Block, 1, x_,
-                                        layers_[(size_t) k].attn_norm, meta_.rms_eps, act_a_, xn_, stream);
+            dflash2_conv2_add_norm_pack(z_, dyn_, DYN, L.base_f, kDf2Block, 1, x_,
+                                        layers_[(size_t) k].attn_norm, meta_.rms_eps, act_a_, xn_, stream, W);
         } else {
-            dflash2_conv2_add(z_, dyn_, kDf2Dyn, L.base_f, kDf2Block, 1, x_, stream);
+            dflash2_conv2_add(z_, dyn_, DYN, L.base_f, kDf2Block, 1, x_, stream, W);
         }
     }
 
@@ -1294,41 +1339,41 @@ void QwenDflash2::solo_stage(int k, int n, int store_id, int64_t pos, void* stre
         const Store& st = stores_[(size_t) store_id];
         wg::Call ca;
         ca.fmt = wg::Format::Q8;
-        ca.K = kDf2Width;
-        ca.m[0] = mat(L.conv_a, kDf2Dyn, nullptr, dyn_, kDf2Dyn);
+        ca.K = W;
+        ca.m[0] = mat(L.conv_a, DYN, nullptr, dyn_, DYN);
         wg::gemm(ca, act_a_, kDf2Block, ws, stream);
-        dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_a, kDf2Block, 1, act_a_, nullptr, stream);
+        dflash2_conv2_pack(xn_, dyn_, DYN, L.base_a, kDf2Block, 1, act_a_, nullptr, stream, W);
 
         wg::Call qkv;
         qkv.fmt = bb;
-        qkv.K = kDf2Width;
+        qkv.K = W;
         qkv.n = 3;
-        qkv.m[0] = mat(L.wq, kDf2Q, sc ? sc + 0 : nullptr, q_, kDf2Q);
-        qkv.m[1] = mat(L.wk, kDf2KV, sc ? sc + 1 : nullptr, kb_, kDf2KV);
-        qkv.m[2] = mat(L.wv, kDf2KV, sc ? sc + 2 : nullptr, vb_, kDf2KV);
+        qkv.m[0] = mat(L.wq, Q, sc ? sc + 0 : nullptr, q_, Q);
+        qkv.m[1] = mat(L.wk, KV, sc ? sc + 1 : nullptr, kb_, KV);
+        qkv.m[2] = mat(L.wv, KV, sc ? sc + 2 : nullptr, vb_, KV);
         wg::gemm(qkv, act_a_, kDf2Block, ws, stream);
 
         Df2BatchKv kv;
         kv.k[0] = st.layers[(size_t) k].k;
         kv.v[0] = st.layers[(size_t) k].v;
         dflash2_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, meta_.rms_eps, meta_.rope_freq_base, meta_d_,
-                                    kDf2Block, 1, qr_, kv, ring_cap_, stream);
+                                    kDf2Block, 1, qr_, kv, ring_cap_, stream, meta_.n_head, meta_.n_head_kv);
         return;
     }
 
     const bool need_f32 = head_->type() == 13;
     dflash2_norm_draft_pack(x_, final_norm_, meta_.rms_eps, kDf2Block, 1, n, act_a_, hq_,
-                            need_f32 ? c_raw_ : nullptr, stream);
-    score_head_cols(head_, hq_, c_raw_, logits_, n_vocab_, n, vhead_scr_, stream);
+                            need_f32 ? c_raw_ : nullptr, stream, W);
+    score_head_cols(head_, W, hq_, c_raw_, logits_, n_vocab_, n, vhead_scr_, stream);
 
     wg::Call sc_call;
     sc_call.fmt = wg::Format::Bf16;
-    sc_call.K = kDf2Width;
+    sc_call.K = W;
     sc_call.m[0] = mat(sel_hidden_, kDf2Rank, nullptr, g_, kDf2Rank);
     wg::gemm(sc_call, act_a_, n, ws, stream);
 
     dflash2_top16(logits_, (int) n_vocab_, meta_.logit_softcap, nullptr, false, nullptr, n, top_scr_, top_scr_bytes_,
-                  cand_, tail_lse_, stream);
+                  cand_, tail_lse_, stream, W);
     dflash2_select(meta_d_, 2, cand_, tail_lse_, g_, sel_pred_, sel_succ_, 1, n, meta_.logit_softcap, ids_m_,
                    kDf2Block, conf_m_, kDf2Block, stream);
 }
@@ -1338,7 +1383,7 @@ void QwenDflash2::solo_forward(int n, int store_id, void* stream) {
     solo_stage(0, n, store_id, 0, stream);
     for (int k = 1; k <= meta_.n_layers; ++k) {
         const Store::LayerKv& c = stores_[(size_t) store_id].layers[(size_t) k - 1];
-        bk::gqa_window_attn_dev(qr_, c.k, c.v, kDf2Heads, kDf2KvHeads, kDf2HeadDim, meta_d_, meta_d_ + 2,
+        bk::gqa_window_attn_dev(qr_, c.k, c.v, meta_.n_head, meta_.n_head_kv, kDf2HeadDim, meta_d_, meta_d_ + 2,
                                 kDf2Block, meta_.sliding_window, ring_cap_, att_scr_, att_cells_, attn_, stream);
         solo_stage(k, n, store_id, 0, stream);
     }
@@ -1454,7 +1499,7 @@ bool QwenDflash2::copy_store(int from, int to, int64_t cells, std::string& err) 
         return false;
     }
     const bc::OnDevice on(device_);
-    const size_t bytes = (size_t) ring_cap_ * kDf2KvHeads * kDf2HeadDim * 2;
+    const size_t bytes = (size_t) ring_cap_ * meta_.kv_dim() * 2;
     const Store& src = stores_[(size_t) from];
     Store& dst = stores_[(size_t) to];
     for (int l = 0; l < meta_.n_layers; ++l) {
@@ -1558,6 +1603,12 @@ bool QwenDflash2::draft_seqs(bc::MtpSeqReq* reqs, int count, std::string& err) {
             return true;
         }
 
+        const int W = meta_.hidden_size;
+        const int64_t Q = meta_.q_dim();
+        const int64_t KV = meta_.kv_dim();
+        const int64_t FFN = meta_.ffn_length;
+        const int64_t DYN = meta_.dyn_dim();
+
         for (int s0 = 0; s0 < B; s0 += max_slots_) {
             const int cn = std::min(max_slots_, B - s0);
             const int R = cn * kDf2Block;
@@ -1580,26 +1631,26 @@ bool QwenDflash2::draft_seqs(bc::MtpSeqReq* reqs, int count, std::string& err) {
             bc::native_embed()->gather_dev(pos_d_ + p_off, cn, anchor_emb_, cs_);
             p_off = 0;
 
-            dflash2_block_inputs_batch(anchor_emb_, mask_emb_, kDf2Block, cn, x_, cs_);
-            wg::norm_pack(x_, layers_[0].attn_norm, meta_.rms_eps, kDf2Width, R, act_a_, xn_, cs_);
+            dflash2_block_inputs_batch(anchor_emb_, mask_emb_, kDf2Block, cn, x_, cs_, W);
+            wg::norm_pack(x_, layers_[0].attn_norm, meta_.rms_eps, W, R, act_a_, xn_, cs_);
 
             for (int l = 0; l < meta_.n_layers; ++l) {
                 const LayerWeights& L = layers_[(size_t) l];
                 const float* sc = q8_backbone_ ? nullptr : L.fp4_scale;
                 wg::Call ca;
                 ca.fmt = wg::Format::Q8;
-                ca.K = kDf2Width;
-                ca.m[0] = mat(L.conv_a, kDf2Dyn, nullptr, dyn_, kDf2Dyn);
+                ca.K = W;
+                ca.m[0] = mat(L.conv_a, DYN, nullptr, dyn_, DYN);
                 wg::gemm(ca, act_a_, R, ws, cs_);
-                dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_a, kDf2Block, cn, act_a_, nullptr, cs_);
+                dflash2_conv2_pack(xn_, dyn_, DYN, L.base_a, kDf2Block, cn, act_a_, nullptr, cs_, W);
 
                 wg::Call qkv;
                 qkv.fmt = bb;
-                qkv.K = kDf2Width;
+                qkv.K = W;
                 qkv.n = 3;
-                qkv.m[0] = mat(L.wq, kDf2Q, sc ? sc + 0 : nullptr, q_, kDf2Q);
-                qkv.m[1] = mat(L.wk, kDf2KV, sc ? sc + 1 : nullptr, kb_, kDf2KV);
-                qkv.m[2] = mat(L.wv, kDf2KV, sc ? sc + 2 : nullptr, vb_, kDf2KV);
+                qkv.m[0] = mat(L.wq, Q, sc ? sc + 0 : nullptr, q_, Q);
+                qkv.m[1] = mat(L.wk, KV, sc ? sc + 1 : nullptr, kb_, KV);
+                qkv.m[2] = mat(L.wv, KV, sc ? sc + 2 : nullptr, vb_, KV);
                 wg::gemm(qkv, act_a_, R, ws, cs_);
 
                 Df2BatchKv kv;
@@ -1619,63 +1670,64 @@ bool QwenDflash2::draft_seqs(bc::MtpSeqReq* reqs, int count, std::string& err) {
                     gsegs[c] = {lk.k, lk.v, p0, kDf2Block, p0 + kDf2Block, win, ring_cap_, block_win};
                 }
                 dflash2_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, meta_.rms_eps, meta_.rope_freq_base,
-                                            meta_d_, kDf2Block, cn, qr_, kv, ring_cap_, cs_);
-                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, cn, att_scr_, max_cells, attn_,
-                                         cs_);
+                                            meta_d_, kDf2Block, cn, qr_, kv, ring_cap_, cs_, meta_.n_head,
+                                            meta_.n_head_kv);
+                bk::gqa_window_attn_segs(qr_, meta_.n_head, meta_.n_head_kv, kDf2HeadDim, gsegs, cn, att_scr_, max_cells,
+                                         attn_, cs_);
 
-                wg::pack(attn_, kDf2Q, kDf2Q, R, act_q_, cs_);
+                wg::pack(attn_, Q, Q, R, act_q_, cs_);
                 wg::Call o;
                 o.fmt = bb;
-                o.K = kDf2Q;
-                o.m[0] = mat(L.wo, kDf2Width, sc ? sc + 3 : nullptr, z_, kDf2Width);
+                o.K = Q;
+                o.m[0] = mat(L.wo, W, sc ? sc + 3 : nullptr, z_, W);
                 wg::gemm(o, act_q_, R, ws, cs_);
-                dflash2_conv2_add_norm_pack(z_, dyn_, kDf2Dyn, L.base_a, kDf2Block, cn, x_, L.post_norm, meta_.rms_eps,
-                                            act_a_, xn_, cs_);
+                dflash2_conv2_add_norm_pack(z_, dyn_, DYN, L.base_a, kDf2Block, cn, x_, L.post_norm, meta_.rms_eps,
+                                            act_a_, xn_, cs_, W);
 
                 wg::Call cf;
                 cf.fmt = wg::Format::Q8;
-                cf.K = kDf2Width;
-                cf.m[0] = mat(L.conv_f, kDf2Dyn, nullptr, dyn_, kDf2Dyn);
+                cf.K = W;
+                cf.m[0] = mat(L.conv_f, DYN, nullptr, dyn_, DYN);
                 wg::gemm(cf, act_a_, R, ws, cs_);
-                dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_f, kDf2Block, cn, act_a_, nullptr, cs_);
+                dflash2_conv2_pack(xn_, dyn_, DYN, L.base_f, kDf2Block, cn, act_a_, nullptr, cs_, W);
 
                 wg::Call gu;
                 gu.fmt = bb;
-                gu.K = kDf2Width;
+                gu.K = W;
                 gu.n = 2;
                 gu.epi = wg::Epilogue::SwiGLU;
-                gu.m[0] = mat(L.gate, kDf2FFN, sc ? sc + 4 : nullptr, nullptr, kDf2FFN);
-                gu.m[1] = mat(L.up, kDf2FFN, sc ? sc + 5 : nullptr, nullptr, kDf2FFN);
+                gu.m[0] = mat(L.gate, FFN, sc ? sc + 4 : nullptr, nullptr, FFN);
+                gu.m[1] = mat(L.up, FFN, sc ? sc + 5 : nullptr, nullptr, FFN);
                 gu.act_out = act_h_;
                 wg::gemm(gu, act_a_, R, ws, cs_);
 
                 wg::Call dn;
                 dn.fmt = bb;
-                dn.K = kDf2FFN;
-                dn.m[0] = mat(L.down, kDf2Width, sc ? sc + 6 : nullptr, z_, kDf2Width);
+                dn.K = FFN;
+                dn.m[0] = mat(L.down, W, sc ? sc + 6 : nullptr, z_, W);
                 wg::gemm(dn, act_h_, R, ws, cs_);
                 if (l + 1 < meta_.n_layers) {
-                    dflash2_conv2_add_norm_pack(z_, dyn_, kDf2Dyn, L.base_f, kDf2Block, cn, x_,
-                                                layers_[(size_t) l + 1].attn_norm, meta_.rms_eps, act_a_, xn_, cs_);
+                    dflash2_conv2_add_norm_pack(z_, dyn_, DYN, L.base_f, kDf2Block, cn, x_,
+                                                layers_[(size_t) l + 1].attn_norm, meta_.rms_eps, act_a_, xn_, cs_, W);
                 } else {
-                    dflash2_conv2_add(z_, dyn_, kDf2Dyn, L.base_f, kDf2Block, cn, x_, cs_);
+                    dflash2_conv2_add(z_, dyn_, DYN, L.base_f, kDf2Block, cn, x_, cs_, W);
                 }
             }
 
             const int D_rows = cn * n_max;
             const bool need_f32 = head_->type() == 13;
             dflash2_norm_draft_pack(x_, final_norm_, meta_.rms_eps, kDf2Block, cn, n_max, act_a_, hq_,
-                                    need_f32 ? c_raw_ : nullptr, cs_);
-            score_head_cols(head_, hq_, c_raw_, logits_, n_vocab_, D_rows, vhead_scr_, cs_);
+                                    need_f32 ? c_raw_ : nullptr, cs_, W);
+            score_head_cols(head_, W, hq_, c_raw_, logits_, n_vocab_, D_rows, vhead_scr_, cs_);
 
             wg::Call sc_call;
             sc_call.fmt = wg::Format::Bf16;
-            sc_call.K = kDf2Width;
+            sc_call.K = W;
             sc_call.m[0] = mat(sel_hidden_, kDf2Rank, nullptr, g_, kDf2Rank);
             wg::gemm(sc_call, act_a_, D_rows, ws, cs_);
 
             dflash2_top16(logits_, (int) n_vocab_, meta_.logit_softcap, nullptr, false, nullptr, D_rows, top_scr_,
-                          top_scr_bytes_, cand_, tail_lse_, cs_);
+                          top_scr_bytes_, cand_, tail_lse_, cs_, W);
             dflash2_select(meta_d_, 2, cand_, tail_lse_, g_, sel_pred_, sel_succ_, cn, n_max, meta_.logit_softcap,
                            ids_m_, n_max, conf_m_, n_max, cs_);
             (void) cudaStreamQuery(cs_);

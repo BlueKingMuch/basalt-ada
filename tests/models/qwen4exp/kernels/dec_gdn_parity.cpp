@@ -273,10 +273,10 @@ bool parity_gdnf(cudaStream_t s) {
     for (const auto& cb : combos) {
         Layer L = make_layer(cb[0], cb[1], cb[2], rng);
         const std::vector<float> st0 = down(L.state, (size_t) S * HV * S + (size_t) C * 3);
-        float* x = upload(randn((size_t) kVerifyMaxT * N, 1.f, rng));
+        float* x = upload(randn((size_t) kVerifySegMaxT * N, 1.f, rng));
         clear(w8, s);
-        run_gdnf(L, x, w8, kVerifyMaxT, s);
-        for (int T = 1; T <= kVerifyMaxT; ++T) {
+        run_gdnf(L, x, w8, kVerifySegMaxT, s);
+        for (int T = 1; T <= kVerifySegMaxT; ++T) {
             clear(r, s); clear(n, s);
             run_ref(L, x, r, T, s);
             run_gdnf(L, x, n, T, s);
@@ -420,8 +420,8 @@ bool parity_seg(cudaStream_t s) {
             std::vector<int> T(nseg), keep(nseg), row0(nseg);
             int R = 0, tmax = 1;
             for (int k = 0; k < nseg; ++k) {
-                T[k] = trial == 0 ? 1 : 1 + (int) (rng() % kVerifyMaxT);
-                if (trial == 2 && k % 2) T[k] = kVerifyMaxT;
+                T[k] = trial == 0 ? 1 : 1 + (int) (rng() % kVerifySegMaxT);
+                if (trial == 2 && k % 2) T[k] = kVerifySegMaxT;
                 keep[k] = trial == 0 ? 1 : (int) (rng() % (T[k] + 1));
                 row0[k] = R;
                 R += T[k];
@@ -651,6 +651,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
     ok = ok && std::isfinite(branch_error) && branch_error < 1e-3;
     // Zero-padding the gate projections preserves the inputs while exercising the dense model's wider kernel.
     constexpr int DenseH = 5120;
+    if (dec_gdn_rec_supported(DenseH)) {
     std::vector<uint16_t> wide_wa((size_t) HV * DenseH), wide_wb(wide_wa.size());
     const auto old_wa = down(L.wa, (size_t) HV * N), old_wb = down(L.wb, (size_t) HV * N);
     for (int row = 0; row < HV; ++row) {
@@ -736,6 +737,7 @@ bool parity_wide(cudaStream_t s, bool timing) {
     ok = ok && std::isfinite(full_error) && full_error < 1e-3;
     wa = L.wa; wb = L.wb; rec_x = d_x; embed_width = N;
     CK(cudaFree(d_wa)); CK(cudaFree(d_wb)); CK(cudaFree(d_wide_x));
+    }
     CK(cudaFree(tree_parent));
     tree_parent = nullptr;
     // a segment of W rows beside one of 5, against each alone

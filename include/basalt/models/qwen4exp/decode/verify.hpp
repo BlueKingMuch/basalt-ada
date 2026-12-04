@@ -136,8 +136,14 @@ public:
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
     /// Residency-biased routing: see `kernels::route_prior_top10` (0 = off).
     void set_route_prior(float lambda) { route_prior_ = lambda; }
-    /// DFlash 2 target feature tap (layers 6, 16, 26, 36, 46 stream mean of R'): call before init.
-    void set_df2_tap(bool on) { df2_tap_on_ = on; if (next_) next_->set_df2_tap(on); }
+    /// DFlash 2 target feature tap (stream mean of R' at each target_layer + 1): call before init.
+    void set_df2_tap(bool on, const std::vector<int>& targets = {}) {
+        df2_tap_on_ = on;
+        if (targets.size() == 5) {
+            for (size_t k = 0; k < 5; ++k) df2_targets_[k] = targets[k];
+        }
+        if (next_) next_->set_df2_tap(on, targets);
+    }
     const float* df2_tap() const { return df2_tap_; }
     int64_t df2_tap_stride_rows() const { return max_t_; }
     /// What the routing changes did since the start, one line each; empty when none applied.
@@ -785,6 +791,7 @@ private:
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
     bool df2_tap_on_ = false;
+    std::array<int, 5> df2_targets_ = {5, 15, 25, 35, 45};
     float* df2_tap_ = nullptr;
 };
 

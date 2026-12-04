@@ -22,7 +22,21 @@ namespace {
 constexpr int QK = 256, Q8K = 32, WARP = 32;
 constexpr int VT = 4;      // virtual threads per lane: native_mmvq's four warps of one row
 constexpr int WPB = 8;     // warps (rows in flight) per block
-constexpr int BPR = 10;    // Q6_K blocks per row (n_in 2560)
+
+// Last validated head input dimension (2048 or 2560) for legacy n_in-less pack/size entry points.
+std::atomic<int> g_q6k_nin{2560};
+constexpr bool valid_q6k_nin(int n_in) { return n_in == 2048 || n_in == 2560; }
+
+__device__ constexpr int q6k_kb(int bpr, int c) {
+    constexpr int kb10[10] = {0, 4, 8, 1, 5, 9, 2, 6, 3, 7};
+    constexpr int kb8[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+    return bpr == 8 ? kb8[c] : kb10[c];
+}
+__device__ constexpr int q6k_vt(int bpr, int c) {
+    constexpr int vt10[10] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
+    constexpr int vt8[8] = {0, 0, 1, 1, 2, 2, 3, 3};
+    return bpr == 8 ? vt8[c] : vt10[c];
+}
 
 struct Q6KBlock {
     uint8_t ql[128];
@@ -125,26 +139,24 @@ struct Top {
     }
 };
 
-// Lane L stands for native_mmvq's threads L, L+32, L+64, L+96, whose blocks are kbx = v, v + 4, v + 8 (v = tid / 32);
+// Lane L stands for native_mmvq's threads L, L+32, L+64, L+96, whose blocks are kbx = v, v + 4, ... (v = tid / 32);
 // their sums are added in the cross-warp order before the same xor tree.  The next row's weights are loaded while
 // this one is computed.
-template <int NC, bool TOP = false>
+template <int NC, int BPR, bool TOP = false>
 __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const int2* const* xc, float* __restrict__ y,
                                          int n_out, int row0, int stride, int lane, Top* top = nullptr,
                                          const int32_t* __restrict__ map = nullptr) {
-    constexpr int kb[BPR] = {0, 4, 8, 1, 5, 9, 2, 6, 3, 7};
-    constexpr int vt[BPR] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
     W6 cur[BPR];
     if (row0 < n_out) {
 #pragma unroll
-        for (int c = 0; c < BPR; ++c) cur[c] = q6_load(w + (size_t) row0 * BPR + kb[c], lane);
+        for (int c = 0; c < BPR; ++c) cur[c] = q6_load(w + (size_t) row0 * BPR + q6k_kb(BPR, c), lane);
     }
     for (int row = row0; row < n_out; row += stride) {
         const int nrow = row + stride;
         W6 nxt[BPR];
         if (nrow < n_out) {
 #pragma unroll
-            for (int c = 0; c < BPR; ++c) nxt[c] = q6_load(w + (size_t) nrow * BPR + kb[c], lane);
+            for (int c = 0; c < BPR; ++c) nxt[c] = q6_load(w + (size_t) nrow * BPR + q6k_kb(BPR, c), lane);
         }
         float p[VT][NC];
 #pragma unroll
@@ -154,7 +166,8 @@ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const i
 #pragma unroll
         for (int c = 0; c < BPR; ++c)
 #pragma unroll
-            for (int j = 0; j < NC; ++j) p[vt[c]][j] += q6_apply(cur[c], xc[j], kb[c] * (QK / Q8K), lane);
+            for (int j = 0; j < NC; ++j)
+                p[q6k_vt(BPR, c)][j] += q6_apply(cur[c], xc[j], q6k_kb(BPR, c) * (QK / Q8K), lane);
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
             float t = p[0][j];
@@ -173,12 +186,11 @@ __device__ __forceinline__ void q6k_rows(const Q6KBlock* __restrict__ w, const i
     }
 }
 
-constexpr int XBLK = BPR * QK / Q8K;   // q8_1 blocks per column
-
-template <int NC>
+template <int NC, int BPR>
 __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __restrict__ w,
                                                               const Q81Block* __restrict__ x, float* __restrict__ y,
                                                               int n_out) {
+    constexpr int XBLK = BPR * QK / Q8K;   // q8_1 blocks per column
     extern __shared__ __align__(16) int2 xe[];
     for (int i = threadIdx.x; i < NC * XBLK * 8; i += blockDim.x) {
         const int b = i / 8, pos = i % 8;
@@ -192,17 +204,19 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_kernel(const Q6KBlock* __
 #pragma unroll
     for (int j = 0; j < NC; ++j) xc[j] = xe + (size_t) j * XBLK * 8;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    q6k_rows<NC>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
+    q6k_rows<NC, BPR>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane);
 }
 
-// One column, n_in 2560: the logits, and the argmax (first on ties) with its softmax probability over all rows,
+// One column (n_in 2048 or 2560): the logits, and the argmax (first on ties) with its softmax probability over all rows,
 // by block partials and the last block's merge; `map` turns the row into a token id.
+template <int BPR>
 __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBlock* __restrict__ w,
                                                                    const Q81Block* __restrict__ x,
                                                                    float* __restrict__ y, int n_out,
                                                                    const int32_t* __restrict__ map, int* __restrict__ out_id,
                                                                    float* __restrict__ out_prob, float* __restrict__ part,
                                                                    unsigned* __restrict__ count) {
+    constexpr int XBLK = BPR * QK / Q8K;
     __shared__ __align__(16) int2 xe[XBLK * 8];
     __shared__ Top wt[WPB];
     __shared__ bool last;
@@ -218,7 +232,7 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     Top top;
     top.init();
-    q6k_rows<1, true>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane, &top, map);
+    q6k_rows<1, BPR, true>(w, xc, y, n_out, blockIdx.x * WPB + warp, gridDim.x * WPB, lane, &top, map);
     if (lane == 0) wt[warp] = top;
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -261,8 +275,9 @@ __global__ void __launch_bounds__(WPB * WARP) q6k_head_top1_kernel(const Q6KBloc
     }
 }
 
-template <int NC>
+template <int NC, int BPR>
 void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s) {
+    constexpr int XBLK = BPR * QK / Q8K;
     // one resident wave: every warp walks rows with the grid's stride
     static int grid_max[64] = {};
     static std::atomic<bool> ready[64];
@@ -271,40 +286,40 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
     if (!ready[dev].load(std::memory_order_acquire)) {
         std::lock_guard<std::mutex> lk(opt_in_mutex());
         if (!ready[dev].load(std::memory_order_relaxed)) {
-            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
+            opt_in_check(cudaFuncSetAttribute(q6k_head_kernel<NC, BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem),
                          "q6k_head");
             int sms = 0, per_sm = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC>, WPB * WARP, smem);
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_kernel<NC, BPR>, WPB * WARP, smem);
             grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
             ready[dev].store(true, std::memory_order_release);
         }
     }
     const long long want = ((long long) n_out + WPB - 1) / WPB;
     const unsigned grid = (unsigned) (want < grid_max[dev] ? want : grid_max[dev]);
-    q6k_head_kernel<NC><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out);
+    q6k_head_kernel<NC, BPR><<<grid, WPB * WARP, smem, s>>>((const Q6KBlock*) w, (const Q81Block*) x, y, n_out);
 }
 
 // ---- the 2-bit copy and the two-stage argmax (head_proxy.cuh)
 
-constexpr int kProxyIn = 2560;   // the copy's row width
-
 // The approximate pass over the 2-bit copy, a tile of 32 rows a block (head_proxy.cuh).
+template <int BPR>
 __global__ void __launch_bounds__(128) proxy_score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                                                          const px::X81* __restrict__ x, int n_rows,
                                                          const int32_t* __restrict__ map, float2* __restrict__ cand,
                                                          float2* __restrict__ part) {
+    constexpr int kProxyIn = BPR * QK;
     __shared__ px::ScoreShared<kProxyIn> sh;
     px::score_tile<kProxyIn, true>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
 }
 
 // One row's logit by one warp, in q6k_rows' order (the same bits as its one-column result).
+template <int BPR>
 __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, const int2* __restrict__ x, int lane) {
-    constexpr int kb[BPR] = {0, 4, 8, 1, 5, 9, 2, 6, 3, 7};
-    constexpr int vt[BPR] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
     float p[VT] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-    for (int c = 0; c < BPR; ++c) p[vt[c]] += q6_apply(q6_load(w + kb[c], lane), x, kb[c] * (QK / Q8K), lane);
+    for (int c = 0; c < BPR; ++c)
+        p[q6k_vt(BPR, c)] += q6_apply(q6_load(w + q6k_kb(BPR, c), lane), x, q6k_kb(BPR, c) * (QK / Q8K), lane);
     float t = p[0];
 #pragma unroll
     for (int v = 1; v < VT; ++v) t += p[v];
@@ -313,12 +328,14 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
 
 // One thread per 32-weight group: the group's dequantized Q6_K values to the 2-bit copy (copy row r from weight row
 // rows[r] when `rows` is given, else row r).
+template <int BPR>
 __global__ void q6k_proxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t row0, int64_t n,
                                       uint4* __restrict__ wq, uint16_t* __restrict__ sc, const int32_t* __restrict__ rows) {
+    constexpr int G = BPR * 8;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 80) return;
-    const int64_t row = row0 + i / 80;
-    const int g = (int) (i % 80);
+    if (i >= n * G) return;
+    const int64_t row = row0 + i / G;
+    const int g = (int) (i % G);
     const int64_t wr = rows != nullptr ? (int64_t) rows[row] : row;
     const Q6KBlock* b = q6 + (size_t) wr * BPR + g / 8;
     const float d = __half2float(b->d);
@@ -330,17 +347,19 @@ __global__ void q6k_proxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t r
         const int hi = (b->qh[32 * h + ll] >> (2 * quarter)) & 3;
         w[l] = d * (float) b->scales[8 * h + ll / 16 + 2 * quarter] * (float) ((lo | (hi << 4)) - 32);
     }
-    px::pack_group<kProxyIn, true>(w, row, g, wq, sc);
+    px::pack_group<BPR * QK, true>(w, row, g, wq, sc);
 }
 
 // One block: the rows near the best approximate score are scored exactly (a warp per row), the exact best is the pick.
 // `by_map`: w is the whole head and row r is w's row map[r].
+template <int BPR>
 __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __restrict__ w,
                                                               const Q81Block* __restrict__ x, int n_tiles,
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
                                                               float* __restrict__ out_prob, int by_map) {
+    constexpr int XBLK = BPR * QK / Q8K;
     __shared__ __align__(16) int2 xe[XBLK * 8];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -357,7 +376,7 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
     if (n == 0) return;
     for (int c = warp; c < n; c += 16) {
         const int r = f.list[c];
-        const float y = q6k_row_one(w + (size_t) (by_map ? __ldg(map + r) : r) * BPR, xe, lane);
+        const float y = q6k_row_one<BPR>(w + (size_t) (by_map ? __ldg(map + r) : r) * BPR, xe, lane);
         if (lane == 0) f.ex[c] = y;
     }
     __syncthreads();
@@ -371,7 +390,6 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
 // an m16n8k32 A fragment (word k: group 4q+k), then per row pair (g, g + 8) a uint4 of four half2 scales.  Word k of
 // lane (g, t) holds the levels of rows g and g + 8 at k-offsets 4t..4t+3 and 16+4t..16+4t+3: register r of the
 // fragment is (word >> 2r) & 0x03030303.
-constexpr int VQ = 20;               // group quads per row
 constexpr int VHIST = 1024;          // bins per column of the block-maximum histogram
 constexpr float VBIN = 8.0f;         // bins per logit unit, centred on zero
 constexpr int VRESCORE = 512;        // threads of a rescoring block
@@ -380,7 +398,8 @@ constexpr float VDELTA = 4.0f;       // rescored: within this of the column's 64
 constexpr int VKEEP = 64;            // the sampler's widest list
 
 __host__ __device__ inline size_t vtiles(int64_t n) { return (size_t) (n / 16); }
-__host__ __device__ inline size_t vlevels_bytes(int64_t n) { return vtiles(n) * VQ * 32 * 16; }
+template <int BPR>
+__host__ __device__ inline size_t vlevels_bytes(int64_t n) { return vtiles(n) * (2 * BPR) * 32 * 16; }
 
 struct VScratch {   // the scoring kernel's last block leaves its part zeroed for the next call
     unsigned hist[16][VHIST];
@@ -396,12 +415,14 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint
 
 // One thread per (row, group): the group's dequantized Q6_K values fitted as head_proxy.cuh fits them, its levels
 // or-ed into the zeroed copy.
+template <int BPR>
 __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t n, uint32_t* __restrict__ wq,
                                        __half* __restrict__ sc) {
+    constexpr int G = BPR * 8, VQ = BPR * 2;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 80) return;
-    const int64_t row = i / 80;
-    const int g = (int) (i % 80);
+    if (i >= n * G) return;
+    const int64_t row = i / G;
+    const int g = (int) (i % G);
     const Q6KBlock* b = q6 + (size_t) row * BPR + g / 8;
     const float d = __half2float(b->d);
     float w[32];
@@ -426,37 +447,39 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
     sc[(((tile * VQ + q) * 8 + gg) * 4 + k) * 2 + hi8] = hs;
 }
 
-// Approximate logits of every row into y, persistent blocks of four warps; warp w holds groups 20w..20w+19 of every
+// Approximate logits of every row into y, persistent blocks of four warps; warp w holds groups GW*w..GW*w+GW-1 of every
 // tile (its column fragments stay in registers) and the block adds the four partial sums in warp order.  Each block
 // adds its per-column maximum to the histogram.
-template <int NC>
+template <int NC, int BPR>
 __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict__ wq, const uint4* __restrict__ sc,
                                                          const Q81Block* __restrict__ x, float* __restrict__ y,
                                                          int n_out, VScratch* __restrict__ vs,
                                                          const int* __restrict__ col_from) {
+    constexpr int G = BPR * 8, VQ = BPR * 2, QW = VQ / 4, GW = G / 4;
+    static_assert(VQ % 4 == 0 && GW == 4 * QW);
     constexpr int CG = (NC + 7) / 8;
     constexpr int MC = 8 * CG;
-    __shared__ float4 xf[80][4 * CG];   // per group and column pair: the two scales, then -1.5 x scale x sum of q
+    __shared__ float4 xf[G][4 * CG];    // per group and column pair: the two scales, then -1.5 x scale x sum of q
     __shared__ float red[4][16][MC + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int n_tiles = n_out / 16;
     int tile = blockIdx.x;
-    uint4 cw[5], cs[5];
+    uint4 cw[QW], cs[QW];
     if (tile < n_tiles) {
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {   // constant data: read before the wait
-            cw[j] = __ldcs(wq + ((size_t) tile * VQ + warp * 5 + j) * 32 + lane);
-            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * 5 + j) * 8 + g);
+        for (int j = 0; j < QW; ++j) {   // constant data: read before the wait
+            cw[j] = __ldcs(wq + ((size_t) tile * VQ + warp * QW + j) * 32 + lane);
+            cs[j] = __ldcs(sc + ((size_t) tile * VQ + warp * QW + j) * 8 + g);
         }
     }
     pdl_wait();
     // no column's pick is used: every block leaves at once (no histogram entry, so the scratch stays clear)
     if (col_from != nullptr && *(volatile const int*) col_from >= NC) return;
-    for (int i = tid; i < 80 * MC; i += 128) {
+    for (int i = tid; i < G * MC; i += 128) {
         const int grp = i / MC, col = i % MC;
         float dd = 0.0f, xs = 0.0f;
         if (col < NC) {
-            const Q81Block* b = x + (size_t) col * 80 + grp;
+            const Q81Block* b = x + (size_t) col * G + grp;
             const int* q = reinterpret_cast<const int*>(b->qs);
             int sum = 0;
 #pragma unroll
@@ -468,15 +491,15 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
         f[col & 1] = dd;
         f[2 + (col & 1)] = xs;
     }
-    uint32_t bf[CG][20][2];
+    uint32_t bf[CG][GW][2];
 #pragma unroll
     for (int cg = 0; cg < CG; ++cg) {
         const int col = 8 * cg + g;
 #pragma unroll
-        for (int j = 0; j < 20; ++j) {
-            const int grp = warp * 20 + j;
+        for (int j = 0; j < GW; ++j) {
+            const int grp = warp * GW + j;
             if (col < NC) {
-                const int* q = reinterpret_cast<const int*>(x[(size_t) col * 80 + grp].qs);
+                const int* q = reinterpret_cast<const int*>(x[(size_t) col * G + grp].qs);
                 bf[cg][j][0] = (uint32_t) __ldg(q + t);
                 bf[cg][j][1] = (uint32_t) __ldg(q + 4 + t);
             } else {
@@ -491,19 +514,19 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
     for (int cg = 0; cg < CG; ++cg) vmax[cg] = __int_as_float(0xff800000);
     for (; tile < n_tiles; tile += gridDim.x) {
         const int nt = tile + gridDim.x;
-        uint4 nw[5], ns[5];
+        uint4 nw[QW], ns[QW];
         if (nt < n_tiles) {
 #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * 5 + j) * 32 + lane);
-                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * 5 + j) * 8 + g);
+            for (int j = 0; j < QW; ++j) {
+                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * QW + j) * 32 + lane);
+                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QW + j) * 8 + g);
             }
         }
         float acc[CG][4];
 #pragma unroll
         for (int cg = 0; cg < CG; ++cg) acc[cg][0] = acc[cg][1] = acc[cg][2] = acc[cg][3] = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
+        for (int j = 0; j < QW; ++j) {
             const uint32_t ww[4] = {cw[j].x, cw[j].y, cw[j].z, cw[j].w};
             const uint32_t ss[4] = {cs[j].x, cs[j].y, cs[j].z, cs[j].w};
 #pragma unroll
@@ -516,7 +539,7 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
                 for (int cg = 0; cg < CG; ++cg) {
                     int c[4];
                     mma_s8(c, a, bf[cg][jj][0], bf[cg][jj][1]);
-                    const float4 f = xf[warp * 20 + jj][4 * cg + t];
+                    const float4 f = xf[warp * GW + jj][4 * cg + t];
                     acc[cg][0] += s2.x * fmaf(f.x, (float) c[0], f.z);
                     acc[cg][1] += s2.x * fmaf(f.y, (float) c[1], f.w);
                     acc[cg][2] += s2.y * fmaf(f.x, (float) c[2], f.z);
@@ -543,7 +566,7 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
         }
         __syncthreads();
 #pragma unroll
-        for (int j = 0; j < 5; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        for (int j = 0; j < QW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
     }
     // the block's column maxima (16 lanes per column) into the histogram
 #pragma unroll
@@ -604,10 +627,12 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
 // rows and lists its rows in shared memory; whenever another scan step could overflow the list, and at the end, the
 // block's warps rescore the list, a warp per (row, column).  Every listed row is rescored whatever the count, so a
 // column's rows are the same bits at every window width.
+template <int BPR>
 __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* __restrict__ w,
                                                            const Q81Block* __restrict__ x, float* __restrict__ y,
                                                            int n_out, int ncols, const VScratch* __restrict__ vs,
                                                            const int* __restrict__ col_from) {
+    constexpr int XBLK = BPR * QK / Q8K;
     extern __shared__ __align__(16) int2 xv[];   // the columns' q8_1 values, then the block's list
     uint32_t* list = reinterpret_cast<uint32_t*>(xv + (size_t) ncols * XBLK * 8);
     __shared__ float thr[16];
@@ -666,7 +691,7 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
             for (unsigned c = (unsigned) warp; c < n; c += VRESCORE / 32) {
                 const uint32_t e = list[c];
                 const int row = (int) (e & 0x3ffffu), cc = (int) (e >> 18);
-                const float v = q6k_row_one(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
+                const float v = q6k_row_one<BPR>(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
                 if (lane == 0) y[(size_t) cc * n_out + row] = v;
             }
             __syncthreads();
@@ -676,10 +701,14 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
     }
 }
 
-size_t vrescore_smem(int ncols) { return (size_t) ncols * XBLK * 8 * sizeof(int2) + VLIST * sizeof(uint32_t); }
+template <int BPR>
+size_t vrescore_smem(int ncols) {
+    return (size_t) ncols * (BPR * QK / Q8K) * 8 * sizeof(int2) + VLIST * sizeof(uint32_t);
+}
 
 // One grid size for every column count: the blocks' rows, so their maxima and the thresholds, and with them which rows
 // are exact, do not depend on the window's width.
+template <int BPR>
 int vscore_grid(int n_out) {
     static std::atomic<int> grid_max[64];
     int dev = 0;
@@ -688,7 +717,7 @@ int vscore_grid(int n_out) {
     if (gm == 0) {
         int sms = 0, per_sm = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_vscore_kernel<8>, 128, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_vscore_kernel<8, BPR>, 128, 0);
         gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
         grid_max[dev].store(gm, std::memory_order_release);
     }
@@ -696,24 +725,19 @@ int vscore_grid(int n_out) {
     return tiles < gm ? tiles : gm;
 }
 
-template <int NC>
+template <int NC, int BPR>
 void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScratch* vs, const int* col_from,
                    cudaStream_t s) {
-    const unsigned grid = (unsigned) vscore_grid(n_out);
+    const unsigned grid = (unsigned) vscore_grid<BPR>(n_out);
     const uint4* wq = (const uint4*) proxy;
-    const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes(n_out));
-    launch_pdl(q6k_vscore_kernel<NC>, dim3(grid), dim3(128), 0, s, wq, sc, (const Q81Block*) x, y, n_out, vs, col_from);
+    const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes<BPR>(n_out));
+    launch_pdl(q6k_vscore_kernel<NC, BPR>, dim3(grid), dim3(128), 0, s, wq, sc, (const Q81Block*) x, y, n_out, vs,
+               col_from);
 }
 
-}  // namespace
-
-bool q6k_head_supported(int n_in, int ncols) { return n_in == BPR * QK && ncols >= 1 && ncols <= 12; }
-
-size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
-
-bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int32_t* map,
-                   int* out_id, float* out_prob, void* scratch, void* stream) {
-    if (n_in != BPR * QK || n_out <= 0 || !weights || !x_q8_1 || !y || !out_id || !out_prob || !scratch) return false;
+template <int BPR>
+void top1_launch(const void* weights, const void* x_q8_1, float* y, int n_out, const int32_t* map, int* out_id,
+                 float* out_prob, void* scratch, cudaStream_t s) {
     static std::atomic<int> grid_max[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
@@ -721,7 +745,7 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
     if (gm == 0) {
         int sms = 0, per_sm = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_top1_kernel, WPB * WARP, 0);
+        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_head_top1_kernel<BPR>, WPB * WARP, 0);
         gm = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
         if (gm > 4096) gm = 4096;
         grid_max[dev].store(gm, std::memory_order_release);
@@ -730,9 +754,85 @@ bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, 
     const unsigned grid = (unsigned) (want < gm ? want : gm);
     float* part = (float*) scratch;
     unsigned* count = (unsigned*) ((char*) scratch + 4096 * 3 * sizeof(float));
-    q6k_head_top1_kernel<<<grid, WPB * WARP, 0, (cudaStream_t) stream>>>((const Q6KBlock*) weights,
-                                                                         (const Q81Block*) x_q8_1, y, n_out, map, out_id,
-                                                                         out_prob, part, count);
+    q6k_head_top1_kernel<BPR><<<grid, WPB * WARP, 0, s>>>((const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out,
+                                                          map, out_id, out_prob, part, count);
+}
+
+template <int BPR>
+void head_mmvq_bpr(const void* weights, const void* x_q8_1, float* y, int n_out, int ncols, cudaStream_t s) {
+    switch (ncols) {
+        case 1: launch_nc<1, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 2: launch_nc<2, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 3: launch_nc<3, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 4: launch_nc<4, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 5: launch_nc<5, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 6: launch_nc<6, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 7: launch_nc<7, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 8: launch_nc<8, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 9: launch_nc<9, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 10: launch_nc<10, BPR>(weights, x_q8_1, y, n_out, s); break;
+        case 11: launch_nc<11, BPR>(weights, x_q8_1, y, n_out, s); break;
+        default: launch_nc<12, BPR>(weights, x_q8_1, y, n_out, s); break;
+    }
+}
+
+template <int BPR>
+void vhead_bpr(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_out, int ncols,
+               VScratch* vs, const int* col_from, cudaStream_t s) {
+    switch (ncols) {
+        case 1: vscore_launch<1, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 2: vscore_launch<2, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 3: vscore_launch<3, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 4: vscore_launch<4, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 5: vscore_launch<5, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 6: vscore_launch<6, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 7: vscore_launch<7, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 8: vscore_launch<8, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 9: vscore_launch<9, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 10: vscore_launch<10, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 11: vscore_launch<11, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 12: vscore_launch<12, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 13: vscore_launch<13, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 14: vscore_launch<14, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        case 15: vscore_launch<15, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+        default: vscore_launch<16, BPR>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
+    }
+    static int sms[64] = {};
+    static std::atomic<bool> ready[64];
+    const int dev = opt_in_device("q6k_vhead");
+    if (!ready[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!ready[dev].load(std::memory_order_relaxed)) {
+            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+            opt_in_check(cudaFuncSetAttribute(q6k_vrescore_kernel<BPR>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                              (int) vrescore_smem<BPR>(16)),
+                         "q6k_vhead");
+            if (sms[dev] <= 0) sms[dev] = 1;
+            ready[dev].store(true, std::memory_order_release);
+        }
+    }
+    launch_pdl(q6k_vrescore_kernel<BPR>, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem<BPR>(ncols), s,
+               (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+}
+
+}  // namespace
+
+bool q6k_head_supported(int n_in, int ncols) {
+    if (!valid_q6k_nin(n_in) || ncols < 1 || ncols > 12) return false;
+    g_q6k_nin.store(n_in, std::memory_order_relaxed);
+    return true;
+}
+
+size_t q6k_head_top1_scratch_bytes() { return 4096 * 3 * sizeof(float) + 256; }
+
+bool q6k_head_top1(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, const int32_t* map,
+                   int* out_id, float* out_prob, void* scratch, void* stream) {
+    if (!valid_q6k_nin(n_in) || n_out <= 0 || !weights || !x_q8_1 || !y || !out_id || !out_prob || !scratch)
+        return false;
+    g_q6k_nin.store(n_in, std::memory_order_relaxed);
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) top1_launch<8>(weights, x_q8_1, y, n_out, map, out_id, out_prob, scratch, s);
+    else top1_launch<10>(weights, x_q8_1, y, n_out, map, out_id, out_prob, scratch, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_head_top1: %s", cudaGetErrorString(e));
@@ -747,20 +847,8 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
         std::exit(1);
     }
     const auto s = (cudaStream_t) stream;
-    switch (ncols) {
-        case 1: launch_nc<1>(weights, x_q8_1, y, n_out, s); break;
-        case 2: launch_nc<2>(weights, x_q8_1, y, n_out, s); break;
-        case 3: launch_nc<3>(weights, x_q8_1, y, n_out, s); break;
-        case 4: launch_nc<4>(weights, x_q8_1, y, n_out, s); break;
-        case 5: launch_nc<5>(weights, x_q8_1, y, n_out, s); break;
-        case 6: launch_nc<6>(weights, x_q8_1, y, n_out, s); break;
-        case 7: launch_nc<7>(weights, x_q8_1, y, n_out, s); break;
-        case 8: launch_nc<8>(weights, x_q8_1, y, n_out, s); break;
-        case 9: launch_nc<9>(weights, x_q8_1, y, n_out, s); break;
-        case 10: launch_nc<10>(weights, x_q8_1, y, n_out, s); break;
-        case 11: launch_nc<11>(weights, x_q8_1, y, n_out, s); break;
-        default: launch_nc<12>(weights, x_q8_1, y, n_out, s); break;
-    }
+    if (n_in == 2048) head_mmvq_bpr<8>(weights, x_q8_1, y, n_out, ncols, s);
+    else head_mmvq_bpr<10>(weights, x_q8_1, y, n_out, ncols, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_head_mmvq: %s", cudaGetErrorString(e));
@@ -769,11 +857,23 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
 }
 
 void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
-                    const int32_t* rows) {
+                    const int32_t* rows, int n_in) {
     if (n <= 0) return;
-    const int64_t total = n * 80;
-    q6k_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
-        (const Q6KBlock*) q6k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, kProxyIn), rows);
+    if (!valid_q6k_nin(n_in)) {
+        basalt::log::error("basalt", "q6k_proxy_pack: unsupported n_in %d", n_in);
+        std::exit(1);
+    }
+    g_q6k_nin.store(n_in, std::memory_order_relaxed);
+    const int64_t total = n * (n_in / 32);
+    const unsigned grid = (unsigned) ((total + 127) / 128);
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) {
+        q6k_proxy_pack_kernel<8><<<grid, 128, 0, s>>>(
+            (const Q6KBlock*) q6k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, 2048), rows);
+    } else {
+        q6k_proxy_pack_kernel<10><<<grid, 128, 0, s>>>(
+            (const Q6KBlock*) q6k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, 2560), rows);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_proxy_pack: %s", cudaGetErrorString(e));
@@ -781,20 +881,37 @@ void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, 
     }
 }
 
+void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
+                    const int32_t* rows) {
+    q6k_proxy_pack(q6k_rows, row0, n, proxy, n_cap, stream, rows, g_q6k_nin.load(std::memory_order_relaxed));
+}
+
 bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
-                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map) {
-    if (n_rows <= 0 || n_rows > n_cap || !proxy || !q6k_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
+                    int n_in) {
+    if (!valid_q6k_nin(n_in) || n_rows <= 0 || n_rows > n_cap || !proxy || !q6k_rows || !x_q8_1 || !map || !out_id ||
+        !out_prob || !scratch)
         return false;
+    g_q6k_nin.store(n_in, std::memory_order_relaxed);
     const int tiles = (int) px::tiles(n_rows);
     const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, kProxyIn);
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, n_in);
     float2* cand = (float2*) scratch;
     float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(proxy_score_kernel, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
-               (const px::X81*) x_q8_1, n_rows, map, cand, part);
-    launch_pdl(q6k_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const Q6KBlock*) q6k_rows,
-               (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0);
+    const auto s = (cudaStream_t) stream;
+    if (n_in == 2048) {
+        launch_pdl(proxy_score_kernel<8>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
+                   n_rows, map, cand, part);
+        launch_pdl(q6k_proxy_final_kernel<8>, dim3(1), dim3(512), 0, s, (const Q6KBlock*) q6k_rows,
+                   (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
+                   rows_by_map ? 1 : 0);
+    } else {
+        launch_pdl(proxy_score_kernel<10>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc, (const px::X81*) x_q8_1,
+                   n_rows, map, cand, part);
+        launch_pdl(q6k_proxy_final_kernel<10>, dim3(1), dim3(512), 0, s, (const Q6KBlock*) q6k_rows,
+                   (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
+                   rows_by_map ? 1 : 0);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_proxy_top1: %s", cudaGetErrorString(e));
@@ -803,18 +920,40 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
     return true;
 }
 
-size_t q6k_vproxy_bytes(int64_t n) { return n > 0 && n % 16 == 0 ? vlevels_bytes(n) + vtiles(n) * VQ * 8 * 16 : 0; }
+bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map) {
+    return q6k_proxy_top1(proxy, q6k_rows, x_q8_1, n_rows, n_cap, map, out_id, out_prob, scratch, stream, rows_by_map,
+                          g_q6k_nin.load(std::memory_order_relaxed));
+}
 
-void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream) {
-    if (n <= 0 || n % 16 != 0) {
-        basalt::log::error("basalt", "q6k_vproxy_pack: %lld rows (a positive multiple of 16)", (long long) n);
+size_t q6k_vproxy_bytes(int64_t n, int n_in) {
+    if (n <= 0 || n % 16 != 0 || !valid_q6k_nin(n_in)) return 0;
+    return n_in == 2048 ? vlevels_bytes<8>(n) + vtiles(n) * 16 * 8 * 16
+                        : vlevels_bytes<10>(n) + vtiles(n) * 20 * 8 * 16;
+}
+
+size_t q6k_vproxy_bytes(int64_t n) { return q6k_vproxy_bytes(n, g_q6k_nin.load(std::memory_order_relaxed)); }
+
+void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream, int n_in) {
+    if (n <= 0 || n % 16 != 0 || !valid_q6k_nin(n_in)) {
+        basalt::log::error("basalt", "q6k_vproxy_pack: unsupported shape (n %lld, n_in %d)", (long long) n, n_in);
         std::exit(1);
     }
+    g_q6k_nin.store(n_in, std::memory_order_relaxed);
     const auto s = (cudaStream_t) stream;
-    cudaMemsetAsync(proxy, 0, vlevels_bytes(n), s);
-    const int64_t total = n * 80;
-    q6k_vproxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
-        (const Q6KBlock*) q6k_rows, n, (uint32_t*) proxy, (__half*) ((char*) proxy + vlevels_bytes(n)));
+    const int64_t total = n * (n_in / 32);
+    const unsigned grid = (unsigned) ((total + 127) / 128);
+    if (n_in == 2048) {
+        const size_t lb = vlevels_bytes<8>(n);
+        cudaMemsetAsync(proxy, 0, lb, s);
+        q6k_vproxy_pack_kernel<8><<<grid, 128, 0, s>>>((const Q6KBlock*) q6k_rows, n, (uint32_t*) proxy,
+                                                       (__half*) ((char*) proxy + lb));
+    } else {
+        const size_t lb = vlevels_bytes<10>(n);
+        cudaMemsetAsync(proxy, 0, lb, s);
+        q6k_vproxy_pack_kernel<10><<<grid, 128, 0, s>>>((const Q6KBlock*) q6k_rows, n, (uint32_t*) proxy,
+                                                        (__half*) ((char*) proxy + lb));
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_vproxy_pack: %s", cudaGetErrorString(e));
@@ -822,10 +961,17 @@ void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream)
     }
 }
 
+void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream) {
+    q6k_vproxy_pack(q6k_rows, n, proxy, stream, g_q6k_nin.load(std::memory_order_relaxed));
+}
+
 size_t q6k_vhead_scratch_bytes() { return sizeof(VScratch); }
 
 bool q6k_vhead_supported(int n_in, int n_out, int ncols) {
-    return n_in == BPR * QK && n_out > 0 && n_out % 16 == 0 && n_out <= (1 << 18) && ncols >= 1 && ncols <= 16;
+    if (!valid_q6k_nin(n_in) || n_out <= 0 || n_out % 16 != 0 || n_out > (1 << 18) || ncols < 1 || ncols > 16)
+        return false;
+    g_q6k_nin.store(n_in, std::memory_order_relaxed);
+    return true;
 }
 
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
@@ -836,40 +982,8 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
     }
     const auto s = (cudaStream_t) stream;
     VScratch* vs = (VScratch*) scratch;
-    switch (ncols) {
-        case 1: vscore_launch<1>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 2: vscore_launch<2>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 3: vscore_launch<3>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 4: vscore_launch<4>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 5: vscore_launch<5>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 6: vscore_launch<6>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 7: vscore_launch<7>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 8: vscore_launch<8>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 9: vscore_launch<9>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 10: vscore_launch<10>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 11: vscore_launch<11>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 12: vscore_launch<12>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 13: vscore_launch<13>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 14: vscore_launch<14>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        case 15: vscore_launch<15>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-        default: vscore_launch<16>(proxy, x_q8_1, y, n_out, vs, col_from, s); break;
-    }
-    static int sms[64] = {};
-    static std::atomic<bool> ready[64];
-    const int dev = opt_in_device("q6k_vhead");
-    if (!ready[dev].load(std::memory_order_acquire)) {
-        std::lock_guard<std::mutex> lk(opt_in_mutex());
-        if (!ready[dev].load(std::memory_order_relaxed)) {
-            cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-            opt_in_check(cudaFuncSetAttribute(q6k_vrescore_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                              (int) vrescore_smem(16)),
-                         "q6k_vhead");
-            if (sms[dev] <= 0) sms[dev] = 1;
-            ready[dev].store(true, std::memory_order_release);
-        }
-    }
-    launch_pdl(q6k_vrescore_kernel, dim3((unsigned) sms[dev]), dim3(VRESCORE), vrescore_smem(ncols), s,
-               (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
+    if (n_in == 2048) vhead_bpr<8>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
+    else vhead_bpr<10>(proxy, weights, x_q8_1, y, n_out, ncols, vs, col_from, s);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));

@@ -523,8 +523,8 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
         const int bx = it % nx, g = it / nx;
         const int row = bx * GU2_ROWS + 2 * warp;   // rows row, row + 1: both gate or both up
         if (row < 2 * L.n_ff)
-            gu2::pair_gu<TG, TU>(global_at<const uint8_t>(s_ptr[g]), row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up,
-                                 s_grid, lane);
+            gu2::pair_gu<TG, TU, 0, (TG == 21 || TG == 22) ? 1 : (TG == 18 ? 3 : 6)>(
+                global_at<const uint8_t>(s_ptr[g]), row, s_start[g], s_start[g + 1], s_tok, xq, L, gate, up, s_grid, lane);
     }
 }
 
@@ -781,8 +781,9 @@ template<int TG> int dm_glue1_blocks() {
     return b[dev];
 }
 
-// rows per down work item: native_down_multi_kernel's block rows at n_ff == 640
-template<int TD> __host__ __device__ constexpr int dm_down_rows() { return kDown40<TD> ? 32 : TD == 42 ? 16 : 8; }
+// rows per down work item: 32 for kDown40 or 256-superblock K/i-quants at n_ff == 512, 16 for Q2_0, else 8
+template<int TD> inline constexpr bool kDmDown32 = kDown40<TD> || TD == 12 || TD == 13 || TD == 21 || TD == 23;
+template<int TD> __host__ __device__ constexpr int dm_down_rows() { return kDmDown32<TD> ? 32 : TD == 42 ? 16 : 8; }
 
 // The SwiGLU product and its q8_1 blocks for entries [e0, e1) into shared memory (swiglu_q8_1_entries_kernel's values).
 template<int TD>
@@ -797,41 +798,64 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     }
 }
 
-// native_down_multi_kernel's body (hb == 20) for block row `rb` of one group (`rows`: the address of its first row),
+// native_down_multi_kernel's body (hb == 20 or 16) for block row `rb` of one group (`rows`: the address of its first row),
 // from the group's q8_1 rows in s_hq
-// (entry e at s_hq + (e - e0) * 20); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
+// (entry e at s_hq + (e - e0) * hb); row r of entry e lands in s_out[(e - e0) * ROWS + r - rb * R], R the item's
 // rows (dm_down_rows) and ROWS the stride of s_out's entries.  `blob` is the expert's blob (expert_out_scale).
-template<int TD>
+template<int TD, int HB = 0>
 __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1, const block_q8_1* s_hq,
                                              const NativeExpertLayout& L, int rb, float* s_out, int tid, int ROWS,
                                              unsigned long long blob) {
-    const int nb = (int) (L.n_ff / Fmt<TD>::qk);
+    const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = HB ? HB : (int) (L.n_ff / 32);
     (void) nb;
     [[maybe_unused]] const float sc = expert_out_scale<TD>(blob, L, 2);
-    if constexpr (kDown40<TD>) {   // K = 40 calls per row: 8 lanes a row
+    if constexpr (kDmDown32<TD>) {   // 8 lanes a row (32 rows an item)
         const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
+        constexpr int KC512 = (512 % Fmt<TD>::qk == 0) ? (512 / Fmt<TD>::qk) * Fmt<TD>::ipb : 0;
+        const int K = nb * Fmt<TD>::ipb;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
-                row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                if constexpr (kDown40<TD>) {
+                    if constexpr (HB == 20) row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                    else if constexpr (HB == 16) row_dot_sub8<TD, 1, true, KC512, DownSplit<TD>>(wr, s_hq, off1, 1, K, t, s1);
+                    else if (hb == 20) row_dot_40_sub8<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                    else row_dot_sub8<TD, 1, true, KC512, DownSplit<TD>>(wr, s_hq, off1, 1, K, t, s1);
+                } else {
+                    row_dot_sub8<TD, 1, true, KC512, DownSplit<TD>>(wr, s_hq, off1, 1, K, t, s1);
+                }
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
-                row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                if constexpr (kDown40<TD>) {
+                    if constexpr (HB == 20) row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                    else if constexpr (HB == 16) row_dot_sub8<TD, 2, true, KC512, DownSplit<TD>>(wr, s_hq, off2, 2, K, t, s2);
+                    else if (hb == 20) row_dot_40_sub8<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                    else row_dot_sub8<TD, 2, true, KC512, DownSplit<TD>>(wr, s_hq, off2, 2, K, t, s2);
+                } else {
+                    row_dot_sub8<TD, 2, true, KC512, DownSplit<TD>>(wr, s_hq, off2, 2, K, t, s2);
+                }
                 tail_scale<TD>(s2, sc);
-                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
+                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = t == 0 ? s2[0] : s2[1];
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
-                row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                if constexpr (kDown40<TD>) {
+                    if constexpr (HB == 20) row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                    else if constexpr (HB == 16) row_dot_sub8<TD, GRP_NC, false, KC512, DownSplit<TD>>(wr, s_hq, off, n, K, t, s);
+                    else if (hb == 20) row_dot_40_sub8<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                    else row_dot_sub8<TD, GRP_NC, false, KC512, DownSplit<TD>>(wr, s_hq, off, n, K, t, s);
+                } else {
+                    row_dot_sub8<TD, GRP_NC, false, KC512, DownSplit<TD>>(wr, s_hq, off, n, K, t, s);
+                }
                 tail_scale<TD>(s, sc);
 #pragma unroll
                 for (int c = 0; c < GRP_NC; ++c)
@@ -842,29 +866,39 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
         const int rl = tid >> 4, r = rb * 16 + rl, t = tid & 15;
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
-        for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+        constexpr int D_NC = HB == 20 ? 4 : GRP_NC;
+        for (int e = e0; e < e1; e += D_NC) {
+            const int n = min(D_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
-                row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                if constexpr (HB == 20) row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                else if constexpr (HB == 16) row_dot_16_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                else if (hb == 20) row_dot_20_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
+                else row_dot_16_sub16<TD, 1, true>(wr, s_hq, off1, 1, t, s1);
                 tail_scale<TD>(s1, sc);
                 if (t == 0) s_out[(e - e0) * ROWS + rl] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
-                row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                if constexpr (HB == 20) row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                else if constexpr (HB == 16) row_dot_16_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                else if (hb == 20) row_dot_20_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
+                else row_dot_16_sub16<TD, 2, true>(wr, s_hq, off2, 2, t, s2);
                 tail_scale<TD>(s2, sc);
-                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = s2[t];
+                if (t < 2) s_out[(e - e0 + t) * ROWS + rl] = t == 0 ? s2[0] : s2[1];
             } else {
-                int off[GRP_NC];
+                int off[D_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
-                float s[GRP_NC];
-                row_dot_20_sub16<TD, GRP_NC>(wr, s_hq, off, n, t, s);
+                for (int c = 0; c < D_NC; ++c) off[c] = b + min(c, n - 1) * hb;
+                float s[D_NC];
+                if constexpr (HB == 20) row_dot_20_sub16<TD, D_NC>(wr, s_hq, off, n, t, s);
+                else if constexpr (HB == 16) row_dot_16_sub16<TD, D_NC>(wr, s_hq, off, n, t, s);
+                else if (hb == 20) row_dot_20_sub16<TD, D_NC>(wr, s_hq, off, n, t, s);
+                else row_dot_16_sub16<TD, D_NC>(wr, s_hq, off, n, t, s);
                 tail_scale<TD>(s, sc);
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c)
+                for (int c = 0; c < D_NC; ++c)
                     if (c < n && t == c) s_out[(e - e0 + c) * ROWS + rl] = s[c];
             }
         }
@@ -873,7 +907,7 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) warp * L.d_row;
         for (int e = e0; e < e1; e += GRP_NC) {
-            const int n = min(GRP_NC, e1 - e), b = (e - e0) * 20;
+            const int n = min(GRP_NC, e1 - e), b = (e - e0) * hb;
             if (n == 1) {
                 const int off1[1] = { b };
                 float s1[1];
@@ -881,15 +915,15 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
                 tail_scale<TD>(s1, sc);
                 if (lane == 0) s_out[(e - e0) * ROWS + warp] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = { b, b + 20 };
+                const int off2[2] = { b, b + hb };
                 float s2[2];
                 row_dot_multi<TD, 2, true, false, 0, DownSplit<TD>>(wr, s_hq, off2, 2, nb, lane, s2);
                 tail_scale<TD>(s2, sc);
-                if (lane < 2) s_out[(e - e0 + lane) * ROWS + warp] = s2[lane];
+                if (lane < 2) s_out[(e - e0 + lane) * ROWS + warp] = lane == 0 ? s2[0] : s2[1];
             } else {
                 int off[GRP_NC];
 #pragma unroll
-                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * 20;
+                for (int c = 0; c < GRP_NC; ++c) off[c] = b + min(c, n - 1) * hb;
                 float s[GRP_NC];
                 row_dot_multi<TD, GRP_NC, false, false, 0, DownSplit<TD>>(wr, s_hq, off, n, nb, lane, s);
                 tail_scale<TD>(s, sc);
@@ -997,7 +1031,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
     if (tid == 0) sm.stop = 0;
     constexpr bool SG = kStageIqGrid<TG>;
     // gu2: gate/up items of GU2_ROWS rows, two a warp (native_gu2_kernel's rows, the same bits); Q2: Q2_0's too
-    constexpr bool K2 = Q2 ? kGu2Q2<TG> : kGu2<TG>;
+    constexpr bool K2 = (Q2 ? kGu2Q2<TG> : kGu2<TG>) || TG == 23;
     const bool g2 = K2 && gu2 && gu2_usable(L);
     const uint32_t* s_grid;
     if constexpr (K2) s_grid = g2 ? gu2::stage_grid<TG>(sm.grid, tid) : stage_iq_grid<TG, SG>(sm.grid, tid, kDmThreads);
@@ -1012,8 +1046,9 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
             const int row = rb * GU2_ROWS + 2 * warp;
             if (g2) {
                 if (row < 2 * L.n_ff)
-                    gu2::pair_gu<TG, TU>(global_at<const uint8_t>(sm.gptr[g]), row, sm.start[g], sm.start[g + 1], sm.tok, xq, L,
-                                         gate, up, s_grid, lane);
+                    gu2::pair_gu<TG, TU, 0, (TG == 21 || TG == 22) ? 2 : 3>(
+                        global_at<const uint8_t>(sm.gptr[g]), row, sm.start[g], sm.start[g + 1], sm.tok, xq, L, gate, up,
+                        s_grid, lane);
             } else {
                 dm_gu_item<TG, SG, TU>(global_at<const uint8_t>(sm.gptr[g]), sm.start[g], sm.start[g + 1], sm.tok, xq, L, rb,
                                        gate, up, s_grid, warp, lane);
@@ -1064,13 +1099,18 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 }
 
 #define DM_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(40) X(12) X(13) X(14) X(8)
-#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8)
+#define DM_D_FMTS(X) X(20) X(42) X(40) X(7) X(6) X(8) X(12) X(13) X(14) X(21) X(23)
 #define DM_PAIRS(X) \
     X(16, 20) X(17, 20) X(18, 20) X(21, 20) X(22, 20) X(23, 20) X(29, 20) X(42, 20) \
     X(16, 42) X(17, 42) X(18, 42) X(21, 42) X(22, 42) X(23, 42) X(29, 42) X(42, 42) \
     X(16, 6) X(17, 6) X(18, 6) X(21, 6) X(22, 6) X(23, 6) X(29, 6) X(42, 6) \
     X(22, 7) X(18, 7) X(21, 7) \
-    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8)   // IQ3_S / IQ4_XS gate/up, Q8_0 down
+    X(40, 40) X(12, 7) X(12, 8) X(13, 8) X(14, 8) X(8, 8) X(21, 8) X(23, 8) \
+    X(16, 12) X(17, 12) X(18, 12) X(21, 12) X(22, 12) X(23, 12) X(29, 12) X(12, 12) X(13, 12) \
+    X(16, 13) X(17, 13) X(18, 13) X(21, 13) X(22, 13) X(23, 13) X(12, 13) X(13, 13) \
+    X(18, 14) X(21, 14) X(22, 14) X(23, 14) X(12, 14) X(13, 14) X(14, 14) \
+    X(16, 21) X(17, 21) X(18, 21) X(21, 21) X(22, 21) X(29, 21) \
+    X(16, 23) X(17, 23) X(18, 23) X(21, 23) X(22, 23) X(23, 23)
 // the mixed gate/up layers (GU_MIX) as (gate, up, down)
 #define DM_MIX(X) X(22, 16, 42)
 

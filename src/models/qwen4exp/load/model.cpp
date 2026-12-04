@@ -136,6 +136,16 @@ int model(Context& context) {
         }
         basalt::log::info("basalt generate", "profile %s: %zu ranked pairs, built for %lld slots",
                      o.expert_profile.c_str(), profile.size(), (long long) pslots);
+    } else if (!g.dense() && o.expert_cache != 0) {
+        // No shipped or explicit profile (e.g. qwen4exp-40x256 where every expert fits in VRAM): build an even
+        // expert-major ordering across all layers so cache_fill, d_res, Verifier, and prefill slot-borrowing all run
+        // on the static GPU residency path.
+        profile.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int32_t e = 0; e < (int32_t) g.n_expert; ++e)
+            for (int32_t l = 0; l < (int32_t) g.n_layers; ++l)
+                profile.emplace_back(l, e);
+        basalt::log::info("basalt generate", "synthesized full %zu-pair uniform expert order (%lldx%lld)",
+                          profile.size(), (long long) g.n_layers, (long long) g.n_expert);
     }
     // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs
     // in `profile` below).  Empty without --expert-profile-save.

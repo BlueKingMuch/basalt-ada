@@ -74,24 +74,36 @@ def form_of(name: str, arch=QWEN):
 
 
 # ------------------------------------------------------------------ the source model
-def expand_shards(first: pathlib.Path) -> list[pathlib.Path]:
+def expand_shards(first: pathlib.Path, external_ple: bool = False) -> list[pathlib.Path]:
     """`<name>-00001-of-0000N.gguf` -> all N shards (a missing one is an error); any other name -> itself."""
     m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", first.name)
     if not m:
         return [first]
     total = int(m.group(2))
     paths = [first.with_name(first.name[:m.start()] + "-%05d-of-%05d.gguf" % (i, total)) for i in range(1, total + 1)]
+    if external_ple and total == 2 and int(m.group(1)) == 1 and first.is_file() and not paths[1].is_file():
+        return [first]
     missing = [str(p) for p in paths if not p.is_file()]
     if missing:
         raise ConvertError("missing model shards: " + ", ".join(missing))
     return paths
 
 
-def check_split(files) -> None:
+def check_split(files, external_ple: bool = False) -> None:
     """The split keys as the engine checks them: shard 1 carries the metadata and every shard declares split.count / split.no consistently."""
     n = len(files)
     meta0 = files[0].metadata
     if n == 1:
+        if external_ple and int(meta0.get("split.count", 1)) == 2 and int(meta0.get("split.no", 0)) == 0:
+            if "general.architecture" not in meta0:
+                raise ConvertError(f"{files[0].path.name} has no general.architecture; the first shard of a split model "
+                                   "carries the metadata")
+            total = meta0.get("split.tensors.count")
+            has_ple = any(t.name == "per_layer_token_embd.weight" for t in files[0].tensors)
+            if total is not None and len(files[0].tensors) + (0 if has_ple else 1) != total:
+                raise ConvertError(f"{files[0].path.name} holds {len(files[0].tensors)} tensors, expected "
+                                   f"{total - 1} (with per_layer_token_embd.weight in shard 2) for split.tensors.count={total}")
+            return
         if int(meta0.get("split.count", 1)) > 1:
             raise ConvertError(f"{files[0].path.name} is shard 1 of {meta0['split.count']}, but its name has no "
                                "-00001-of-0000N.gguf to find the others by")
@@ -114,14 +126,14 @@ def check_split(files) -> None:
 class SourceModel:
     """All shards of one model: name -> (GGUFFile, TensorInfo, shard path), in file order."""
 
-    def __init__(self, paths, described=frozenset(), size_of=None):
+    def __init__(self, paths, described=frozenset(), size_of=None, external_ple: bool = False):
         """`described`: tensors whose shard may stop after its header; their names land in `short`.
             `size_of(name, tensor)`: the bytes the tensor occupies (default: the GGUF block geometry), which for an
             Engram table of type 43 (264 bytes a 256-value row) is not what the geometry says."""
         self.paths = [pathlib.Path(p) for p in paths]
         self.files = [GGUFFile(p) for p in self.paths]
         self.sizes = [p.stat().st_size for p in self.paths]
-        check_split(self.files)
+        check_split(self.files, external_ple=external_ple)
         self.size_of = size_of or (lambda name, t: t.expected_bytes())
         self._maps: dict[pathlib.Path, np.ndarray] = {}
         self.where: dict[str, tuple] = {}
@@ -610,6 +622,267 @@ def draft_vocab_bytes(path, n_vocab: int | None = None) -> bytes:
     if ids.size == 0 or (ids < 0).any() or (n_vocab is not None and (ids >= n_vocab).any()):
         raise ConvertError(f"{path}: an id lies outside the vocabulary" if ids.size else f"{path}: empty")
     return data
+
+
+# Built-in GGUF next-n MTP block (`blk.N.*`, `qwen4exp.nextn_predict_layers = 1`) -> `mtp/dense` + `mtp/experts` (Q2_0),
+# ordered identically to `sorted(mtp.*)` in `Mtp` and `CheckpointMtp`.
+GGUF_MTP_DENSE = (
+    ("fc_embedding.weight", "q8_0", "eh_e"),
+    ("fc_hidden.weight", "q8_0", "eh_h"),
+    ("hyper_connection_mixer.hc_norm.weight", "f32", "nextn.hc_head_norm.weight"),
+    ("hyper_connection_mixer.input_mix_weight_down.weight", "bf16", "nextn.hc_head_down.weight"),
+    ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", "nextn.hc_head_up.weight"),
+    ("attn_hyper_connection.block_inject_weight.weight", "bf16", "hc_attn_inject.weight"),
+    ("attn_hyper_connection.hc_norm.weight", "f32", "hc_attn_norm.weight"),
+    ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_attn_down.weight"),
+    ("attn_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_attn_up.weight"),
+    ("mlp.gate.weight", "bf16", "ffn_gate_inp.weight"),
+    ("mlp.shared_expert.down_proj.weight", "q8_0", "ffn_down_shexp.weight"),
+    ("mlp.shared_expert.gate_proj.weight", "q8_0", "ffn_gate_shexp.weight"),
+    ("mlp.shared_expert.up_proj.weight", "q8_0", "ffn_up_shexp.weight"),
+    ("mlp.shared_expert_gate.weight", "bf16", "ffn_gate_inp_shexp.weight"),
+    ("mlp_hyper_connection.block_inject_weight.weight", "bf16", "hc_ffn_inject.weight"),
+    ("mlp_hyper_connection.hc_norm.weight", "f32", "hc_ffn_norm.weight"),
+    ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", "hc_ffn_down.weight"),
+    ("mlp_hyper_connection.input_mix_weight_up.weight", "bf16", "hc_ffn_up.weight"),
+    ("self_attn.indexer.index_qk_proj.weight", "q8_0", "indexer_qk"),
+    ("self_attn.indexer.k_layernorm.weight", "f32", "indexer.k_norm.weight"),
+    ("self_attn.indexer.q_layernorm.weight", "f32", "indexer.q_norm.weight"),
+    ("self_attn.k_norm.weight", "f32", "attn_k_norm.weight"),
+    ("self_attn.k_proj.weight", "q8_0", "attn_k.weight"),
+    ("self_attn.o_proj.weight", "q8_0", "attn_output.weight"),
+    ("self_attn.q_norm.weight", "f32", "attn_q_norm.weight"),
+    ("self_attn.q_proj.weight", "q8_0", "attn_q.weight"),
+    ("self_attn.v_proj.weight", "q8_0", "attn_v.weight"),
+    ("pre_fc_norm_embedding.weight", "f32", "nextn.enorm.weight"),
+    ("pre_fc_norm_hidden.weight", "f32", "nextn.hnorm.weight"),
+)
+GGUF_MTP_OPTIONAL = {"self_attn.indexer.index_qk_proj.weight", "self_attn.indexer.k_layernorm.weight",
+                     "self_attn.indexer.q_layernorm.weight"}
+
+
+def _f32_to_bf16_rne(x: np.ndarray) -> bytes:
+    """float32 -> BF16 round-to-nearest-even bytes."""
+    if not np.isfinite(x).all():
+        raise ConvertError("cannot convert non-finite MTP weights to BF16")
+    u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32)
+    return ((u + np.uint32(0x7FFF) + ((u >> np.uint32(16)) & np.uint32(1))) >> np.uint32(16)).astype("<u2").tobytes()
+
+
+def _gguf_mtp_expert_job(args):
+    mats, h, ff, e = args
+    parts = []
+    for path, off, per_bytes, type_name in mats:
+        raw = np.fromfile(path, dtype=np.uint8, count=per_bytes, offset=off + e * per_bytes)
+        vals = _dequantize(raw, type_name)
+        if not np.isfinite(vals).all():
+            raise ConvertError(f"non-finite value in MTP expert {e}")
+        parts.append(vals)
+    gate, up, down = parts
+    g = q2_0(np.concatenate([gate, up])).reshape(2 * ff, h // 64, 18)
+    d = q2_0(down).reshape(h, ff // 64, 18)
+    return mtp_blob(g, d)
+
+
+class GgufMtp:
+    """The draft layer's sections (`mtp/dense`, `mtp/dense.index`, `mtp/experts`) extracted from `blk.<layer>.*` of a
+    `qwen4exp` GGUF (`qwen4exp.nextn_predict_layers = 1`), matching `Mtp` and `CheckpointMtp`'s layout."""
+
+    from_tag = "gguf"
+
+    def __init__(self, model: SourceModel, layer: int, tuned_dense=None):
+        self.model = model
+        self.layer = layer
+        self.prefix = f"blk.{layer}."
+        self.from_tag = f"gguf blk.{layer}"
+        self.tuned = pathlib.Path(tuned_dense) if tuned_dense else None
+        self.tuned_sha256 = None
+        if self.tuned is not None:
+            if not self.tuned.is_file():
+                raise ConvertError(f"missing input: {self.tuned}")
+            h = hashlib.sha256()
+            with open(self.tuned, "rb") as f:
+                for b in iter(lambda: f.read(1 << 24), b""):
+                    h.update(b)
+            self.tuned_sha256 = h.hexdigest()
+
+        exp_names = [f"{self.prefix}ffn_{r}_exps.weight" for r in ROLES]
+        missing_exp = [n for n in exp_names if n not in model.where]
+        if missing_exp:
+            raise ConvertError(f"MTP layer {layer}: missing {', '.join(missing_exp)}")
+        gt, ut, dt = (model.where[n][1] for n in exp_names)
+        if len(gt.shape) != 3:
+            raise ConvertError(f"{exp_names[0]}: expected 3D expert tensor, got shape {list(gt.shape)}")
+        self.h, self.ff, self.n_expert = int(gt.shape[0]), int(gt.shape[1]), int(gt.shape[2])
+        if list(ut.shape) != [self.h, self.ff, self.n_expert] or list(dt.shape) != [self.ff, self.h, self.n_expert]:
+            raise ConvertError(f"MTP layer {layer}: inconsistent expert shapes {gt.shape}, {ut.shape}, {dt.shape}")
+        if self.h % 64 or self.ff % 64:
+            raise ConvertError(f"MTP layer {layer}: expert widths {self.h} x {self.ff} must be multiples of 64")
+        self.expert_mats = []
+        for n in exp_names:
+            path, off, nbytes = model.abs_range(n)
+            if nbytes is None or nbytes % self.n_expert:
+                raise ConvertError(f"{n}: byte size {nbytes} is not divisible by {self.n_expert} experts")
+            self.expert_mats.append((str(path), int(off), int(nbytes // self.n_expert), model.where[n][1].type_name))
+
+        used = set(exp_names)
+        eh_name = self.prefix + "nextn.eh_proj.weight"
+        if eh_name not in model.where:
+            raise ConvertError(f"MTP layer {layer}: missing {eh_name}")
+        eh_t = model.where[eh_name][1]
+        if [int(d) for d in eh_t.shape] != [2 * self.h, self.h]:
+            raise ConvertError(f"{eh_name}: expected shape [{2 * self.h}, {self.h}], got {list(eh_t.shape)}")
+        used.add(eh_name)
+
+        self.plan = []
+        for short, kind, src in GGUF_MTP_DENSE:
+            if src in ("eh_e", "eh_h"):
+                self.plan.append((short, kind, src))
+                continue
+            if src == "indexer_qk":
+                qn, kn = self.prefix + "indexer.q_proj.weight", self.prefix + "indexer.k_proj.weight"
+                if qn in model.where and kn in model.where:
+                    used.update((qn, kn))
+                    self.plan.append((short, kind, src))
+                elif qn in model.where or kn in model.where:
+                    raise ConvertError(f"MTP layer {layer}: incomplete indexer projections ({qn}, {kn})")
+                continue
+            full = self.prefix + src
+            if full not in model.where:
+                if short in GGUF_MTP_OPTIONAL:
+                    continue
+                raise ConvertError(f"MTP layer {layer}: missing {full}")
+            used.add(full)
+            self.plan.append((short, kind, full))
+
+        extra = sorted(n for n in model.where if n.startswith(self.prefix) and n not in used)
+        if extra:
+            raise ConvertError(f"MTP layer {layer}: unrecognized tensors {', '.join(extra[:6])}")
+        self.dense_lines: list[str] = []
+        self.dense_bytes = 0
+
+    def source_sha256(self) -> str:
+        h = hashlib.sha256()
+        for n in sorted(k for k in self.model.where if k.startswith(self.prefix)):
+            _, t, p = self.model.where[n]
+            _, off, nb = self.model.abs_range(n)
+            h.update(f"{n} {t.type_name} {list(t.shape)} {p.name} {off} {nb}\n".encode())
+        return h.hexdigest()
+
+    def dense_chunks(self):
+        if self.tuned is None:
+            yield from self._source_dense_chunks()
+            return
+        for _ in self._source_dense_chunks():
+            pass
+        size = self.tuned.stat().st_size
+        if size != self.dense_bytes:
+            raise ConvertError(f"{self.tuned}: {size} bytes, the source layout is {self.dense_bytes}")
+        with open(self.tuned, "rb") as f:
+            for b in iter(lambda: f.read(1 << 24), b""):
+                yield b
+
+    def _encode_tensor(self, short: str, kind: str, src: str, eh_cache: dict) -> tuple[bytes, int, int]:
+        if src in ("eh_e", "eh_h"):
+            if "eh" not in eh_cache:
+                eh_name = self.prefix + "nextn.eh_proj.weight"
+                t = self.model.where[eh_name][1]
+                raw = self.model.bytes(eh_name)
+                if t.type_name == "Q8_0":
+                    half_b = (self.h // 32) * 34
+                    arr = raw.reshape(self.h, 2, half_b)
+                    eh_cache["eh_e"] = np.ascontiguousarray(arr[:, 0]).tobytes()
+                    eh_cache["eh_h"] = np.ascontiguousarray(arr[:, 1]).tobytes()
+                else:
+                    vals = _dequantize(raw, t.type_name).reshape(self.h, 2 * self.h)
+                    if not np.isfinite(vals).all():
+                        raise ConvertError(f"{eh_name}: non-finite values")
+                    eh_cache["eh_e"] = q8_0(np.ascontiguousarray(vals[:, :self.h]))
+                    eh_cache["eh_h"] = q8_0(np.ascontiguousarray(vals[:, self.h:]))
+                eh_cache["eh"] = True
+            return eh_cache[src], self.h, self.h
+
+        if src == "indexer_qk":
+            qn, kn = self.prefix + "indexer.q_proj.weight", self.prefix + "indexer.k_proj.weight"
+            qt, kt = self.model.where[qn][1], self.model.where[kn][1]
+            if len(qt.shape) != 2 or len(kt.shape) != 2 or int(qt.shape[0]) != self.h or int(kt.shape[0]) != self.h:
+                raise ConvertError(f"MTP indexer shapes {qt.shape}, {kt.shape} incompatible with hidden {self.h}")
+            q_rows, k_rows = int(qt.shape[1]), int(kt.shape[1])
+            if qt.type_name == "Q8_0" and kt.type_name == "Q8_0":
+                return self.model.bytes(qn).tobytes() + self.model.bytes(kn).tobytes(), q_rows + k_rows, self.h
+            qv = _dequantize(self.model.bytes(qn), qt.type_name).reshape(q_rows, self.h)
+            kv = _dequantize(self.model.bytes(kn), kt.type_name).reshape(k_rows, self.h)
+            both = np.concatenate([qv, kv], axis=0)
+            if not np.isfinite(both).all():
+                raise ConvertError("MTP indexer projections hold non-finite values")
+            return q8_0(both), q_rows + k_rows, self.h
+
+        t = self.model.where[src][1]
+        raw = self.model.bytes(src)
+        if len(t.shape) == 1:
+            rows, cols = 1, int(t.shape[0])
+        elif len(t.shape) == 2:
+            rows, cols = int(t.shape[1]), int(t.shape[0])
+        else:
+            raise ConvertError(f"{src}: unexpected MTP dense shape {list(t.shape)}")
+
+        if kind == "f32":
+            if t.type_name == "F32":
+                vals = raw.view(np.float32)
+                if not np.isfinite(vals).all():
+                    raise ConvertError(f"{src}: non-finite values")
+                return raw.tobytes(), rows, cols
+            vals = _dequantize(raw, t.type_name)
+            if not np.isfinite(vals).all():
+                raise ConvertError(f"{src}: non-finite values")
+            return vals.astype("<f4").tobytes(), rows, cols
+        if kind == "bf16":
+            if t.type_name == "BF16":
+                vals = _bf16_to_f32(raw.view(np.uint16))
+                if not np.isfinite(vals).all():
+                    raise ConvertError(f"{src}: non-finite values")
+                return raw.tobytes(), rows, cols
+            return _f32_to_bf16_rne(_dequantize(raw, t.type_name)), rows, cols
+        if kind == "q8_0":
+            if cols % 32:
+                raise ConvertError(f"{src}: columns {cols} not divisible by 32 for Q8_0")
+            if t.type_name == "Q8_0":
+                return raw.tobytes(), rows, cols
+            vals = _dequantize(raw, t.type_name)
+            if not np.isfinite(vals).all():
+                raise ConvertError(f"{src}: non-finite values")
+            return q8_0(vals), rows, cols
+        raise ConvertError(f"unsupported MTP dense kind {kind}")
+
+    def _source_dense_chunks(self):
+        self.dense_lines = []
+        off = 0
+        eh_cache: dict = {}
+        for short, kind, src in self.plan:
+            raw, rows, cols = self._encode_tensor(short, kind, src, eh_cache)
+            pad = (-off) % 256
+            if pad:
+                yield b"\0" * pad
+                off += pad
+            yield raw
+            self.dense_lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
+            off += len(raw)
+        self.dense_bytes = off
+
+    def dense_index(self) -> bytes:
+        return ("\n".join(self.dense_lines) + "\n").encode("utf-8")
+
+    @property
+    def expert_bytes(self) -> int:
+        return self.n_expert * 3 * (self.h * self.ff * 18 // 64)
+
+    def expert_chunks(self, pool=None, depth: int = 16):
+        jobs = ((self.expert_mats, self.h, self.ff, e) for e in range(self.n_expert))
+        if pool is not None:
+            yield from bounded_imap(pool, _gguf_mtp_expert_job, jobs, depth)
+            return
+        for j in jobs:
+            yield _gguf_mtp_expert_job(j)
 
 
 # ------------------------------------------------------------------ the n-gram table from a per-tensor FP8 checkpoint

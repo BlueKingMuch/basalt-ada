@@ -55,8 +55,11 @@ struct Verifier::WindowRecorder {
     const bool dm = v_.dm_ != nullptr && (!v_.batch_rec_ || (v_.batch_dm_ && T <= kernels::kVerifyDmMaxT));   // the device-planned tail (one group; a batch window of more rows than it holds plans on the host)
     // each hyper-connection read (and the FFN read's router) as one kernel; the next read's w_norm is prefetched into
     // L2 at its end
-    // (the fused read is built for Flash-Next's widths only)
-    const bool dec_hc = kernels::hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash() && !g.dense();
+    // (the fused read is built for Flash-Next's and A3B's widths)
+    const bool dec_hc = kernels::hc_fused_supported() &&
+                        (basalt::models::qwen4exp::shape_is_flash() ||
+                         basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape) &&
+                        !g.dense();
     // the dense chain's kernels (pdl.hpp) may start during the previous kernel's tail.  Only where that previous kernel
     // is one of them or another plain kernel; never with the profile's stamps.
     const bool pdl = v_.pdl_rec_ && !v_.prof_on_;

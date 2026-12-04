@@ -205,10 +205,13 @@ public:
     int64_t hand_rows() const;
 
     /// DFlash 2 target feature tap for prefill chunks: packs rows overlapping the trailing `cap_rows` of each run.
-    void set_df2_tap(uint16_t* bf16_buf, int64_t cap_rows) {
+    void set_df2_tap(uint16_t* bf16_buf, int64_t cap_rows, const std::vector<int>& targets = {}) {
         df2_tap_bf16_ = bf16_buf;
         df2_tap_cap_ = cap_rows;
         df2_keep0_ = 0;
+        if (targets.size() == 5) {
+            for (size_t k = 0; k < 5; ++k) df2_targets_[k] = targets[k];
+        }
     }
     int64_t df2_keep0() const { return df2_keep0_; }
     int64_t df2_tap_cap() const { return df2_tap_cap_; }
@@ -232,6 +235,7 @@ private:
     uint16_t* df2_tap_bf16_ = nullptr;
     int64_t df2_tap_cap_ = 0;
     int64_t df2_keep0_ = 0;
+    std::array<int, 5> df2_targets_ = {5, 15, 25, 35, 45};
 
     std::string next_err_;
     std::future<bool> next_run_;

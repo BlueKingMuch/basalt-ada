@@ -63,6 +63,202 @@ class SplitMergedTest(unittest.TestCase):
         t = [TensorInfo("blk.0.attn_qkv.weight", [64, 48], 8, "Q8_0", 0), TensorInfo("blk.0.attn_gate.weight", [64, 32], 8, "Q8_0", 99)]
         self.assertEqual(set(self.split(t)), {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight"})
 
+    def test_default_name_distinguishes_qwen4_35b_a3b_and_flash_next(self):
+        arch = A.for_architecture("qwen4exp")
+        self.assertEqual(arch.default_name("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", {}), "Qwen4-35B-A3B UD-IQ4_XS")
+        self.assertEqual(arch.default_name("Qwen4-35B-A3B.gguf", {}), "Qwen4-35B-A3B")
+        self.assertEqual(arch.default_name("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf", {}), "Qwen3.8-Flash-Next UD-IQ4_XS")
+        self.assertEqual(arch.default_name("moe.gguf", {}), "Qwen3.8-Flash-Next")
+
+
+class ExternalPleAndNextnMtpTest(unittest.TestCase):
+    """Shard 1 alone of a 2-shard split `qwen4exp` GGUF with `--external-ple` and built-in `nextn_predict_layers = 1`."""
+
+    def test_shard1_external_ple_and_builtin_nextn_mtp(self):
+        import hc8 as H
+        import verify_pack
+        from gguf_writer import GGUFWriter
+
+        H_DIM, FF, NE, HC, LR = 64, 64, 2, 4, 32
+        D = HC * H_DIM
+        TOKENS = ["a", "b", "ab"] + [f"tok{i}" for i in range(29)]
+        rng = np.random.default_rng(19)
+
+        g = GGUFWriter()
+        g.add("general.architecture", "qwen4exp")
+        g.add("general.quantized_by", "Unsloth")
+        g.add("split.no", 0, "u32")
+        g.add("split.count", 2, "u32")
+        g.add("qwen4exp.block_count", 5, "u32")
+        g.add("qwen4exp.nextn_predict_layers", 1, "u32")
+        g.add("qwen4exp.embedding_length", H_DIM, "u32")
+        g.add("qwen4exp.expert_count", NE, "u32")
+        g.add("qwen4exp.expert_feed_forward_length", FF, "u32")
+        g.add("qwen4exp.expert_shared_feed_forward_length", FF, "u32")
+        g.add("qwen4exp.expert_used_count", 2, "u32")
+        g.add("qwen4exp.full_attention_interval", 4, "u32")
+        g.add("qwen4exp.ssm.state_size", 8, "u32")
+        g.add("qwen4exp.ssm.group_count", 2, "u32")
+        g.add("qwen4exp.ssm.time_step_rank", 4, "u32")
+        g.add("qwen4exp.hyper_connection.count", HC, "u32")
+        g.add("qwen4exp.hyper_connection.low_rank", LR, "u32")
+        g.add("qwen4exp.attention.recurrent_layers", [True, True, True, False, False])
+        g.add("qwen4exp.attention.compress_ratios", [0, 0, 0, 4, 4], "array:i32")
+        g.add("qwen4exp.ple.layers", [1], "array:i32")
+        g.add("tokenizer.ggml.model", "gpt2")
+        g.add("tokenizer.ggml.pre", "qwen4")
+        g.add("tokenizer.ggml.tokens", TOKENS)
+        g.add("tokenizer.ggml.token_type", [1] * len(TOKENS), "array:i32")
+        g.add("tokenizer.ggml.merges", ["a b"])
+        g.add("tokenizer.chat_template", "{{ messages[0].content }}")
+
+        def f32(name, shape):
+            arr = np.ascontiguousarray((rng.integers(-8, 9, size=shape) / 8.0).astype(np.float32), dtype="<f4")
+            g.add_raw(name, list(reversed(shape)), "F32", arr.tobytes())
+            return arr
+        f32("token_embd.weight", (len(TOKENS), H_DIM))
+        f32("output.weight", (len(TOKENS), H_DIM))
+        f32("output_hc_norm.weight", (D,))
+        f32("output_hc_down.weight", (LR, D))
+        f32("output_hc_up.weight", (D, LR))
+
+        conv_ch = 2 * 2 * 8 + 4 * 8
+        val_ch = 4 * 8
+        for l in range(4):
+            p = f"blk.{l}."
+            for half in ("attn", "ffn"):
+                f32(f"{p}hc_{half}_norm.weight", (D,))
+                f32(f"{p}hc_{half}_down_inject.weight", (LR + HC, D))
+                f32(f"{p}hc_{half}_up.weight", (D, LR))
+            if l < 3:
+                f32(f"{p}attn_qkv_gate.weight", (conv_ch + val_ch, H_DIM))
+                f32(f"{p}ssm_a", (4,))
+                f32(f"{p}ssm_conv1d.weight", (conv_ch, 4))
+                f32(f"{p}ssm_dt.bias", (4,))
+                f32(f"{p}ssm_beta_alpha.weight", (8, H_DIM))
+                f32(f"{p}ssm_norm.weight", (8,))
+                f32(f"{p}ssm_out.weight", (H_DIM, val_ch))
+            else:
+                f32(f"{p}attn_q.weight", (64, H_DIM))
+                f32(f"{p}attn_k.weight", (32, H_DIM))
+                f32(f"{p}attn_v.weight", (32, H_DIM))
+                f32(f"{p}attn_output.weight", (H_DIM, 32))
+                f32(f"{p}attn_q_norm.weight", (16,))
+                f32(f"{p}attn_k_norm.weight", (16,))
+                f32(f"{p}indexer.q_proj.weight", (32, H_DIM))
+                f32(f"{p}indexer.k_proj.weight", (16, H_DIM))
+                f32(f"{p}indexer.q_norm.weight", (16,))
+                f32(f"{p}indexer.k_norm.weight", (16,))
+            f32(f"{p}ffn_gate_inp.weight", (NE, H_DIM))
+            f32(f"{p}ffn_gate_exps.weight", (NE, FF, H_DIM))
+            f32(f"{p}ffn_up_exps.weight", (NE, FF, H_DIM))
+            f32(f"{p}ffn_down_exps.weight", (NE, H_DIM, FF))
+            f32(f"{p}ffn_gate_inp_shexp.weight", (H_DIM,))
+            f32(f"{p}ffn_gate_shexp.weight", (FF, H_DIM))
+            f32(f"{p}ffn_up_shexp.weight", (FF, H_DIM))
+            f32(f"{p}ffn_down_shexp.weight", (H_DIM, FF))
+            if l == 1:
+                f32(f"{p}ple_key.weight", (D, H_DIM))
+                f32(f"{p}ple_value.weight", (H_DIM, H_DIM))
+                f32(f"{p}ple_conv1d.weight", (D, 4))
+                f32(f"{p}ple_norm_conv.weight", (D,))
+                f32(f"{p}ple_norm_key.weight", (D,))
+                f32(f"{p}ple_norm_query.weight", (D,))
+
+        # Layer 4: built-in nextn MTP block
+        mp = "blk.4."
+        eh_arr = f32(mp + "nextn.eh_proj.weight", (H_DIM, 2 * H_DIM))
+        enorm_arr = f32(mp + "nextn.enorm.weight", (H_DIM,))
+        hnorm_arr = f32(mp + "nextn.hnorm.weight", (D,))
+        f32(mp + "nextn.hc_head_norm.weight", (D,))
+        f32(mp + "nextn.hc_head_down.weight", (LR, D))
+        f32(mp + "nextn.hc_head_up.weight", (D, LR))
+        for half in ("attn", "ffn"):
+            f32(f"{mp}hc_{half}_norm.weight", (D,))
+            f32(f"{mp}hc_{half}_down_inject.weight", (LR + HC, D))
+            f32(f"{mp}hc_{half}_up.weight", (D, LR))
+        f32(mp + "attn_q.weight", (64, H_DIM))
+        f32(mp + "attn_k.weight", (32, H_DIM))
+        f32(mp + "attn_v.weight", (32, H_DIM))
+        f32(mp + "attn_output.weight", (H_DIM, 32))
+        f32(mp + "attn_q_norm.weight", (16,))
+        f32(mp + "attn_k_norm.weight", (16,))
+        f32(mp + "indexer.q_proj.weight", (32, H_DIM))
+        f32(mp + "indexer.k_proj.weight", (16, H_DIM))
+        f32(mp + "indexer.q_norm.weight", (16,))
+        f32(mp + "indexer.k_norm.weight", (16,))
+        f32(mp + "ffn_gate_inp.weight", (NE, H_DIM))
+        gate_exps = f32(mp + "ffn_gate_exps.weight", (NE, FF, H_DIM))
+        up_exps = f32(mp + "ffn_up_exps.weight", (NE, FF, H_DIM))
+        down_exps = f32(mp + "ffn_down_exps.weight", (NE, H_DIM, FF))
+        f32(mp + "ffn_gate_inp_shexp.weight", (H_DIM,))
+        f32(mp + "ffn_gate_shexp.weight", (FF, H_DIM))
+        f32(mp + "ffn_up_shexp.weight", (FF, H_DIM))
+        f32(mp + "ffn_down_shexp.weight", (H_DIM, FF))
+
+        # Shard 2 (not written to disk) would hold the single per_layer_token_embd.weight tensor.
+        g.add("split.tensors.count", len(g.tensors) + 1, "u32")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shard1 = g.write(Path(tmp) / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+            out = Path(tmp) / "out.basalt"
+            run = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve().parent / "convert.py"),
+                 "--gguf", str(shard1), "--external-ple", "--compat-bf16", "--no-vision",
+                 "--workers", "2", "--out", str(out)],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+
+            mf = ModelFile(str(out))
+            names = set(mf.names())
+            self.assertIn("mtp/dense", names)
+            self.assertIn("mtp/dense.index", names)
+            self.assertIn("mtp/experts", names)
+            self.assertNotIn("mtp/experts.layout", names)
+
+            meta = json.loads(mf.read("meta"))
+            self.assertEqual(meta["name"], "Qwen4-35B-A3B UD-IQ4_XS")
+            self.assertEqual(meta["ple"], {"external": True})
+            self.assertNotIn("per_layer_token_embd.weight", meta["tensors"])
+            self.assertFalse([k for k in meta["tensors"] if k.startswith("blk.4.")])
+            self.assertEqual(meta["gguf_kv"]["qwen4exp.block_count"], 4)
+            self.assertNotIn("qwen4exp.nextn_predict_layers", meta["gguf_kv"])
+            self.assertEqual(len(meta["gguf_kv"]["qwen4exp.attention.recurrent_layers"]), 4)
+            self.assertEqual(len(meta["gguf_kv"]["qwen4exp.attention.compress_ratios"]), 4)
+            self.assertEqual(meta["mtp"]["expert_format"], "q2_0")
+            self.assertEqual(meta["mtp"]["from"], "gguf blk.4")
+
+            # Check MTP dense index & exact eh_proj split + unshifted GGUF norms
+            mtp_idx = {l.split()[0]: l.split() for l in mf.read("mtp/dense.index").decode().splitlines() if l.strip()}
+            self.assertEqual(len(mtp_idx), 29)
+            mtp_blob = mf.read("mtp/dense")
+            for key, want_arr in (("fc_embedding.weight", eh_arr[:, :H_DIM]), ("fc_hidden.weight", eh_arr[:, H_DIM:])):
+                _, kind, r, c, off, nb = mtp_idx[key]
+                self.assertEqual((kind, int(r), int(c)), ("q8_0", H_DIM, H_DIM))
+                self.assertEqual(mtp_blob[int(off):int(off) + int(nb)], S.q8_0(np.ascontiguousarray(want_arr)))
+            for key, want_arr in (("pre_fc_norm_embedding.weight", enorm_arr), ("pre_fc_norm_hidden.weight", hnorm_arr)):
+                _, kind, r, c, off, nb = mtp_idx[key]
+                self.assertEqual(kind, "f32")
+                got = np.frombuffer(mtp_blob[int(off):int(off) + int(nb)], dtype="<f4")
+                np.testing.assert_array_equal(got, want_arr)
+
+            # Check MTP Q2_0 experts match S.q2_0 + S.mtp_blob bit-for-bit
+            exp_sec = mf.read("mtp/experts")
+            per_exp = 3 * (H_DIM * FF * 18 // 64)
+            self.assertEqual(len(exp_sec), NE * per_exp)
+            gu0 = S.q2_0(np.concatenate([gate_exps[0], up_exps[0]])).reshape(2 * FF, H_DIM // 64, 18)
+            dn0 = S.q2_0(down_exps[0]).reshape(H_DIM, FF // 64, 18)
+            self.assertEqual(exp_sec[:per_exp], S.mtp_blob(gu0, dn0))
+
+            # Check hc8 contains all 8 mtp.* hyper-connection matrices
+            hc8_tbl = H.read_table(mf.read("hc8"))
+            mtp_hc8 = sorted(k for k in hc8_tbl if k.startswith("mtp."))
+            self.assertEqual(len(mtp_hc8), 8)
+
+            # Check verify_pack succeeds end-to-end against shard 1 alone
+            self.assertTrue(verify_pack.verify(str(out), str(shard1), workers=1))
+
 
 @unittest.skipUnless(os.environ.get("BASALT_QWEN4_GGUF_DIR"), "set BASALT_QWEN4_GGUF_DIR to convert llama.cpp's tiny Qwen4 GGUFs")
 class TinyGgufTest(unittest.TestCase):

@@ -79,15 +79,21 @@ bool Verifier::exact_head_rows(int T, std::string& err) {
         return false;
     }
     if (head_ == nullptr || !head_->loaded() || head_->type() != 14 || vhead_scratch_ == nullptr || hs_rows_ > 0 ||
-        g_ == nullptr || !q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, T))
+        g_ == nullptr || !q6k_vhead_supported((int) g_->n_embd, (int) n_vocab_, std::min(T, 16)))
         return true;                         // this window's head was exact
     const OnDevice on_device(device_);
     const int N = (int) g_->n_embd;
     try {
-        if (q6k_head_supported(N, T))
-            q6k_head_mmvq(head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
-        else
+        if (q6k_head_supported(N, std::min(T, 12))) {
+            const size_t xrow = native_q8_1_bytes(N, 1);
+            for (int c0 = 0; c0 < T; c0 += 12) {
+                const int nc = std::min(12, T - c0);
+                q6k_head_mmvq(head_->weights(), (const uint8_t*) xq_ + (size_t) c0 * xrow,
+                              head_logits_ + (size_t) c0 * n_vocab_, N, (int) n_vocab_, nc, cs_);
+            }
+        } else {
             native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, N, (int) n_vocab_, T, cs_);
+        }
     } catch (const std::exception& e) {
         err = std::string("verify head: ") + e.what();
         return false;

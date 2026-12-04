@@ -168,6 +168,8 @@ public:
     /// The window capacity in rows given to init.  A batch planner must never build a window with more rows than this;
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
+    bool all_resident_on() const { return ar_on(); }
+    uint64_t batch_captures() const { return batch_captures_; }
     void set_solo_max_t(int t) { solo_max_t_ = t; if (next_) next_->set_solo_max_t(t); }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
     int solo_max_t() const {
@@ -793,6 +795,7 @@ private:
     bool df2_tap_on_ = false;
     std::array<int, 5> df2_targets_ = {5, 15, 25, 35, 45};
     float* df2_tap_ = nullptr;
+    uint64_t batch_captures_ = 0;
 };
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.

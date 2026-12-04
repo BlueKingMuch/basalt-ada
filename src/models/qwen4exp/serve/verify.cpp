@@ -61,8 +61,13 @@ int QfnEngine::init_verify() {
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
     const int solo_max_t = std::min(std::max(o.spec, 2), basalt::kernels::kVerifySegMaxT);
+    const bool full_vram = xcache.slots() >= g.n_layers * g.n_expert && stages.empty();
     const int win_max_t = o.batch > 0
-        ? std::max({basalt::kernels::kVerifyDmMaxT, solo_max_t, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2})
+        ? (full_vram
+               ? std::min(basalt::kernels::kVerifyMaxT,
+                          std::max({basalt::kernels::kVerifyDmMaxT, solo_max_t * std::min(o.batch, 8),
+                                    std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}))
+               : std::max({basalt::kernels::kVerifyDmMaxT, solo_max_t, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}))
         : solo_max_t;
 
     if (n_stages > 1) {

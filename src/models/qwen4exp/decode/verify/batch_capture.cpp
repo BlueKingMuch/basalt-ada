@@ -58,6 +58,7 @@ bool Verifier::capture_batch(int R, std::string& err) {
     }
     size_t free_after = 0;
     basalt::core::gpu_mem_info(&free_after, &total_b);
+    ++batch_captures_;
     basalt::log::info("basalt verify", "captured the batch window for %d rows (%.1f MiB)", R,
                       free_before > free_after ? (double) (free_before - free_after) / 1048576.0 : 0.0);
     return true;
@@ -137,7 +138,10 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
         err = std::string("verify: batch commit capture: ") + cudaGetErrorString(ce);
         return false;
     }
-    if (instantiate_batch(cex, graph, err)) return true;
+    if (instantiate_batch(cex, graph, err)) {
+        ++batch_captures_;
+        return true;
+    }
     if (err.find("out of memory") != std::string::npos && evict_batch_graph(R)) { (void) cudaGetLastError(); cex = nullptr; return capture_commit_batch(R, err); }
     return false;
 }

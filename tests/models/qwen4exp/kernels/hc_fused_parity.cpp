@@ -189,15 +189,19 @@ int main(int argc, char** argv) {
 
         K::PdlScope ps(true);
         if (f == 0) {
-            K::FusedGrArgs a[K::kFusedGrMaxT];
-            for (int t = 0; t < T; ++t) {
-                a[t].R = x.R + (size_t) t * D; a[t].R_out = x.R + (size_t) t * D; a[t].apply = apply;
-                a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
-                a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = inject ? dwi : nullptr;
-                a[t].lo = x.lo + (size_t) t * LR; a[t].rs = x.rs + (size_t) t * HC;
-                a[t].inject_out = x.io + (size_t) t * HC; a[t].mixed = x.mix + (size_t) t * N;
+            for (int t0 = 0; t0 < T; t0 += K::kFusedGrMaxT) {
+                const int m = std::min(K::kFusedGrMaxT, T - t0);
+                K::FusedGrArgs a[K::kFusedGrMaxT];
+                for (int t = 0; t < m; ++t) {
+                    const int tt = t0 + t;
+                    a[t].R = x.R + (size_t) tt * D; a[t].R_out = x.R + (size_t) tt * D; a[t].apply = apply;
+                    a[t].bo_prev = dbo + (size_t) tt * N; a[t].inj_prev = dinj + (size_t) tt * HC;
+                    a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = inject ? dwi : nullptr;
+                    a[t].lo = x.lo + (size_t) tt * LR; a[t].rs = x.rs + (size_t) tt * HC;
+                    a[t].inject_out = x.io + (size_t) tt * HC; a[t].mixed = x.mix + (size_t) tt * N;
+                }
+                K::fused_gr_read_multi(a, m, x.xn + (size_t) t0 * D, s);
             }
-            K::fused_gr_read_multi(a, T, x.xn, s);
             if (router) {
                 K::bf16_gemv_fp32_mmvf_multi(x.mix, N, dwr, x.logits, NE, N, NE, T, s);
                 K::native_router_multi(x.logits, x.ids, x.w, T, NE, KT, s);
@@ -400,7 +404,8 @@ int main(int argc, char** argv) {
             }
         };
         int pbad = 0;
-        for (int T = t_lo; T <= t_hi; ++T) {
+        const int pub_max_t = std::min(t_hi, a3b ? 16 : 12);
+        for (int T = t_lo; T <= pub_max_t; ++T) {
             std::vector<std::vector<float>> v(2);
             std::vector<uint8_t> q[2];
             unsigned cnt[3] = {0, 0, 0};
@@ -578,8 +583,9 @@ int main(int argc, char** argv) {
         constexpr int NS = 16;
         Out so[NS];
         for (auto& x : so) alloc_out(x);
+        const int stress_max_t = a3b ? 16 : 12;
         std::mt19937 kr(5);
-        std::vector<std::vector<float>> first(12 * 8);
+        std::vector<std::vector<float>> first((size_t) stress_max_t * 8);
         long mism = 0, reads = 0;
         for (int base = 0; base < stress; base += NS) {
             int key[NS];
@@ -590,7 +596,7 @@ int main(int argc, char** argv) {
                 o[1] = saved;
             }
             for (int i = 0; i < NS; ++i) {
-                const int T = 1 + (int) (kr() % 12), seed = (int) (kr() % 8);
+                const int T = 1 + (int) (kr() % stress_max_t), seed = (int) (kr() % 8);
                 key[i] = (T - 1) * 8 + seed;
                 std::vector<float> r((size_t) T * D);
                 for (int t = 0; t < T; ++t)

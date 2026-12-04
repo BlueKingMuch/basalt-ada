@@ -39,6 +39,7 @@ struct HcFlash {
     static constexpr int NE = 512;     // experts
     static constexpr int KT = 10;      // routed per token
     static constexpr int NRT = 81;     // router items
+    static constexpr int MAX_T = 12;   // tokens of one read (a tile)
 };
 
 struct HcA3b {
@@ -49,10 +50,11 @@ struct HcA3b {
     static constexpr int NE = 256;     // experts
     static constexpr int KT = 8;       // routed per token
     static constexpr int NRT = 65;     // router items
+    static constexpr int MAX_T = 16;   // tokens of one read (a tile; 83 KB <= SMEM)
 };
 
 constexpr int HC = 4;                  // streams
-constexpr int MAXT = 12;               // tokens of one read (a tile)
+constexpr int MAXT = 16;               // max tokens across shapes (HcA3b::MAX_T)
 constexpr int kHcMaxWindow = 64;       // tokens of a window the read tiles
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -74,15 +76,15 @@ template <class HS> constexpr int CN_SWB_S = 4 * CN_SB_S<HS>;            // scal
 constexpr int CN_SWT = 384;                    // tensor copies: a warp's scales on their own 128-byte aligned run
 template <class HS, int T> constexpr int CN_XOFF_ST = CN_WB_ST<HS, T> + WARPS * CN_SWT;   // x after weights and scales
 template <class HS> constexpr int CN_MIN_NU_S = HS::N / 32;              // up slices of 32 columns at most
-template <class HS> constexpr int CN_PART_S = MAXT * CN_HS * CN_ROWS_S<HS>;   // floats of the dot products
+template <class HS> constexpr int CN_PART_S = HS::MAX_T * CN_HS * CN_ROWS_S<HS>;   // floats of the dot products
 constexpr int CN_SSN = MAXT * CN_HS;              // floats of the sums of squares
 template <class HS> constexpr bool cn_geom_ok() {
-    return HS::LR % CN_RG_T<8> == 0 && HS::LR % CN_RG_T<MAXT> == 0 && CN_W_S<HS> % 256 == 0 &&
-           CN_XOFF_ST<HS, 8> % 16 == 0 && CN_XOFF_ST<HS, MAXT> % 16 == 0 && CN_SWT >= CN_SWB_S<HS> &&
-           CN_SWT % 128 == 0 && CN_WB_ST<HS, 8> % 128 == 0 && CN_WB_ST<HS, MAXT> % 128 == 0 &&
+    return HS::MAX_T <= MAXT && HS::LR % CN_RG_T<8> == 0 && HS::LR % CN_RG_T<HS::MAX_T> == 0 && CN_W_S<HS> % 256 == 0 &&
+           CN_XOFF_ST<HS, 8> % 16 == 0 && CN_XOFF_ST<HS, HS::MAX_T> % 16 == 0 && CN_SWT >= CN_SWB_S<HS> &&
+           CN_SWT % 128 == 0 && CN_WB_ST<HS, 8> % 128 == 0 && CN_WB_ST<HS, HS::MAX_T> % 128 == 0 &&
            (4 * CN_W_S<HS>) % 128 == 0 && CN_XOFF_ST<HS, 8> + 8 * CN_W_S<HS> * 4 <= SMEM &&
-           CN_XOFF_ST<HS, MAXT> + MAXT * CN_W_S<HS> * 4 <= SMEM &&
-           32 * (4 * HS::LR + 16) + 128 + 4 * 32 * 16 * 2 + (MAXT * (HS::LR + 8) + 3 * MAXT * 4 * 32) * 4 <= SMEM;
+           CN_XOFF_ST<HS, HS::MAX_T> + HS::MAX_T * CN_W_S<HS> * 4 <= SMEM &&
+           32 * (4 * HS::LR + 16) + 128 + 4 * 32 * 16 * 2 + (HS::MAX_T * (HS::LR + 8) + 3 * HS::MAX_T * 4 * 32) * 4 <= SMEM;
 }
 static_assert(cn_geom_ok<HcFlash>() && cn_geom_ok<HcA3b>(), "cn and up slice geometry fit");
 
@@ -1427,14 +1429,27 @@ __global__ void __launch_bounds__(THREADS, 1) hc_fused_kernel(const __grid_const
 
 #ifndef FZ_DEV_ONLY   // host side: another translation unit (the mid chain) takes only the device code
 using KernelFn = void (*)(HcLaunch);
-template <class HS>
-constexpr KernelFn kKernelsS[2][MAXT] = {
-    {hc_fused_kernel<HS, 1, false>, hc_fused_kernel<HS, 2, false>, hc_fused_kernel<HS, 3, false>, hc_fused_kernel<HS, 4, false>,
-     hc_fused_kernel<HS, 5, false>, hc_fused_kernel<HS, 6, false>, hc_fused_kernel<HS, 7, false>, hc_fused_kernel<HS, 8, false>,
-     hc_fused_kernel<HS, 9, false>, hc_fused_kernel<HS, 10, false>, hc_fused_kernel<HS, 11, false>, hc_fused_kernel<HS, 12, false>},
-    {hc_fused_kernel<HS, 1, true>, hc_fused_kernel<HS, 2, true>, hc_fused_kernel<HS, 3, true>, hc_fused_kernel<HS, 4, true>,
-     hc_fused_kernel<HS, 5, true>, hc_fused_kernel<HS, 6, true>, hc_fused_kernel<HS, 7, true>, hc_fused_kernel<HS, 8, true>,
-     hc_fused_kernel<HS, 9, true>, hc_fused_kernel<HS, 10, true>, hc_fused_kernel<HS, 11, true>, hc_fused_kernel<HS, 12, true>}};
+template <class HS> struct HcKernelTab;
+template <> struct HcKernelTab<HcFlash> {
+    static constexpr KernelFn fn[2][HcFlash::MAX_T] = {
+        {hc_fused_kernel<HcFlash, 1, false>, hc_fused_kernel<HcFlash, 2, false>, hc_fused_kernel<HcFlash, 3, false>, hc_fused_kernel<HcFlash, 4, false>,
+         hc_fused_kernel<HcFlash, 5, false>, hc_fused_kernel<HcFlash, 6, false>, hc_fused_kernel<HcFlash, 7, false>, hc_fused_kernel<HcFlash, 8, false>,
+         hc_fused_kernel<HcFlash, 9, false>, hc_fused_kernel<HcFlash, 10, false>, hc_fused_kernel<HcFlash, 11, false>, hc_fused_kernel<HcFlash, 12, false>},
+        {hc_fused_kernel<HcFlash, 1, true>, hc_fused_kernel<HcFlash, 2, true>, hc_fused_kernel<HcFlash, 3, true>, hc_fused_kernel<HcFlash, 4, true>,
+         hc_fused_kernel<HcFlash, 5, true>, hc_fused_kernel<HcFlash, 6, true>, hc_fused_kernel<HcFlash, 7, true>, hc_fused_kernel<HcFlash, 8, true>,
+         hc_fused_kernel<HcFlash, 9, true>, hc_fused_kernel<HcFlash, 10, true>, hc_fused_kernel<HcFlash, 11, true>, hc_fused_kernel<HcFlash, 12, true>}};
+};
+template <> struct HcKernelTab<HcA3b> {
+    static constexpr KernelFn fn[2][HcA3b::MAX_T] = {
+        {hc_fused_kernel<HcA3b, 1, false>, hc_fused_kernel<HcA3b, 2, false>, hc_fused_kernel<HcA3b, 3, false>, hc_fused_kernel<HcA3b, 4, false>,
+         hc_fused_kernel<HcA3b, 5, false>, hc_fused_kernel<HcA3b, 6, false>, hc_fused_kernel<HcA3b, 7, false>, hc_fused_kernel<HcA3b, 8, false>,
+         hc_fused_kernel<HcA3b, 9, false>, hc_fused_kernel<HcA3b, 10, false>, hc_fused_kernel<HcA3b, 11, false>, hc_fused_kernel<HcA3b, 12, false>,
+         hc_fused_kernel<HcA3b, 13, false>, hc_fused_kernel<HcA3b, 14, false>, hc_fused_kernel<HcA3b, 15, false>, hc_fused_kernel<HcA3b, 16, false>},
+        {hc_fused_kernel<HcA3b, 1, true>, hc_fused_kernel<HcA3b, 2, true>, hc_fused_kernel<HcA3b, 3, true>, hc_fused_kernel<HcA3b, 4, true>,
+         hc_fused_kernel<HcA3b, 5, true>, hc_fused_kernel<HcA3b, 6, true>, hc_fused_kernel<HcA3b, 7, true>, hc_fused_kernel<HcA3b, 8, true>,
+         hc_fused_kernel<HcA3b, 9, true>, hc_fused_kernel<HcA3b, 10, true>, hc_fused_kernel<HcA3b, 11, true>, hc_fused_kernel<HcA3b, 12, true>,
+         hc_fused_kernel<HcA3b, 13, true>, hc_fused_kernel<HcA3b, 14, true>, hc_fused_kernel<HcA3b, 15, true>, hc_fused_kernel<HcA3b, 16, true>}};
+};
 
 unsigned long long* g_dbg = nullptr;
 int g_slot = 0;
@@ -1466,7 +1481,9 @@ struct DevInfo {
     unsigned long long* lg = nullptr;     // [NSLOT][MAXT][HcFlash::NE] tagged router logits (zero: no tag)
     float* cn = nullptr;                  // [NSLOT][CN_SLOT_MAX]
 };
-constexpr size_t CN_SLOT_MAX = (size_t) CN_PART_S<HcFlash> + CN_SSN;
+constexpr size_t CN_SLOT_FLASH = (size_t) CN_PART_S<HcFlash> + CN_SSN;
+constexpr size_t CN_SLOT_A3B = (size_t) CN_PART_S<HcA3b> + CN_SSN;
+constexpr size_t CN_SLOT_MAX = CN_SLOT_FLASH > CN_SLOT_A3B ? CN_SLOT_FLASH : CN_SLOT_A3B;
 DevInfo g_dev[16];
 std::mutex g_dev_mu;
 
@@ -1499,11 +1516,12 @@ const DevInfo& dev_info() {
                 for (int e = 0; e < MAX_NE; ++e) f[e] = (float) (((e * 389) % MAX_NE) / 64.0 - 4.0 + (e % 97 == 0 ? 0.0 : 0.001));
                 d.ok = basalt::core::device_copy(d.t10, f.data(), MAX_NE * 4, cudaMemcpyHostToDevice) == cudaSuccess;
             }
-            for (int t = 0; t < MAXT && d.ok; ++t)
-                d.ok = cudaFuncSetAttribute(kKernelsS<HcFlash>[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
-                       cudaFuncSetAttribute(kKernelsS<HcFlash>[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
-                       cudaFuncSetAttribute(kKernelsS<HcA3b>[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
-                       cudaFuncSetAttribute(kKernelsS<HcA3b>[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+            for (int t = 0; t < HcFlash::MAX_T && d.ok; ++t)
+                d.ok = cudaFuncSetAttribute(HcKernelTab<HcFlash>::fn[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+                       cudaFuncSetAttribute(HcKernelTab<HcFlash>::fn[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
+            for (int t = 0; t < HcA3b::MAX_T && d.ok; ++t)
+                d.ok = cudaFuncSetAttribute(HcKernelTab<HcA3b>::fn[0][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess &&
+                       cudaFuncSetAttribute(HcKernelTab<HcA3b>::fn[1][t], cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM) == cudaSuccess;
             cudaGetLastError();
             d.checked.store(true, std::memory_order_release);
         }
@@ -1781,7 +1799,7 @@ bool cn_maps(const HcFusedArgs& h, CUtensorMap* tm) {
 template <class HS>
 static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
     const DevInfo& d = dev_info();
-    if (!d.ok || a.T < 1 || a.T > MAXT || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
+    if (!d.ok || a.T < 1 || a.T > HS::MAX_T || !a.R || !a.R_out || !a.w_norm || !a.w_down || !a.w_up || !a.lo || !a.rs ||
         !a.mixed || !a.xn || (a.w_inject && !a.inject_out) || (a.apply && (!a.bo_prev || !a.inj_prev)) ||
         (a.w_router && (!a.logits || !a.ids || !a.weights)) || (a.apply && a.inj_prev == a.inject_out) ||
         (a.pub_ctr && (!a.w_router || !a.xq)) ||
@@ -1834,7 +1852,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
         std::memcpy(L.tm, maps, sizeof L.tm);
     }
     L.nu = a.xq != nullptr && a.w_router == nullptr ? CN_MIN_NU_S<HS> : 0;   // whole q8_1 blocks
-    launch_pdl(kKernelsS<HS>[g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
+    launch_pdl(HcKernelTab<HS>::fn[g_dbg != nullptr ? 1 : 0][a.T - 1], dim3((unsigned) L.nb), dim3(THREADS), (size_t) SMEM,
                (cudaStream_t) stream, L);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -1848,7 +1866,7 @@ static void hc_fused_read_tile(const HcFusedArgs& a, void* stream) {
 // published counts (pub_ctr) are one read's, so a wide window has none.
 template <class HS>
 static void hc_fused_read_impl(const HcFusedArgs& a, void* stream) {
-    if (a.T <= MAXT) {
+    if (a.T <= HS::MAX_T) {
         hc_fused_read_tile<HS>(a, stream);
         return;
     }
@@ -1856,8 +1874,8 @@ static void hc_fused_read_impl(const HcFusedArgs& a, void* stream) {
         basalt::log::error("basalt", "hc_fused_read: a window of %d tokens%s", a.T, a.pub_ctr != nullptr ? " with published counts" : "");
         std::exit(1);
     }
-    for (int t0 = 0; t0 < a.T; t0 += MAXT) {
-        const int m = std::min(MAXT, a.T - t0);
+    for (int t0 = 0; t0 < a.T; t0 += HS::MAX_T) {
+        const int m = std::min(HS::MAX_T, a.T - t0);
         const bool last = t0 + m >= a.T;
         HcFusedArgs b = a;
         b.T = m;

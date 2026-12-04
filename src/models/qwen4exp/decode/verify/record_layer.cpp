@@ -198,7 +198,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (read_q8) h.xq = v_.xq_;
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kVerifySegMaxT &&
+                           !is_qsa_layer(g, l) && (N == 2560 || N == 2048) &&
+                           (v_.batch_rec_ ? n <= kDecBatchRows : n <= kVerifySegMaxT) &&
                            dec_gdnf_mode() != 0);
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kVerifySegMaxT) {
@@ -254,6 +255,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (ple_side && l == 0 && !ple_fork()) return false;   // after layer 0's middle: no mid chain before layer 1's join
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
+    bool nat_xq_fused = false;
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                          v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
@@ -283,6 +285,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.xq = v_.nat_xq_;
                     h.pub_ctr = v_.dm_->pub + 4 * (l - v_.lb_);
                     h.next_early = true;
+                } else if (v_.ar_on() && basalt::kernels::cpu::expert_layout().native &&
+                           basalt::kernels::cpu::expert_layout().fmt[(size_t) l].gu_act != basalt::kernels::cpu::kNativeActF32 &&
+                           hc_fused_q8_rows_ok()) {
+                    h.xq = v_.nat_xq_;
+                    nat_xq_fused = true;
                 }
                 if (sh_read) {
                     h.w_gate_sh = (const uint16_t*) w_gi->data;
@@ -434,7 +441,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
     }
-    if (dm) {}   // the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call reads mixed_, which stays live until post
+    if (dm || nat_xq_fused) {}   // the route/hc kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call reads mixed_, which stays live until post
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

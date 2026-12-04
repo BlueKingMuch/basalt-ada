@@ -604,9 +604,11 @@ bool Runtime::batch_round() {
             // Drafters with their own length rule can take uneven shares up to row_cap; batch_fair_shares bounds contention.
             int64_t max_pos = 0;
             for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);
-            spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, kShortSpecCap);
+            const int short_cap = slot_session(slots_in[0]).short_spec_cap(cap);
+            spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, short_cap);
             row_cap = std::min(cap, std::max(n_local, spec_cap));
-            per_slot_cap = std::min(row_cap, total_act == 1 ? row_cap : slot_cap_by_n);
+            const int eff_slot_cap = short_cap > kShortSpecCap ? std::max(slot_cap_by_n, kSpecMax + 4) : slot_cap_by_n;
+            per_slot_cap = std::min(row_cap, total_act == 1 ? row_cap : eff_slot_cap);
             for (int i = 0; i < n_local; ++i) {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], row_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
@@ -894,6 +896,7 @@ bool Runtime::batch_round() {
         return false;
     }
     const Clock::time_point round0 = Clock::now();
+    const uint64_t comp0 = slot_session(act[0]).compile_events();
     // `cap`: the drafts' rows (round_rows), or one row a slot when the rounds measured more without drafts; the groups take up
     // to batch_cap rows, so a slot reading its prompt's forced rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds();
@@ -1032,10 +1035,11 @@ bool Runtime::batch_round() {
             if (!slot_window_end(act[i], wins[i])) return false;
         basalt::model::beside_yield().store(false, std::memory_order_release);
     }
-    if (measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
+    const bool clean_round = slot_session(act[0]).compile_events() == comp0;
+    if (clean_round && measured && n_act > 1) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
-    if (measured) spolicy.observe(round_tokens, round_ms);
-    if (serial_measured) serial_policy.observe(round_tokens, round_ms);
+    if (clean_round && measured) spolicy.observe(round_tokens, round_ms);
+    if (clean_round && serial_measured) serial_policy.observe(round_tokens, round_ms);
     return true;
 }
 

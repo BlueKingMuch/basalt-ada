@@ -1,7 +1,10 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
+
+#include <cstdlib>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -32,7 +35,21 @@ void QfnSession::reset() {
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
-int QfnSession::round_rows(int slots) const { return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT)); }
+int QfnSession::round_rows(int slots) const {
+    if (e_.ver.all_resident_on()) {
+        const int ar_cap = (int) basalt::core::exp_flag("qfn_ar_batch_rows", 16);
+        return std::min(batch_rows(), std::max(slots, ar_cap));
+    }
+    return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT));
+}
+
+bool QfnSession::measured_rounds() const {
+    return basalt::core::exp_flag("qfn_ar_measured", e_.ver.all_resident_on() ? 0 : 1) != 0;
+}
+
+int QfnSession::short_spec_cap(int cap) const {
+    return e_.ver.all_resident_on() ? cap : std::min(cap, 16);
+}
 
 int QfnSession::batch_rows() const { return e_.solo() || e_.turns ? 0 : std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t()); }
 int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
@@ -188,7 +205,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                         rq.want_drafts = std::min(want, 4);
                     } else if (count >= 2) {
                         rq.want_drafts =
-                            (s.cum_.th() < basalt::core::draft_cum_base() * 0.88f) ? want : std::min(want, 4);
+                            (s.cum_.th() < basalt::core::draft_cum_base() * 0.88f) ? want : std::min(want, rt.ver.all_resident_on() ? 5 : 4);
                     } else {
                         rq.want_drafts = want;
                     }
@@ -273,8 +290,9 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
     int T = 1;
-    const float th = solo_now() ? e_.solo_cum_.th() : cum_.th();
+    float th = solo_now() ? e_.solo_cum_.th() : cum_.th();
     const bool is_df2 = cum_.df2 || e_.mtp.is_dflash2();
+    if (is_df2 && e_.ver.all_resident_on() && !e_.solo() && e_.slots_running_ > 1) th *= 0.82f;
     while (T < e_.S_mtp && T - 1 < n &&
            (is_df2 ? basalt::core::draft_keep_df2(chance, T - 1, th)
                    : basalt::core::draft_keep(chance, T - 1, th)))

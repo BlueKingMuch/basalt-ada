@@ -120,11 +120,23 @@ bool Verifier::WindowRecorder::head() {
                     if (!ok) { err = "verify: the split head's hand-off failed"; return false; }
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
-                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr && q6k_vhead_supported((int) N, (int) v_.n_vocab_, T))
-                    q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
-                              v_.vhead_scratch_, cs, v_.batch_rec_ ? nullptr : v_.head_from_d_);
-                else if (v_.head_->type() == 14 && q6k_head_supported((int) N, T))
-                    q6k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
+                else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr &&
+                         q6k_vhead_supported((int) N, (int) v_.n_vocab_, std::min(T, 16))) {
+                    const size_t xrow = native_q8_1_bytes((int) N, 1);
+                    for (int c0 = 0; c0 < T; c0 += 16) {
+                        const int nc = std::min(16, T - c0);
+                        q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), (const uint8_t*) v_.xq_ + (size_t) c0 * xrow,
+                                  v_.head_logits_ + (size_t) c0 * v_.n_vocab_, (int) N, (int) v_.n_vocab_, nc,
+                                  v_.vhead_scratch_, cs, (v_.batch_rec_ || c0 > 0) ? nullptr : v_.head_from_d_);
+                    }
+                } else if (v_.head_->type() == 14 && q6k_head_supported((int) N, std::min(T, 12))) {
+                    const size_t xrow = native_q8_1_bytes((int) N, 1);
+                    for (int c0 = 0; c0 < T; c0 += 12) {
+                        const int nc = std::min(12, T - c0);
+                        q6k_head_mmvq(v_.head_->weights(), (const uint8_t*) v_.xq_ + (size_t) c0 * xrow,
+                                      v_.head_logits_ + (size_t) c0 * v_.n_vocab_, (int) N, (int) v_.n_vocab_, nc, cs);
+                    }
+                }
                 // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
                 // split too every row is scored here on CUDA0
                 else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)

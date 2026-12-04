@@ -1615,8 +1615,12 @@ struct Experts {
         tail.assign((size_t) n * 4, 1.f);
         for (int e = 0; e < n; ++e) {
             uint8_t* b = blobs.data() + (size_t) e * stride;
+            const float gs = type == 40 ? (0.25f / 2688.0f) : 1.0f;
+            const float inv_gs = 1.0f / gs;
             auto put = [&](std::vector<float>& deq, int rows, int k, size_t row_bytes, uint8_t* dst) {
-                const std::vector<float> w = randn((size_t) rows * k, 0.05f);
+                std::vector<float> w = randn((size_t) rows * k, 0.05f);
+                if (type == 40)
+                    for (float& v : w) v *= inv_gs;
                 deq.resize((size_t) rows * k);
                 for (int r = 0; r < rows; ++r) {
                     tr->from_float_ref(&w[(size_t) r * k], dst + (size_t) r * row_bytes, k);
@@ -1628,9 +1632,9 @@ struct Experts {
             put(wd[e], E, F, L.d_row, b + L.down_off);
             if (type == 40) {
                 float* t = &tail[(size_t) e * 4];
-                t[0] = 0.7f + 0.004f * e;
-                t[1] = 1.3f - 0.003f * e;
-                t[2] = 0.9f + 0.001f * e;
+                t[0] = (0.7f + 0.004f * e) * gs;
+                t[1] = (1.3f - 0.003f * e) * gs;
+                t[2] = (0.9f + 0.001f * e) * gs;
                 t[3] = 0.f;
                 std::memcpy(b + L.bytes - 16, t, 16);
             }
@@ -1930,6 +1934,119 @@ void test_experts(int type) {
                 cudaFree(x_sc);
                 cudaFree(x_i8);
             }
+            {   // NVFP4 -> FP8 E4M3 (m16n8k32.f32.e4m3.e4m3.f32) parity vs CPU double reference and vs f16
+                uint8_t* x_f8 = zeros<uint8_t>((size_t) R * E);
+                float* x_sf8 = zeros<float>((size_t) R);
+                uint8_t* h_f8 = zeros<uint8_t>((size_t) pairs * F);
+                float* h_sf8 = zeros<float>((size_t) pairs);
+                float* gu_f8 = zeros<float>((size_t) pairs * E);
+                float* yf8 = zeros<float>((size_t) R * E);
+                f16::tokens_e4m3(dx, R, E, E, x_f8, x_sf8, S);
+                f16::Product gf8 = g, df8 = d;
+                gf8.a_e4m3 = x_f8;
+                gf8.a_scales_e4m3 = x_sf8;
+                gf8.stages = 3;
+                df8.a_e4m3 = h_f8;
+                df8.a_scales_e4m3 = h_sf8;
+                df8.stages = 3;
+                df8.dst = gu_f8;
+                df8.dst_f16 = nullptr;
+                f16::run_e4m3(gf8, S);
+                f16::tokens_e4m3_f16(h16, pairs, F, F, h_f8, h_sf8, S);
+                f16::run_e4m3(df8, S);
+                moe_combine(gu_f8, dw, R, K, yf8, S);
+                const std::vector<float> gf8_h = host(yf8, (size_t) R * E);
+                report("experts by e4m3 (NVFP4, per-row H) vs CPU, 8 rows",
+                       std::vector<float>(gf8_h.begin(), gf8_h.begin() + 8 * E), ref, 8.5e-2);
+                report("  e4m3 (per-row H) vs f16", gf8_h, g16, 9e-2);
+                // stages=2 must be bitwise identical to stages=3
+                gf8.stages = 2;
+                df8.stages = 2;
+                cudaMemsetAsync(yf8, 0, (size_t) R * E * sizeof(float), S);
+                f16::run_e4m3(gf8, S);
+                f16::tokens_e4m3_f16(h16, pairs, F, F, h_f8, h_sf8, S);
+                f16::run_e4m3(df8, S);
+                moe_combine(gu_f8, dw, R, K, yf8, S);
+                const std::vector<float> gf8_s2 = host(yf8, (size_t) R * E);
+                const bool same_s2 = std::memcmp(gf8_s2.data(), gf8_h.data(), gf8_h.size() * 4) == 0;
+                std::printf("%-44s %s\n", "  e4m3: stages=2 vs stages=3", same_s2 ? "bitwise" : "FAIL");
+                failures += !same_s2;
+                // block_rows=64 vs block_rows=128
+                int32_t* blk64 = zeros<int32_t>(NE + 1);
+                f16::plan_blocks(bounds, NE, blk64, S, 64);
+                gf8.stages = 3;
+                df8.stages = 3;
+                gf8.block_rows = 64;
+                gf8.blk_off = blk64;
+                gf8.blocks = f16::max_blocks(pairs, NE, 64);
+                df8.block_rows = 64;
+                df8.blk_off = blk64;
+                df8.blocks = gf8.blocks;
+                cudaMemsetAsync(yf8, 0, (size_t) R * E * sizeof(float), S);
+                f16::run_e4m3(gf8, S);
+                f16::tokens_e4m3_f16(h16, pairs, F, F, h_f8, h_sf8, S);
+                f16::run_e4m3(df8, S);
+                moe_combine(gu_f8, dw, R, K, yf8, S);
+                const std::vector<float> gf8_64 = host(yf8, (size_t) R * E);
+                report("  e4m3 (block_rows=64) vs block_rows=128", gf8_64, gf8_h, 1e-4);
+                // Fused softcap-bounded H mode (Mode 2)
+                gf8.block_rows = 128;
+                gf8.blk_off = blk;
+                gf8.blocks = f16::max_blocks(pairs, NE, 128);
+                df8.block_rows = 128;
+                df8.blk_off = blk;
+                df8.blocks = gf8.blocks;
+                gf8.h = nullptr;
+                gf8.h_e4m3 = h_f8;
+                gf8.h_scales_e4m3 = h_sf8;
+                cudaMemsetAsync(yf8, 0, (size_t) R * E * sizeof(float), S);
+                f16::run_e4m3(gf8, S);
+                f16::run_e4m3(df8, S);
+                moe_combine(gu_f8, dw, R, K, yf8, S);
+                const std::vector<float> gf8_fused = host(yf8, (size_t) R * E);
+                report("experts by e4m3 (NVFP4, fused H) vs CPU, 8 rows",
+                       std::vector<float>(gf8_fused.begin(), gf8_fused.begin() + 8 * E), ref, 1e-1);
+                report("  e4m3 (fused H) vs f16", gf8_fused, g16, 1e-1);
+                // QMMA.16816.F32 (k=16): exact E2M1 -> E4M3 weights, both per-row A and per-16 A
+                gf8.h = h16;
+                gf8.h_e4m3 = nullptr;
+                gf8.h_scales_e4m3 = nullptr;
+                cudaMemsetAsync(yf8, 0, (size_t) R * E * sizeof(float), S);
+                f16::tokens_e4m3(dx, R, E, E, x_f8, x_sf8, S);
+                f16::run_e4m3_k16(gf8, S, false);
+                f16::tokens_e4m3_f16(h16, pairs, F, F, h_f8, h_sf8, S);
+                f16::run_e4m3_k16(df8, S, false);
+                moe_combine(gu_f8, dw, R, K, yf8, S);
+                const std::vector<float> gk16_row = host(yf8, (size_t) R * E);
+                report("experts by e4m3-k16 (per-row A) vs CPU, 8 rows",
+                       std::vector<float>(gk16_row.begin(), gk16_row.begin() + 8 * E), ref, 8.5e-2);
+                report("  e4m3-k16 (per-row A) vs f16", gk16_row, g16, 9e-2);
+                float* x_sf16 = zeros<float>((size_t) R * (E / 16));
+                float* h_sf16 = zeros<float>((size_t) pairs * (F / 16));
+                f16::tokens_e4m3_sub16(dx, R, E, E, x_f8, x_sf16, S);
+                gf8.a_scales_e4m3 = x_sf16;
+                gf8.h = nullptr;
+                gf8.h_e4m3 = h_f8;
+                gf8.h_scales_e4m3 = h_sf16;
+                df8.a_scales_e4m3 = h_sf16;
+                cudaMemsetAsync(yf8, 0, (size_t) R * E * sizeof(float), S);
+                f16::run_e4m3_k16(gf8, S, true);
+                f16::run_e4m3_k16(df8, S, true);
+                moe_combine(gu_f8, dw, R, K, yf8, S);
+                const std::vector<float> gk16_p16 = host(yf8, (size_t) R * E);
+                report("experts by e4m3-k16 (per-16 A) vs CPU, 8 rows",
+                       std::vector<float>(gk16_p16.begin(), gk16_p16.begin() + 8 * E), ref, 6.5e-2);
+                report("  e4m3-k16 (per-16 A) vs f16", gk16_p16, g16, 7e-2);
+                cudaFree(h_sf16);
+                cudaFree(x_sf16);
+                cudaFree(blk64);
+                cudaFree(yf8);
+                cudaFree(gu_f8);
+                cudaFree(h_sf8);
+                cudaFree(h_f8);
+                cudaFree(x_sf8);
+                cudaFree(x_f8);
+            }
         }
         cudaFree(y2f);
         cudaFree(y16);
@@ -2131,6 +2248,68 @@ void test_experts(int type) {
                 const double us_di64 = time_us([&] { f16::run_int8(di, S); }, 10);
                 std::printf("  int8-m64  NVFP4 experts, %d rows: gate/up + SwiGLU %.0f us (%.0f TOP/s), down %.0f us (%.0f TOP/s)\n",
                             RR, us_gi64, fl / us_gi64 / 1e6, us_di64, fd / us_di64 / 1e6);
+                uint8_t* xf8 = zeros<uint8_t>((size_t) RR * E);
+                float* xsf8 = zeros<float>((size_t) RR);
+                uint8_t* hf8 = zeros<uint8_t>((size_t) PP * F);
+                float* hsf8 = zeros<float>((size_t) PP);
+                const double us_qx8 = time_us([&] { f16::tokens_e4m3(bx, RR, E, E, xf8, xsf8, S); }, 10);
+                f16::Product gf8 = g, df8 = dh;
+                gf8.a_e4m3 = xf8;
+                gf8.a_scales_e4m3 = xsf8;
+                gf8.stages = 3;
+                df8.a_e4m3 = hf8;
+                df8.a_scales_e4m3 = hsf8;
+                df8.stages = 3;
+                const double us_gf8_3 = time_us([&] { f16::run_e4m3(gf8, S); }, 10);
+                const double us_qh8 = time_us([&] { f16::tokens_e4m3_f16(h16, PP, F, F, hf8, hsf8, S); }, 10);
+                const double us_df8_3 = time_us([&] { f16::run_e4m3(df8, S); }, 10);
+                std::printf("  e4m3-st3  NVFP4 experts, %d rows: q_x %.0f us, gate/up %.0f us (%.0f TFLOP/s), q_h %.0f us, down16 %.0f us (%.0f TFLOP/s), total %.0f us\n",
+                            RR, us_qx8, us_gf8_3, fl / us_gf8_3 / 1e6, us_qh8, us_df8_3, fd / us_df8_3 / 1e6,
+                            us_qx8 + us_gf8_3 + us_qh8 + us_df8_3);
+                gf8.stages = 2;
+                df8.stages = 2;
+                const double us_gf8_2 = time_us([&] { f16::run_e4m3(gf8, S); }, 10);
+                const double us_df8_2 = time_us([&] { f16::run_e4m3(df8, S); }, 10);
+                std::printf("  e4m3-st2  NVFP4 experts, %d rows: gate/up %.0f us (%.0f TFLOP/s), down16 %.0f us (%.0f TFLOP/s), total %.0f us\n",
+                            RR, us_gf8_2, fl / us_gf8_2 / 1e6, us_df8_2, fd / us_df8_2 / 1e6,
+                            us_qx8 + us_gf8_2 + us_qh8 + us_df8_2);
+                gf8.stages = 2;
+                df8.stages = 2;
+                gf8.h = nullptr;
+                gf8.h_e4m3 = hf8;
+                gf8.h_scales_e4m3 = hsf8;
+                const double us_gf8_fh = time_us([&] { f16::run_e4m3(gf8, S); }, 10);
+                const double us_df8_fh = time_us([&] { f16::run_e4m3(df8, S); }, 10);
+                std::printf("  e4m3-fsh2 NVFP4 experts, %d rows: gate/up+q_h %.0f us (%.0f TFLOP/s), down16 %.0f us (%.0f TFLOP/s), total %.0f us\n",
+                            RR, us_gf8_fh, fl / us_gf8_fh / 1e6, us_df8_fh, fd / us_df8_fh / 1e6,
+                            us_qx8 + us_gf8_fh + us_df8_fh);
+                gf8.h = h16;
+                gf8.h_e4m3 = nullptr;
+                gf8.h_scales_e4m3 = nullptr;
+                const double us_gk16_r = time_us([&] { f16::run_e4m3_k16(gf8, S, false); }, 10);
+                const double us_dk16_r = time_us([&] { f16::run_e4m3_k16(df8, S, false); }, 10);
+                std::printf("  k16-row   NVFP4 experts, %d rows: gate/up %.0f us (%.0f TFLOP/s), down16 %.0f us (%.0f TFLOP/s), total %.0f us\n",
+                            RR, us_gk16_r, fl / us_gk16_r / 1e6, us_dk16_r, fd / us_dk16_r / 1e6,
+                            us_qx8 + us_gk16_r + us_qh8 + us_dk16_r);
+                float* xsf16 = zeros<float>((size_t) RR * (E / 16));
+                float* hsf16 = zeros<float>((size_t) PP * (F / 16));
+                const double us_qx16 = time_us([&] { f16::tokens_e4m3_sub16(bx, RR, E, E, xf8, xsf16, S); }, 10);
+                gf8.a_scales_e4m3 = xsf16;
+                gf8.h = nullptr;
+                gf8.h_e4m3 = hf8;
+                gf8.h_scales_e4m3 = hsf16;
+                df8.a_scales_e4m3 = hsf16;
+                const double us_gk16_16 = time_us([&] { f16::run_e4m3_k16(gf8, S, true); }, 10);
+                const double us_dk16_16 = time_us([&] { f16::run_e4m3_k16(df8, S, true); }, 10);
+                std::printf("  k16-sub16 NVFP4 experts, %d rows: q_x16 %.0f us, gate/up+q_h %.0f us (%.0f TFLOP/s), down16 %.0f us (%.0f TFLOP/s), total %.0f us\n",
+                            RR, us_qx16, us_gk16_16, fl / us_gk16_16 / 1e6, us_dk16_16, fd / us_dk16_16 / 1e6,
+                            us_qx16 + us_gk16_16 + us_dk16_16);
+                cudaFree(hsf16);
+                cudaFree(xsf16);
+                cudaFree(hsf8);
+                cudaFree(hf8);
+                cudaFree(xsf8);
+                cudaFree(xf8);
                 cudaFree(hsc);
                 cudaFree(hi8);
                 cudaFree(xsc);
@@ -2503,8 +2682,10 @@ void test_native_q8_planes_mmvq() {
 void test_dense_f16() {
     test_native_q8_planes_mmvq();
     const int R = 3950;
-    std::printf("  moe_f16 blocks an SM: NVFP4 %d/%d, Q8_0 %d/%d (gate/up / down)\n", f16::blocks_per_sm(40, true),
-                f16::blocks_per_sm(40, false), f16::blocks_per_sm(8, true), f16::blocks_per_sm(8, false));
+    std::printf("  moe_f16 blocks an SM: NVFP4 %d/%d, Q8_0 %d/%d, E4M3(st3) %d/%d, E4M3(st2) %d/%d (gate/up / down)\n",
+                f16::blocks_per_sm(40, true), f16::blocks_per_sm(40, false), f16::blocks_per_sm(8, true),
+                f16::blocks_per_sm(8, false), f16::blocks_per_sm_e4m3(true, 3), f16::blocks_per_sm_e4m3(false, 3),
+                f16::blocks_per_sm_e4m3(true, 2), f16::blocks_per_sm_e4m3(false, 2));
     const auto* tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
     for (const int n_out : {kProj, kProjQ, kProjKV, E}) {
         const int cols = n_out == E ? kHeads * kHeadDim : E;

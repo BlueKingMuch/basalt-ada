@@ -1251,8 +1251,9 @@ private:
     // as the FP4 and MXFP8 kernels (Blackwell) do. BASALT_INKLING_STAGE_COPIES=1 stages every copy.
     bool reads_in_place(const LayerWeights& w) const { return !beside_ && w.slot_map && w.slot_copy && !stage_copies_on() && f16_experts(w); }
     bool f16_shape() const { return g_.n_embd % 128 == 0 && g_.n_ff_exp % 64 == 0 && g_.n_expert <= 1024; }
-    // The NVFP4 (or, opted in, Q8_0) experts on the fp16 tensor cores (prefill/moe_f16): the input rows once as fp16 into xq's place, gate/up
-    // with the tail-scaled softcapped SwiGLU into H (fp16, in h's place), down into the pairs' rows of gu (fp16), the sum.
+    // The NVFP4 (or, opted in, Q8_0) experts on non-Blackwell tensor cores (prefill/moe_f16): on sm_89+ NVFP4 defaults to
+    // BASALT_INKLING_PROMPT_E4M3=1 (QMMA.16832.F32 with per-row E4M3 activations and H; =0 forces moe_f16, =2 fuses softcap-bounded
+    // E4M3 H, =3 uses 3 stages, =4/=5 select QMMA.16816.F32 per-row / per-16).
     bool experts_f16(const LayerWeights& w, int n, int rows, const unsigned long long* copies) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
@@ -1260,25 +1261,49 @@ private:
             const char* v = std::getenv("BASALT_INKLING_PROMPT_INT8");
             return v && *v ? std::atoi(v) : 0;
         }();
+        static const int kPromptE4m3 = []() {
+            const char* v = std::getenv("BASALT_INKLING_PROMPT_E4M3");
+            if (v && *v) return std::atoi(v);
+            int dev = 0, maj = 0, min = 0;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                maj * 10 + min >= 89) {
+                return 1;
+            }
+            return 0;
+        }();
         static const int kBlockRows = []() {
             const char* v = std::getenv("BASALT_INKLING_F16_M64");
             return v && std::atoi(v) > 0 ? 64 : f16::kRows;
         }();
-        const bool use_int8 = kPromptInt8 > 0 && w.gu_type != 8;
+        const bool use_e4m3 = kPromptE4m3 > 0 && w.gu_type != 8;
+        const bool use_k16 = use_e4m3 && (kPromptE4m3 == 4 || kPromptE4m3 == 5);
+        const bool use_k16_per16 = use_e4m3 && kPromptE4m3 == 5;
+        const bool use_e4m3_fused_h = use_k16_per16 || (use_e4m3 && kPromptE4m3 == 2 && g_.gate_softcap > 0.0f && g_.up_softcap > 0.0f);
+        const int e4m3_stages = kPromptE4m3 == 3 ? 3 : 2;
+        const bool use_int8 = !use_e4m3 && kPromptInt8 > 0 && w.gu_type != 8;
         auto* xh = reinterpret_cast<uint16_t*>(b().xq);
         auto* h16 = reinterpret_cast<uint16_t*>(b().h);
         const size_t xq_bytes = ((size_t) rows * E + 255) & ~(size_t) 255;
         auto* x_i8 = reinterpret_cast<int8_t*>(b().xq);
         auto* x_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b().xq) + xq_bytes);
+        auto* x_e4m3 = reinterpret_cast<uint8_t*>(b().xq);
         const size_t hq_bytes = ((size_t) pairs * F + 255) & ~(size_t) 255;
+        const size_t h16_bytes = ((size_t) pairs * F * 2 + 255) & ~(size_t) 255;
         auto* h_i8 = reinterpret_cast<int8_t*>(b().h);
         auto* h_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b().h) + hq_bytes);
-        if (use_int8) f16::tokens_int8(b().nrm, rows, E, E, x_i8, x_sc, strm());
+        auto* h_e4m3 = reinterpret_cast<uint8_t*>(b().h) + h16_bytes;
+        auto* h_sc_e4m3 = reinterpret_cast<float*>(h_e4m3 + hq_bytes);
+        if (use_k16_per16) f16::tokens_e4m3_sub16(b().nrm, rows, E, E, x_e4m3, x_sc, strm());
+        else if (use_e4m3) f16::tokens_e4m3(b().nrm, rows, E, E, x_e4m3, x_sc, strm());
+        else if (use_int8) f16::tokens_int8(b().nrm, rows, E, E, x_i8, x_sc, strm());
         else f16::tokens(b().nrm, rows, E, E, xh, strm());
         f16::plan_blocks(b().bounds, n, b().blk_off, strm(), kBlockRows);
         f16::Product gu;
         gu.type = w.gu_type == 8 ? 8 : 40;   // a Q8_0 layer's experts (no scale tail) or NVFP4's
         gu.block_rows = kBlockRows;
+        gu.stages = e4m3_stages;
         gu.base = w.experts;
         gu.stride = w.expert_stride;
         gu.table = copies;
@@ -1291,19 +1316,32 @@ private:
         gu.a = xh;
         gu.a_i8 = x_i8;
         gu.a_scales_i8 = x_sc;
+        gu.a_e4m3 = x_e4m3;
+        gu.a_scales_e4m3 = x_sc;
         gu.ids = b().tok;
         gu.lda = E;
         gu.swiglu = true;
         gu.tail_off = L.bytes - 16;
         gu.gate_softcap = g_.gate_softcap;
         gu.up_softcap = g_.up_softcap;
-        gu.h = h16;
+        gu.h = use_e4m3_fused_h ? nullptr : h16;
         gu.h_i8 = h_i8;
         gu.h_scales_i8 = h_sc;
+        gu.h_e4m3 = use_e4m3_fused_h ? h_e4m3 : nullptr;
+        gu.h_scales_e4m3 = use_e4m3_fused_h ? h_sc_e4m3 : nullptr;
         gu.ld_h = F;
         if (!staged_ready(w)) return false;
-        if (use_int8) f16::run_int8(gu, strm());
-        else f16::run(gu, strm());
+        if (use_k16) {
+            f16::run_e4m3_k16(gu, strm(), use_k16_per16);
+            if (!use_k16_per16) f16::tokens_e4m3_f16(h16, pairs, F, F, h_e4m3, h_sc_e4m3, strm());
+        } else if (use_e4m3) {
+            f16::run_e4m3(gu, strm());
+            if (!use_e4m3_fused_h) f16::tokens_e4m3_f16(h16, pairs, F, F, h_e4m3, h_sc_e4m3, strm());
+        } else if (use_int8) {
+            f16::run_int8(gu, strm());
+        } else {
+            f16::run(gu, strm());
+        }
         f16::Product d = gu;
         d.swiglu = false;
         d.w_off = L.down_off;
@@ -1312,14 +1350,20 @@ private:
         d.a = h16;
         d.a_i8 = h_i8;
         d.a_scales_i8 = h_sc;
+        d.a_e4m3 = h_e4m3;
+        d.a_scales_e4m3 = h_sc_e4m3;
         d.ids = nullptr;
         d.lda = F;
         d.h_i8 = nullptr;
         d.h_scales_i8 = nullptr;
+        d.h_e4m3 = nullptr;
+        d.h_scales_e4m3 = nullptr;
         d.dst_ids = b().dst;
         d.ld_dst = E;
         const auto run_down = [&](const f16::Product& dp) {
-            if (use_int8) f16::run_int8(dp, strm());
+            if (use_k16) f16::run_e4m3_k16(dp, strm(), use_k16_per16);
+            else if (use_e4m3) f16::run_e4m3(dp, strm());
+            else if (use_int8) f16::run_int8(dp, strm());
             else f16::run(dp, strm());
         };
         if (prompt_down16_on()) {

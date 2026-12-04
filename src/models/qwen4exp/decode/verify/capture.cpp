@@ -32,6 +32,7 @@ bool Verifier::capture(int T, std::string& err) {
     SoloBound& bound_t = ar_off_ ? exec_nr_bound_[T] : exec_bound_[T];
     const SoloBound want = bound_of(*ss_);
     if (exec_t != nullptr && bound_t == want) return true;
+    const bool updated = exec_t != nullptr;
     if (exec_t != nullptr) {
         if (!wait_commit(err)) return false;
         cudaStreamSynchronize(cs_);
@@ -92,6 +93,7 @@ bool Verifier::capture(int T, std::string& err) {
     bound_t = want;
     const cudaError_t ue = cudaGraphUpload(exec_t, cs_);
     const cudaError_t us = cudaStreamSynchronize(cs_);
+    if (updated) return true;   // (a graph pointed at another session: no new capture to report)
     if (pdl_try)
         basalt::log::info("basalt verify", "captured the %d-token window (upload %s, sync %s), %ld programmatic "
                              "dependent launches", T, cudaGetErrorString(ue), cudaGetErrorString(us), pdl_n);

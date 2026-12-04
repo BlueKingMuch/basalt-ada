@@ -17,6 +17,7 @@
 #include <fcntl.h>    // _O_RDONLY, _O_BINARY
 #include <io.h>       // _wopen, _waccess, _close, _fileno, _get_osfhandle
 #include <sys/stat.h>  // _S_IREAD, _S_IWRITE
+#include <atomic>
 #include <mutex>
 #include <unordered_map>
 #else
@@ -69,16 +70,51 @@ std::string to_utf8(const wchar_t* w) {
 
 namespace {
 enum class ReadMode { Reopen, Unbuffered, Buffered };
+constexpr int kFastFdCap = 8192;
+std::atomic<uint64_t> overlapped_bits[kFastFdCap / 64]{};
+std::atomic<uint64_t> buffered_bits[kFastFdCap / 64]{};
 std::mutex overlapped_mu;
-std::unordered_map<int, ReadMode> overlapped_fds;
+std::unordered_map<int, ReadMode> overlapped_overflow;
+
+// Reusable manual-reset event per thread for synchronous overlapped ReadFile calls; ReadFile resets it on each call.
+struct ThreadEvent {
+    HANDLE h = nullptr;
+    ~ThreadEvent() {
+        if (h != nullptr) CloseHandle(h);
+    }
+    HANDLE get() {
+        if (h == nullptr) h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        return h;
+    }
+};
+thread_local ThreadEvent tls_read_event;
+
+ReadMode fd_read_mode(int fd) {
+    if (fd >= 0 && fd < kFastFdCap) {
+        const uint64_t mask = 1ull << (fd & 63);
+        if ((overlapped_bits[fd >> 6].load(std::memory_order_acquire) & mask) == 0) return ReadMode::Reopen;
+        return (buffered_bits[fd >> 6].load(std::memory_order_relaxed) & mask) != 0 ? ReadMode::Buffered
+                                                                                    : ReadMode::Unbuffered;
+    }
+    std::lock_guard<std::mutex> lock(overlapped_mu);
+    const auto it = overlapped_overflow.find(fd);
+    return it != overlapped_overflow.end() ? it->second : ReadMode::Reopen;
+}
 
 /// The CRT owns the handle once it has a descriptor. Reads on these handles each use their own event and offset.
 int overlapped_descriptor(HANDLE h, ReadMode mode = ReadMode::Unbuffered) {
     if (h == INVALID_HANDLE_VALUE) return -1;
     const int fd = _open_osfhandle(reinterpret_cast<intptr_t>(h), _O_RDONLY | _O_BINARY);
     if (fd < 0) { CloseHandle(h); return -1; }
-    std::lock_guard<std::mutex> lock(overlapped_mu);
-    overlapped_fds.emplace(fd, mode);
+    if (fd < kFastFdCap) {
+        const uint64_t mask = 1ull << (fd & 63);
+        if (mode == ReadMode::Buffered) buffered_bits[fd >> 6].fetch_or(mask, std::memory_order_relaxed);
+        else buffered_bits[fd >> 6].fetch_and(~mask, std::memory_order_relaxed);
+        overlapped_bits[fd >> 6].fetch_or(mask, std::memory_order_release);
+    } else {
+        std::lock_guard<std::mutex> lock(overlapped_mu);
+        overlapped_overflow[fd] = mode;
+    }
     return fd;
 }
 
@@ -104,7 +140,9 @@ std::FILE* open_file_utf8(const std::string& path, const std::string& mode) {
 }
 
 int open_fd_utf8(const std::string& path) {
-    return _wopen(to_wide_path(path).c_str(), _O_RDONLY | _O_BINARY);
+    return overlapped_descriptor(CreateFileW(to_wide_path(path).c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr), ReadMode::Buffered);
 }
 
 int open_shared_pread_utf8(const std::string& path) {
@@ -115,9 +153,13 @@ int open_shared_pread_utf8(const std::string& path) {
 
 void close_fd(int fd) {
     if (fd < 0) return;
-    {
+    if (fd < kFastFdCap) {
+        const uint64_t mask = ~(1ull << (fd & 63));
+        overlapped_bits[fd >> 6].fetch_and(mask, std::memory_order_release);
+        buffered_bits[fd >> 6].fetch_and(mask, std::memory_order_relaxed);
+    } else {
         std::lock_guard<std::mutex> lock(overlapped_mu);
-        overlapped_fds.erase(fd);
+        overlapped_overflow.erase(fd);
     }
     _close(fd);
 }
@@ -163,12 +205,7 @@ std::string temp_dir() {
 
 int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     if (fd < 0) return -1;   // asking the CRT for a negative descriptor's handle stops the process here
-    ReadMode mode = ReadMode::Reopen;
-    {
-        std::lock_guard<std::mutex> lock(overlapped_mu);
-        const auto it = overlapped_fds.find(fd);
-        if (it != overlapped_fds.end()) mode = it->second;
-    }
+    const ReadMode mode = fd_read_mode(fd);
     const bool overlapped = mode != ReadMode::Reopen;
     const HANDLE shared = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     const HANDLE h = overlapped ? shared : read_handle(shared);
@@ -178,16 +215,15 @@ int64_t pread(int fd, void* dst, size_t n, uint64_t off) {
     ov.Offset = (DWORD) (off & 0xFFFFFFFFull);
     ov.OffsetHigh = (DWORD) (off >> 32);
     if (overlapped) {
-        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ov.hEvent = tls_read_event.get();
         if (ov.hEvent == nullptr) return -1;
     }
     struct Close {
-        HANDLE own, event;
+        HANDLE own;
         ~Close() {
-            if (event != nullptr) CloseHandle(event);
             if (own != INVALID_HANDLE_VALUE) CloseHandle(own);
         }
-    } close{h != shared ? h : INVALID_HANDLE_VALUE, ov.hEvent};
+    } close{h != shared ? h : INVALID_HANDLE_VALUE};
     DWORD got = 0;
     // Obtain the buffered overlapped count after completion, including when ReadFile completed inline.
     const bool buffered_overlapped = mode == ReadMode::Buffered;

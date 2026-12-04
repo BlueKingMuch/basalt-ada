@@ -53,7 +53,10 @@ int weights(Context& context) {
         (o.mtp.empty() || o.spec < 2 ||
          (o.use_dflash2
               ? basalt::core::MtpDrafter::plan_dflash2_bytes(df2_range(), std::max(0, (int) o.batch), mtp_bytes, err)
-              : basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err)));
+              : basalt::core::MtpDrafter::plan_bytes(
+                    basalt::core::MtpFiles::from(srcs),
+                    basalt::core::MtpDrafter::draft_geometry(basalt::core::MtpFiles::from(srcs), g),
+                    mtp_bytes, err)));
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head
         const bool draft_head = multi_gpu && !o.mtp.empty() && o.spec >= 2;
@@ -139,17 +142,17 @@ int weights(Context& context) {
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
     if (o.vision) {
+        // one row range of the table per slot that holds an image conversation, after the identity range that every
+        // other slot's rows read (a slot's rotary positions are staged as its range's offset + cell, see
+        // Verifier::set_slot_rope_offset)
         const int64_t cells = o.max_context + 64;
-        const size_t slices = (size_t) (1 + std::max(o.batch, 0));
-        mrope_host.resize((size_t) cells * 3);
-        for (int64_t c = 0; c < cells; ++c)
-            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        const size_t slice_bytes = mrope_host.size() * sizeof(int32_t);
-        bool ok = cudaMalloc(&d_mrope, slices * slice_bytes) == cudaSuccess;
-        for (size_t s = 0; ok && s < slices; ++s)
-            ok = basalt::core::device_copy(d_mrope + s * mrope_host.size(), mrope_host.data(), slice_bytes,
-                                           cudaMemcpyHostToDevice) == cudaSuccess;
-        if (!ok) {
+        const int64_t ranges = 1 + std::max<int64_t>(o.batch, 1);
+        mrope_host.resize((size_t) (cells * ranges) * 3);
+        for (int64_t c = 0; c < cells * ranges; ++c)
+            mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) (c % cells);
+        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
+            basalt::core::device_copy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
+                cudaSuccess) {
             basalt::log::error("basalt generate", "cannot allocate the image position table");
             return 1;
         }

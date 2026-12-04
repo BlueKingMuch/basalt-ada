@@ -2,20 +2,21 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
-#include "qfn_state.hpp"
+#include "qfn_engine.hpp"
+#include "../cli/kv_batch.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/elastic_kv.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
-basalt::core::Verifier & QfnRuntime::stage_ver(int st) {
+basalt::core::Verifier & QfnEngine::stage_ver(int st) {
     return st == 0 ? ver : split_same ? ver_same : stages[(size_t) st - 1]->ver;
 }
 
-int QfnRuntime::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
+int QfnEngine::pcie_num_of(double f) { return std::max(0, std::min(256, (int) (f * 256.0 + 0.5))); }
 
 // --diag-fixed-experts: a window's residency on `dev` says no expert is in VRAM (the CPU pool computes every row)
-bool QfnRuntime::fixed_experts(basalt::core::VerifyHits& h, int dev) {
+bool QfnEngine::fixed_experts(basalt::core::VerifyHits& h, int dev) {
     if (!o.diag_fixed_experts) return true;
     const size_t le = (size_t) (g.n_layers * g.n_expert);
     if (fixed_res.empty()) fixed_res.assign(le, -1);
@@ -34,9 +35,9 @@ bool QfnRuntime::fixed_experts(basalt::core::VerifyHits& h, int dev) {
     return true;
 }
 
-basalt::core::Verifier & QfnRuntime::stage_verb(int st) { return st == 0 ? ver_b : stages[(size_t) st - 1]->ver_b; }
+basalt::core::Verifier & QfnEngine::stage_verb(int st) { return st == 0 ? ver_b : stages[(size_t) st - 1]->ver_b; }
 
-int QfnRuntime::init_verify() {
+int QfnEngine::init_verify() {
 
     d_hist = nullptr;
     hist_stage = std::vector<int32_t>(kHistSlots, -1);
@@ -59,8 +60,10 @@ int QfnRuntime::init_verify() {
     n_stages = split_devs.empty() ? 1 : (int) split_at.size() + 1;
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
-    const int solo_max_t = std::max(o.spec, 2);
-    const int win_max_t = o.batch > 0 ? std::max({basalt::kernels::kVerifyMaxT, o.spec, o.batch, 2}) : solo_max_t;
+    const int solo_max_t = std::min(std::max(o.spec, 2), basalt::kernels::kVerifySegMaxT);
+    const int win_max_t = o.batch > 0
+        ? std::max({basalt::kernels::kVerifyDmMaxT, solo_max_t, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2})
+        : solo_max_t;
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -84,6 +87,8 @@ int QfnRuntime::init_verify() {
         for (int st = 0; st < n_stages; ++st) {
             stage_ver(st).set_route_tail_skip(o.route.tail_skip);
             stage_ver(st).set_route_prior(o.route.prior);
+            stage_ver(st).set_df2_tap(mtp.is_dflash2());
+            stage_ver(st).set_solo_max_t(solo_max_t);
             stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                     st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
             split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
@@ -144,6 +149,10 @@ int QfnRuntime::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!fixed_experts(vs, gs.dev)) return 1;
+            ver_b.set_df2_tap(mtp.is_dflash2());
+            gs.ver_b.set_df2_tap(mtp.is_dflash2());
+            ver_b.set_solo_max_t(solo_max_t);
+            gs.ver_b.set_solo_max_t(solo_max_t);
             if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, solo_max_t, err)) {
                 basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
                 return 1;
@@ -178,21 +187,26 @@ int QfnRuntime::init_verify() {
             basalt::log::error("basalt serve", "%s", err.c_str());
             return 1;
         }
-        if (mtp.is_dflash2()) sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+        if (mtp.is_dflash2()) {
+            sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+            if (multi_gpu && !stages.empty())
+                stages.back()->sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap());
+        }
     }
     if (pipe_on) ver_b.set_df2_tap(mtp.is_dflash2());
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, solo_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
-    // each stage's verifier gets its stage's slot sessions
-    if (o.batch > 0) {
+    // each stage's verifier gets its stage's slot sessions (a K/V without batch kernels has none: the slots take turns)
+    turns = o.batch > 0 && !cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
+    if (o.batch > 0 && !turns) {
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             std::vector<basalt::core::SessionState*> ptrs;
             for (auto& u : bslot_ss[k]) ptrs.push_back(u.get());
             basalt::core::Verifier& vk = k == 0 ? ver : stages[k - 1]->ver;
             const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
-            if (o.vision) vk.set_mrope_stride((int64_t) mrope_host.size() / 3);
+            if (o.vision) vk.set_mrope_stride(mrope_cells());
             if (!vk.init_slots(ptrs, err)) {
                 basalt::log::error("basalt serve", "--batch, stage %zu: %s", k + 1, err.c_str());
                 return 1;
@@ -209,9 +223,10 @@ int QfnRuntime::init_verify() {
     return 0;
 }
 
-int QfnRuntime::capture_windows() {
+int QfnEngine::capture_windows() {
 
-    // every window width's graph is captured before READY, not by the first request that needs it; a lone request in
+    ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
+    // every solo window width's graph is captured before READY, not by the first request that needs it; a lone request in
     // another slot session updates the shared solo graphs in place (cudaGraphExecUpdate) instead of keeping a copy per slot
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
@@ -237,12 +252,8 @@ int QfnRuntime::capture_windows() {
     }
     std::printf("INFO %s\n", basalt::program::spill_words(tier_spill).c_str());   // experts only the file holds
     basalt::core::LoadProgress::complete();   // the weights bar ends before the engine says ready
-    std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
-    std::fflush(stdout);
 
     rounds = 0;
-    sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-    policy.emplace(S, 0.03, false);   // MTP or lookup window, learned over the whole process
     // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images and videos.  The
     // file is one or more basalt-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt
     // order, one per picture and one per two-frame video group; each record's rows go to its run of <|image_pad|> or

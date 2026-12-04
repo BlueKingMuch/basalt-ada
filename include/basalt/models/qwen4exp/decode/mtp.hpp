@@ -93,6 +93,9 @@ public:
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);
+    /// The draft layer's geometry: the model's widths with the drafter's own expert count (the experts section's blobs; a pruned
+    /// target keeps the canonical drafter).
+    static ModelGeometry draft_geometry(const MtpFiles& files, const ModelGeometry& g);
     /// DFlash 2 block-diffusion drafter alternative on the same interface:
     bool is_dflash2() const { return df2_ != nullptr; }
     basalt::models::qwen4exp::QwenDflash2* dflash2() { return df2_.get(); }
@@ -171,11 +174,26 @@ public:
     /// as long as a store's over a host copy that every sequence's appends share.
     /// `cells[i]` (optional) is slot i's context, the main store's the full state's.  With a draft window a store
     /// keeps only its sequence's last cells (the window and a turn's roll-back), as a ring.
-    void set_stores(int n, std::vector<int64_t> cells = {}) { n_stores_ = n; store_cells_ = std::move(cells); }
+    /// `lazy`: a store's ring is backed from its owner's pool as the sequence grows (`store_arena`, which the slot's session
+    /// maps and gives back with its cells), instead of whole at load.
+    void set_stores(int n, std::vector<int64_t> cells = {}, bool lazy = false) {
+        n_stores_ = n;
+        store_cells_ = std::move(cells);
+        lazy_stores_ = lazy;
+    }
+    KvArena* store_arena(int id) const {
+        return id >= 0 && (size_t) id < store_arenas_.size() ? store_arenas_[(size_t) id].get() : nullptr;
+    }
     /// Per-slot cell stride inside d_mrope (0 when vision/multi-slice M-RoPE is off). Set before load.
     void set_mrope_stride(int64_t cells) { mrope_stride_ = std::max<int64_t>(0, cells); }
     int main_store() const { return n_stores_; }
     bool use_store(int id, std::string& err);
+    /// Store `id`'s (a slot's) rotary position offset: the rows of the image position table its conversation reads
+    /// (range * cells, as Verifier::set_slot_rope_offset); every draft cell's rope position is cell + offset.
+    void set_rope_offset(int id, int32_t offset) {
+        if ((size_t) id >= rope_off_.size()) rope_off_.resize((size_t) id + 1, 0);
+        rope_off_[(size_t) id] = offset;
+    }
     bool use_main(std::string& err) { return use_store(n_stores_, err); }
     /// Cells [0, cells) of sequence `from` into sequence `to`.
     bool copy_store(int from, int to, int64_t cells, std::string& err);
@@ -244,7 +262,8 @@ private:
     bool capture_batch_catchup(int T, std::string& err);
     bool capture_batch_step0(int S, std::string& err);
     bool capture_batch_step(int S, std::string& err);
-    cudaGraphExec_t batch_catchup_exec_[kMtpChainMax + 1] = {};
+    static constexpr int kBatchCatchupMax = 64;
+    cudaGraphExec_t batch_catchup_exec_[kBatchCatchupMax + 1] = {};
     cudaGraphExec_t batch_step0_exec_[2][kMtpBatchMaxS + 1] = {};
     cudaGraphExec_t batch_step_exec_[2][kMtpBatchMaxS + 1] = {};
     /// The round and `steps - 1` chain steps in one graph, step j an IF node on draft j-1's
@@ -327,9 +346,13 @@ private:
     int64_t work_backed_pages() const;
     std::vector<std::array<void*, 4>> stores_;
     std::vector<std::unique_ptr<KvArena>> store_arenas_;
+    int64_t store_ahead_ = 0;
+    bool lazy_stores_ = false;
     int n_stores_ = 0, cur_ = 0;
     int64_t mrope_stride_ = 0;
+    std::vector<int32_t> rope_off_;   ///< per store: the rotary position offset (set_rope_offset)
     int64_t slot_mrope_off(int id) const {
+        if (!rope_off_.empty()) return id >= 0 && (size_t) id < rope_off_.size() ? rope_off_[(size_t) id] : 0;
         return mrope_stride_ > 0 && id >= 0 && id < n_stores_ ? (int64_t) (id + 1) * mrope_stride_ : 0;
     }
     std::vector<int64_t> store_hi_;
@@ -346,8 +369,7 @@ private:
     /// own window.  Waits for the drafter's stream; a no-op without a ring or stores.
     bool ring_to_host(std::string& err);
     int64_t dirty_lo_ = 0, dirty_hi_ = 0;   // empty when hi <= lo
-    static constexpr int kKeepRows = 16;
-    float* rkeep_ = nullptr;    ///< a window's rows, kept while the slots draft one after another
+    float* rkeep_ = nullptr;    ///< a batch window's rows (kVerifyMaxT), kept while its slots draft one after another
     float* rstage_ = nullptr;   ///< draft_seq's copy of the rows
     // the window rows live on another GPU than the drafter (a layer split's last stage): `relay_src_` is where
     // they are, `own_R_` takes the rows a round reads and `relay_` the blocks of a prompt's rows

@@ -29,6 +29,88 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+// How many of a layer's m missed experts go over the bus (the rest to the pool) so that both finish together, for each m: the pool
+// at 45 GB/s with a fixed start, the copies at the link's rate (`link_gbps`: measured while windows run, seeded from the probe)
+std::vector<int32_t> Verifier::staged_table(int64_t blob, int stage_slots, double link_gbps) {
+    constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+    const double cpu_us = (double) blob / kPoolBytesPerUs, link_us = (double) blob / (link_gbps * 1e3);
+    std::vector<int32_t> kt((size_t) basalt::kernels::kDmCap + 1, 0);
+    for (int m = 1; m <= basalt::kernels::kDmCap; ++m) {
+        double best = kPoolFixUs + m * cpu_us;
+        for (int k = 1; k <= std::min(m, stage_slots); ++k) {
+            const double t = std::max(kPoolFixUs + (m - k) * cpu_us, kStageFixUs + k * link_us);
+            if (t < best) { best = t; kt[(size_t) m] = k; }
+        }
+    }
+    return kt;
+}
+
+std::vector<int32_t> Verifier::build_staged_tables(int stage_slots, double link_gbps, int* min_m_out) const {
+    using namespace basalt::kernels;
+    constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
+    const ModelGeometry& g = *g_;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
+    const double link_bpus = link_gbps > 0.0 ? link_gbps * 1e3 : 18e3;
+    std::vector<int32_t> kt((size_t) g.n_layers * (kDmCap + 1), 0);
+    int min_m = kDmCap;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const auto& f = lay.fmt[(size_t) l];
+        const double blob = (double) f.bytes;
+        double cpu_us = blob / kPoolBytesPerUs;
+        if (!avx512) {
+            // AVX2 pool rates per sub-projection: 2/3-bit i-quant gate/up is unpack-bound (~20-26 GB/s), IQ4_XS
+            // multi-row gate/up reaches ~44-51 GB/s, Q2_0 down ~21 GB/s, and IQ4_NL/Q5_0 down streams near DDR (~43 GB/s).
+            const double gu_b = (double) std::min(f.down_off, f.bytes);
+            const double dn_b = (double) (f.bytes - std::min(f.down_off, f.bytes));
+            const bool i23 = (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22);
+            const double gu_bpus = i23 ? 23e3 : (f.gu_type == 23 ? 44e3 : 40e3);
+            const double dn_bpus = (f.d_type == 42) ? 23e3 : 43e3;
+            cpu_us = std::max(cpu_us, gu_b / gu_bpus + dn_b / dn_bpus);
+        }
+        const double link_us = blob / link_bpus;
+        // CpuWarm prefetches the top CPU-only blobs into L3/V-Cache before the doorbell, giving the pool a head-start
+        // on the first 1-2 misses; simultaneous PCIe DMA also shares host DRAM bandwidth with the CPU pool.
+        const double warm_save_us = (dm_ != nullptr && dm_->warm != nullptr) ? 35.0 : 0.0;
+        const double contend_us = !avx512 ? 0.25 * (blob / 42e3) : 0.10 * (blob / 45e3);
+        int32_t* ktl = kt.data() + (size_t) l * (kDmCap + 1);
+        for (int m = 1; m <= kDmCap; ++m) {
+            auto pool_time = [&](int cpu_m, int st_k) {
+                return std::max(kPoolFixUs, kPoolFixUs + cpu_m * cpu_us - warm_save_us) + st_k * contend_us;
+            };
+            double best = pool_time(m, 0);
+            for (int k = 1; k <= std::min(m, stage_slots); ++k) {
+                const double t = std::max(pool_time(m - k, k), kStageFixUs + k * link_us);
+                if (t < best) { best = t; ktl[(size_t) m] = k; }
+            }
+            if (ktl[(size_t) m] > 0 && m < min_m) min_m = m;
+        }
+    }
+    if (min_m_out != nullptr) *min_m_out = min_m;
+    return kt;
+}
+
+// The link rate the staged copies reach changed: the device tail's staged share is planned again for it
+void Verifier::set_staged_link(double gbps) {
+    if (gbps <= 0.0) return;
+    link_gbps_ = gbps;
+    DecMoe* d = dm_;
+    if (d == nullptr || d->stage_k == nullptr || d->stage_slots <= 0 || g_ == nullptr) return;
+    int min_m = d->stage_min;
+    const std::vector<int32_t> kt = build_staged_tables(d->stage_slots, gbps, &min_m);
+    d->stage_min = min_m;
+    const OnDevice on_device(device_);
+    (void) basalt::core::device_copy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice);
+}
+
+// The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)
+bool Verifier::link_stamps(std::vector<unsigned long long>& out) {
+    if (link_st_ == nullptr) return false;
+    out.assign((size_t) (le_ - lb_) * 2, 0);
+    const OnDevice on_device(device_);
+    return cudaMemcpy(out.data(), link_st_, out.size() * 8, cudaMemcpyDeviceToHost) == cudaSuccess;
+}
+
 bool Verifier::dm_init(std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
@@ -37,7 +119,7 @@ bool Verifier::dm_init(std::string& err) {
     if (!lay.native) why = "the experts are not a native pack";
     else if (all_resident_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
-    else if ((int64_t) max_t_ * ss_->k > kDmCap) why = "the window is too large";
+    else if ((int64_t) std::min(max_t_, kVerifyDmMaxT) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {
         const auto& f = lay.fmt[(size_t) l];
         if (!dec_moe_layer_ok(f, peer_ != nullptr || !xpeers_.empty())) why = "an expert format the kernels do not cover";
@@ -52,7 +134,7 @@ bool Verifier::dm_init(std::string& err) {
     }
     DecMoe* d = new DecMoe;
     dm_ = d;
-    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = max_t_, K = ss_->k;
+    const int64_t LE = g.n_layers * g.n_expert, N = g.n_embd, T = std::min(max_t_, (int) kVerifyDmMaxT), K = ss_->k;
     d->rings = le_ - lb_;
     d->x_stride = (size_t) (T * N);
     d->xq_stride = (size_t) (T * (N / 32) * 36);
@@ -202,7 +284,7 @@ bool Verifier::dm_init(std::string& err) {
             w->bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
             w->down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
         }
-        w->logits.assign((size_t) kVerifyMaxT * g.n_expert, 0.0f);
+        w->logits.assign((size_t) kVerifyDmMaxT * g.n_expert, 0.0f);
         d->warm = w;
     }
     // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
@@ -220,43 +302,11 @@ bool Verifier::dm_init(std::string& err) {
     if (stage && stage_slots >= 1) {
         // per layer: the pool's experts after its doorbell, the staged ones after the copy, their own launches and
         // the combine's wait for them
-        constexpr double kPoolBytesPerUs = 45e3, kPoolFixUs = 15.0, kStageFixUs = 35.0;
-        const bool avx512 = basalt::kernels::cpu::cpu_avx512_ok();
         const double link_bpus = link_gbps_ > 0.0 ? link_gbps_ * 1e3 : 18e3;
-        std::vector<int32_t> kt((size_t) g.n_layers * (kDmCap + 1), 0);
         int min_m = kDmCap;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            const auto& f = lay.fmt[(size_t) l];
-            const double blob = (double) f.bytes;
-            double cpu_us = blob / kPoolBytesPerUs;
-            if (!avx512) {
-                // AVX2 pool rates per sub-projection: 2/3-bit i-quant gate/up is unpack-bound (~20-26 GB/s), IQ4_XS
-                // multi-row gate/up reaches ~44-51 GB/s, Q2_0 down ~21 GB/s, and IQ4_NL/Q5_0 down streams near DDR (~43 GB/s).
-                const double gu_b = (double) std::min(f.down_off, f.bytes);
-                const double dn_b = (double) (f.bytes - std::min(f.down_off, f.bytes));
-                const bool i23 = (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22);
-                const double gu_bpus = i23 ? 23e3 : (f.gu_type == 23 ? 44e3 : 40e3);
-                const double dn_bpus = (f.d_type == 42) ? 23e3 : 43e3;
-                cpu_us = std::max(cpu_us, gu_b / gu_bpus + dn_b / dn_bpus);
-            }
-            const double link_us = blob / link_bpus;
-            // CpuWarm prefetches the top CPU-only blobs into L3/V-Cache before the doorbell, giving the pool a head-start
-            // on the first 1-2 misses; simultaneous PCIe DMA also shares host DRAM bandwidth with the CPU pool.
-            const double warm_save_us = d->warm != nullptr ? 35.0 : 0.0;
-            const double contend_us = !avx512 ? 0.25 * (blob / 42e3) : 0.10 * (blob / 45e3);
-            int32_t* ktl = kt.data() + (size_t) l * (kDmCap + 1);
-            for (int m = 1; m <= kDmCap; ++m) {
-                auto pool_time = [&](int cpu_m, int st_k) {
-                    return std::max(kPoolFixUs, kPoolFixUs + cpu_m * cpu_us - warm_save_us) + st_k * contend_us;
-                };
-                double best = pool_time(m, 0);
-                for (int k = 1; k <= std::min(m, stage_slots); ++k) {
-                    const double t = std::max(pool_time(m - k, k), kStageFixUs + k * link_us);
-                    if (t < best) { best = t; ktl[(size_t) m] = k; }
-                }
-                if (ktl[(size_t) m] > 0 && m < min_m) min_m = m;
-            }
-        }
+        const std::vector<int32_t> kt = build_staged_tables(stage_slots, link_gbps_, &min_m);
+        d->stage_blob = (int64_t) lay.max_blob;
+        d->stage_slots = stage_slots;
         int st_least = 0, st_greatest = 0;   // the copy's blocks go first as the FFN read's leave the SMs
         bool sok = cudaMalloc((void**) &d->stage_src, (size_t) LE * 8) == cudaSuccess &&
                    cudaMemset(d->stage_src, 0, (size_t) LE * 8) == cudaSuccess &&

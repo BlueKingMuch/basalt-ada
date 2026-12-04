@@ -7,8 +7,9 @@ namespace basalt::core {
 using namespace mtp_detail;
 
 const float* MtpDrafter::keep_rows(const float* R_rows, int rows, std::string& err) {
+    static_assert(MtpDrafter::kBatchCatchupMax >= basalt::kernels::kVerifyMaxT);
     if (df2_) { (void) rows; (void) err; return R_rows; }
-    if (rkeep_ == nullptr || rows > kKeepRows) { err = "mtp: no room to keep the window rows"; return nullptr; }
+    if (rkeep_ == nullptr || rows > basalt::kernels::kVerifyMaxT) { err = "mtp: no room to keep the window rows"; return nullptr; }
     const OnDevice on_device(device_);
     if (cudaMemcpyAsync(rkeep_, R_rows, (size_t) rows * (size_t) (g_->hc * g_->n_embd) * sizeof(float),
                         cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
@@ -112,7 +113,7 @@ bool MtpDrafter::record_batch_catchup(int T, std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
-    const bool hcf = hc_fused_supported();
+    const bool hcf = hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
     try {
         copy_i32x3_from_mapped(tok_, m_tok_, T, step_, m_step_, (int64_t) T * 4, pos_, m_pos_, (int64_t) T * NH, cs_);
         copy_i32_from_mapped((int32_t*) d_qrows_, (const int32_t*) m_qseg_, (int64_t) (2 * kQsaSegMaxRows) * 4, cs_);
@@ -139,7 +140,7 @@ bool MtpDrafter::record_batch_catchup(int T, std::string& err) {
         add_streams_broadcast(h2_, e2_, Rin_, N, (int) HC, T, cs_);
         bool q8_done = false;
         {
-            FusedGrArgs fa[kFusedGrMaxT];
+            FusedGrArgs fa[kVerifyMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = Rin_ + (size_t) t * HC * N; fa[t].R_out = Rin_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
@@ -178,7 +179,7 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, K = ss_->k, NH = g.n_head, HD = g.head_dim;
     const QsaShapes s = shapes_of(g);
-    const bool hcf = hc_fused_supported();
+    const bool hcf = hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
     const QsaSegTable qt{d_qslots_, d_qrows_, d_qsegs_, S, S};
     qsa_dec_attn_seg(qcur_, qt, st_.kv_int8, ident_, step_, cap_, s, attn_scratch_, attn_, S, cs_, qfull_, attn32_,
                      (void*) xq_);
@@ -211,9 +212,12 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
     for (int t = 0; t < S && !routed; ++t) {
         bf16_gemv_fp32_mmvf(mixed_ + t * N, bf16("mlp.gate.weight"), logits_ + t * g.n_expert, (int) N, (int) g.n_expert,
                             cs_);
-        native_router_top10(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, cs_);
+        if (native_router_supported(g.n_expert, K) && g.norm_topk)
+            native_router(logits_ + t * g.n_expert, ids_ + t * K, w_ + t * K, (int) g.n_expert, (int) K, cs_);
+        else
+            router_top10(logits_ + t * g.n_expert, 1, (int) g.n_expert, (int) K, ids_ + t * K, w_ + t * K, cs_, g.norm_topk);
     }
-    moe_group_resident(ids_, (int) (S * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::BLOB, grp_ptr_, grp_start_,
+    moe_group_resident(ids_, (int) (S * K), (int) K, experts_, (int64_t) basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff), grp_ptr_, grp_start_,
                        grp_counts_, hit_dst_, hit_slot_, cs_);
     quantize_q8_0_scaled(mixed_, hit_xq_, hit_xs_, (int64_t) S * N, cs_);
     moe_grouped_s2(grp_ptr_, grp_start_, grp_counts_, hit_dst_, hit_slot_, (int64_t) S * K, (int64_t) S * K, hit_xq_,
@@ -337,7 +341,7 @@ bool MtpDrafter::record_batch_step(int S, std::string& err) {
     const ModelGeometry& g = *g_;
     const int64_t N = g.n_embd, HC = g.hc, NH = g.n_head, HD = g.head_dim, NKV = g.n_head_kv;
     const QsaShapes s = shapes_of(g);
-    const bool hcf = hc_fused_supported();
+    const bool hcf = hc_fused_supported() && basalt::models::qwen4exp::shape_is_flash();
     const int64_t off = batch_max_t_ + kMtpBatchMaxS;
     try {
         copy_i32x3_from_mapped(tok_, m_tok_, S, step_, m_step_ + off * 4, (int64_t) S * 4, pos_, m_pos_ + off * NH,
@@ -468,7 +472,7 @@ bool MtpDrafter::draft_seqs(MtpSeqReq* reqs, int count, std::string& err) {
         for (int i = 0; i < count; ++i) {
             const int kept = reqs[i].want_drafts > 0 ? reqs[i].a + 1 : reqs[i].T;
             const int ds = reqs[i].want_drafts > 0 ? 1 : 0;
-            if (i > 0 && (s_cnt + ds > kMtpBatchMaxS || r_cnt + kept > batch_max_t_)) {
+            if (i > 0 && (i >= basalt::kernels::kVerifyMaxT || s_cnt + ds > kMtpBatchMaxS || r_cnt + kept > batch_max_t_)) {
                 return draft_seqs(reqs, i, err) && draft_seqs(reqs + i, count - i, err);
             }
             s_cnt += ds;
@@ -479,7 +483,7 @@ bool MtpDrafter::draft_seqs(MtpSeqReq* reqs, int count, std::string& err) {
     // Flush any pending deferred rows that cannot fold contiguously within batch_max_t_.
     int base_rows = 0;
     for (int i = 0; i < count; ++i) base_rows += reqs[i].want_drafts > 0 ? reqs[i].a + 1 : reqs[i].T;
-    bool fold_pend[kMtpChainMax] = {};
+    bool fold_pend[basalt::kernels::kVerifyMaxT] = {};
     int extra_rows = 0;
     for (int i = 0; i < count; ++i) {
         const int id = reqs[i].id;
@@ -500,11 +504,17 @@ bool MtpDrafter::draft_seqs(MtpSeqReq* reqs, int count, std::string& err) {
     const Clock::time_point t0 = Clock::now();
     using namespace basalt::kernels;
     const int64_t N = g_->n_embd, HC = g_->hc, HCN = HC * N, NH = g_->n_head;
-    auto note_store = [&](int id, int64_t lo, int64_t hi) {
+    auto note_store = [&](int id, int64_t lo, int64_t hi) -> bool {
         hi = std::min(hi, st_.max_cells);
-        if (hi <= lo) return;
+        if (hi <= lo) return true;
         int64_t& end = store_hi_[(size_t) id];
         end = lo + 4 * (int64_t) max_t_ + 64 < end ? hi : std::max(end, hi);
+        if ((size_t) id < store_arenas_.size() && store_arenas_[(size_t) id]) {
+            KvArena& ar = *store_arenas_[(size_t) id];
+            const int64_t need = std::min(end, ar.max_cells());
+            if (ar.cells() < need && !ar.map(need, err)) return false;
+        }
+        return true;
     };
     auto put_step_pos = [&](int row, int64_t cell, int id) {
         h_step_[row * 4 + 0] = (int32_t) cell;
@@ -564,9 +574,9 @@ bool MtpDrafter::draft_seqs(MtpSeqReq* reqs, int count, std::string& err) {
             total_T += np;
             seg_len += np;
             pk.clear();
-            note_store(id, c0, r.p + kept + max_t_ + 1);
+            if (!note_store(id, c0, r.p + kept + max_t_ + 1)) return false;
         } else {
-            note_store(id, r.p, r.p + kept + (r.want_drafts > 0 ? max_t_ + 1 : 0));
+            if (!note_store(id, r.p, r.p + kept + (r.want_drafts > 0 ? max_t_ + 1 : 0))) return false;
         }
         if (cudaMemcpyAsync(Rin_ + (size_t) total_T * HCN, r.R_rows, (size_t) kept * HCN * sizeof(float),
                             cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {

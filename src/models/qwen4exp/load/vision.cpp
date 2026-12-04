@@ -19,12 +19,26 @@ int vision(Context& context) {
     // three buffers are the only allocation.
     const std::string& ple_path = o.ple_gguf.empty() ? o.model : o.ple_gguf;
     // the hash and the table's per-head bias read the same head ranges
-    const basalt::kernels::PleConsts ple_consts = basalt::kernels::ple_artifact_consts();
+    // (a pack without per-layer embeddings, Qwen4-MoE's default, has no PLE tensors and wires none)
+    const bool has_ple = wt.find("blk.1.ple_key.weight") != nullptr;
+    basalt::kernels::PleConsts ple_consts;
+    if (has_ple) {
+        std::string perr;
+        try {
+            perr = basalt::kernels::ple_consts_from_meta(basalt::GgufFile(o.native_shards.front()), ple_consts);
+        } catch (const std::exception& e) {
+            perr = e.what();
+        }
+        if (!perr.empty()) {
+            basalt::log::error("basalt generate", "%s: %s", o.model.c_str(), perr.c_str());
+            return 1;
+        }
+    }
     basalt::kernels::PleTable ple_table;
-    std::vector<float> ple_emb_host((size_t) basalt::kernels::NG_N_EMBD);
+    std::vector<float> ple_emb_host((size_t) basalt::kernels::ple_n_embd());
     float* ple_emb_dev = nullptr;
     float* ple_scratch = nullptr;
-    {
+    if (has_ple) {
         basalt::kernels::PleIoOptions pio;
         pio.mode = o.ple_io == "ram" ? basalt::kernels::PleIo::Mmap : basalt::kernels::PleIo::Direct;
         pio.lock = o.ple_io == "ram";
@@ -44,8 +58,19 @@ int vision(Context& context) {
         if (!ple_table.open(ple_path, err, pio)) {
             return fatal_start_error(err);
         }
+        // a token's sixteen rows are one hidden-wide vector: the table's row width is the model's (n_embd / 16)
+        if ((int64_t) ple_table.head_dim() * basalt::kernels::PLE_N_HEADS != g.n_embd) {
+            basalt::log::error("basalt generate", "%s: the n-gram table's rows are %d wide; the model's hidden size %lld needs %lld",
+                               ple_path.c_str(), ple_table.head_dim(), (long long) g.n_embd,
+                               (long long) (g.n_embd / basalt::kernels::PLE_N_HEADS));
+            return 1;
+        }
         if (!o.ple_gguf.empty()) {
-            if (ple_table.rows() != basalt::kernels::PLE_TABLE_ROWS)
+            uint64_t hash_rows = 0;
+            for (int h = 0; h < basalt::kernels::PLE_N_HEADS; ++h)
+                hash_rows = std::max(hash_rows, ple_consts.offset[h] + ple_consts.vocab[h]);
+            const uint64_t padded_max = (hash_rows + 4095ull) & ~4095ull;
+            if (ple_table.rows() < hash_rows || ple_table.rows() > padded_max)
                 return fatal_start_error("external PLE table row count does not match the model hash");
             basalt::log::info("basalt generate", "PLE override=%s format=%s rows=%llu io=%s",
                              ple_path.c_str(), ple_table.format(), (unsigned long long) ple_table.rows(),
@@ -125,7 +150,7 @@ int vision(Context& context) {
         // `ss.ple.hist` and the ready() check wait for `session_init`, which carves the history - the session is
         // allocated after the layer-split search (see the carve), and the wiring lands there
         ss.ple.emb_host = ple_emb_host.data();
-        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::NG_N_EMBD * 4) != cudaSuccess ||
+        if (cudaMalloc((void**) &ple_emb_dev, (size_t) basalt::kernels::ple_n_embd() * 4) != cudaSuccess ||
             cudaMalloc((void**) &ple_scratch, basalt::core::ple_run_scratch_bytes()) != cudaSuccess) {
             basalt::log::error("basalt generate", "the PLE buffers failed");
             return 1;

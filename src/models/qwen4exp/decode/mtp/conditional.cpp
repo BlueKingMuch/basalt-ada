@@ -16,7 +16,7 @@ bool MtpDrafter::prewarm(std::string& err) {
         bool ok = true;
         for (int tier = 0; ok && tier < (tier2_.empty() ? 1 : 2); ++tier) {
             tier_ = tier2_.empty() ? saved : tier;
-            for (int T = 1; ok && T <= std::min(max_t_, basalt::kernels::kVerifyMaxT) && !cond_off_; ++T)
+            for (int T = 1; ok && T <= std::min(max_t_, basalt::kernels::kVerifySegMaxT) && !cond_off_; ++T)
                 ok = capture_cond(T, max_steps);
         }
         tier_ = saved;
@@ -26,7 +26,7 @@ bool MtpDrafter::prewarm(std::string& err) {
         }
     }
     if (batch_seg_ok()) {
-        for (int T = 1; T <= batch_max_t_; ++T)
+        for (int T = 1; T <= std::min(batch_max_t_, kMtpChainMax); ++T)
             if (!capture_batch_catchup(T, err)) return false;
         const int saved = tier_;
         const int s_max = std::min(n_stores_, kMtpBatchMaxS);

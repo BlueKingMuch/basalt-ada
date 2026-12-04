@@ -99,14 +99,14 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         vram_ += dense_size;
         dense_bytes_ = dense_size;
     }
-    // ---- the 512 routed experts, one blob each
+    // ---- the routed experts, one Q2_0 blob each
     {
-        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::BLOB;
+        const uint64_t bytes = (uint64_t) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff);
         if (files.experts.empty() || !files.experts.exists() || files.experts.size() < bytes) {
             err = "mtp: " + files.experts.path + " is missing or shorter than the draft layer's experts";
             return false;
         }
-        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the 512 experts do not fit in VRAM"; return false; }
+        if (cudaMalloc((void**) &experts_, bytes) != cudaSuccess) { err = "mtp: the draft layer's experts do not fit in VRAM"; return false; }
         LoadItem it;
         it.file = plan.file(files.experts.path);
         it.off = files.experts.offset;
@@ -197,6 +197,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             n_stores_ = cur_ = 0;
         } else {
             stores_.assign((size_t) n_stores_ + 1, std::array<void*, 4>{});
+            store_arenas_.clear();
             store_hi_.assign((size_t) n_stores_ + 1, 0);
             store_pages_.assign((size_t) n_stores_ + 1, st_.n_pages);
             const int64_t ps0 = shapes_of(g).page_size;
@@ -205,7 +206,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
             const int64_t ring_pages = store_ring > 0 ? store_ring : st_.n_pages;
             store_ring_.assign((size_t) n_stores_ + 1, 0);
             for (size_t id = 0; id < stores_.size(); ++id) store_ring_[id] = std::min(store_pages_[id], ring_pages);
-            if (st_.kv_arena != nullptr) {
+            store_ahead_ = 4 * (int64_t) max_t_ + 64 + 2 * ps0;
+            if (st_.kv_arena != nullptr || lazy_stores_) {
                 const bool seg_ok = st_.kv_mode == 0 && !st_.kv_q4 && !st_.kv_rot &&
                                     basalt::kernels::qsa_dec_fused_supported(s) &&
                                     basalt::kernels::qsa_dec_attn_supported(qsa_attn_pools(st_), s);
@@ -217,16 +219,24 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                     const int64_t ar_pages = std::max<int64_t>(1, store_ring_[(size_t) id]);
                     auto ar = std::make_unique<KvArena>();
                     if (!ar->open(pb, ar_pages, ps0, err)) return false;
-                    ar->set_extent_cells(kv_elastic_was);
-                    const int64_t init_cells = lazy_main ? 0 : std::min<int64_t>(kv_elastic_was, ar_pages * ps0);
-                    if (!ar->map(init_cells, err)) return false;
+                    ar->set_ring(store_ahead_);
+                    if (kv_elastic_was > 0) ar->set_extent_cells(kv_elastic_was);
+                    if (!lazy_stores_) {
+                        const int64_t init_cells = kv_elastic_was > 0
+                                                       ? (lazy_main ? 0 : std::min<int64_t>(kv_elastic_was, ar_pages * ps0))
+                                                       : ar->max_cells();
+                        if (!ar->map(init_cells, err)) return false;
+                        if (kv_elastic_was > 0) {
+                            if (id < (int) slot_ss_.size() && slot_ss_[(size_t) id] != nullptr)
+                                slot_ss_[(size_t) id]->kv_extra.push_back(ar.get());
+                            else if (!lazy_main)
+                                ss.kv_extra.push_back(ar.get());
+                        }
+                    }
                     for (int i = 0; i < na; ++i) stores_[(size_t) id][(size_t) i] = ar->array((size_t) i);
                     draft_kv_bytes += ar->mapped_bytes();
+                    vram_ += ar->mapped_bytes();
                     if (!lazy_main) draft_kv_max += ar->bytes_for(ar->max_cells());
-                    if (id < (int) slot_ss_.size() && slot_ss_[(size_t) id] != nullptr)
-                        slot_ss_[(size_t) id]->kv_extra.push_back(ar.get());
-                    else if (!lazy_main)
-                        ss.kv_extra.push_back(ar.get());
                     store_arenas_[(size_t) id] = std::move(ar);
                 }
             } else {
@@ -317,8 +327,8 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
     if (n_stores_ > 0) {
         if (cudaMalloc((void**) &rstage_, TB * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row staging"; return false; }
         vram_ += TB * HC * N * sizeof(float);
-        if (cudaMalloc((void**) &rkeep_, kKeepRows * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
-        vram_ += kKeepRows * HC * N * sizeof(float);
+        if (cudaMalloc((void**) &rkeep_, basalt::kernels::kVerifyMaxT * HC * N * sizeof(float)) != cudaSuccess) { err = "mtp: row copy"; return false; }
+        vram_ += basalt::kernels::kVerifyMaxT * HC * N * sizeof(float);
         pend_R_.assign((size_t) n_stores_ + 1, nullptr);
         pend_tok_.assign((size_t) n_stores_ + 1, std::vector<int32_t>{});
         pend_cell0_.assign((size_t) n_stores_ + 1, 0);
@@ -394,9 +404,9 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
         cudaMemset(gstamp_, 0, 16);
     const double files_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_files).count();
     basalt::log::info("basalt mtp", "draft layer loaded, %.0f MiB of VRAM (experts %.0f, dense %.0f), files read in %.2f s (%.0f MiB/s)",
-                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::BLOB / 1048576.0,
+                 (double) vram_ / 1048576.0, (double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) / 1048576.0,
                  (double) tensors_.back().off / 1048576.0, files_s,
-                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::BLOB + (double) tensors_.back().off) /
+                 files_s > 0 ? ((double) g.n_expert * basalt::kernels::cpu::q2_blob_bytes(g.n_embd, g.n_ff) + (double) tensors_.back().off) /
                                    1048576.0 / files_s : 0.0);
     return true;
 }

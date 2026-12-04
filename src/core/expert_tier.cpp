@@ -47,6 +47,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {
 ExpertTier::~ExpertTier() {
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
+    if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
     report("final");
     if (copy_stream_) issue(-1, kAllPieces);
     if (!peer_moves_.empty()) {   // every card: an idle card's sync is cheap, a skipped one leaves a copy in flight
@@ -269,6 +270,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         std::optional<platform::MappedFile> mf = platform::MappedFile::open_ro(s_.path, &err);
         if (!mf) return false;
         file_ = std::move(*mf);
+        platform::ram_guard_reclaim_view(file_.data(), file_.size());
     }
     for (int l = 0; l < n_layers_; ++l) {
         const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
@@ -293,7 +295,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             err = s_.name + ": a layer's activation is larger than the CPU rows' buffer";
             return false;
         }
-    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxWindow, 64);
+    act_ = (uint8_t*) platform::alloc_aligned(act_stride_ * kMaxRows, 64);
     const kernels::cpu::PoolAffinity affinity = s_.pool_affinity_given ? s_.pool_affinity : kernels::cpu::PoolAffinity::All;
     if (s_.shared_pool)
         pool_ = s_.shared_pool;   // the second card's tier joins the first's pool: the workers run once for both cards
@@ -1034,25 +1036,44 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
+    int start[kMaxK + 1], tok[kMaxK * kMaxWindow], row[kMaxK * kMaxWindow];
+    int e = 0;
+    for (int i = 0; i < lk.k; ++i) {
+        start[i] = e;
+        for (int j = 0; j < use[i].nt; ++j, ++e) {
+            tok[e] = use[i].tok[j];
+            row[e] = use[i].row[j];
+        }
+    }
+    start[lk.k] = e;
+    start_cpu_rows(layer, x, lk, start, tok, row, rows, reading);
+}
+
+void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                                float* rows, bool reading) {
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
-    bool quantized[kMaxWindow] = {};
+    bool quantized[kMaxRows] = {};
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
-        cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
-        cpu_jobs_[n].blob = lk.host[i];
-        cpu_jobs_[n].nt = use[i].nt;
-        for (int j = 0; j < use[i].nt; ++j) {
-            const int t = use[i].tok[j];
+        for (int j = start[i]; j < start[i + 1]; ++j) {
+            if ((j - start[i]) % kernels::cpu::MAXT == 0) {   // a job takes MAXT rows: the expert's next rows start another
+                if (n == kMaxJobs) break;
+                cpu_jobs_[n] = kernels::cpu::ExpertJobMulti{};
+                cpu_jobs_[n].blob = lk.host[i];
+                ++n;
+            }
+            kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[n - 1];
+            const int t = tok[j];
             if (!quantized[t]) {
                 kernels::cpu::native_quant_act(f, x + (size_t) t * n_embd, act_ + (size_t) t * act_stride_);
                 quantized[t] = true;
             }
-            cpu_jobs_[n].nact[j] = act_ + (size_t) t * act_stride_;
-            cpu_jobs_[n].out[j] = rows + (size_t) use[i].row[j] * n_embd;
+            jb.nact[jb.nt] = act_ + (size_t) t * act_stride_;
+            jb.out[jb.nt] = rows + (size_t) row[j] * n_embd;
+            ++jb.nt;
         }
-        ++n;
     }
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
@@ -1266,6 +1287,8 @@ void ExpertTier::issue(int layer, int pieces) {
         pieces -= drain(queue_[i], pieces);
     }
     queue_.erase(std::remove_if(queue_.begin(), queue_.end(), [](const Queued& q) { return q.off >= q.bytes; }), queue_.end());
+    (void) cudaStreamQuery(out_stream_);   // submit the promotions' copies now, not at the next query
+    (void) cudaStreamQuery(copy_stream_);
 }
 
 void ExpertTier::issue_after(int layer, cudaEvent_t ev) {
@@ -1288,6 +1311,14 @@ void ExpertTier::pump(int layer, int pieces) {
 }
 
 int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, int width) {
+    return fetch_impl(layer, lk, use, nullptr, width, nullptr);
+}
+
+int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, int width, const int* tok) {
+    return fetch_impl(layer, lk, nullptr, start, width, tok);
+}
+
+int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, int width, const int* tok) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     // with the RAM tier caching the file the bus stays with the reads and the promotions
@@ -1335,26 +1366,34 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, int width) {
         if (lk.dev[i] || lk.peer[i] || !eligible(i)) continue;   // pinned sources only
         order[n_ord++] = i;
     }
+    const bool has_rows = use != nullptr || start != nullptr;
     const auto by_rows_first = [&](int a, int b) {
-        const int na = use ? use[a].nt : 1;
-        const int nb = use ? use[b].nt : 1;
+        const int na = use ? use[a].nt : start ? start[a + 1] - start[a] : 1;
+        const int nb = use ? use[b].nt : start ? start[b + 1] - start[b] : 1;
         if (na != nb) return na > nb;
         if (lk.again[a] != lk.again[b]) return lk.again[a] && !lk.again[b];
-        if (!use) return false;
-        const int ta = use[a].nt > 0 ? use[a].tok[0] : kMaxWindow;
-        const int tb = use[b].nt > 0 ? use[b].tok[0] : kMaxWindow;
-        return ta < tb;
+        if (use) {
+            const int ta = use[a].nt > 0 ? use[a].tok[0] : kMaxRows;
+            const int tb = use[b].nt > 0 ? use[b].tok[0] : kMaxRows;
+            return ta < tb;
+        }
+        if (start && tok) {
+            const int ta = na > 0 ? tok[start[a]] : kMaxRows;
+            const int tb = nb > 0 ? tok[start[b]] : kMaxRows;
+            return ta < tb;
+        }
+        return false;
     };
     if (mode == 1) {
-        if (n_ord > 1 && (use || use_scratch)) std::stable_sort(order, order + n_ord, by_rows_first);
+        if (n_ord > 1 && (has_rows || use_scratch)) std::stable_sort(order, order + n_ord, by_rows_first);
     } else if (mode != 0) {
         if (s_.fetch_by_rows != 0 && width >= 0) {
-            if (use != nullptr && width <= kMaxWindow && (s_.fetch_by_rows >> width & 1u) && !pc && left > 0 &&
-                left < n_ord) {
+            const int bit = std::min(width, kMaxWindow);
+            if (has_rows && width <= kMaxRows && (s_.fetch_by_rows >> bit & 1u) && !pc && left > 0 && left < n_ord) {
                 std::stable_sort(order, order + n_ord, by_rows_first);
                 ++fetches_by_rows_[width];
             }
-        } else if (n_ord > 1 && (use || use_scratch)) {
+        } else if (n_ord > 1 && (has_rows || use_scratch)) {
             std::stable_sort(order, order + n_ord, by_rows_first);
         }
     }
@@ -1412,7 +1451,10 @@ int ExpertTier::fetch(int layer, Lookup& lk, const Use* use, int width) {
         ++fetched_;
     }
     fetch_scratch_used_ = scratch_used > 0;
-    if (started) cudaEventRecord(fetch_ev_, fetch_stream_);
+    if (started) {
+        cudaEventRecord(fetch_ev_, fetch_stream_);
+        (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
+    }
     if (started > 0 && peers_.empty()) fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs this fetch's event against the CPU share
     return started;
 }
@@ -1464,6 +1506,19 @@ void ExpertTier::promote_window(int layer, const Lookup& lk, const Use* use) {
         if (use != nullptr) {
             const int min_tok = use[i].nt > 0 ? use[i].tok[0] : kMaxWindow;
             if (!(min_tok <= 1 || use[i].nt >= 2)) continue;
+        }
+        promote_entry(layer, lk.experts[i], lk.host[i], /*check_use=*/true, lk.again[i]);
+    }
+}
+
+void ExpertTier::promote_rows(int layer, const Lookup& lk, const int* start, const int* tok) {
+    if (s_.diag_tier_frozen) return;
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i]) continue;
+        if (start != nullptr && tok != nullptr) {
+            const int nt = start[i + 1] - start[i];
+            const int min_tok = nt > 0 ? tok[start[i]] : kMaxRows;
+            if (!(min_tok <= 1 || nt >= 2)) continue;
         }
         promote_entry(layer, lk.experts[i], lk.host[i], /*check_use=*/true, lk.again[i]);
     }
@@ -2045,7 +2100,7 @@ void ExpertTier::report(const char* tag) const {
                      (long long) n, 100.0 * (double) hits_ / (double) n, 100.0 * (double) peer_hits_ / (double) n, 100.0 * (double) fetched_ / (double) n,
                      100.0 * (double) cpu_ / (double) n, 100.0 * (double) file_hits_ / (double) n, (long long) promoted_, (long long) dropped_);
     std::string by_rows;
-    for (int w = 0; w <= kMaxWindow; ++w)
+    for (int w = 0; w <= kMaxRows; ++w)
         if (fetches_by_rows_[w]) by_rows += (by_rows.empty() ? "T" : " T") + std::to_string(w) + "=" + std::to_string(fetches_by_rows_[w]);
     if (!by_rows.empty())
         basalt::log::info(s_.area.c_str(), "TIER %s: bus copies by row count: %s layer selections", tag, by_rows.c_str());

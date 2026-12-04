@@ -1481,12 +1481,15 @@ public:
         if (stale_) return stale();
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > backed_) return {model::Status::Error, "inkling2: positions past the backed caches"};
+        const core::OnDevice on_main(m_.device());
         cudaStreamSynchronize(stream_);
+        if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
         kv.clear();
         const int64_t cells = cells_up(positions);
         const size_t run = (size_t) key_bytes(cells), v_run = (size_t) value_bytes(cells);
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
+            const core::OnDevice here(m_.card_device(slot_card_[(size_t) (&c - vc_.data())]));   // the visit's caches stand on its own card
             core::ConversationKv k;
             k.format = cell_format();
             k.page_size = page_cells();
@@ -1512,12 +1515,15 @@ public:
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
+        const core::OnDevice on_main(m_.device());
         cudaStreamSynchronize(stream_);
+        if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);   // the second card's caches stand on its stream
         const int64_t cells = cells_up(positions);
         const size_t run = (size_t) key_bytes(cells), v_run = (size_t) value_bytes(cells);
         size_t i = 0;
         for (const VisitCache& c : vc_) {
             if (c.ring) continue;
+            const core::OnDevice here(m_.card_device(slot_card_[(size_t) (&c - vc_.data())]));   // the visit's caches stand on its own card
             if (i >= kv.size() || kv[i].format != cell_format() || kv[i].page_size != page_cells() || kv[i].cells != cells ||
                 kv[i].heads != kKvHeads ||
                 kv[i].k.size() < run || kv[i].v.size() < v_run)

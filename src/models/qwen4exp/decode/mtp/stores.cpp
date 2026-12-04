@@ -48,8 +48,9 @@ void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
     const int64_t work_ring = st_.kv_mode == 2 ? st_.n_slots : 0;
     auto at = [&](int id, bool work, int i, int64_t p) {
         const int64_t ring = work ? work_ring : store_ring_[(size_t) id];
-        return (uint8_t*) (work ? lay[i].p : stores_[(size_t) id][(size_t) i]) +
-               (uint64_t) (ring > 0 ? p % ring : p) * lay[i].page_bytes;
+        const int64_t q = ring > 0 ? p % ring : p;
+        uint8_t* const base = work ? (uint8_t*) lay[i].p : (uint8_t*) stores_[(size_t) id][(size_t) i];
+        return base + (uint64_t) q * lay[i].page_bytes;
     };
     auto run = [&](int id, bool work, int64_t p) {   // pages from p before that side's ring wraps
         const int64_t ring = work ? work_ring : store_ring_[(size_t) id];
@@ -58,8 +59,8 @@ void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
     for (int64_t p = a; p < b;) {
         const int64_t n = std::min({b - p, run(to, to_work, p), run(from, from_work, p)});
         for (int i = 0; i < na; ++i)
-            cudaMemcpyAsync(at(to, to_work, i, p), at(from, from_work, i, p), (size_t) ((uint64_t) n * lay[i].page_bytes),
-                            cudaMemcpyDeviceToDevice, cs_);
+            cudaMemcpyAsync(at(to, to_work, i, p), at(from, from_work, i, p),
+                            (size_t) ((uint64_t) n * lay[i].page_bytes), cudaMemcpyDeviceToDevice, cs_);
         p += n;
     }
 }
@@ -67,8 +68,11 @@ void MtpDrafter::copy_pages(int to, bool to_work, int from, bool from_work, int6
 int64_t MtpDrafter::backed_pages(int id) const {
     const int64_t ps = shapes_of(*g_).page_size;
     if ((size_t) id < store_arenas_.size() && store_arenas_[(size_t) id]) {
-        const int64_t phys = store_arenas_[(size_t) id]->cells() / ps;
+        const KvArena& ar = *store_arenas_[(size_t) id];
+        if (ar.mapped_bytes() == 0) return 0;
         const int64_t ring = store_ring_[(size_t) id];
+        if (ar.cells() >= store_pages_[(size_t) id] * ps) return store_pages_[(size_t) id];
+        const int64_t phys = std::min<int64_t>(ring, (ar.cells() + store_ahead_) / ps);
         return (ring > 0 && phys >= ring) ? store_pages_[(size_t) id] : phys;
     }
     return store_pages_[(size_t) id];
@@ -195,11 +199,13 @@ bool MtpDrafter::save_store(int id, int64_t cells, ConversationKv& out, std::str
         for (int64_t p = std::max<int64_t>(0, n1 - ring); p < n1;) {
             const int64_t n = std::min(n1 - p, ring - p % ring);
             for (int i = 0; i < na; ++i) {
-                const uint8_t* src = (const uint8_t*) stores_[(size_t) id][(size_t) i] +
-                                     (uint64_t) (p % ring) * lay[i].page_bytes;
                 const size_t off = (size_t) ((uint64_t) p * lay[i].page_bytes);
-                if (!dst[i]->visit(off, (size_t) ((uint64_t) n * lay[i].page_bytes), [&](uint8_t* q, size_t m, size_t at) {
-                        return basalt::core::device_copy(q, src + (at - off), m, cudaMemcpyDeviceToHost) == cudaSuccess;
+                const uint64_t pb = lay[i].page_bytes;
+                const uint8_t* const src_base = (const uint8_t*) stores_[(size_t) id][(size_t) i] +
+                                                (uint64_t) (p % ring) * pb;
+                if (!dst[i]->visit(off, (size_t) ((uint64_t) n * pb), [&](uint8_t* q, size_t m, size_t at) {
+                        return basalt::core::device_copy(q, src_base + (at - off), m, cudaMemcpyDeviceToHost) ==
+                               cudaSuccess;
                     })) {
                     err = "mtp: saving the K/V failed";
                     return false;

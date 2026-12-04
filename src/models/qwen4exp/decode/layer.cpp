@@ -979,6 +979,7 @@ void stage_timing_report(int64_t n_layers) {
         for (int64_t l = 0; l < n_layers && l < 64; ++l) {
             float ms = 0.0f;
             if (cudaEventElapsedTime(&ms, g_st.a[l][s], g_st.b[l][s]) == cudaSuccess) tot[s] += (double) ms;
+            else (void) cudaGetLastError();
         }
     }
     double sum = 0;
@@ -999,7 +1000,10 @@ void stage_timing_report(int64_t n_layers) {
     int ng = 0, nq = 0;
     for (int64_t l = 0; l < n_layers && l < 64; ++l) {
         float ms = 0.0f;
-        if (cudaEventElapsedTime(&ms, g_st.a[l][1], g_st.b[l][1]) != cudaSuccess) continue;
+        if (cudaEventElapsedTime(&ms, g_st.a[l][1], g_st.b[l][1]) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
         const bool is_qsa = (l % 4) == 3;
         if (is_qsa) { qsa += ms; ++nq; } else { gdn += ms; ++ng; }
         basalt::log::raw("  %s%2lld %7.3f%s", is_qsa ? "*" : " ", (long long) l, (double) ms,

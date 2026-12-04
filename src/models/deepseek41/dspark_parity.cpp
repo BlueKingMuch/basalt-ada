@@ -438,6 +438,27 @@ int main() {
         }
         std::printf("%-22s %s\n", "staged latents", same ? "bitwise" : "FAIL");
         if (!same) ++failures;
+
+        // Regression check for unrecorded timing events before DSpark projection (image prefill skips Engram wait_ev):
+        // cudaEventElapsedTime returns cudaErrorInvalidResourceHandle and sets sticky cudaGetLastError(); clearing it
+        // keeps subsequent DSpark native_quantize_q8_1 / native_mmvq launches clean.
+        cudaEvent_t unrec0 = nullptr, unrec1 = nullptr;
+        check(cudaEventCreate(&unrec0), "create unrec0");
+        check(cudaEventCreate(&unrec1), "create unrec1");
+        float dummy_ms = 0.0f;
+        const cudaError_t elapsed_err = cudaEventElapsedTime(&dummy_ms, unrec0, unrec1);
+        const cudaError_t sticky_err = cudaGetLastError();
+        bool clean_after_clear = (elapsed_err == cudaErrorInvalidResourceHandle && sticky_err == cudaErrorInvalidResourceHandle);
+        try {
+            project(dfeat.p, 1, ref.p, kRing);
+            check(cudaStreamSynchronize(qs), "project after cleared unrecorded event");
+        } catch (...) {
+            clean_after_clear = false;
+        }
+        cudaEventDestroy(unrec0);
+        cudaEventDestroy(unrec1);
+        std::printf("%-22s %s\n", "unrec event clear", clean_after_clear ? "ok" : "FAIL");
+        if (!clean_after_clear) ++failures;
     }
 
     std::printf(failures ? "FAILED\n" : "PASSED\n");

@@ -264,12 +264,12 @@ __device__ __forceinline__ void cache_row(const float* __restrict__ kv_raw, cons
     store_cell(cache, (size_t) (ring ? pos % ring : pos), lat, rp, a, red);
 }
 
-// Block h < heads: the head's query row; block `heads`: the cache row. y = the token.
+// Block x = the token, y < heads: the head's query row; y = `heads`: the cache row.
 template <typename C>
 __global__ void prepare_kernel(const float* __restrict__ q, const float* __restrict__ q_abs, const float* __restrict__ kv_raw,
                                const float* __restrict__ kv_norm, MlaArgs a, int pos0, int ring, float* __restrict__ qcur,
                                C* __restrict__ cache) {
-    const int h = blockIdx.x, t = blockIdx.y, W = a.rank + a.rope, pos = pos0 + t;
+    const int t = blockIdx.x, h = blockIdx.y, W = a.rank + a.rope, pos = pos0 + t;
     if (h < a.heads) {
         const float* qa = q_abs + (size_t) t * a.heads * a.rank;
         float* out = qcur + (size_t) t * a.heads * W;
@@ -492,7 +492,7 @@ __global__ void __launch_bounds__(256) attend_mma_kernel(const float* __restrict
     float* alpha_s = sp + 2 * M * 32;
     float* l_s = alpha_s + M;
     const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    const int t = blockIdx.y, h0 = blockIdx.x * M;
+    const int t = blockIdx.x, h0 = blockIdx.y * M;
     const int n = counts[t], first = firsts[t];
     const int32_t* cl = cells && !(fill && fill[t] > 0) ? cells + (size_t) t * cells_stride : nullptr;
     for (int i = tid; i < M * W; i += 256) {
@@ -638,7 +638,8 @@ template <typename C>
 void prepare_impl(const float* q, const float* q_abs, const float* kv_raw, const float* kv_norm, const MlaArgs& a, int pos0,
                   int n_tok, int ring, float* qcur, C* cache, void* stream) {
     if (n_tok <= 0) return;
-    prepare_kernel<C><<<dim3(a.heads + 1, n_tok), kThreads, 0, (cudaStream_t) stream>>>(q, q_abs, kv_raw, kv_norm, a, pos0, ring, qcur, cache);
+    prepare_kernel<C><<<dim3((unsigned) n_tok, (unsigned) (a.heads + 1)), kThreads, 0, (cudaStream_t) stream>>>(
+        q, q_abs, kv_raw, kv_norm, a, pos0, ring, qcur, cache);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
@@ -689,11 +690,11 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
                 if (have_dev && se == cudaSuccess) raised[dev][g - 1].store(true, std::memory_order_release);
             }
             if (g == 2)
-                attend_mma_kernel<C, 2><<<dim3(a.heads / 32, n_tok), 256, mma_smem<2>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
-                                                                                             r.fill, sinks, a, ring, o_lat);
+                attend_mma_kernel<C, 2><<<dim3((unsigned) n_tok, (unsigned) (a.heads / 32)), 256, mma_smem<2>(), st>>>(
+                    qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride, r.fill, sinks, a, ring, o_lat);
             else
-                attend_mma_kernel<C, 1><<<dim3(a.heads / 16, n_tok), 256, mma_smem<1>(), st>>>(qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride,
-                                                                                             r.fill, sinks, a, ring, o_lat);
+                attend_mma_kernel<C, 1><<<dim3((unsigned) n_tok, (unsigned) (a.heads / 16)), 256, mma_smem<1>(), st>>>(
+                    qcur, cache, r.firsts, r.counts, r.cells, r.cells_stride, r.fill, sinks, a, ring, o_lat);
             if (!stream) cudaStreamSynchronize(nullptr);
             return;
         }

@@ -206,7 +206,10 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int chunk, bool has_tap = false
     if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
     c.at = std::max(end_a, x.at);
-    b.xqd = c.take<uint8_t>(std::max(mmq::q8_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut)), q8::act_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut))));
+    b.xqd = c.take<uint8_t>(std::max(
+        std::max(mmq::q8_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut)),
+                 q8::act_bytes((int64_t) R, std::max<int64_t>((int64_t) E, kOut))),
+        bk::native_q8_1_bytes(std::max<int>(E, (int) kOut), (int) R)));
     b.rlog = c.take<float>(R * (size_t) g.n_expert);
     b.rw = c.take<float>(P);
     b.ids = c.take<int32_t>(P);
@@ -898,11 +901,16 @@ private:
                          q8::Epilogue::Store, strm());
             }
         } else {
-            // Ada q8_planes prompt path: native_quantize_q8_1 + native_q8_planes_mmvq in slices of up to 320 rows.
-            constexpr int kSliceMax = 320;
+            // Ada q8_planes prompt path: single-shot native_quantize_q8_1 + native_q8_planes_mmvq (or 3-seg when !one).
+            // Optional legacy override via BASALT_INKLING_Q8P_SLICE=320 for A1/A2 A/B measurements.
+            static const int kSliceCfg = []() {
+                const char* v = std::getenv("BASALT_INKLING_Q8P_SLICE");
+                return v && *v ? std::atoi(v) : 0;
+            }();
             if (one) {
-                for (int r0 = 0; r0 < rows; r0 += kSliceMax) {
-                    const int n = std::min(rows - r0, kSliceMax);
+                const int step = kSliceCfg > 0 ? kSliceCfg : rows;
+                for (int r0 = 0; r0 < rows; r0 += step) {
+                    const int n = std::min(rows - r0, step);
                     bk::rms_norm_rows(in[0] + (size_t) r0 * E, w.attn_norm, n, E, g_.rms_eps, b().nrm, strm());
                     bk::native_quantize_q8_1(b().nrm, b().xqd, E, n, strm());
                     bk::native_q8_planes_mmvq(w.proj, b().xqd, b().yq + (size_t) r0 * kProj, E, kProj, n, strm());
@@ -912,17 +920,39 @@ private:
                 const int row0[3] = {0, kRowK, kRowV};
                 const int n_out[3] = {kProjQ, kProjKV, kProjKV};
                 float* ys[3] = {b().yq, b().yk, b().yv};
-                for (int j = 0; j < 3; ++j) {
-                    for (int r0 = 0; r0 < rows; r0 += kSliceMax) {
-                        const int n = std::min(rows - r0, kSliceMax);
-                        bk::rms_norm_rows(in[j] + (size_t) r0 * E, wn[j], n, E, g_.rms_eps, b().nrm, strm());
-                        bk::native_quantize_q8_1(b().nrm, b().xqd, E, n, strm());
+                const int64_t xqd_cap_rows = ((int64_t) chunk_ * std::max<int64_t>(E, kOut)) / (3LL * E);
+                if (kSliceCfg > 0 || xqd_cap_rows < 1) {
+                    const int step = kSliceCfg > 0 ? kSliceCfg : 320;
+                    for (int j = 0; j < 3; ++j) {
+                        for (int r0 = 0; r0 < rows; r0 += step) {
+                            const int n = std::min(rows - r0, step);
+                            bk::rms_norm_rows(in[j] + (size_t) r0 * E, wn[j], n, E, g_.rms_eps, b().nrm, strm());
+                            bk::native_quantize_q8_1(b().nrm, b().xqd, E, n, strm());
+                            bk::Q80Segments sg;
+                            sg.n = 1;
+                            sg.row0[0] = row0[j];
+                            sg.n_out[0] = n_out[j];
+                            sg.x[0] = b().xqd;
+                            sg.y[0] = ys[j] + (size_t) r0 * n_out[j];
+                            bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, n, strm());
+                        }
+                    }
+                } else {
+                    const int slice3 = xqd_cap_rows >= 64 ? (int) ((xqd_cap_rows / 64) * 64) : (int) xqd_cap_rows;
+                    for (int r0 = 0; r0 < rows; r0 += slice3) {
+                        const int n = std::min(rows - r0, slice3);
+                        const size_t seg_bytes = bk::native_q8_1_bytes(E, n);
                         bk::Q80Segments sg;
-                        sg.n = 1;
-                        sg.row0[0] = row0[j];
-                        sg.n_out[0] = n_out[j];
-                        sg.x[0] = b().xqd;
-                        sg.y[0] = ys[j] + (size_t) r0 * n_out[j];
+                        sg.n = 3;
+                        for (int j = 0; j < 3; ++j) {
+                            uint8_t* xq_j = static_cast<uint8_t*>(b().xqd) + (size_t) j * seg_bytes;
+                            bk::rms_norm_rows(in[j] + (size_t) r0 * E, wn[j], n, E, g_.rms_eps, b().nrm, strm());
+                            bk::native_quantize_q8_1(b().nrm, xq_j, E, n, strm());
+                            sg.row0[j] = row0[j];
+                            sg.n_out[j] = n_out[j];
+                            sg.x[j] = xq_j;
+                            sg.y[j] = ys[j] + (size_t) r0 * n_out[j];
+                        }
                         bk::native_q8_planes_mmvq_segments(w.proj, kProj, sg, E, n, strm());
                     }
                 }
@@ -993,10 +1023,14 @@ private:
             q8::gemm(reinterpret_cast<const int8_t*>(w.out), w.out_sc_t, E, kOut, b().xqd, rows, b().o, E,
                      q8::Epilogue::Store, strm());
         } else if (m_.dense_planes()) {
-            constexpr int kSliceMax = 320;
+            static const int kSliceCfg = []() {
+                const char* v = std::getenv("BASALT_INKLING_Q8P_SLICE");
+                return v && *v ? std::atoi(v) : 0;
+            }();
+            const int step = kSliceCfg > 0 ? kSliceCfg : rows;
             const int64_t yq_ld = fused ? kProj : kProjQ;
-            for (int r0 = 0; r0 < rows; r0 += kSliceMax) {
-                const int n = std::min(rows - r0, kSliceMax);
+            for (int r0 = 0; r0 < rows; r0 += step) {
+                const int n = std::min(rows - r0, step);
                 attn_gate(b().attn + (size_t) r0 * kOut, b().yq + (size_t) r0 * yq_ld, n, b().nrm, strm(), yq_ld);
                 bk::native_quantize_q8_1(b().nrm, b().xqd, kOut, n, strm());
                 bk::native_q8_planes_mmvq(w.out, b().xqd, b().o + (size_t) r0 * E, kOut, E, n, strm());
@@ -1222,12 +1256,29 @@ private:
     bool experts_f16(const LayerWeights& w, int n, int rows, const unsigned long long* copies) {
         const int E = g_.n_embd, F = g_.n_ff_exp, pairs = rows * g_.n_used;
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
+        static const int kPromptInt8 = []() {
+            const char* v = std::getenv("BASALT_INKLING_PROMPT_INT8");
+            return v && *v ? std::atoi(v) : 0;
+        }();
+        static const int kBlockRows = []() {
+            const char* v = std::getenv("BASALT_INKLING_F16_M64");
+            return v && std::atoi(v) > 0 ? 64 : f16::kRows;
+        }();
+        const bool use_int8 = kPromptInt8 > 0 && w.gu_type != 8;
         auto* xh = reinterpret_cast<uint16_t*>(b().xq);
         auto* h16 = reinterpret_cast<uint16_t*>(b().h);
-        f16::tokens(b().nrm, rows, E, E, xh, strm());
-        f16::plan_blocks(b().bounds, n, b().blk_off, strm());
+        const size_t xq_bytes = ((size_t) rows * E + 255) & ~(size_t) 255;
+        auto* x_i8 = reinterpret_cast<int8_t*>(b().xq);
+        auto* x_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b().xq) + xq_bytes);
+        const size_t hq_bytes = ((size_t) pairs * F + 255) & ~(size_t) 255;
+        auto* h_i8 = reinterpret_cast<int8_t*>(b().h);
+        auto* h_sc = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(b().h) + hq_bytes);
+        if (use_int8) f16::tokens_int8(b().nrm, rows, E, E, x_i8, x_sc, strm());
+        else f16::tokens(b().nrm, rows, E, E, xh, strm());
+        f16::plan_blocks(b().bounds, n, b().blk_off, strm(), kBlockRows);
         f16::Product gu;
         gu.type = w.gu_type == 8 ? 8 : 40;   // a Q8_0 layer's experts (no scale tail) or NVFP4's
+        gu.block_rows = kBlockRows;
         gu.base = w.experts;
         gu.stride = w.expert_stride;
         gu.table = copies;
@@ -1236,8 +1287,10 @@ private:
         gu.n = n;
         gu.bounds = b().bounds;
         gu.blk_off = b().blk_off;
-        gu.blocks = f16::max_blocks(pairs, n);
+        gu.blocks = f16::max_blocks(pairs, n, kBlockRows);
         gu.a = xh;
+        gu.a_i8 = x_i8;
+        gu.a_scales_i8 = x_sc;
         gu.ids = b().tok;
         gu.lda = E;
         gu.swiglu = true;
@@ -1245,27 +1298,38 @@ private:
         gu.gate_softcap = g_.gate_softcap;
         gu.up_softcap = g_.up_softcap;
         gu.h = h16;
+        gu.h_i8 = h_i8;
+        gu.h_scales_i8 = h_sc;
         gu.ld_h = F;
         if (!staged_ready(w)) return false;
-        f16::run(gu, strm());
+        if (use_int8) f16::run_int8(gu, strm());
+        else f16::run(gu, strm());
         f16::Product d = gu;
         d.swiglu = false;
         d.w_off = L.down_off;
         d.w_rows = E;
         d.w_cols = F;
         d.a = h16;
+        d.a_i8 = h_i8;
+        d.a_scales_i8 = h_sc;
         d.ids = nullptr;
         d.lda = F;
+        d.h_i8 = nullptr;
+        d.h_scales_i8 = nullptr;
         d.dst_ids = b().dst;
         d.ld_dst = E;
+        const auto run_down = [&](const f16::Product& dp) {
+            if (use_int8) f16::run_int8(dp, strm());
+            else f16::run(dp, strm());
+        };
         if (prompt_down16_on()) {
             d.dst_f16 = reinterpret_cast<uint16_t*>(b().gu);
-            f16::run(d, strm());
+            run_down(d);
             if (w.slot_map && !staging_read()) return false;
             moe_combine_f16(reinterpret_cast<const uint16_t*>(b().gu), b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
         } else {
             d.dst = b().gu;
-            f16::run(d, strm());
+            run_down(d);
             if (w.slot_map && !staging_read()) return false;
             moe_combine(b().gu, b().rw, rows, g_.n_used, b().moe, strm(), b().ids);
         }

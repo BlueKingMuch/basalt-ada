@@ -147,9 +147,9 @@ __device__ __forceinline__ float warp_max(float x) {
 
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
-                                           Q81Block* __restrict__ y, int n_in) {
+                                           Q81Block* __restrict__ y, std::size_t n_in) {
     pdl_wait();
-    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    const std::size_t i = std::size_t(blockIdx.x) * QUANT_THREADS + std::size_t(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
     const float amax = warp_max(fabsf(xi));
@@ -163,10 +163,10 @@ __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
 __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
-                                                   Q81Block* __restrict__ y, int n_in) {
+                                                   Q81Block* __restrict__ y, std::size_t n_in) {
     pdl_launch_dependents();
     pdl_wait();
-    const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
+    const std::size_t i = std::size_t(blockIdx.x) * QUANT_THREADS + std::size_t(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float gi = gate[i];
     const float xi = __fmul_rn(__fdividef(gi, __fadd_rn(1.0f, __expf(-gi))), up[i]);
@@ -2411,8 +2411,8 @@ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in,
     return true;
 }
 
-constexpr int MAX_PLANES_NCOLS = 320;
-constexpr int MAX_QUANT_NCOLS = 320;
+constexpr int MAX_PLANES_NCOLS = 65536;
+constexpr int MAX_QUANT_NCOLS = 65536;
 
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0) {
@@ -2521,8 +2521,8 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     validate_stream(stream);
     // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
     // ncols * n_in elements: every 32-element block stays inside one column.
-    const int n_total = n_in * ncols;
-    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+    const std::size_t n_total = std::size_t(n_in) * std::size_t(ncols);
+    const unsigned blocks = unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
                static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();
@@ -2535,8 +2535,8 @@ void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_
     validate_pointer(up);
     validate_pointer(x_q8_1);
     validate_stream(stream);
-    const int n_total = n_in * ncols;
-    const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
+    const std::size_t n_total = std::size_t(n_in) * std::size_t(ncols);
+    const unsigned blocks = unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_swiglu_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream),
                gate, up, static_cast<Q81Block*>(x_q8_1), n_total);
     launch_check();

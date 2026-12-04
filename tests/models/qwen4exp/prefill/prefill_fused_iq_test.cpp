@@ -390,9 +390,12 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (ef.rms > 1.5 * em.rms || ef.worst > 2.0 * em.worst)
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 
-    // v2 (the v2 kernels: IQ3_XXS gate/up, IQ4_NL down): against the reference as above, and next to the kernels
-    // above it differs only in the rounding order (H's int8 codes may move by one)
-    if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL) {
+    // v2 (IQ3_XXS / IQ4_XS / IQ2_S / IQ3_S unmixed gate/up, IQ4_NL down): against the reference as above, and next to the
+    // fused kernels above it differs only in the rounding order (H's int8 codes may move by one)
+    const bool has_v2 = (!p.mixed() && (p.gu == GGML_TYPE_IQ3_XXS || p.gu == GGML_TYPE_IQ4_XS ||
+                                        p.gu == GGML_TYPE_IQ2_S || p.gu == GGML_TYPE_IQ3_S)) ||
+                        p.d == GGML_TYPE_IQ4_NL;
+    if (has_v2) {
         fused::native_v2_override(1);
         if (!fused::native_v2_ready()) {
             std::printf("  v2: does not run on this device - skipped\n");
@@ -581,7 +584,10 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's (timing)");
     }
     // v2 at the real shape: timed back to back, and against the fused kernels' outputs above
-    if (p.gu == GGML_TYPE_IQ3_XXS || p.d == GGML_TYPE_IQ4_NL) {
+    const bool has_v2 = (!p.mixed() && (p.gu == GGML_TYPE_IQ3_XXS || p.gu == GGML_TYPE_IQ4_XS ||
+                                        p.gu == GGML_TYPE_IQ2_S || p.gu == GGML_TYPE_IQ3_S)) ||
+                        p.d == GGML_TYPE_IQ4_NL;
+    if (has_v2) {
         fused::native_v2_override(1);
         if (fused::native_v2_ready()) {
             for (float spent = 0; spent < 300.0f;) spent += once(fused_run);
@@ -645,8 +651,8 @@ int main(int argc, char** argv) {
             if (ref) reference_part(p, s);
         }
         if (timing) {
-            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
-            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3]}) {
+            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S / IQ3_XXS / IQ4_XS layers
+            for (const Pair& p : {pairs[0], pairs[1], pairs[4], pairs[3], pairs[5]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);
             }

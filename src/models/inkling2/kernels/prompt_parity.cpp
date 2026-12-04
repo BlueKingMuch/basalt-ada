@@ -1856,6 +1856,81 @@ void test_experts(int type) {
             report("  vs fp32 down rows", gh, g16, 2e-3);
             cudaFree(yh);
         }
+        if (type == 40) {
+            f16::Product g, d;
+            f16_products(R, bounds, tok, dst, g, d);
+            const int pairs = R * K;
+            {   // moe_f16 block_rows = 64 vs block_rows = 128
+                int32_t* blk64 = zeros<int32_t>(NE + 1);
+                float* ym64 = zeros<float>((size_t) R * E);
+                float* g64_buf = zeros<float>((size_t) pairs * E);
+                f16::plan_blocks(bounds, NE, blk64, S, 64);
+                f16::Product g64 = g, d64 = d;
+                g64.block_rows = 64;
+                g64.blk_off = blk64;
+                g64.blocks = f16::max_blocks(pairs, NE, 64);
+                d64.block_rows = 64;
+                d64.blk_off = blk64;
+                d64.blocks = g64.blocks;
+                d64.dst = g64_buf;
+                d64.dst_f16 = nullptr;
+                f16::run(g64, S);
+                f16::run(d64, S);
+                moe_combine(g64_buf, dw, R, K, ym64, S);
+                const std::vector<float> gm64 = host(ym64, (size_t) R * E);
+                report("  f16 (block_rows=64) vs block_rows=128", gm64, g16, 1e-4);
+                cudaFree(g64_buf);
+                cudaFree(ym64);
+                cudaFree(blk64);
+            }
+            {   // NVFP4 -> INT8 (m16n8k16.s8) parity vs CPU double reference and vs f16
+                int8_t* x_i8 = zeros<int8_t>((size_t) R * E);
+                float* x_sc = zeros<float>((size_t) R * (E / 16));
+                int8_t* h_i8 = zeros<int8_t>((size_t) pairs * F);
+                float* h_sc = zeros<float>((size_t) pairs * (F / 16));
+                float* gu_i8 = zeros<float>((size_t) pairs * E);
+                float* yi8 = zeros<float>((size_t) R * E);
+                f16::tokens_int8(dx, R, E, E, x_i8, x_sc, S);
+                f16::Product gi8 = g, di8 = d;
+                gi8.a_i8 = x_i8;
+                gi8.a_scales_i8 = x_sc;
+                gi8.h_i8 = h_i8;
+                gi8.h_scales_i8 = h_sc;
+                di8.a_i8 = h_i8;
+                di8.a_scales_i8 = h_sc;
+                di8.h_i8 = nullptr;
+                di8.h_scales_i8 = nullptr;
+                di8.dst = gu_i8;
+                di8.dst_f16 = nullptr;
+                f16::run_int8(gi8, S);
+                f16::run_int8(di8, S);
+                moe_combine(gu_i8, dw, R, K, yi8, S);
+                const std::vector<float> gi8_h = host(yi8, (size_t) R * E);
+                report("experts by int8 (NVFP4) vs CPU, 8 rows", std::vector<float>(gi8_h.begin(), gi8_h.begin() + 8 * E), ref, 4e-2);
+                report("  int8 vs f16", gi8_h, g16, 4e-2);
+                int32_t* blk64 = zeros<int32_t>(NE + 1);
+                f16::plan_blocks(bounds, NE, blk64, S, 64);
+                gi8.block_rows = 64;
+                gi8.blk_off = blk64;
+                gi8.blocks = f16::max_blocks(pairs, NE, 64);
+                di8.block_rows = 64;
+                di8.blk_off = blk64;
+                di8.blocks = gi8.blocks;
+                f16::run_int8(gi8, S);
+                f16::run_int8(di8, S);
+                cudaMemsetAsync(yi8, 0, (size_t) R * E * sizeof(float), S);
+                moe_combine(gu_i8, dw, R, K, yi8, S);
+                const std::vector<float> gi8_64 = host(yi8, (size_t) R * E);
+                report("  int8 (block_rows=64) vs block_rows=128", gi8_64, gi8_h, 1e-4);
+                cudaFree(blk64);
+                cudaFree(yi8);
+                cudaFree(gu_i8);
+                cudaFree(h_sc);
+                cudaFree(h_i8);
+                cudaFree(x_sc);
+                cudaFree(x_i8);
+            }
+        }
         cudaFree(y2f);
         cudaFree(y16);
     }
@@ -2014,6 +2089,54 @@ void test_experts(int type) {
             const double us_c16 = time_us([&] { moe_combine_f16(reinterpret_cast<const uint16_t*>(bgu), bw, RR, K, by, S); }, 10);
             std::printf("  f16 %s experts, %d rows: down into fp16 rows %.0f us; their sum %.0f us (fp32 rows %.0f us)\n",
                         type == 40 ? "NVFP4" : "Q8_0", RR, us_dh, us_c16, us_c32);
+            if (type == 40) {
+                int32_t* b64 = zeros<int32_t>(NE + 1);
+                f16::plan_blocks(bb, NE, b64, S, 64);
+                f16::Product g64 = g, d64 = dd;
+                g64.block_rows = 64;
+                g64.blk_off = b64;
+                g64.blocks = f16::max_blocks(PP, NE, 64);
+                d64.block_rows = 64;
+                d64.blk_off = b64;
+                d64.blocks = g64.blocks;
+                const double us_g64 = time_us([&] { f16::run(g64, S); }, 10);
+                const double us_d64 = time_us([&] { f16::run(d64, S); }, 10);
+                std::printf("  f16-m64 NVFP4 experts, %d rows: gate/up + SwiGLU %.0f us (%.0f TFLOP/s), down %.0f us (%.0f TFLOP/s)\n",
+                            RR, us_g64, fl / us_g64 / 1e6, us_d64, fd / us_d64 / 1e6);
+                int8_t* xi8 = zeros<int8_t>((size_t) RR * E);
+                float* xsc = zeros<float>((size_t) RR * (E / 16));
+                int8_t* hi8 = zeros<int8_t>((size_t) PP * F);
+                float* hsc = zeros<float>((size_t) PP * (F / 16));
+                f16::tokens_int8(bx, RR, E, E, xi8, xsc, S);
+                f16::Product gi = g, di = dd;
+                gi.a_i8 = xi8;
+                gi.a_scales_i8 = xsc;
+                gi.h_i8 = hi8;
+                gi.h_scales_i8 = hsc;
+                di.a_i8 = hi8;
+                di.a_scales_i8 = hsc;
+                di.h_i8 = nullptr;
+                di.h_scales_i8 = nullptr;
+                const double us_gi = time_us([&] { f16::run_int8(gi, S); }, 10);
+                const double us_di = time_us([&] { f16::run_int8(di, S); }, 10);
+                std::printf("  int8-m128 NVFP4 experts, %d rows: gate/up + SwiGLU %.0f us (%.0f TOP/s), down %.0f us (%.0f TOP/s)\n",
+                            RR, us_gi, fl / us_gi / 1e6, us_di, fd / us_di / 1e6);
+                gi.block_rows = 64;
+                gi.blk_off = b64;
+                gi.blocks = g64.blocks;
+                di.block_rows = 64;
+                di.blk_off = b64;
+                di.blocks = g64.blocks;
+                const double us_gi64 = time_us([&] { f16::run_int8(gi, S); }, 10);
+                const double us_di64 = time_us([&] { f16::run_int8(di, S); }, 10);
+                std::printf("  int8-m64  NVFP4 experts, %d rows: gate/up + SwiGLU %.0f us (%.0f TOP/s), down %.0f us (%.0f TOP/s)\n",
+                            RR, us_gi64, fl / us_gi64 / 1e6, us_di64, fd / us_di64 / 1e6);
+                cudaFree(hsc);
+                cudaFree(hi8);
+                cudaFree(xsc);
+                cudaFree(xi8);
+                cudaFree(b64);
+            }
             cudaFree(by);
         }
         cudaFree(bids);
@@ -2278,10 +2401,107 @@ void test_experts_fp4() {
 
 // ---- the dense products ------------------------------------------------------------------------------------------------------
 
+// Unsliced native_q8_planes_mmvq at R = 1, 17, 321, 1024 and native_q8_planes_mmvq_segments (sg.n = 3) at R = 321, 896
+// against R = 1 bitwise invariance and CPU double reference.
+void test_native_q8_planes_mmvq() {
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    const int cols = E;
+    const int rows_out = kProjQ + 2 * kProjKV;
+    const int n_max = 1024;
+    const size_t row_bytes = (size_t) cols / 32 * 34;
+    std::vector<uint8_t> wq((size_t) rows_out * row_bytes);
+    std::vector<float> wd((size_t) rows_out * cols);
+    {
+        const std::vector<float> w = randn((size_t) rows_out * cols, 0.03f);
+        for (int r = 0; r < rows_out; ++r) {
+            tr->from_float_ref(&w[(size_t) r * cols], wq.data() + (size_t) r * row_bytes, cols);
+            tr->to_float(wq.data() + (size_t) r * row_bytes, &wd[(size_t) r * cols], cols);
+        }
+    }
+    const std::vector<float> x = randn((size_t) n_max * cols, 1.0f);
+    uint8_t *draw = dev(wq), *dpl = zeros<uint8_t>(wq.size());
+    bk::wgemm::q8_planes(draw, rows_out, cols, dpl, S);
+    float* dx = dev(x);
+    void* dxq = zeros<uint8_t>(bk::native_q8_1_bytes(cols, n_max));
+    bk::native_quantize_q8_1(dx, dxq, cols, n_max, S);
+    float* dy = zeros<float>((size_t) n_max * rows_out);
+    float* dy_ref = zeros<float>((size_t) n_max * rows_out);
+    const size_t q8_col_bytes = bk::native_q8_1_bytes(cols, 1);
+    for (int c = 0; c < n_max; ++c) {
+        bk::native_q8_planes_mmvq(dpl, static_cast<const uint8_t*>(dxq) + (size_t) c * q8_col_bytes,
+                                  dy_ref + (size_t) c * rows_out, cols, rows_out, 1, S);
+    }
+    const std::vector<float> ref_1 = host(dy_ref, (size_t) n_max * rows_out);
+    std::vector<double> cpu_ref((size_t) 4 * rows_out);
+    for (int r = 0; r < 4; ++r)
+        for (int o = 0; o < rows_out; ++o) {
+            double a = 0;
+            for (int c = 0; c < cols; ++c) a += (double) wd[(size_t) o * cols + c] * x[(size_t) r * cols + c];
+            cpu_ref[(size_t) r * rows_out + o] = a;
+        }
+    for (const int R : {1, 17, 321, 1024}) {
+        bk::native_quantize_q8_1(dx, dxq, cols, R, S);
+        bk::native_q8_planes_mmvq(dpl, dxq, dy, cols, rows_out, R, S);
+        const std::vector<float> got = host(dy, (size_t) R * rows_out);
+        char name[96];
+        std::snprintf(name, sizeof name, "native_q8_planes_mmvq R=%d vs CPU (4 rows)", R);
+        report(name, std::vector<float>(got.begin(), got.begin() + std::min(4, R) * rows_out),
+               std::vector<double>(cpu_ref.begin(), cpu_ref.begin() + std::min(4, R) * rows_out), 2e-2);
+        const bool same = std::memcmp(got.data(), ref_1.data(), (size_t) R * rows_out * sizeof(float)) == 0;
+        std::printf("  native_q8_planes_mmvq R=%-4d vs R=1 invariant: %s\n", R, same ? "bitwise" : "FAIL");
+        if (!same) ++failures;
+    }
+    // 3-segment unsliced dispatch (separate x[0], x[1], x[2] views)
+    const int n_seg_max = 896;
+    const std::vector<float> x0 = randn((size_t) n_seg_max * cols, 1.0f);
+    const std::vector<float> x1 = randn((size_t) n_seg_max * cols, 1.0f);
+    const std::vector<float> x2 = randn((size_t) n_seg_max * cols, 1.0f);
+    float *dx0 = dev(x0), *dx1 = dev(x1), *dx2 = dev(x2);
+    uint8_t* xq0 = zeros<uint8_t>(bk::native_q8_1_bytes(cols, n_seg_max));
+    uint8_t* xq1 = zeros<uint8_t>(bk::native_q8_1_bytes(cols, n_seg_max));
+    uint8_t* xq2 = zeros<uint8_t>(bk::native_q8_1_bytes(cols, n_seg_max));
+    float* yq = zeros<float>((size_t) n_seg_max * kProjQ);
+    float* yk = zeros<float>((size_t) n_seg_max * kProjKV);
+    float* yv = zeros<float>((size_t) n_seg_max * kProjKV);
+    float* yq1 = zeros<float>((size_t) n_seg_max * kProjQ);
+    float* yk1 = zeros<float>((size_t) n_seg_max * kProjKV);
+    float* yv1 = zeros<float>((size_t) n_seg_max * kProjKV);
+    for (const int R : {321, 896}) {
+        bk::native_quantize_q8_1(dx0, xq0, cols, R, S);
+        bk::native_quantize_q8_1(dx1, xq1, cols, R, S);
+        bk::native_quantize_q8_1(dx2, xq2, cols, R, S);
+        bk::Q80Segments sg;
+        sg.n = 3;
+        sg.row0[0] = 0;                  sg.n_out[0] = kProjQ;  sg.x[0] = xq0; sg.y[0] = yq;
+        sg.row0[1] = kProjQ;             sg.n_out[1] = kProjKV; sg.x[1] = xq1; sg.y[1] = yk;
+        sg.row0[2] = kProjQ + kProjKV;   sg.n_out[2] = kProjKV; sg.x[2] = xq2; sg.y[2] = yv;
+        bk::native_q8_planes_mmvq_segments(dpl, rows_out, sg, cols, R, S);
+        for (int j = 0; j < 3; ++j) {
+            bk::Q80Segments s1;
+            s1.n = 1;
+            s1.row0[0] = sg.row0[j];
+            s1.n_out[0] = sg.n_out[j];
+            s1.x[0] = sg.x[j];
+            s1.y[0] = j == 0 ? yq1 : (j == 1 ? yk1 : yv1);
+            bk::native_q8_planes_mmvq_segments(dpl, rows_out, s1, cols, R, S);
+        }
+        const bool same_q = host(yq, (size_t) R * kProjQ) == host(yq1, (size_t) R * kProjQ);
+        const bool same_k = host(yk, (size_t) R * kProjKV) == host(yk1, (size_t) R * kProjKV);
+        const bool same_v = host(yv, (size_t) R * kProjKV) == host(yv1, (size_t) R * kProjKV);
+        std::printf("  native_q8_planes_mmvq_segments sg.n=3 R=%d vs 3x sg.n=1: %s\n",
+                    R, (same_q && same_k && same_v) ? "bitwise" : "FAIL");
+        if (!(same_q && same_k && same_v)) ++failures;
+    }
+    for (void* v : {(void*) draw, (void*) dpl, (void*) dx, dxq, (void*) dy, (void*) dy_ref,
+                    (void*) dx0, (void*) dx1, (void*) dx2, (void*) xq0, (void*) xq1, (void*) xq2,
+                    (void*) yq, (void*) yk, (void*) yv, (void*) yq1, (void*) yk1, (void*) yv1}) cudaFree(v);
+}
+
 // The Q8_0 projections on the fp16 tensor cores (prefill/moe_f16, type 8, dense_rows): each shape the prompt path has
 // against an fp64 CPU reference (4 rows), against MMQ on q8_1 rows (every row), rows 0..99 as a launch of their own
 // (bitwise), and both timed at a 32K prompt's chunk (3,950 rows).
 void test_dense_f16() {
+    test_native_q8_planes_mmvq();
     const int R = 3950;
     std::printf("  moe_f16 blocks an SM: NVFP4 %d/%d, Q8_0 %d/%d (gate/up / down)\n", f16::blocks_per_sm(40, true),
                 f16::blocks_per_sm(40, false), f16::blocks_per_sm(8, true), f16::blocks_per_sm(8, false));

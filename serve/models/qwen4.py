@@ -37,6 +37,7 @@ class Qwen4Parser(frontend.OutputParser):
     before a call are taken as written, and a call opens at `<tool_call>` (a bare `<function=` is text)."""
     trim_newlines = False
     call_in_reasoning = False
+    keep_reasoning_fence = False
 
 
 class Qwen4(Qwen):

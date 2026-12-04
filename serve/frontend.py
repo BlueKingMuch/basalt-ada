@@ -1423,6 +1423,7 @@ class OutputParser(CodeTracker):
 
     trim_newlines = True        # newlines after </think> and before a call are not the answer's text (those after a call never are)
     call_in_reasoning = True    # a call written inside the thinking ends it (Qwen's own parsers take one)
+    keep_reasoning_fence = True # a fence the thinking leaves open holds the answer unless the dialect isolates thinking
 
     _call_parts: list[str] | None = None
     _call_has_end: bool = False
@@ -1776,11 +1777,13 @@ class OutputParser(CodeTracker):
                     continue
                 if i:
                     out.append(self._reasoning(self.buf[:i]))
+                if self.line:                        # finish the thinking's last line (e.g. a closing ``` right before </think>)
+                    self._track("\n")
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead = "content", self.trim_newlines
-                # The answer's own text starts here; a fence the thinking ended inside still holds it, so the
-                # answer's fence lines pair up as the model wrote them.
-                self._reset_track(keep_fence=True)
+                # The answer's own text starts here; a fence the thinking ended inside still holds it when enabled, so
+                # the answer's fence lines pair up as the model wrote them.
+                self._reset_track(keep_fence=self.keep_reasoning_fence)
             elif self.state == "content":
                 if self.lead:                                   # newlines after </think> or a call
                     stripped = self.buf.lstrip("\n")

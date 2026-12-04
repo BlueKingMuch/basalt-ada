@@ -141,6 +141,32 @@ class ParserTest(unittest.TestCase):
         out = t.render([{"role": "user", "content": "q"}, {"role": "tool", "content": "42"}])
         self.assertIn("<|im_start|>tool\n42\n<|im_end|>\n", out)
 
+    def test_a_code_fence_closed_right_before_think_end_does_not_swallow_tool_call(self):
+        reasoning = "Replace with:\n```\n  const x = await dragTo('piston1');\n```"
+        call = ("<tool_call>\n<function=edit>\n<parameter=file_path>\na/b.mjs\n</parameter>\n"
+                "<parameter=new_string>\n  const x = 1;\n</parameter>\n</function>\n</tool_call>")
+        text = reasoning + "</think>" + call
+        tools = [{"name": "edit", "parameters": {"type": "object", "properties": {
+            "file_path": {"type": "string"}, "new_string": {"type": "string"}}}}]
+        for cuts in ((), (len(reasoning) - 2, len(reasoning) + 4), tuple(range(1, len(text), 5))):
+            r, c, calls = split(events(text, tools=tools, cuts=cuts))
+            self.assertEqual((r, c), (reasoning, ""), cuts)
+            self.assertEqual([(x.name, x.arguments) for x in calls],
+                             [("edit", {"file_path": "a/b.mjs", "new_string": "  const x = 1;"})], cuts)
+        # Generic OutputParser (keep_reasoning_fence=True) must also flush the final fence line at </think>.
+        p = frontend.OutputParser(thinking=True, tools=tools, stream_tools=True)
+        r, c, calls = split(p.feed(text) + p.finish())
+        self.assertEqual((r, c), (reasoning, ""))
+        self.assertEqual([(x.name, x.arguments) for x in calls],
+                         [("edit", {"file_path": "a/b.mjs", "new_string": "  const x = 1;"})])
+
+    def test_an_unclosed_code_fence_in_thinking_does_not_swallow_tool_call(self):
+        reasoning = "Drafting snippet:\n```js\nconst x = 1;"
+        text = reasoning + "</think><tool_call>\n<function=ls>\n</function>\n</tool_call>"
+        tools = [{"name": "ls", "parameters": {"type": "object", "properties": {}}}]
+        r, c, calls = split(events(text, tools=tools))
+        self.assertEqual((r, c, [x.name for x in calls]), (reasoning, "", ["ls"]))
+
 
 class ControlsTest(unittest.TestCase):
     """The thinking controls of Qwen4's native encoder (also vLLM's qwen4 renderer and parser): `thinking` is `enable_thinking` and wins

@@ -70,6 +70,32 @@ __global__ void k_copy_rows(const float4* __restrict__ src, float4* __restrict__
     if (i < n) dst[i] = src[i];
 }
 
+__global__ void k_broadcast_hc4_vec(const float4* __restrict__ src, float4* __restrict__ dst, size_t total4, int n4) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total4) return;
+    const size_t t = idx / (size_t) n4;
+    const int e = (int) (idx - t * (size_t) n4);
+    const float4 v = src[idx];
+    float4* row = dst + t * 4 * (size_t) n4 + e;
+    row[0] = v;
+    row[n4] = v;
+    row[2 * n4] = v;
+    row[3 * n4] = v;
+}
+
+__global__ void k_broadcast_hc4_scalar(const float* __restrict__ src, float* __restrict__ dst, size_t total, int n) {
+    const size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const size_t t = idx / (size_t) n;
+    const int e = (int) (idx - t * (size_t) n);
+    const float v = src[idx];
+    float* row = dst + t * 4 * (size_t) n + e;
+    row[0] = v;
+    row[n] = v;
+    row[2 * n] = v;
+    row[3 * n] = v;
+}
+
 constexpr int kArgmaxBlocks = 64;
 struct ArgmaxWs {
     float val[kArgmaxBlocks];
@@ -197,6 +223,22 @@ void copy_rows(const float* src, float* dst, int n, void* stream) {
     const int n4 = n / 4;
     k_copy_rows<<<(n4 + 255) / 256, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(src),
                                                                       reinterpret_cast<float4*>(dst), n4);
+}
+
+void broadcast_hc4(const float* src, float* dst, int n_tokens, int n, void* stream) {
+    if (n_tokens <= 0 || n <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    if ((n & 3) == 0 && ((uintptr_t) src & 15) == 0 && ((uintptr_t) dst & 15) == 0) {
+        const int n4 = n / 4;
+        const size_t total4 = (size_t) n_tokens * (size_t) n4;
+        const unsigned int blocks = (unsigned int) ((total4 + 255) / 256);
+        k_broadcast_hc4_vec<<<blocks, 256, 0, st>>>(reinterpret_cast<const float4*>(src), reinterpret_cast<float4*>(dst),
+                                                    total4, n4);
+    } else {
+        const size_t total = (size_t) n_tokens * (size_t) n;
+        const unsigned int blocks = (unsigned int) ((total + 255) / 256);
+        k_broadcast_hc4_scalar<<<blocks, 256, 0, st>>>(src, dst, total, n);
+    }
 }
 
 void weighted_sum_row_ptrs(const RowPtrs& rows, const float* w, int n_rows, int n, float* out, void* stream,

@@ -1799,6 +1799,50 @@ private:
             bk::copy_from_mapped(dst, src, n, stream_);
     }
 
+    struct GemmOut {
+        const DevTensor* w;
+        float* y;
+        int n_out;
+    };
+    // Multiple dense products sharing the exact same input x[R][n_in]: quantizes each arows_ slice once into mmq_xq_.
+    template <size_t N>
+    void gemm_many(const GemmOut (&outs)[N], const float* x, int n_in, int R) {
+        namespace mmq = basalt::prefill::mmq;
+        bool can_mmq = R > kMaxWindow && mmq::built();
+        const int first_type = outs[0].w->type;
+        for (size_t i = 0; i < N; ++i) {
+            if (!mmq::fits(outs[i].w->type, outs[i].n_out) || outs[i].w->type != first_type) can_mmq = false;
+        }
+        if (can_mmq) {
+            for (size_t i = 0; i < N; ++i) {
+                if (loaded_.insert({(int) outs[i].w->type + 100 * card_, outs[i].n_out}).second)
+                    mmq::load(outs[i].w->type, outs[i].n_out);
+            }
+            for (int r0 = 0; r0 < R; r0 += arows_) {
+                const int nb = std::min(arows_, R - r0);
+                mmq::quantize(x + (size_t) r0 * n_in, nullptr, mmq_xq_, first_type, n_in, n_in, nb, stream_);
+                for (size_t i = 0; i < N; ++i) {
+                    mmq::Product p;
+                    p.w = outs[i].w->ptr;
+                    p.type = outs[i].w->type;
+                    p.w_rows = outs[i].n_out;
+                    p.w_cols = n_in;
+                    p.expert_bytes = mmq::matrix_bytes(outs[i].w->type, outs[i].n_out, n_in);
+                    p.n = 1;
+                    p.xq = mmq_xq_;
+                    p.bounds = bounds_tab_ + 2 * nb;
+                    p.ids = mmq_ident_;
+                    p.total_rows = nb;
+                    p.max_rows = nb;
+                    p.dst = outs[i].y + (size_t) r0 * outs[i].n_out;
+                    p.ld_dst = outs[i].n_out;
+                    mmq_->run(p, stream_);
+                }
+            }
+            return;
+        }
+        for (size_t i = 0; i < N; ++i) gemm(outs[i].w, x, outs[i].y, n_in, outs[i].n_out, R);
+    }
     // y[r] = W x[r] for R rows, 8 at a time: a row's product does not depend on the rows beside it
     void gemm(const DevTensor* w, const float* x, float* y, int n_in, int n_out, int R) {
         namespace mmq = basalt::prefill::mmq;
@@ -1960,10 +2004,10 @@ private:
                 bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
                 gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
             } else {
-                gemm_n(wqa, qa_, g_.q_lora, R);
+                const GemmOut qkv_outs[2] = {{wqa, qa_, g_.q_lora}, {wkv, kvraw_, rank + g_.rope_dim}};
+                gemm_many(qkv_outs, xn_, E, R);
                 bk::rms_norm_rows(qa_, F(l, "attn_q_a_norm.weight"), qan_, R, g_.q_lora, g_.rms_eps, stream_);
                 gemm(T(l, "attn_q_b.weight"), qan_, q_, g_.q_lora, H * g_.qk_dim, R);
-                gemm_n(wkv, kvraw_, rank + g_.rope_dim, R);
             }
         }
         if (!(phases & (kCells | kOutput | kAttend))) return true;
@@ -2104,8 +2148,11 @@ private:
         a.sec_w = kMropeW;
         gemm(T(l, "indexer.attn_k.weight"), xn_, ik_, E, D, R);
         bk::rms_norm_rows(ik_, F(l, "indexer.k_norm.weight"), ikn_, R, D, g_.rms_eps, stream_);
-        gemm(T(l, "indexer_compressor_value.weight"), ikn_, ivt_, D, D, R);
-        gemm(T(l, "indexer_compressor_gate.weight"), ikn_, igt_, D, D, R);
+        const GemmOut idx_outs[2] = {
+            {T(l, "indexer_compressor_value.weight"), ivt_, D},
+            {T(l, "indexer_compressor_gate.weight"), igt_, D},
+        };
+        gemm_many(idx_outs, ikn_, D, R);
         // each segment's rows into its ring of the last positions, at cell pos % kRawRing (one wrap at most), and the pooled keys
         // of the groups whose last position is among them
         each_seg(pos0, R, [&](const Seg& sg) {
@@ -3067,8 +3114,11 @@ private:
                 xn_ = xn0 + (size_t) off * E;
                 mlp_ = ml0 + (size_t) off * E;
                 float *gate = gu_, *up = gu_ + (size_t) n * g_.n_ff;
-                gemm(T(l, "ffn_gate.weight"), xn_, gate, E, g_.n_ff, n);
-                gemm(T(l, "ffn_up.weight"), xn_, up, E, g_.n_ff, n);
+                const GemmOut ffn_outs[2] = {
+                    {T(l, "ffn_gate.weight"), gate, g_.n_ff},
+                    {T(l, "ffn_up.weight"), up, g_.n_ff},
+                };
+                gemm_many(ffn_outs, xn_, E, n);
                 bk::swiglu_scaled(gate, up, nullptr, nullptr, h_, n, g_.n_ff, g_.n_ff, stream_);
                 gemm(T(l, "ffn_down.weight"), h_, mlp_, g_.n_ff, E, n);
             }
@@ -3176,21 +3226,30 @@ private:
             for (int g0 = 0; g0 < R; g0 += kMaxWindow)
                 bk::route_tail_skip(ids_ + (size_t) g0 * K, rw_ + (size_t) g0 * K, ra.held, std::min(kMaxWindow, R - g0) * K, K,
                                     lossy_->route_tail_skip(), g_.n_expert, lossy_->route_counts(), stream_);
-        quant_n(R);
-        gemm_n(T(l, "ffn_routed_down.weight"), xlat_, L, R);
-        if (!prompt) publish(0, std::min(kMaxWindow, R));
         float *sg = gu_, *su = gu_ + (size_t) R * g_.n_ff_exp;
         const DevTensor* wsg = T(l, "ffn_gate_shexp.weight");
         const DevTensor* wsu = T(l, "ffn_up_shexp.weight");
-        if (R <= kMaxWindow && E == 3072 && wsg->type == 8 && wsu->type == 8) {
-            const Q8xMat mats[2] = {
-                {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
-                {wsu->ptr, xq_n_, su, g_.n_ff_exp},
+        if (prompt) {
+            const GemmOut moe_outs[3] = {
+                {T(l, "ffn_routed_down.weight"), xlat_, L},
+                {wsg, sg, g_.n_ff_exp},
+                {wsu, su, g_.n_ff_exp},
             };
-            q8x_mmvq(mats, 2, E, R, stream_);
+            gemm_many(moe_outs, xn_, E, R);
         } else {
-            gemm_n(wsg, sg, g_.n_ff_exp, R);
-            gemm_n(wsu, su, g_.n_ff_exp, R);
+            quant_n(R);
+            gemm_n(T(l, "ffn_routed_down.weight"), xlat_, L, R);
+            publish(0, std::min(kMaxWindow, R));
+            if (R <= kMaxWindow && E == 3072 && wsg->type == 8 && wsu->type == 8) {
+                const Q8xMat mats[2] = {
+                    {wsg->ptr, xq_n_, sg, g_.n_ff_exp},
+                    {wsu->ptr, xq_n_, su, g_.n_ff_exp},
+                };
+                q8x_mmvq(mats, 2, E, R, stream_);
+            } else {
+                gemm_n(wsg, sg, g_.n_ff_exp, R);
+                gemm_n(wsu, su, g_.n_ff_exp, R);
+            }
         }
         bk::swiglu_scaled(sg, su, nullptr, nullptr, h_, R, g_.n_ff_exp, g_.n_ff_exp, stream_);
         gemm(T(l, "ffn_down_shexp.weight"), h_, sh_, g_.n_ff_exp, E, R);

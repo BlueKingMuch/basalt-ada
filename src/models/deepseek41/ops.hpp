@@ -30,6 +30,9 @@ void put_words(const void* src, void* dst, int n_words, void* stream);
 /// per thread.
 void copy_rows(const float* src, float* dst, int n, void* stream);
 
+/// Replicates src[t][0..n) into all 4 hyper-connection streams dst[t][0..4][0..n) on the device.
+void broadcast_hc4(const float* src, float* dst, int n_tokens, int n, void* stream);
+
 /// One row pointer per routed expert; a pointer may be device memory or mapped host memory.
 struct RowPtrs {
     const float* p[8];

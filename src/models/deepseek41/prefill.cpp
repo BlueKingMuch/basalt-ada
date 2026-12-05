@@ -334,11 +334,10 @@ private:
             const int64_t q = pos0 - np + j;
             prev[j] = q >= 0 ? hist[(size_t) q] : 0;
         }
+        std::vector<int32_t> ids((size_t) T * n_cols);
         for (size_t k = 0; k < en.layers.size(); ++k) {
-            std::vector<int32_t> ids((size_t) T * n_cols);
             engram_hash(en.hash, (int) k, tokens, T, pos0, pos0 == 0 ? nullptr : prev, ids.data());
-            std::vector<uint32_t> rows(ids.begin(), ids.end());
-            r.tickets[k] = m_.engram_reader().issue(rows.data(), rows.size(), raw(r, k));
+            r.tickets[k] = m_.engram_reader().issue(reinterpret_cast<const uint32_t*>(ids.data()), ids.size(), raw(r, k));
         }
     }
 
@@ -518,28 +517,10 @@ private:
             }
         } rollback{hist, hist_before, false};
 
-        // embeddings, repeated into the four streams, kEmbedRows tokens at a time (the first layer is card 0's)
-        {
-            core::OnDevice here(dev_[0]);
-            const int rows = prefillp::kEmbedRows;
-            float* const emb = host_->embed.data();
-            for (int t0 = 0; t0 < T; t0 += rows) {
-                const int nt = std::min(rows, T - t0);
-                for (int i = 0; i < nt; ++i) {
-                    const int t = t0 + i;
-                    float* row = emb + (size_t) i * kHcMult * n;
-                    if (embd) std::copy(embd + (size_t) t * n, embd + (size_t) (t + 1) * n, row);
-                    else if (!m_.embedding_row(tokens[t], row, err)) return fail(err);
-                    for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
-                }
-                DS_CUDA(cudaMemcpyAsync(cd_[0].x + (size_t) t0 * kHcMult * n, emb,
-                                        (size_t) nt * kHcMult * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
-                DS_CUDA(cudaStreamSynchronize(st_[0]));
-            }
-        }
         hist.insert(hist.end(), tokens, tokens + T);
 
-        // Engram rows for every Engram layer: this chunk's were requested a chunk ago, so their SSD reads overlapped it
+        // Engram rows for every Engram layer: issue immediately before token embedding lookup + upload so cold NVMe reads
+        // overlap with embedding staging, H2D DMA, and Layer 0.
         const EngramInfo& en = m_.pack().engram;
         const int n_cols = en.hash.n_cols();
         EngramReads cur;
@@ -559,6 +540,30 @@ private:
                 issue_reads(cur, ahead_, tokens, T, pos0, hist);
             }
             if (next && next_T > 0) issue_reads(ahead_, cur, next, next_T, pos0 + T, hist);
+        }
+
+        // Upload 1x embeddings into cd_[0].cur (using pinned host_->hx when available) and broadcast into 4 streams on GPU.
+        bool cur_has_x0 = false;
+        {
+            core::OnDevice here(dev_[0]);
+            const bool pinned = host_->hx != nullptr && host_->share_rows >= prefillp::kEmbedRows;
+            const int rows = pinned ? host_->share_rows : (prefillp::kEmbedRows * kHcMult);
+            float* const emb = pinned ? host_->hx : host_->embed.data();
+            for (int t0 = 0; t0 < T; t0 += rows) {
+                const int nt = std::min(rows, T - t0);
+                if (embd) {
+                    std::copy(embd + (size_t) t0 * n, embd + (size_t) (t0 + nt) * n, emb);
+                } else {
+                    for (int i = 0; i < nt; ++i) {
+                        if (!m_.embedding_row(tokens[t0 + i], emb + (size_t) i * n, err)) return fail(err);
+                    }
+                }
+                DS_CUDA(cudaMemcpyAsync(cd_[0].cur + (size_t) t0 * n, emb,
+                                        (size_t) nt * n * sizeof(float), cudaMemcpyHostToDevice, st_[0]));
+                if (!pinned || t0 + nt < T) DS_CUDA(cudaStreamSynchronize(st_[0]));
+            }
+            broadcast_hc4(cd_[0].cur, cd_[0].x, T, (int) n, st_[0]);
+            cur_has_x0 = true;
         }
 
         // rows before `cut` stop at layer yl's compressor; with every row before it the chunk ends there
@@ -662,6 +667,7 @@ private:
                 EngramArgs ea;
                 ea.n_embd = (int) n;
                 engram_apply(cd.kv_dev, (const float*) gw->ptr, nullptr, T, ea, cd.x, st);
+                if (card == 0) cur_has_x0 = false;
                 DS_CUDA(cudaEventRecord(cd.stage_free, st));   // rows_all is free once this layer's use runs
                 held[card] = false;
                 if (!stage_ahead(il)) return false;
@@ -679,7 +685,7 @@ private:
                 hc_pre_rms_norm(cd.x + (size_t) r0 * 4 * n, pre_prev + (size_t) r0 * kHcCoef, kHcCoef, wf(il, "attn_norm.weight"), Ta, (int) n, g_.rms_eps,
                                 cd.cur + (size_t) r0 * n, cd.normed + (size_t) r0 * n, st);
             } else {
-                hc_pre_first(cd, T, n, st);
+                if (!cur_has_x0) hc_pre_first(cd, T, n, st);
                 rms_norm(cd.cur, wf(il, "attn_norm.weight"), T, (int) n, g_.rms_eps, cd.normed, st);
             }
             cudaEventRecord(ev_[(size_t) il * 3], st);

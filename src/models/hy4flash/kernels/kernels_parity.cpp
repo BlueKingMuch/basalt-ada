@@ -1294,17 +1294,18 @@ void bench_mla() {
         a.heads = heads;
         const int W = a.rank + a.rope, cap = 20000, stride = 2056;
         const int ncopies = (int) (pool / ((size_t) cap * W * 2));
-        float *qc = dev(randn((size_t) 8 * heads * W, 0.3f)), *sk = dev(randn(heads)), *lat = devf((size_t) 8 * heads * a.rank);
-        std::vector<int32_t> firsts(8), counts(8, n), cl((size_t) 8 * stride);
-        for (int t = 0; t < 8; ++t) {
+        constexpr int TB = 64;
+        float *qc = dev(randn((size_t) TB * heads * W, 0.3f)), *sk = dev(randn(heads)), *lat = devf((size_t) TB * heads * a.rank);
+        std::vector<int32_t> firsts(TB), counts(TB, n), cl((size_t) TB * stride);
+        for (int t = 0; t < TB; ++t) {
             firsts[t] = ring ? 7 : 0;
             for (int j = 0; j < stride; ++j) cl[(size_t) t * stride + j] = (j * 9 + t) % cap;
         }
         int32_t *df = dev(firsts), *dc = dev(counts), *dl = dev(cl);
         const int maxc = ring ? 512 : stride;
         void* work = nullptr;
-        cudaMalloc(&work, mla_attend_work_bytes(heads, maxc, 8));
-        cudaMemset(work, 0, mla_attend_work_bytes(heads, maxc, 8));
+        cudaMalloc(&work, mla_attend_work_bytes(heads, maxc, TB));
+        cudaMemset(work, 0, mla_attend_work_bytes(heads, maxc, TB));
         RowSpans rs;
         rs.firsts = df;
         rs.counts = dc;
@@ -1312,12 +1313,20 @@ void bench_mla() {
             rs.cells = dl;
             rs.cells_stride = stride;
         }
-        for (int T : {1, 2, 6}) {
-            const double u = timed(200, [&](int i) {
+        for (int T : {1, 2, 6, 64}) {
+            const double u = timed(T > 8 ? 50 : 200, [&](int i) {
                 mla_attend(qc, (const uint16_t*) (wp + (size_t) (i % ncopies) * cap * W * 2), rs, T, sk, a, ring, maxc, work, lat, st);
             });
-            const double bytes = (double) n * W * 2;   // a row's cells, read once for all heads (the rows of a window overlap)
-            std::printf("bench: attend %d heads, %d cells, %d rows: %.1f us (%.0f GB/s of the cells)\n", heads, n, T, u, bytes / u / 1e3);
+            const double bytes = (double) n * W * 2 * (T > 8 ? T : 1);
+            std::printf("bench: attend fp16 %d heads, %d cells, %d rows: %.1f us (%.0f GB/s)\n", heads, n, T, u, bytes / u / 1e3);
+            if (!ring) {
+                const int ncopies8 = (int) (pool / ((size_t) cap * kFp8RowBytes));
+                const double u8 = timed(T > 8 ? 50 : 200, [&](int i) {
+                    mla_attend(qc, wp + (size_t) (i % ncopies8) * cap * kFp8RowBytes, rs, T, sk, a, ring, maxc, work, lat, st);
+                });
+                const double bytes8 = (double) n * kFp8RowBytes * (T > 8 ? T : 1);
+                std::printf("bench: attend fp8  %d heads, %d cells, %d rows: %.1f us (%.0f GB/s)\n", heads, n, T, u8, bytes8 / u8 / 1e3);
+            }
         }
         cudaFree(work);
     }
@@ -1948,7 +1957,7 @@ int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) return 77;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major < 12) {
+    if (cudaGetDeviceProperties(&prop, 0) == cudaSuccess && prop.major * 10 + prop.minor < BASALT_CUDA_CC) {
         // an older peer card (a -DPEER_ADA=ON build) runs only the expert tier: its MMQ products and the prompt chain
         std::printf("compute capability %d.%d: the expert-tier kernels only\n", prop.major, prop.minor);
         peer_only = true;

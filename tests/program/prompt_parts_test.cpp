@@ -119,6 +119,38 @@ int run_prompt_parts_test() {
         check(src.empty() && dst.size() == 4 && dst[2].imgs == std::vector<int32_t>{7} && dst[3].ids.size() == 5,
               "merging idle slot 0 checkpoints back skips exact duplicates and preserves distinct checkpoints");
     }
+    {
+        // Separate root_turn (<|User|>) vs turn (<|Assistant|>): root_boundary uses root_turn while turn_at uses turn
+        std::vector<int64_t> sep{kBos};
+        sep.insert(sep.end(), 3000, kText);   // system + tools
+        const int64_t first_user = (int64_t) sep.size();
+        sep.push_back(kUser);
+        sep.insert(sep.end(), 600, kText);    // user prompt
+        const int64_t last_reply = (int64_t) sep.size();
+        sep.push_back(kReply);
+        sep.push_back(kText);                 // <think>
+        check(root_boundary(sep, last_reply, kUser, -1, 2048) == first_user,
+              "separate root_turn and reply turn: root stops at first user turn while turn_at sits at reply header");
+
+        // Slot 0 turn-checkpoint collection across slot_cks + solo extra_cks after a multi-step tool turn
+        struct SrcCk {
+            std::vector<int32_t> ids;
+            bool root = false;
+        };
+        const std::vector<int32_t> held = {1, 2, 3, 4, 5, 6, 7, 8};
+        const std::vector<SrcCk> slot_cks = {{{1, 2}, true}, {{1, 2, 3, 4, 5, 6, 7}, false}};
+        const std::vector<SrcCk> solo_cks = {
+            {{1, 2}, true},
+            {{1, 2, 3, 4}, false},            // earlier pre-thinking user-turn checkpoint still on this branch
+            {{1, 9, 9, 9, 9}, false},         // stale branch: ignored
+            {{1, 2, 3, 4, 5, 6, 7, 8, 9}, false}, // longer than held: ignored
+        };
+        std::vector<const SrcCk*> ordered;
+        const int64_t rlen = basalt::program::serve::collect_slot_turn_checkpoints(
+            slot_cks, &solo_cks, held, [](const SrcCk& c) { return c.root; }, eq, ordered);
+        check(rlen == 2 && ordered.size() == 2 && ordered[0]->ids.size() == 7 && ordered[1]->ids.size() == 4,
+              "collect_slot_turn_checkpoints orders valid non-root checkpoints longest-first and includes solo branch");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

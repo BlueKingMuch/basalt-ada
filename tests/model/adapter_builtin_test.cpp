@@ -93,6 +93,10 @@ int main() {
         check(ds->start({}, started).status == model::Status::Error, "deepseek41 start without a path is an error");
         const auto o = ds->make_options();
         check(!ds->finish_flags(*o) && o->lossy.empty(), "deepseek41 with no flag is not lossy");
+        const model::TokenNames tn = ds->token_names();
+        check(tn.turn == "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>" && tn.root_turn == "<\xef\xbd\x9cUser\xef\xbd\x9c>" &&
+                  tn.reply_role.empty(),
+              "deepseek41 checkpoints turns at Assistant and roots system prompts at User");
     }
     // the flags as the command line gives them, through the model's own parser and finish_flags
     const auto lossy_of = [](const model::ModelAdapter& a, std::vector<std::string> words) {

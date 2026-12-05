@@ -179,6 +179,9 @@ struct CommonOptions {
     /// The token of the role that opens the model's reply after turn_token (the template's TokenNames::reply_role; -1:
     /// none): a boundary that opens the reply is the new turn's header, never the chain's root.
     int64_t reply_role_token = -1;
+    /// The token that ends the system prompt and opens the first user turn when `turn_token` opens only the model's reply
+    /// (TokenNames::root_turn; -1: `turn_token` itself).
+    int64_t root_turn_token = -1;
     /// --serve (opt-in): the role token of a short turn the server puts right before the new assistant turn (the
     /// "system" of a trailing reasoning-effort turn).  When the turn before the last <|im_start|> opens with it,
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.

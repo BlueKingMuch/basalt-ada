@@ -1,5 +1,6 @@
 // src/program/serve/prompt_handles.cpp - prompts held by handle, and what the idle slots hold of them (--batch).
 #include "prefix_anchor.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 
 namespace basalt::program::serve {
@@ -23,35 +24,40 @@ std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& p
         out[b].held = h_len;
         const int64_t n = (int64_t) prompt.size();
         const int64_t shared = shared_start(prompt.data(), n, h->data(), h_len);
-        const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
-        int64_t root_len = 0;
-        for (const ConvCheckpoint& c : cks)
-            if (c.source == ConvCheckpoint::kRoot) root_len = std::max<int64_t>(root_len, (int64_t) c.ids.size());
-        const ConvCheckpoint* turn_ck = nullptr;
-        for (const ConvCheckpoint& c : cks) {
-            const int64_t cl = (int64_t) c.ids.size();
-            if (c.source != ConvCheckpoint::kRoot && cl > root_len &&
-                (turn_ck == nullptr || cl > (int64_t) turn_ck->ids.size()))
-                turn_ck = &c;
-        }
-        out[b].turn = turn_ck != nullptr ? (int64_t) turn_ck->ids.size() : h_len;
+        const bool from_solo = b == 0 && slot0_solo() && live_ok && !live.empty();
+        const auto& cks = from_solo ? checks : bs[b].checks;
+        const auto* extra_cks = (!from_solo && b == 0 && slot0_solo() && bs[0].cached && !bs[0].active &&
+                                 cvec_cached == bs[0].cvec)
+                                    ? &checks
+                                    : nullptr;
+        std::vector<const ConvCheckpoint*> turn_cks;
+        const int64_t root_len = collect_slot_turn_checkpoints(
+            cks, extra_cks, *h,
+            [](const ConvCheckpoint& c) { return c.source == ConvCheckpoint::kRoot; },
+            [](const int32_t* a, size_t n_ids, const int32_t* q) {
+                return basalt::core::conversation_ids_equal(a, n_ids, q);
+            },
+            turn_cks);
+        out[b].turn = !turn_cks.empty() ? (int64_t) turn_cks.front()->ids.size() : h_len;
         const HeldMeet m_live = n > 0 && h_len > 0 ? meet_held(prompt.data(), n, h->data(), h_len, respell, bytes) : HeldMeet{};
         int64_t match = slot_cover(prompt.data(), n, h->data(), h_len, shared, respell, bytes);
         if (m_live.held == 0 && root_len > 0 && shared <= root_len) match = 0;
-        // The slot's own last turn checkpoint (never the shared system-prompt kRoot): a client's next turn that drops
-        // the previous reply's <think> block (or follows a thinking wrap-up) continues the conversation from here.
+        // The slot's turn checkpoints (never the shared system-prompt kRoot), longest first: a client's next turn that
+        // drops an earlier reply's or tool sub-turn's <think> block (or follows a thinking wrap-up) continues from here.
         bool turn_matched = false;
-        if (turn_ck != nullptr) {
+        for (const ConvCheckpoint* turn_ck : turn_cks) {
             const int64_t cl = (int64_t) turn_ck->ids.size();
             if (cl <= shared && cl < n &&
                 basalt::core::conversation_ids_equal(turn_ck->ids.data(), turn_ck->ids.size(), prompt.data())) {
                 match = std::max(match, cl);
                 turn_matched = true;
+                break;
             } else if (respell && cl < n) {
                 const HeldMeet cm = meet_held(prompt.data(), n, turn_ck->ids.data(), cl, true, bytes);
                 if (cm.held > 0) {
                     match = std::max(match, std::min(cm.held, n - 1));
                     turn_matched = true;
+                    break;
                 }
             }
         }

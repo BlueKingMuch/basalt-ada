@@ -95,4 +95,45 @@ void merge_slot_checkpoints(std::vector<Checkpoint>& src, std::vector<Checkpoint
     src.clear();
 }
 
+/// Collects a slot's non-root checkpoints (plus any extra solo-chain checkpoints aligned with `held`), longest first,
+/// and returns the length of the longest root checkpoint. Allows `slot_meets` to match an earlier pre-thinking turn
+/// checkpoint when a later tool-result checkpoint sits past a dropped thinking block.
+template <class Checkpoint, class IsRoot, class IdsEqual>
+int64_t collect_slot_turn_checkpoints(const std::vector<Checkpoint>& slot_cks,
+                                      const std::vector<Checkpoint>* extra_cks,
+                                      const std::vector<int32_t>& held,
+                                      IsRoot is_root,
+                                      IdsEqual ids_equal,
+                                      std::vector<const Checkpoint*>& out) {
+    out.clear();
+    int64_t root_len = 0;
+    const auto scan_root = [&](const std::vector<Checkpoint>& v, bool check_prefix) {
+        for (const Checkpoint& c : v) {
+            if (c.ids.empty()) continue;
+            if (check_prefix && (c.ids.size() > held.size() || !ids_equal(c.ids.data(), c.ids.size(), held.data())))
+                continue;
+            if (is_root(c)) root_len = std::max<int64_t>(root_len, (int64_t) c.ids.size());
+        }
+    };
+    scan_root(slot_cks, false);
+    if (extra_cks != nullptr) scan_root(*extra_cks, true);
+    const auto gather = [&](const std::vector<Checkpoint>& v, bool check_prefix) {
+        for (const Checkpoint& c : v) {
+            if (c.ids.empty() || is_root(c) || (int64_t) c.ids.size() <= root_len) continue;
+            if (check_prefix && (c.ids.size() > held.size() || !ids_equal(c.ids.data(), c.ids.size(), held.data())))
+                continue;
+            const bool dup = std::any_of(out.begin(), out.end(), [&](const Checkpoint* p) {
+                return p->ids.size() == c.ids.size() && ids_equal(p->ids.data(), p->ids.size(), c.ids.data());
+            });
+            if (!dup) out.push_back(&c);
+        }
+    };
+    gather(slot_cks, false);
+    if (extra_cks != nullptr) gather(*extra_cks, true);
+    std::sort(out.begin(), out.end(), [](const Checkpoint* a, const Checkpoint* b) {
+        return a->ids.size() > b->ids.size();
+    });
+    return root_len;
+}
+
 }  // namespace basalt::program::serve

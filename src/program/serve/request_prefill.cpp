@@ -64,8 +64,9 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
+    const int64_t root_turn = runtime_.o.root_turn_token >= 0 ? runtime_.o.root_turn_token : runtime_.o.turn_token;
     root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
-                  ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root)
+                  ? root_boundary(ids, turn_at, root_turn, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root)
                   : -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question
     // about the same pictures (a new chat, or the turn asked again) then finds them read, in a checkpoint that

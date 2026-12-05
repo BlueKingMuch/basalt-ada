@@ -443,12 +443,14 @@ struct Started {
 /// The texts of the model's own tokens in the pack's vocabulary (a name may hold one `*` for a suffix that differs between files): the defaults of --eos-ids, --turn-token, --image-pad-id,
 /// and a video group's pad ("" for a model that reads no video).
 struct TokenNames {
-    std::vector<std::string> eos;
-    std::string turn;
-    std::string image_pad;
-    std::string video_pad;
+    std::vector<std::string> eos = {};
+    std::string turn = "";
+    std::string image_pad = "";
+    std::string video_pad = "";
     /// The role word after `turn` that opens the model's own reply (empty: the turn token opens no reply).
-    std::string reply_role;
+    std::string reply_role = "";
+    /// The token that opens the first user turn when `turn` opens only the model's reply (empty: `turn` itself).
+    std::string root_turn = "";
 };
 
 class FlagArgs;

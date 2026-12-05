@@ -230,6 +230,10 @@ class Qwen4Parser(frontend.OutputParser):
             return ([self._reasoning(text)] if self.state == "reasoning"
                     else [frontend.Event("content", self._track(text))])
         if self.state == "call":
+            body = self.buf
+            if body.rstrip().endswith(frontend.CALL_END):
+                cut_at = body.rfind(frontend.CALL_END)
+                return self._emit_call_body(body[:cut_at], closed=True)
             out = self._scan(final=True) if self.stream_tools else []
             if self.stream_tools and self.scall is not None:
                 if self.ss == "done":

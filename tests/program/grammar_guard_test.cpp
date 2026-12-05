@@ -732,6 +732,47 @@ int run_grammar_guard_test() {
         set_tool_form(saved_tf);
         set_reply_form(saved_rf);
     }
+    {   // Qwen4-style type-3 control trigger (<tool_call>): plain-BPE "<tool_call>" in prose never triggers tool
+        // grammar, while real control token <tool_call> triggers and enforces the schema.
+        set_test_tool_form();
+        const char* qv =
+            "{\"<think>\":0,\"</think>\":1,\"<tool_call>\":2,\"</tool_call>\":3,\"<|im_end|>\":4,"
+            "\"<\":5,\"tool\":6,\"_call\":7,\">\":8,\"`\":9,\"\xC4\x8A\":10,\"<function=f>\":11,"
+            "\"<parameter=flag>\":12,\"true\":13,\"</parameter>\":14,\"</function>\":15,\"hello\":16}";
+        const char* qt = "[3,3,3,3,3,1,1,1,1,1,1,1,1,1,1,1,1]";
+        PackVocab qpv;
+        CHECK(vocab_from_pack(qv, qt, 17, {4}, qpv, err));
+        CHECK(qpv.tool_trigger_token == 2);
+        Guard g(qpv);
+        const int64_t prompt[] = {0};
+        CHECK(g.begin(kTools, prompt, 1, err) && g.on());
+        // Reasoning closes (1), then plain-BPE `<tool_call>` (5,6,7,8) + prose (16) does NOT fire tool grammar;
+        // then real control token 2 (<tool_call>) fires tool grammar and accepts valid call + <|im_end|> (4).
+        const int32_t ok_seq[] = {16, 1, 9, 5, 6, 7, 8, 9, 16, 2, 10, 11, 10, 12, 10, 13, 10, 14, 10, 15, 10, 3, 4};
+        CHECK(g.scan(ok_seq, (int) (sizeof ok_seq / sizeof ok_seq[0]), 0) == -1 && g.misses() == 0);
+        // Real control token 2 followed by invalid prose (16) IS rejected at index 2.
+        Guard g2(qpv);
+        CHECK(g2.begin(kTools, nullptr, 0, err));
+        const int32_t bad_seq[] = {16, 2, 16};
+        CHECK(g2.scan(bad_seq, 3, 0) == 2);
+    }
+    {   // Qwen3.8-style type-4 text trigger (<tool_call>): backtick-quoted `<tool_call>` and fenced ```\n<tool_call>\n```
+        // stay free prose, while a closing fence right before <tool_call> or plain <tool_call> fires the tool grammar.
+        set_test_tool_form();
+        const char* q3v =
+            "{\"<tool_call>\":0,\"</tool_call>\":1,\"<|im_end|>\":2,\"`\":3,\"```\":4,\"\xC4\x8A\":5,"
+            "\"<function=f>\":6,\"<parameter=flag>\":7,\"true\":8,\"</parameter>\":9,\"</function>\":10,\"hello\":11}";
+        const char* q3t = "[4,4,3,1,1,1,1,1,1,1,1,1]";
+        PackVocab q3pv;
+        CHECK(vocab_from_pack(q3v, q3t, 12, {2}, q3pv, err));
+        CHECK(q3pv.tool_trigger_token == -1);
+        Guard g(q3pv);
+        CHECK(g.begin(kTools, nullptr, 0, err) && g.on());
+        // `<tool_call>` in inline code (3,0,3,11) + fenced ```\n<tool_call>\nhello\n``` (5,4,5,0,5,11,5,4) pass freely;
+        // then <tool_call> right after closing ``` (no newline!) fires the tool grammar and rejects `hello` (11)!
+        const int32_t prose_then_bad_call[] = {3, 0, 3, 11, 5, 4, 5, 0, 5, 11, 5, 4, 0, 11};
+        CHECK(g.scan(prose_then_bad_call, 14, 0) == 13);
+    }
     if (g_fail == 0) std::printf("grammar_guard_test: ok\n");
     return g_fail == 0 ? 0 : 1;
 }

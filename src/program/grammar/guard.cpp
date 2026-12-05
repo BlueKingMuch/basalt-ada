@@ -72,7 +72,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         if (e >= 0 && (size_t) e < n_vocab) is_end_id[(size_t) e] = 1;
     }
     std::vector<std::string> bytes(n_vocab);
-    out.think_open = out.think_close = out.block_header = out.answer_open = -1;
+    out.think_open = out.think_close = out.block_header = out.answer_open = out.tool_trigger_token = -1;
     const ReplyForm& form = reply_form();
     const ToolForm& tform = tool_form();
     const bool blocks = !form.header.empty();
@@ -95,6 +95,8 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
             }
             if (ty == 5 || ty == 6) continue;   // unused and byte entries never appear as text
             if (ty == 3) {
+                if (!is_end_id[(size_t) id] && !tform.trigger.empty() && key == tform.trigger)
+                    out.tool_trigger_token = (int32_t) id;
                 // Control tokens referenced by the active tool form keep their literal text so tool grammars and
                 // triggers can match them; turn-ending control tokens stay non-text.
                 if (!is_end_id[(size_t) id] && in_tool_form(tform, key)) b = key;
@@ -125,9 +127,119 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     return true;
 }
 
+void Guard::CodeTrack::reset() {
+    fence.clear();
+    line.clear();
+    par_runs = 0;
+    par_open = false;
+    prev_blank = false;
+    indented = false;
+    at_lt_in_code = false;
+}
+
+static int backtick_runs(std::string_view s) {
+    int runs = 0;
+    bool in_run = false;
+    for (char ch : s) {
+        if (ch == '`') {
+            if (!in_run) { ++runs; in_run = true; }
+        } else {
+            in_run = false;
+        }
+    }
+    return runs;
+}
+
+static std::string_view lstrip_ws(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r')) ++i;
+    return s.substr(i);
+}
+
+static std::string_view strip_ws(std::string_view s) {
+    s = lstrip_ws(s);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r')) s.remove_suffix(1);
+    return s;
+}
+
+bool Guard::CodeTrack::in_indented_block() const {
+    if (!prev_blank && !indented) return false;
+    return (line.size() >= 4 && line.compare(0, 4, "    ") == 0) || (!line.empty() && line[0] == '\t');
+}
+
+bool Guard::CodeTrack::line_closes_fence() const {
+    if (fence.empty()) return false;
+    std::string_view s = lstrip_ws(line);
+    size_t run = 0;
+    while (run < s.size() && s[run] == fence[0]) ++run;
+    return run >= fence.size() && strip_ws(s.substr(run)).empty();
+}
+
+bool Guard::CodeTrack::in_code() const {
+    if (!fence.empty() || in_indented_block()) return true;
+    const int lr = backtick_runs(line);
+    if ((par_runs % 2) == 1 && par_open) return (lr % 2) == 0;
+    return (lr % 2) == 1;
+}
+
+void Guard::CodeTrack::track(std::string_view text) {
+    for (char ch : text) {
+        if (ch == '<') {
+            if (line_closes_fence()) {
+                fence.clear();
+                line.clear();
+                prev_blank = indented = false;
+            }
+            at_lt_in_code = in_code();
+        }
+        if (ch != '\n') {
+            line.push_back(ch);
+            continue;
+        }
+        std::string cur;
+        cur.swap(line);
+        std::string_view s = lstrip_ws(cur);
+        const bool was_fenced = !fence.empty();
+        if (!fence.empty()) {
+            size_t run = 0;
+            while (run < s.size() && s[run] == fence[0]) ++run;
+            if (run >= fence.size() && strip_ws(s.substr(run)).empty()) fence.clear();
+        } else if (s.size() >= 3 && (s.substr(0, 3) == "```" || s.substr(0, 3) == "~~~")) {
+            const char fc = s[0];
+            size_t run = 0;
+            while (run < s.size() && s[run] == fc) ++run;
+            const std::string triple(3, fc);
+            if (s.substr(run).find(triple) == std::string_view::npos) fence.assign(run, fc);
+        } else if (s.empty()) {
+            par_runs = 0;
+            par_open = false;
+        } else {
+            const int runs = backtick_runs(cur);
+            par_runs += runs;
+            if (runs > 0) {
+                std::string_view trimmed = cur;
+                if (!trimmed.empty() && trimmed.back() == '\r') trimmed.remove_suffix(1);
+                par_open = !trimmed.empty() && trimmed.back() == '`';
+            }
+        }
+        if (was_fenced || !fence.empty()) {
+            prev_blank = indented = false;
+        } else if (s.empty()) {
+            prev_blank = true;
+        } else if ((cur.size() >= 4 && cur.compare(0, 4, "    ") == 0) || (!cur.empty() && cur[0] == '\t')) {
+            indented = prev_blank || indented;
+            prev_blank = false;
+        } else {
+            prev_blank = indented = false;
+        }
+    }
+}
+
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     err.clear();
     on_ = false;
+    track_code_ = false;
+    code_.reset();
     windows_ = misses_ = fallbacks_ = ns_ = 0;
     header_starts_call_ = false;
     RequestGrammar rg = grammar_from_request(grammar_json, err);
@@ -148,10 +260,18 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         on_ = true;
         return true;
     }
-    st_ = GrammarState(rg.grammar, rg.triggers);
+    Triggers tr = rg.triggers;
+    if (pv_.tool_trigger_token >= 0 && tr.patterns.empty() && tr.tokens.empty() &&
+        tr.words.size() == 1 && tr.words[0] == tool_form().trigger) {
+        tr.words.clear();
+        tr.tokens.push_back(pv_.tool_trigger_token);
+    }
+    st_ = GrammarState(rg.grammar, tr);
     // A reply of blocks under a grammar from the first answer token: thinking blocks, then the answer block. A lazy
     // grammar (tool calls) finds its own start.
-    blocks_ = pv_.block_header >= 0 && !rg.triggers.lazy();
+    blocks_ = pv_.block_header >= 0 && !tr.lazy();
+    track_code_ = pv_.block_header < 0 && tr.tokens.empty() && tr.patterns.empty() && !tr.words.empty() &&
+                  tr.words[0][0] == '<';
     const bool has_header_text = pv_.block_header >= 0 && (size_t) pv_.block_header < pv_.vocab->size() &&
                                  !pv_.vocab->bytes(pv_.block_header).empty();
     if (blocks_ && has_header_text && st_.allows(pv_.vocab->bytes(pv_.block_header), pv_.block_header)) {
@@ -260,6 +380,18 @@ bool Guard::feed(int32_t token) {
         // A non-text control token (such as a block content tag) breaks any partial trigger prefix in tail_.
         st_.reset();
         return accept_ok();
+    }
+    if (track_code_ && !st_.active()) {
+        CodeTrack saved = code_;
+        code_.track(b);
+        const bool ok = st_.accept(b, token);
+        if (code_.at_lt_in_code && (st_.active() || !ok)) {
+            st_.reset();
+            return accept_ok();
+        }
+        if (ok) return accept_ok();
+        code_ = std::move(saved);
+        return false;
     }
     if (st_.accept(b, token)) {
         if (blocks_) phase_ = Phase::answer;

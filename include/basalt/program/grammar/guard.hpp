@@ -22,10 +22,11 @@ namespace basalt::program::grammar {
 
 struct PackVocab {
     std::shared_ptr<const Vocab> vocab;
-    int32_t think_open = -1;    ///< the token that opens a thinking block, or -1
-    int32_t think_close = -1;   ///< the token that closes it (a reply of blocks: that ends any block), or -1
-    int32_t block_header = -1;  ///< a reply of blocks: the token that opens a block, else -1
-    int32_t answer_open = -1;   ///< a reply of blocks: the tag of the answer block, or -1
+    int32_t think_open = -1;         ///< the token that opens a thinking block, or -1
+    int32_t think_close = -1;        ///< the token that closes it (a reply of blocks: that ends any block), or -1
+    int32_t block_header = -1;       ///< a reply of blocks: the token that opens a block, else -1
+    int32_t answer_open = -1;        ///< a reply of blocks: the tag of the answer block, or -1
+    int32_t tool_trigger_token = -1; ///< type-3 control token equal to tool_form().trigger, or -1
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -88,13 +89,31 @@ private:
     enum class Phase { answer, between, opened, done };   // in the answer; a block may open; after a header; answered
     bool is_end(int32_t token) const;   // a token that ends the reply (not the block end)
 
+    struct CodeTrack {
+        std::string fence;
+        std::string line;
+        int par_runs = 0;
+        bool par_open = false;
+        bool prev_blank = false;
+        bool indented = false;
+        bool at_lt_in_code = false;
+
+        void reset();
+        bool in_indented_block() const;
+        bool line_closes_fence() const;
+        bool in_code() const;
+        void track(std::string_view text);
+    };
+
     PackVocab pv_;
     GrammarState st_;
+    CodeTrack code_;
     std::vector<uint8_t> mask_;
     std::vector<float> bias_;
     bool on_ = false;
     bool thinking_ = false;
     bool blocks_ = false;        // this request's reply is read as blocks
+    bool track_code_ = false;    // text-triggered lazy tool grammar: ignore triggers inside Markdown code spans/fences
     bool ban_think_ = false;     // a reply of blocks that may not think, outside a grammar of blocks: no thinking block opens
     bool after_header_ = false;  // the last token opened a block
     bool has_grammar_ = false;

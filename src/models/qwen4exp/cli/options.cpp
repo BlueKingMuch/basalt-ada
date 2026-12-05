@@ -58,7 +58,7 @@ std::optional<int> resolve_model_options(Options& o, bool multi_gpu) {
 
 std::optional<int> prepare_input_options(Options& o) {
     bool have_tokens = !o.tokens.empty();
-    if (o.prefill_auto && o.expert_profile.empty()) {
+    if (o.prefill_auto && o.expert_profile.empty() && o.expert_cache == 0) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
     }

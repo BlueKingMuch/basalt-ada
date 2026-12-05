@@ -70,12 +70,14 @@ bool Prefill::Run::finish() {
 bool Prefill::Run::Chunk::execute() {
     core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);
     ++owner.stats_.chunks;
+    prof.mark(m.cs, kProfInputs);
     if (!inputs()) return false;
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
         if (!layer(l)) return false;
     }
+    prof.mark(m.cs, kProfCount);
     return true;
 }
 

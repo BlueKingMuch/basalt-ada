@@ -138,6 +138,7 @@ __device__ __forceinline__ void um_mma(float (&d)[4], const uint32_t (&a)[4], ui
 __device__ __forceinline__ int um_at(int row, int chunk) { return row * UM_BK + ((chunk ^ ((row >> 1) & 3)) << 3); }
 
 __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_t* __restrict__ w_up,
+                                const int8_t* __restrict__ w_q, const uint16_t* __restrict__ w_s, int srow,
                                 const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
                                 float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
                                 uint16_t* __restrict__ mixed_h, uint16_t* __restrict__ mixed16_lo, int64_t T, int bd,
@@ -155,13 +156,31 @@ __device__ void gr_up_mix_block(const uint16_t* __restrict__ lo16, const uint16_
             const bool ok = t0 + row < T;
             um_cp16(As + st * UM_BM * UM_BK + um_at(row, ch), lo16 + (ok ? (t0 + row) * LR : 0) + kt * UM_BK + ch * 8, ok);
         }
+        if (w_q != nullptr) {
+            um_commit();
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int id = tid + i * 256, row = id >> 2, ch = id & 3;
-            const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
-            um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
+            for (int i = 0; i < 2; ++i) {
+                const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+                const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
+                const float sc = __half2float(__ushort_as_half(w_s[wr * srow + kt]));
+                const uint2 qw = *reinterpret_cast<const uint2*>(w_q + wr * LR + kt * UM_BK + ch * 8);
+                uint16_t o[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const int v = (int) (int8_t) ((j < 4 ? qw.x : qw.y) >> (8 * (j & 3)));
+                    o[j] = __bfloat16_as_ushort(__float2bfloat16_rn((float) v * sc));
+                }
+                *reinterpret_cast<uint4*>(Bs + st * UM_BN * UM_BK + um_at(row, ch)) = *reinterpret_cast<const uint4*>(o);
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int id = tid + i * 256, row = id >> 2, ch = id & 3;
+                const int64_t wr = (int64_t) (row / UM_BD) * N + d0 + row % UM_BD;
+                um_cp16(Bs + st * UM_BN * UM_BK + um_at(row, ch), w_up + wr * LR + kt * UM_BK + ch * 8, true);
+            }
+            um_commit();
         }
-        um_commit();
     };
     // the residual rows the mix reads, into L2 while the product runs
 #pragma unroll
@@ -250,7 +269,19 @@ __global__ void __launch_bounds__(256, 2) gr_up_mix_kernel(const uint16_t* __res
                                                           uint16_t* __restrict__ mixed_h,
                                                           uint16_t* __restrict__ mixed16_lo, int64_t T) {
     extern __shared__ __align__(16) uint16_t um_smem[];
-    gr_up_mix_block(lo16, w_up, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
+    gr_up_mix_block(lo16, w_up, nullptr, nullptr, 0, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
+                    (int64_t) blockIdx.y, um_smem);
+}
+__global__ void __launch_bounds__(256, 2) gr_up_mix_hc8_kernel(const uint16_t* __restrict__ lo16,
+                                                              const int8_t* __restrict__ w_q,
+                                                              const uint16_t* __restrict__ w_s, int srow,
+                                                              const float* __restrict__ R, const float* __restrict__ rs,
+                                                              const float* __restrict__ w, float* __restrict__ mixed,
+                                                              uint16_t* __restrict__ mixed16,
+                                                              uint16_t* __restrict__ mixed_h,
+                                                              uint16_t* __restrict__ mixed16_lo, int64_t T) {
+    extern __shared__ __align__(16) uint16_t um_smem[];
+    gr_up_mix_block(lo16, nullptr, w_q, w_s, srow, R, rs, w, mixed, mixed16, mixed_h, mixed16_lo, T, (int) blockIdx.x,
                     (int64_t) blockIdx.y, um_smem);
 }
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
@@ -299,6 +330,22 @@ __global__ void gr_silu_kernel(const float* __restrict__ lo, uint16_t* __restric
     lo16[i] = h;
     if (lo16_lo) lo16_lo[i] = bf_lo(v, h);
 }
+__global__ void gr_silu_split_kernel(const float* __restrict__ lo_inj, uint16_t* __restrict__ lo16,
+                                     float* __restrict__ inj, int64_t T, int64_t ld) {
+    constexpr int W = LR + HC;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * W) return;
+    const int64_t t = i / W;
+    const int col = (int) (i % W);
+    const float val = lo_inj[t * ld + col];
+    if (col < LR) {
+        const float x = val / (float) HC;
+        const float v = x / (1.0f + __expf(-x));
+        lo16[t * LR + col] = bf(v);
+    } else {
+        inj[t * HC + (col - LR)] = val;
+    }
+}
 __global__ void gr_mix_kernel(const float* __restrict__ xn, const float* __restrict__ g, float* __restrict__ mixed,
                               uint16_t* __restrict__ mixed16, int64_t T, uint16_t* __restrict__ mixed_h,
                               uint16_t* __restrict__ mixed16_lo) {
@@ -337,11 +384,12 @@ __global__ void gr_broadcast_kernel(const float* __restrict__ e, float* __restri
 // ---------------------------------------------------------------- MoE
 template <int REG, int KT, bool NORM>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T) {
+                             int64_t T, int64_t ld, float* __restrict__ sg_out) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
-    const float* lg = logits + t * (REG * 32);
+    const float* lg = logits + t * ld;
+    if (lane == 0 && sg_out != nullptr) sg_out[t] = lg[REG * 32];
     float v[REG];
 #pragma unroll
     for (int i = 0; i < REG; ++i) v[i] = lg[lane + i * 32];
@@ -413,6 +461,14 @@ __global__ void swiglu_pair_kernel(const float* __restrict__ g, const float* __r
     if (i >= n) return;
     const float a = g[i];
     h16[i] = hf_sat(a / (1.0f + __expf(-a)) * u[i]);
+}
+__global__ void swiglu_pair_strided_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t T,
+                                           int64_t width) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * width) return;
+    const int64_t t = i / width, j = i % width;
+    const float a = gu[t * 2 * width + j], b = gu[t * 2 * width + width + j];
+    h16[i] = hf_sat(a / (1.0f + __expf(-a)) * b);
 }
 __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ src,
                                      uint16_t* __restrict__ dst, int64_t n, int64_t width) {
@@ -612,6 +668,20 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
     check("gr_up_mix");
     return true;
 }
+bool gr_up_mix_hc8(const uint16_t* lo16, const int8_t* w_q, const uint16_t* w_s, int srow, const float* R,
+                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
+                   uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    const auto al = [](const void* p, uintptr_t a) { return ((uintptr_t) p & (a - 1)) == 0; };
+    if (w_q == nullptr || w_s == nullptr || !al(lo16, 16) || !al(w_q, 8) || !al(w_s, 2) || !al(R, 8) || !al(rs, 16) ||
+        !al(w_norm, 8) || !al(mixed, 8) || !al(mixed16, 4) || !al(mixed_h, 4) || !al(mixed16_lo, 4))
+        return false;
+    if (T <= 0) return true;
+    const dim3 grid(N / UM_BD, (unsigned) ((T + UM_BM - 1) / UM_BM));
+    gr_up_mix_hc8_kernel<<<grid, 256, UM_SMEM, (cudaStream_t) stream>>>(lo16, w_q, w_s, srow, R, rs, w_norm, mixed,
+                                                                        mixed16, mixed_h, mixed16_lo, T);
+    check("gr_up_mix_hc8");
+    return true;
+}
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo) {
     gr_write_norm_rs_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, bo, inj, inj_ld, w_norm_next, eps,
@@ -621,6 +691,12 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo) {
     gr_silu_kernel<<<blocks_for(T * LR), 256, 0, (cudaStream_t) stream>>>(lo, lo16, lo16_lo, T * LR);
     check("gr_silu");
+}
+void gr_silu_split(const float* lo_inj, uint16_t* lo16, float* inj, int64_t T, void* stream, int64_t ld) {
+    if (T <= 0) return;
+    const int64_t stride = ld > 0 ? ld : (int64_t) (LR + HC);
+    gr_silu_split_kernel<<<blocks_for(T * (LR + HC)), 256, 0, (cudaStream_t) stream>>>(lo_inj, lo16, inj, T, stride);
+    check("gr_silu_split");
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -636,19 +712,22 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
     check("gr_broadcast");
 }
 template <int KT>
-static bool route_k(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, bool norm) {
+static bool route_k(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
+                    bool norm, int64_t ld, float* sg_out) {
     const unsigned blocks = (unsigned) ((T + 7) / 8);
-    if (n_expert == 512 && norm) route_kernel<16, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 512) route_kernel<16, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256 && norm) route_kernel<8, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256) route_kernel<8, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    const int64_t stride = ld > 0 ? ld : n_expert;
+    if (n_expert == 512 && norm) route_kernel<16, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, stride, sg_out);
+    else if (n_expert == 512) route_kernel<16, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, stride, sg_out);
+    else if (n_expert == 256 && norm) route_kernel<8, KT, true><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, stride, sg_out);
+    else if (n_expert == 256) route_kernel<8, KT, false><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, stride, sg_out);
     else return false;
     return true;
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream,
+           bool norm, int64_t ld, float* sg_out) {
     // the warp kernels for 512 or 256 experts and 10 or 8 picks; any other count takes the generic top-k kernel
-    const bool warp = k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm)
-                    : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm) : false;
+    const bool warp = k == 10 ? route_k<10>(logits, ids, weights, T, n_expert, stream, norm, ld, sg_out)
+                    : k == 8 ? route_k<8>(logits, ids, weights, T, n_expert, stream, norm, ld, sg_out) : false;
     if (!warp) basalt::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k, ids, weights, stream, norm);
     check("route");
 }
@@ -679,6 +758,12 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
     const int64_t values = n * (width > 0 ? width : (int64_t) FF);
     swiglu_pair_kernel<<<blocks_for(values), 256, 0, (cudaStream_t) stream>>>(g, u, h16, values);
     check("swiglu_pair");
+}
+void swiglu_pair_strided(const float* gu, uint16_t* h16, int64_t n, void* stream, int64_t width) {
+    if (n <= 0) return;
+    const int64_t w = width > 0 ? width : (int64_t) FF;
+    swiglu_pair_strided_kernel<<<blocks_for(n * w), 256, 0, (cudaStream_t) stream>>>(gu, h16, n, w);
+    check("swiglu_pair_strided");
 }
 namespace {
 __global__ void copy_i32_kernel(int32_t* __restrict__ dst, const int32_t* __restrict__ src, int64_t n) {

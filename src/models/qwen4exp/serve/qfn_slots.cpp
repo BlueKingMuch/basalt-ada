@@ -316,12 +316,6 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }
     const bool own_table = !mrope_host.empty() && vis_slot[(size_t) b].range != 0;
     read_no_split_ = own_table || sp.embd_rows != nullptr;
-    struct Unselect {
-        QfnEngine& x;
-        bool on;
-        ~Unselect() { if (on) x.vis_unselect(); }
-    } unselect{*this, own_table};
-    if (own_table) vis_select(b);
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     read_ids_.resize((size_t) last + 1);
@@ -365,6 +359,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         read_no_split_ = false;
         return wok ? 0 : 1;
     }
+    struct Unselect {
+        QfnEngine& x;
+        bool on;
+        ~Unselect() { if (on) x.vis_unselect(); }
+    } unselect{*this, own_table};
+    if (own_table) vis_select(b);
     QfnRead rd(*this, &view, ids, last);
     bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
     if (ok && mtp_on && batch_spec && mtp.is_dflash2()) {

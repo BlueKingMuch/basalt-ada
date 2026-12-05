@@ -16,6 +16,7 @@
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cstdlib>
 #include <string>
 #include <thread>
 #include <vector>
@@ -34,7 +35,7 @@ struct Prefill::Run {
     bool execute();
     bool finish();
     const uint8_t* remote_blob(int64_t l, int32_t e);
-    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : m.T, n - at); }
+    int64_t chunk_len(int64_t at) { return std::min(at == 0 && head > 0 ? head : eff_T, n - at); }
     bool ple_gather(int64_t c0, int buf, std::string& e);
 
     Prefill& owner;
@@ -56,9 +57,12 @@ struct Prefill::Run {
     // the first stage embeds the tokens; a later one reads the previous stage's rows (handed on, or in its own buffers)
     const bool rows_in_place = owner.rows_in_place_;
     const bool first_stage = owner.hand_in_ == nullptr && !rows_in_place;
-    const bool single_chunk = first_stage ? n <= m.T : owner.single_chunk_;
-    // the first chunk may be shorter (head_chunk_); the rest are m.T long
-    const int64_t head = first_stage && n > m.T ? std::min(owner.head_chunk_, m.T) : 0;
+    const int64_t eff_T = owner.run_chunk_ > 0 ? std::min(owner.run_chunk_, m.T) : m.T;
+    // the first chunk may be shorter (head_chunk_); the rest are eff_T long
+    const int64_t head = first_stage && owner.head_chunk_ > 0 && n > owner.head_chunk_
+                             ? std::min(owner.head_chunk_, eff_T)
+                             : 0;
+    const bool single_chunk = first_stage ? (n <= eff_T && head == 0) : owner.single_chunk_;
     const cudaStream_t cs = (cudaStream_t) m.cs;
     const bool ple_on = ss.ple.ready() && LB <= 1 && 1 < LE;
     // the PLE block batched over the chunk: a BF16 or GGUF-native key (else token by token)
@@ -73,6 +77,51 @@ struct Prefill::Run {
 
 struct Prefill::Run::Chunk {
     struct Experts;
+    enum ProfCat : int {
+        kProfInputs = 0,
+        kProfPleGpu = 1,
+        kProfHcRead = 2,
+        kProfGdnProj = 3,
+        kProfGdnRec = 4,
+        kProfGdnOut = 5,
+        kProfQsaProj = 6,
+        kProfQsaAttn = 7,
+        kProfQsaOut = 8,
+        kProfMoeRoute = 9,
+        kProfMoeShexp = 10,
+        kProfMoeExp = 11,
+        kProfHcWrite = 12,
+        kProfCount = 13,
+    };
+    struct ChunkProf {
+        bool on = false;
+        std::vector<cudaEvent_t> evs;
+        std::vector<int> cats;
+        double on_chunk_ms = 0.0;
+        ChunkProf() {
+            static const bool en = [] {
+                const char* v = std::getenv("BASALT_QWEN4_PREFILL_PROFILE");
+                return v != nullptr && v[0] == '1';
+            }();
+            on = en;
+            if (on) {
+                evs.reserve(640);
+                cats.reserve(640);
+            }
+        }
+        ~ChunkProf() {
+            for (cudaEvent_t e : evs) if (e) cudaEventDestroy(e);
+        }
+        void mark(cudaStream_t s, int cat) {
+            if (!on) return;
+            cudaEvent_t e = nullptr;
+            if (cudaEventCreate(&e) == cudaSuccess) {
+                cudaEventRecord(e, s);
+                evs.push_back(e);
+                cats.push_back(cat);
+            }
+        }
+    } prof;
     Chunk(Run& run, int64_t c0) : run(run), c0(c0), T(run.chunk_len(c0)), p0(run.pos0 + c0) {}
     bool execute();
     bool inputs();

@@ -166,6 +166,56 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
     }
 }
 
+// Coalesced 4-threads-per-32-group kernel for hot prefill types (Q8_0, Q4_K, Q5_K): each thread computes 8 consecutive
+// values (16 B for FP16/BF16 = one coalesced uint4 store per thread, 512 B contiguous per warp).
+template <int TYPE, typename T>
+__global__ void dequant_sub8_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
+                                    int64_t groups_per_row, T* __restrict__ out) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t g = tid >> 2;
+    if (g >= rows * groups_per_row) return;
+    const int sub = (int) (tid & 3), l0 = sub * 8;
+    const int64_t r = g / groups_per_row, gi_in_row = g % groups_per_row;
+    const uint8_t* row = blocks + (row0 + r) * row_bytes;
+    T tmp[8];
+    if constexpr (TYPE == 8) {
+        const uint8_t* b = row + (size_t) gi_in_row * 34;
+        const float d = h2f(b);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) put(tmp, k, (float) (int8_t) b[2 + l0 + k] * d);
+    } else if constexpr (TYPE == 12) {
+        const uint8_t* b = row + (size_t) (gi_in_row / 8) * 144;
+        const int gi = (int) (gi_in_row % 8), j64 = gi / 2, hi = gi % 2;
+        const float d = h2f(b), dmin = h2f(b + 2);
+        int sc, m;
+        scale_min_k4(gi, b + 4, sc, m);
+        const float d1 = d * (float) sc, m1 = dmin * (float) m;
+        const uint8_t* q = b + 16 + 32 * j64 + l0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) put(tmp, k, d1 * (float) (hi ? (q[k] >> 4) : (q[k] & 0xF)) - m1);
+    } else if constexpr (TYPE == 13) {
+        const uint8_t* b = row + (size_t) (gi_in_row / 8) * 176;
+        const int gi = (int) (gi_in_row % 8), j64 = gi / 2, hi = gi % 2;
+        const float d = h2f(b), dmin = h2f(b + 2);
+        int sc, m;
+        scale_min_k4(gi, b + 4, sc, m);
+        const float d1 = d * (float) sc, m1 = dmin * (float) m;
+        const uint8_t* qh = b + 16 + l0;
+        const uint8_t* ql = b + 48 + 32 * j64 + l0;
+        const uint8_t u = (uint8_t) (1u << (2 * j64 + hi));
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int nib = hi ? (ql[k] >> 4) : (ql[k] & 0xF);
+            put(tmp, k, d1 * (float) (nib + ((qh[k] & u) ? 16 : 0)) - m1);
+        }
+    }
+    constexpr int n16 = 8 * (int) sizeof(T) / 16;
+    const uint4* src = reinterpret_cast<const uint4*>(tmp);
+    uint4* dst = reinterpret_cast<uint4*>(out + tid * 8);
+#pragma unroll
+    for (int i = 0; i < n16; ++i) dst[i] = src[i];
+}
+
 // One thread per 32-value group.  VEC: the group's outputs are collected in registers and written as 16-byte stores
 // (the destination is 16-byte aligned and a group is 32 values), instead of 32 scalar stores.
 template <int TYPE, typename T, bool VEC>
@@ -217,7 +267,16 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
-const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
+    const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0;
+    if (vec && (type == 8 || type == 12 || type == 13)) {
+        const unsigned grid8 = (unsigned) ((total * 4 + 255) / 256);
+        if (type == 8) dequant_sub8_kernel<8, T><<<grid8, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+        else if (type == 12) dequant_sub8_kernel<12, T><<<grid8, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+        else dequant_sub8_kernel<13, T><<<grid8, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+        const cudaError_t e8 = cudaGetLastError();
+        if (e8 != cudaSuccess) { basalt::log::error("basalt", "dequant launch: %s", cudaGetErrorString(e8)); std::exit(1); }
+        return;
+    }
 #define DEQUANT_CASE(TY) \
     if (vec) dequant_kernel<TY, T, true><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \
     else dequant_kernel<TY, T, false><<<grid, 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out); \

@@ -21,9 +21,13 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
-        if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
-        swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
+        if (native_proj2(m.gemm, wg, wu, m.mixed_h, m.sgate, T, 2 * g.n_ff)) {
+            swiglu_pair_strided(m.sgate, m.sh_h, T, m.cs, g.n_ff);
+        } else {
+            if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
+            if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
+            swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
+        }
         return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
     }
     // ======================= MoE =======================
@@ -33,21 +37,25 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
                           *wsu = need(v, "ffn_up_shexp.weight", err),
                           *wsd = need(v, "ffn_down_shexp.weight", err);
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
+    prof.mark(m.cs, kProfMoeRoute);
+    const int64_t ne = m.g->n_expert;
     if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
-    route(m.logits, m.ids, m.w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
-    if (m.hist_on) route_count(m.ids, T * K, m.hist + l * m.g->n_expert, (int) m.g->n_expert, m.cs);
+    route(m.logits, m.ids, m.w, T, ne, K, m.cs, m.g->norm_topk);
+    if (m.hist_on) route_count(m.ids, T * K, m.hist + l * ne, (int) ne, m.cs);
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
         const core::LayerView vn(*m.wt, l + 1);
         const core::WeightRef* wrn = vn.get("ffn_gate_inp.weight");
         std::string e2;
         if (wrn != nullptr && bf16_proj(m.gemm, wrn, m.mixed_bf, m.logits, T, vn.name("ffn_gate_inp.weight"), e2)) {
-            route(m.logits, m.guess_ids, m.guess_w, T, m.g->n_expert, K, m.cs, m.g->norm_topk);
+            route(m.logits, m.guess_ids, m.guess_w, T, ne, K, m.cs, m.g->norm_topk);
             copy_i32(m.guess_host_dev, m.guess_ids, T * K, m.cs);
             guess_for = l + 1;
         }
     }
+    prof.mark(m.cs, kProfMoeShexp);
     if (!shared_expert(v, wgi, wsg, wsu, wsd)) return false;
+    prof.mark(m.cs, kProfMoeExp);
     Experts experts(*this, l);
     return experts.execute();
 }

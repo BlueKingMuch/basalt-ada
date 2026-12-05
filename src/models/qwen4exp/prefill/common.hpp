@@ -77,7 +77,11 @@ void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, 
 const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::string& err);
 bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                  std::string& err, int64_t ldy = 0);
+bool native_proj2(Gemm& gm, const core::WeightRef* w1, const core::WeightRef* w2, const uint16_t* X, float* Y,
+                  int64_t T, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ld = 0);
+bool bf16_proj2(Gemm& gm, const core::WeightRef* w1, const core::WeightRef* w2, const uint16_t* X, float* Y,
+                int64_t T, int64_t ld = 0);
 extern double g_pinned_share;
 }  // namespace basalt::prefill::detail

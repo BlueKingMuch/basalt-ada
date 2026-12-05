@@ -2,6 +2,7 @@
 #include "layout.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -15,8 +16,16 @@ namespace detail {
 // product into `gated` and gr_mix_r.  The same bits either way.
 void up_mix(Gemm& gm, const uint16_t* w_up, const uint16_t* lo16, float* gated, const float* R, const float* rs,
             const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
-    const uint16_t* w = T >= kUpMixMinT ? gm.bf16_rows(w_up, D, LR) : nullptr;
-    if (w != nullptr && gr_up_mix(lo16, w, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h)) return;
+    if (T >= kUpMixMinT) {
+        if (T <= 256) {
+            basalt::kernels::Hc8View v;
+            if (basalt::kernels::hc8_view(w_up, v) && v.owned && v.rows == D && v.cols == LR &&
+                gr_up_mix_hc8(lo16, v.q, v.s, v.srow, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h))
+                return;
+        }
+        const uint16_t* w = gm.bf16_rows(w_up, D, LR);
+        if (w != nullptr && gr_up_mix(lo16, w, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h)) return;
+    }
     gm.bf16_w(lo16, w_up, gated, T, D, LR);
     gr_mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h);
 }
@@ -32,11 +41,26 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy);
     return true;
 }
+bool native_proj2(Gemm& gm, const core::WeightRef* w1, const core::WeightRef* w2, const uint16_t* X, float* Y,
+                  int64_t T, int64_t ldy) {
+    if (!w1 || !w2 || !w1->native_data || !w2->native_data || w1->ne0 != w2->ne0) return false;
+    return gm.native2(X, w1->native_type, w1->native_data, w1->ne1, w2->native_type, w2->native_data, w2->ne1, Y, T,
+                      w1->ne0, ldy);
+}
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,
                std::string& err, int64_t ldy) {
     if (w->kind != core::WeightKind::Bf16InF32 || !w->data) { err = "prefill: " + name + " is not a resident BF16 tensor"; return false; }
     gm.bf16_w(X, (const uint16_t*) w->data, Y, T, w->ne1 > 0 ? w->ne1 : 1, w->ne0, ldy);
     return true;
+}
+bool bf16_proj2(Gemm& gm, const core::WeightRef* w1, const core::WeightRef* w2, const uint16_t* X, float* Y,
+                int64_t T, int64_t ldy) {
+    if (!w1 || !w2 || w1->kind != core::WeightKind::Bf16InF32 || w2->kind != core::WeightKind::Bf16InF32 || !w1->data ||
+        !w2->data || w1->ne0 != w2->ne0)
+        return false;
+    const int64_t n1 = w1->ne1 > 0 ? w1->ne1 : 1, n2 = w2->ne1 > 0 ? w2->ne1 : 1;
+    if (((n1 + n2) & 7) != 0 || (ldy > 0 && (ldy & 7) != 0)) return false;
+    return gm.bf16_w2(X, (const uint16_t*) w1->data, n1, (const uint16_t*) w2->data, n2, Y, T, w1->ne0, ldy);
 }
 
 }

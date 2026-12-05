@@ -146,6 +146,9 @@ int model(Context& context) {
                 profile.emplace_back(l, e);
         basalt::log::info("basalt generate", "synthesized full %zu-pair uniform expert order (%lldx%lld)",
                           profile.size(), (long long) g.n_layers, (long long) g.n_expert);
+    } else if (g.dense() && o.prefill_auto) {
+        o.prefill_auto = false;
+        o.prefill_chunk = 2048;
     }
     // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs
     // in `profile` below).  Empty without --expert-profile-save.

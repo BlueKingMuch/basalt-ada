@@ -19,7 +19,7 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const 
                         float* __restrict__ pooled, int32_t* __restrict__ block_pos,
                         int max_cells, float theta_scale, float freq_scale, float corr_low,
                         float corr_high, float ext_factor, float mscale,
-                        const int32_t* __restrict__ mtab, const RopeTab& rt) {
+                        const int32_t* __restrict__ mtab, const RopeTab& rt, int rope_off = 0) {
     const int pos = *pos_dev, d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -62,8 +62,8 @@ __device__ __forceinline__ void append_one(const float* __restrict__ raw, const 
         // The spare (pos == 0) keeps its zero angle; under YaRN the mscale magnitude still rides in
         // through cos(0) - which is exactly what the queries are scaled by, so the top-k is unmoved.
         float c, s;
-        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
-            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair)) * powf(theta_scale, float(pair));
+        if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos + rope_off, pair), pair, c, s))) {
+            const float theta_extrap = (pos == 0 ? 0 : mrope_pos(mtab, rope_pos + rope_off, pair)) * powf(theta_scale, float(pair));
             rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, c, s);
         }
         const float a = values[pair], z = values[pair + ROT / 2];
@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(THREADS) commit_seg(QsaSegCommit a, float thet
     for (int t = 0; t < sg.len; ++t) {
         append_one<TAB>(L.raw + (size_t) (sg.first + t) * D, a.pos + (size_t) sg.slot * a.pos_stride + t, 0, L.gamma,
                         a.epsilon, sl.tail, sl.dead, sl.pooled, sl.block_pos, sl.max_cells, theta_scale, freq_scale,
-                        corr_low, corr_high, ext_factor, mscale, mtab, rt);
+                        corr_low, corr_high, ext_factor, mscale, mtab, rt, sl.mrope_off);
         __syncthreads();
     }
 }

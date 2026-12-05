@@ -93,7 +93,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
     beside_ = false;   // a read owns the card: the slots wait for it (the shared engine reads one prompt at a time)
-    if (rt_.pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+    if (rt_.pf_parts.empty()) {
+        rt_.sp.set_run_chunk(0);
+        rt_.sp.set_head_chunk(0);
+        return true;                     // its own buffers: nothing to lend
+    }
     // the ring depth this read's layout uses; every size computed below (and the layout) follows it, and
     // the full depth is restored on the way out for the sizing done elsewhere
     basalt::prefill::Prefill::set_ring_depth(beside_ ? rt_.kRingDecoding : kFullRing);
@@ -136,6 +140,19 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
                                                            rt_.o.prefill_auto_fit);
+    // When external PLE is active on an `auto` read, start with a compact Chunk 0 so Layer 1's cold NVMe O_DIRECT wait
+    // shrinks while the remaining tokens overlap their SSD gathers behind GPU compute.
+    if (!beside_ && rt_.stages.empty() && rt_.o.prefill_auto_fit && rt_.ss.ple.ready() && tokens > cap && head_tok == 0) {
+        const int64_t total_chunks = (tokens + cap - 1) / cap;
+        const int64_t min_head = ((tokens - (total_chunks - 1) * cap + 255) / 256) * 256;
+        const int64_t ple_head = std::min(cap, std::max<int64_t>(2048, min_head));
+        if (total_chunks >= 2 && ple_head < want_full) {
+            const int64_t rem = tokens - ple_head;
+            const int64_t rem_parts = total_chunks - 1;
+            want_full = serve_loans::request_chunk((rem + rem_parts - 1) / rem_parts, cap);
+            if (ple_head < want_full) head_tok = ple_head;
+        }
+    }
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)
     const int64_t fixed_chunk = chunk > 0 ? chunk : (resumed_chunk > 0 && resumed_chunk <= cap) ? resumed_chunk : 0;
     if (fixed_chunk > 0) {
@@ -143,6 +160,8 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         head_tok = chunk > 0 ? head : 0;
     }
     rt_.sp.set_head_chunk(head_tok);
+    rt_.sp.set_run_chunk(want_full);
+    for (auto& st : rt_.stages) st->sp.set_run_chunk(want_full);
     const int64_t want = want_full;
     if (want <= 0) {
         e = "prefill: cannot lend buffers for an empty request segment";

@@ -525,8 +525,9 @@ bool PleTable::collect(float* out2560, std::string& err) {
 bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, std::string& err) {
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
-        // own ticket and own buffer: nothing here touches the decode path's ring or single-token slot
-        std::vector<uint8_t> raw(n * impl_->rb);
+        // own ticket and reusable thread-local buffer: avoids ~22 MiB mmap/page-fault/munmap churn per chunk
+        thread_local std::vector<uint8_t> raw;
+        if (raw.size() < n * impl_->rb) raw.resize(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
         for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);

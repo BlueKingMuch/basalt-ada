@@ -151,6 +151,14 @@ int main(int argc, char** argv) {
                                                      o.m16lo + o_t0 * N);
         expect(ok, "gr_up_mix launched");
     };
+    auto fused_hc8 = [&](const uint16_t* W, int64_t t0, int64_t T, const Out& o, int64_t o_t0) {
+        K::Hc8View v;
+        const bool ok = K::hc8_view(W, v) && v.owned &&
+                        P::gr_up_mix_hc8(dlo + t0 * LR, v.q, v.s, v.srow, dR + t0 * D, drs + t0 * HC, dwn,
+                                         o.mixed + o_t0 * N, o.m16 + o_t0 * N, T, st, o.mh + o_t0 * N,
+                                         o.m16lo + o_t0 * N);
+        expect(ok, "gr_up_mix_hc8 launched");
+    };
 
     // ---------------------------------------------------------------- 1. bitwise vs the two steps
     const int64_t widths[] = {P::kUpMixMinT, 64, 100, 127, 128, 129, 1000, 4099, 16384, TM};
@@ -165,6 +173,15 @@ int main(int argc, char** argv) {
             std::printf("%s T=%-6lld outputs differing from the two steps: %zu of %lld\n", wsel ? "8-bit copy" : "bf16      ",
                         (long long) T, bad, (long long) T * N * 4);
             expect(bad == 0, "bitwise vs the two steps at T=" + std::to_string(T));
+            if (wsel == 1) {
+                b.clear(T);
+                fused_hc8(W, 0, T, b, 0);
+                cudaStreamSynchronize(st);
+                const size_t bad_hc8 = diff_rows(a, 0, b, 0, T);
+                std::printf("hc8-inline T=%-6lld outputs differing from the two steps: %zu of %lld\n", (long long) T,
+                            bad_hc8, (long long) T * N * 4);
+                expect(bad_hc8 == 0, "gr_up_mix_hc8 bitwise vs the two steps at T=" + std::to_string(T));
+            }
         }
     }
     expect(cudaGetLastError() == cudaSuccess, "no CUDA error");
@@ -253,12 +270,14 @@ int main(int argc, char** argv) {
         };
         const double t2 = time_us([&] { two_steps((const uint16_t*) wq, 0, T, a); });
         const double tf = time_us([&] { fused((const uint16_t*) wq, 0, T, b, 0); });
+        const double th = time_us([&] { fused_hc8((const uint16_t*) wq, 0, T, b, 0); });
         const double fl = 2.0 * T * D * LR;
         const double by2 = (double) T * D * 4 * 3 + (double) T * N * (4 + 2 + 2 + 2);   // gate write + read, R, outputs
         const double byf = (double) T * D * 4 + (double) T * N * (4 + 2 + 2 + 2);
         std::printf("bench T=%lld: two steps %.1f us (%.1f TFLOP/s, %.0f GB/s); gr_up_mix %.1f us (%.1f TFLOP/s, %.0f GB/s), "
-                    "x%.2f\n",
-                    (long long) T, t2, fl / t2 / 1e6, by2 / t2 / 1e3, tf, fl / tf / 1e6, byf / tf / 1e3, t2 / tf);
+                    "x%.2f; gr_up_mix_hc8 %.1f us (%.1f TFLOP/s, %.0f GB/s), x%.2f\n",
+                    (long long) T, t2, fl / t2 / 1e6, by2 / t2 / 1e3, tf, fl / tf / 1e6, byf / tf / 1e3, t2 / tf, th,
+                    fl / th / 1e6, byf / th / 1e3, t2 / th);
     }
     std::printf(g_fail ? "FAILED (%d)\n" : "PASSED\n", g_fail);
     return g_fail ? 1 : 0;

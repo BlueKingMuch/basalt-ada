@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/log.hpp"
 #include <string>
 #include <future>
 
@@ -46,13 +47,39 @@ int Prefill::Run::Chunk::finish() {
         owner.hand_buf_ ^= 1;
         return 0;   // the last stage reports the chunk (on_chunk)
     }
-    if (owner.on_chunk || owner.on_stage_chunk) {
+    if (owner.on_chunk || owner.on_stage_chunk || prof.on) {
         if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
             err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }
         if (owner.on_stage_chunk && !owner.on_stage_chunk(p0 + T, err)) return -1;
+        const auto toc = Clock::now();
         if (owner.on_chunk && !owner.on_chunk(m.R, T, p0, err)) return -1;
+        if (prof.on && owner.on_chunk) {
+            cudaDeviceSynchronize();
+            prof.on_chunk_ms = ms_since(toc);
+        }
+    }
+    if (prof.on && prof.evs.size() >= 2) {
+        double ms[kProfCount] = {};
+        for (size_t i = 0; i + 1 < prof.evs.size(); ++i) {
+            const int c = prof.cats[i];
+            if (c < 0 || c >= kProfCount) continue;
+            float dt = 0.0f;
+            if (cudaEventElapsedTime(&dt, prof.evs[i], prof.evs[i + 1]) == cudaSuccess) ms[c] += (double) dt;
+        }
+        double gpu_sum = 0.0;
+        for (int c = 0; c < kProfCount; ++c) gpu_sum += ms[c];
+        basalt::log::info(
+            "basalt prefill-prof",
+            "p0=%lld T=%lld gpu=%.2fms (%.0f t/s) on_chunk=%.2fms | in=%.2f ple=%.2f hc_rd=%.2f hc_wr=%.2f | "
+            "gdn_proj=%.2f gdn_rec=%.2f gdn_out=%.2f | qsa_proj=%.2f qsa_attn=%.2f qsa_out=%.2f | "
+            "route=%.2f shexp=%.2f moe_v2=%.2f",
+            (long long) p0, (long long) T, gpu_sum, gpu_sum > 0.0 ? (T * 1000.0 / gpu_sum) : 0.0, prof.on_chunk_ms,
+            ms[kProfInputs], ms[kProfPleGpu], ms[kProfHcRead], ms[kProfHcWrite],
+            ms[kProfGdnProj], ms[kProfGdnRec], ms[kProfGdnOut],
+            ms[kProfQsaProj], ms[kProfQsaAttn], ms[kProfQsaOut],
+            ms[kProfMoeRoute], ms[kProfMoeShexp], ms[kProfMoeExp]);
     }
     return 0;
 }

@@ -32,12 +32,17 @@ constexpr int64_t kUpMixMinT = 33;
 bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
                float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                uint16_t* mixed16_lo = nullptr);
+bool gr_up_mix_hc8(const uint16_t* lo16, const int8_t* w_q, const uint16_t* w_s, int srow, const float* R,
+                   const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
+                   uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
 /// F-2: gr_write, then gr_norm_rs of the next half (its norm weights) over the rows just written - the same bits as
 /// the two calls, without reading R back.
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo = nullptr);
 /// lo16[t, k] = bf16(silu(lo[t, k] / hc))
 void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo = nullptr);
+/// Fused post-op for combined [w_down; w_inject] [T, LR + HC]: writes lo16 [T, LR] and inj [T, HC].
+void gr_silu_split(const float* lo_inj, uint16_t* lo16, float* inj, int64_t T, void* stream, int64_t ld = 0);
 /// mixed[t, d] = mean_c xn[t, c, d] * sigmoid(gated[t, c, d]); FP32, BF16 and FP16 (either image may be null).
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream,
             uint16_t* mixed_h = nullptr, uint16_t* mixed16_lo = nullptr);
@@ -55,7 +60,8 @@ using kernels::gdn_work_bytes;
 // ---- MoE
 /// softmax over the n_expert, top-k (ties to the lower id), weights renormalised over the k (the native router); `norm` false:
 /// the softmax probabilities as they are.
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm = true);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream,
+           bool norm = true, int64_t ld = 0, float* sg_out = nullptr);
 /// hist[e] += the number of the `n` routed ids equal to e (ids outside [0, n_expert) are skipped).
 void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, void* stream);
 /// Expert blob (the engine pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
@@ -64,6 +70,8 @@ void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* s
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate; `width` 0: the expert width)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, int64_t width = 0);
+/// Same as swiglu_pair when gate and up sit side by side per row: gu [n, 2 * width].
+void swiglu_pair_strided(const float* gu, uint16_t* h16, int64_t n, void* stream, int64_t width = 0);
 /// dst[i] = src[i] for n int32s, as a kernel: either side may be mapped host memory, and the copy never waits
 /// behind the copy engine's queue (the prompt path's grouping tables, while the expert stream fills it).
 void copy_i32(int32_t* dst, const int32_t* src, int64_t n, void* stream);

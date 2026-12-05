@@ -40,6 +40,8 @@ public:
     /// `bf16`, or, when W is an 8-bit copy standing for a BF16 matrix that is not
     /// in VRAM (hc_fused.hpp), the same product with W's row slices dequantized to BF16 in the scratch.
     void bf16_w(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0);
+    bool bf16_w2(const uint16_t* X, const uint16_t* W1, int64_t N1, const uint16_t* W2, int64_t N2, float* Y,
+                 int64_t T, int64_t K, int64_t ldy = 0);
 
     /// W [N, K] as BF16 rows for a kernel of the caller's own, the values `bf16_w` multiplies by: W itself, or its 8-bit
     /// copy dequantized into the scratch (valid until the next product that uses the scratch).  nullptr: the
@@ -53,9 +55,19 @@ public:
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
+    bool native2(const uint16_t* X, int type1, const void* W1, int64_t N1, int type2, const void* W2, int64_t N2,
+                 float* Y, int64_t T, int64_t K, int64_t ldy = 0);
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
+
+    /// Invalidates any cached FP8 activation image at the boundary between layer halves.
+    void reset_act_cache() noexcept {
+        act_x_ = nullptr;
+        act_T_ = 0;
+        act_K_ = 0;
+        act_bf16_ = false;
+    }
 
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
@@ -66,8 +78,19 @@ private:
     void product(int type, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                  float beta, const char* what);
 
+    bool fp8_matmul(const void* W8, const float* sw, const void* X8, const float* sx, float* Y, int64_t T, int64_t N,
+                    int64_t K, int64_t ldy);
+    bool prepare_act_fp8(const uint16_t* X, int64_t T, int64_t K, bool is_bf16, uint8_t* x8_dst, float* sx_dst);
+
     void* handle_ = nullptr;
     void* lt_ = nullptr;          ///< off the main card: the cublasLt handle the main card's algorithms run through
+    void* fp8_lt_ = nullptr;      ///< cublasLt handle for sm_89+ FP8 E4M3 matmuls
+    void* fp8_aux_ = nullptr;     ///< 4 MiB auxiliary scratch for narrow FP8 weights when X8 fills `scratch_`
+    size_t fp8_aux_bytes_ = 0;
+    const uint16_t* act_x_ = nullptr;
+    int64_t act_T_ = 0, act_K_ = 0;
+    bool act_bf16_ = false;
+    int cc_ = 0;
     size_t ws_bytes_ = 0;
     void* stream_ = nullptr;
     uint16_t* scratch_ = nullptr;

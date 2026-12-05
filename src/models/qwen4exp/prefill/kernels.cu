@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -99,6 +100,13 @@ bool gr_up_mix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const
         default: return prefill_flash::gr_up_mix(lo16, w_up, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
     }
 }
+bool gr_up_mix_hc8(const uint16_t* lo16, const int8_t* w_q, const uint16_t* w_s, int srow, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
+    switch (shape_index()) {
+        case kMoeShape: return prefill_moe::gr_up_mix_hc8(lo16, w_q, w_s, srow, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        case kA3bShape: return prefill_a3b::gr_up_mix_hc8(lo16, w_q, w_s, srow, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+        default: return prefill_flash::gr_up_mix_hc8(lo16, w_q, w_s, srow, R, rs, w_norm, mixed, mixed16, T, stream, mixed_h, mixed16_lo);
+    }
+}
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo) {
     switch (shape_index()) {
         case kMoeShape: prefill_moe::gr_write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo); break;
@@ -111,6 +119,13 @@ void gr_silu(const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t*
         case kMoeShape: prefill_moe::gr_silu(lo, lo16, T, stream, lo16_lo); break;
         case kA3bShape: prefill_a3b::gr_silu(lo, lo16, T, stream, lo16_lo); break;
         default: prefill_flash::gr_silu(lo, lo16, T, stream, lo16_lo);
+    }
+}
+void gr_silu_split(const float* lo_inj, uint16_t* lo16, float* inj, int64_t T, void* stream, int64_t ld) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::gr_silu_split(lo_inj, lo16, inj, T, stream, ld); break;
+        case kA3bShape: prefill_a3b::gr_silu_split(lo_inj, lo16, inj, T, stream, ld); break;
+        default: prefill_flash::gr_silu_split(lo_inj, lo16, inj, T, stream, ld);
     }
 }
 void gr_mix(const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo) {
@@ -134,11 +149,11 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream) {
         default: prefill_flash::gr_broadcast(e, R, T, stream);
     }
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, int64_t k, void* stream, bool norm, int64_t ld, float* sg_out) {
     switch (shape_index()) {
-        case kMoeShape: prefill_moe::route(logits, ids, weights, T, n_expert, k, stream, norm); break;
-        case kA3bShape: prefill_a3b::route(logits, ids, weights, T, n_expert, k, stream, norm); break;
-        default: prefill_flash::route(logits, ids, weights, T, n_expert, k, stream, norm);
+        case kMoeShape: prefill_moe::route(logits, ids, weights, T, n_expert, k, stream, norm, ld, sg_out); break;
+        case kA3bShape: prefill_a3b::route(logits, ids, weights, T, n_expert, k, stream, norm, ld, sg_out); break;
+        default: prefill_flash::route(logits, ids, weights, T, n_expert, k, stream, norm, ld, sg_out);
     }
 }
 void route_count(const int32_t* ids, int64_t n, uint32_t* hist, int n_expert, void* stream) {
@@ -174,6 +189,13 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
         case kMoeShape: prefill_moe::swiglu_pair(g, u, h16, n, stream, width); break;
         case kA3bShape: prefill_a3b::swiglu_pair(g, u, h16, n, stream, width); break;
         default: prefill_flash::swiglu_pair(g, u, h16, n, stream, width);
+    }
+}
+void swiglu_pair_strided(const float* gu, uint16_t* h16, int64_t n, void* stream, int64_t width) {
+    switch (shape_index()) {
+        case kMoeShape: prefill_moe::swiglu_pair_strided(gu, h16, n, stream, width); break;
+        case kA3bShape: prefill_a3b::swiglu_pair_strided(gu, h16, n, stream, width); break;
+        default: prefill_flash::swiglu_pair_strided(gu, h16, n, stream, width);
     }
 }
 void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream) {

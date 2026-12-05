@@ -17,11 +17,14 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
     const core::LayerView v(*m.wt, l);
+    if (l == 1 && ple_on) prof.mark(m.cs, kProfPleGpu);
     if (l == std::max<int64_t>(LB, 1) && !ple_land()) return false;   // the PLE rows, read from layer 1 on
     if (l == 1 && LB == 0 && ple_on) copy_ahead(1);
     // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
     if (!ple_layer(l)) return false;
     for (int half = 0; half < 2; ++half) {
+        m.gemm.reset_act_cache();
+        prof.mark(m.cs, kProfHcRead);
         // ---- the hyper-connection read of this half
         const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
         const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
@@ -31,16 +34,23 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         if (!wn || !wd || !wu || !wi) return false;
         if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
         normed = false;
-        if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
-        gr_silu(m.lo, m.lo16, T, m.cs);
         if (wu->kind != core::WeightKind::Bf16InF32 || !wu->data || wu->ne1 != D || wu->ne0 != LR) {
             err = "prefill: " + su + " is not a resident BF16 tensor of the hc shape";
             return false;
         }
-        // the attention half reads only the BF16 and FP16 images of the mixed rows
-        up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-               half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
-        if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+        // Fuse [w_down; w_inject] into one GEMM into idle `m.gated` ([T, ld_hc]), reading xn16 from DRAM only once.
+        const int64_t ld_hc = (LR + HC + 15) & ~int64_t{15};
+        if (D >= ld_hc && bf16_proj2(m.gemm, wd, wi, m.xn16, m.gated, T, ld_hc)) {
+            gr_silu_split(m.gated, m.lo16, m.inj, T, m.cs, ld_hc);
+            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
+                   half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        } else {
+            if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+            gr_silu(m.lo, m.lo16, T, m.cs);
+            up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
+                   half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+            if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+        }
 
         if (half == 0 && !core::is_qsa_layer(g, l)) {
             if (!gdn(v)) return false;
@@ -49,6 +59,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         } else {
             if (!moe(l, v)) return false;
         }
+        prof.mark(m.cs, kProfHcWrite);
         // ---- the hyper-connection write of this half; fused with the next half's norm when nothing else
         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
         // control vector)

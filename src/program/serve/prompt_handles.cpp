@@ -12,26 +12,50 @@ const std::vector<int32_t>* Runtime::idle_ids(int b) const {
 }
 
 std::vector<Runtime::SlotMeet> Runtime::slot_meets(const std::vector<int32_t>& prompt, bool media) const {
+    (void) media;
     std::vector<SlotMeet> out(bs.size());
+    const bool respell = text_tokenizer_note.empty();
     const auto bytes = [this](int32_t id) { return token_bytes(id); };
     for (size_t b = 0; b < bs.size(); ++b) {
         const std::vector<int32_t>* h = idle_ids((int) b);
         if (h == nullptr) continue;
-        out[b].held = (int64_t) h->size();
+        const int64_t h_len = (int64_t) h->size();
+        out[b].held = h_len;
         const int64_t n = (int64_t) prompt.size();
-        const int64_t shared = shared_start(prompt.data(), n, h->data(), (int64_t) h->size());
-        int64_t match = slot_cover(prompt.data(), n, h->data(), (int64_t) h->size(), shared,
-                                   !media && text_tokenizer_note.empty(), bytes);
-        // a checkpoint the prompt continues: the slot's canonical history, past the reply the model wrote in tokens
-        // the client never sends back (its thinking), so the ids part but the bytes of the reply do not.  Counted only
-        // inside what the slot's ids share, so a system prompt both conversations start with names neither.
+        const int64_t shared = shared_start(prompt.data(), n, h->data(), h_len);
         const auto& cks = b == 0 && slot0_solo() && live_ok && !live.empty() ? checks : bs[b].checks;
+        int64_t root_len = 0;
+        for (const ConvCheckpoint& c : cks)
+            if (c.source == ConvCheckpoint::kRoot) root_len = std::max<int64_t>(root_len, (int64_t) c.ids.size());
+        const ConvCheckpoint* turn_ck = nullptr;
         for (const ConvCheckpoint& c : cks) {
             const int64_t cl = (int64_t) c.ids.size();
-            if (cl > match && cl <= shared && cl < n &&
-                basalt::core::conversation_ids_equal(c.ids.data(), c.ids.size(), prompt.data()))
-                match = cl;
+            if (c.source != ConvCheckpoint::kRoot && cl > root_len &&
+                (turn_ck == nullptr || cl > (int64_t) turn_ck->ids.size()))
+                turn_ck = &c;
         }
+        out[b].turn = turn_ck != nullptr ? (int64_t) turn_ck->ids.size() : h_len;
+        const HeldMeet m_live = n > 0 && h_len > 0 ? meet_held(prompt.data(), n, h->data(), h_len, respell, bytes) : HeldMeet{};
+        int64_t match = slot_cover(prompt.data(), n, h->data(), h_len, shared, respell, bytes);
+        if (m_live.held == 0 && root_len > 0 && shared <= root_len) match = 0;
+        // The slot's own last turn checkpoint (never the shared system-prompt kRoot): a client's next turn that drops
+        // the previous reply's <think> block (or follows a thinking wrap-up) continues the conversation from here.
+        bool turn_matched = false;
+        if (turn_ck != nullptr) {
+            const int64_t cl = (int64_t) turn_ck->ids.size();
+            if (cl <= shared && cl < n &&
+                basalt::core::conversation_ids_equal(turn_ck->ids.data(), turn_ck->ids.size(), prompt.data())) {
+                match = std::max(match, cl);
+                turn_matched = true;
+            } else if (respell && cl < n) {
+                const HeldMeet cm = meet_held(prompt.data(), n, turn_ck->ids.data(), cl, true, bytes);
+                if (cm.held > 0) {
+                    match = std::max(match, std::min(cm.held, n - 1));
+                    turn_matched = true;
+                }
+            }
+        }
+        if ((m_live.held == h_len || turn_matched) && match > 0 && match < out[b].turn) out[b].turn = match;
         out[b].match = match;
     }
     return out;
@@ -86,8 +110,10 @@ void Runtime::prompt_command(const std::string& cmd) {
         p = it->second;
     }
     std::string reply = "PMATCH " + std::to_string((unsigned long long) handle);
-    for (const SlotMeet& m : slot_meets(p.ids, p.media))
+    for (const SlotMeet& m : slot_meets(p.ids, p.media)) {
         reply += " " + std::to_string((long long) m.match) + ":" + std::to_string((long long) m.held);
+        if (m.turn != m.held) reply += ":" + std::to_string((long long) m.turn);
+    }
     std::printf("%s\n", reply.c_str());
     std::fflush(stdout);
 }

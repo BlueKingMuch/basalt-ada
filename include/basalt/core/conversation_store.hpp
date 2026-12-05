@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -65,6 +66,12 @@ public:
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
+
+    /// Visits stored prefixes (newest entries first: live tokens, then checkpoints) matching `cvec`; `is_root` marks a
+    /// conversation's shortest (system-prompt) checkpoint when it also holds a deeper turn checkpoint.
+    void visit_prefixes(
+        bool cvec,
+        const std::function<void(const int32_t* ids, int64_t len, const std::vector<ConversationImageKey>& imgs, bool is_root)>& fn) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure).
     uint64_t load_bytes(const Match& m) const;

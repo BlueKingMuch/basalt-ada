@@ -1047,6 +1047,17 @@ public:
 private:
     Flow prepare_image() override;
     Flow admit_room() override;
+    bool can_grow_prompt(int64_t grown) override {
+        const int cap = ppl != nullptr ? max_verify_window() : max_window();
+        const int64_t want = std::min<int64_t>(grown + cap, runtime_.o.max_context);
+        if (rt_.session().kv_back(want).ok()) return true;
+        const int b = rt_.active_slot();
+        return rt_.pool_back(b, want, b != 0).ok();
+    }
+    void on_prompt_spliced(const std::vector<ImgKey>& prefix_imgs, int64_t delta) override {
+        for (size_t i = 0; i < blocks_.size(); ++i)
+            blocks_[i].at = i < prefix_imgs.size() ? prefix_imgs[i].start : blocks_[i].at + delta;
+    }
     Flow decode() override { return decode_loop(*this); }
     Flow make_room() override {
         const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);

@@ -28,34 +28,114 @@ inline bool respell_before_media(const HeldMeet& meet, int64_t media_start) {
     return meet.respelled() && (media_start < 0 || meet.resume <= media_start);
 }
 
+/// Whether a held prefix's pictures (`held_imgs` with `start < meet.held`) match the prompt's pictures before
+/// `meet.resume` (`req_imgs` with `start < meet.resume`) in count, content hash, and pad-token ID.
+template <class Img>
+bool media_prefix_matches(const HeldMeet& meet, const int32_t* held, const int32_t* prompt,
+                          const std::vector<Img>& held_imgs, const std::vector<Img>& req_imgs) {
+    if (meet.held <= 0) return false;
+    size_t hi = 0, ri = 0;
+    while (hi < held_imgs.size() && held_imgs[hi].start < meet.held &&
+           ri < req_imgs.size() && req_imgs[ri].start < meet.resume) {
+        if (meet.exact ? !(held_imgs[hi] == req_imgs[ri])
+                       : (held_imgs[hi].hash != req_imgs[ri].hash ||
+                          held_imgs[hi].start < 0 || req_imgs[ri].start < 0 ||
+                          held[held_imgs[hi].start] != prompt[req_imgs[ri].start]))
+            return false;
+        ++hi;
+        ++ri;
+    }
+    const bool h_done = hi == held_imgs.size() || held_imgs[hi].start >= meet.held;
+    const bool r_done = ri == req_imgs.size() || req_imgs[ri].start >= meet.resume;
+    return h_done && r_done;
+}
+
 /// The held ids past the common prefix that may be respelled: a reply's worth.
 constexpr int64_t kRespellMax = 1 << 17;
 
 /// `bytes(id)` is the raw bytes a token stands for (empty when it has none). An exact prefix meets a prompt only when it is
 /// shorter than it: the prompt's last token always starts the first window. With `respell` false only an exact
-/// prefix meets the prompt.
+/// prefix meets the prompt.  Equal tokens on a synchronized byte boundary (including chat-template special tokens and
+/// matching media pad runs) advance together; divergent text tokens are matched byte-for-byte up to `kRespellMax`
+/// respelled held tokens.
 template <class Bytes>
 HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_t h, bool respell, Bytes bytes) {
     if (h < 1 || n < 1) return {};
     const int64_t k = std::mismatch(held, held + std::min(h, n), prompt).first - held;
     if (k == h) return h < n ? HeldMeet{h, h, true} : HeldMeet{};
-    if (!respell || k == 0 || h - k > kRespellMax) return {};
-    std::string want;
-    for (int64_t i = k; i < h; ++i) {
-        const std::string_view b = bytes(held[i]);
-        if (b.empty()) return {};
-        want.append(b);
+    if (!respell || k == 0) return {};
+    int64_t i = k, j = k, respelled = 0;
+    while (i < h) {
+        if (j >= n) return {};
+        if (held[i] == prompt[j]) {
+            ++i;
+            ++j;
+            continue;
+        }
+        std::string_view hb = bytes(held[i]);
+        std::string_view pb = bytes(prompt[j]);
+        if (hb.empty() || pb.empty()) return {};
+        size_t hoff = 0, poff = 0;
+        for (;;) {
+            const size_t take = std::min(hb.size() - hoff, pb.size() - poff);
+            if (hb.compare(hoff, take, pb.data() + poff, take) != 0) return {};
+            hoff += take;
+            poff += take;
+            const bool h_end = hoff == hb.size();
+            const bool p_end = poff == pb.size();
+            if (h_end) {
+                ++i;
+                if (++respelled > kRespellMax) return {};
+                hoff = 0;
+            }
+            if (p_end) {
+                ++j;
+                poff = 0;
+            }
+            if (h_end && p_end) break;
+            if (h_end) {
+                if (i >= h) return {};
+                hb = bytes(held[i]);
+                if (hb.empty()) return {};
+            }
+            if (p_end) {
+                if (j >= n) return {};
+                pb = bytes(prompt[j]);
+                if (pb.empty()) return {};
+            }
+        }
     }
-    size_t got = 0;
-    int64_t j = k;
-    while (got < want.size() && j < n) {
-        const std::string_view piece = bytes(prompt[j]);
-        if (piece.empty() || piece.size() > want.size() - got || want.compare(got, piece.size(), piece) != 0) return {};
-        got += piece.size();
-        ++j;
-    }
-    if (got != want.size() || j >= n) return {};
+    if (j >= n) return {};
     return {h, j, false};
+}
+
+/// Maps a prompt position `pos` (`0 <= pos <= n`) to its position after `splice_held(held, meet, prompt, n, ...)`.
+template <class Bytes>
+int64_t map_spliced_pos(const int32_t* prompt, int64_t n, const int32_t* held, const HeldMeet& meet, int64_t pos,
+                        Bytes bytes) {
+    if (!meet.respelled() || pos <= 0) return pos;
+    if (pos >= meet.resume) return pos + (meet.held - meet.resume);
+    const int64_t k = std::mismatch(held, held + std::min(meet.held, n), prompt).first - held;
+    if (pos <= k) return pos;
+    int64_t i = k, j = k;
+    while (i < meet.held && j < pos) {
+        if (held[i] == prompt[j]) { ++i; ++j; continue; }
+        std::string_view hb = bytes(held[i]), pb = bytes(prompt[j]);
+        if (hb.empty() || pb.empty()) break;
+        size_t hoff = 0, poff = 0;
+        for (;;) {
+            const size_t take = std::min(hb.size() - hoff, pb.size() - poff);
+            hoff += take;
+            poff += take;
+            const bool h_end = hoff == hb.size(), p_end = poff == pb.size();
+            if (h_end) { ++i; hoff = 0; }
+            if (p_end) { ++j; poff = 0; }
+            if ((h_end && p_end) || j >= pos) break;
+            if (h_end) hb = bytes(held[i]);
+            if (p_end) pb = bytes(prompt[j]);
+        }
+    }
+    return i;
 }
 
 /// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
@@ -78,6 +158,10 @@ bool spells_the_prompt(const int32_t* prompt, int64_t n, const int32_t* held, in
     int64_t hi = k;
     size_t hoff = 0;
     for (int64_t j = k; j < n; ++j) {
+        if (hoff == 0 && hi < h && prompt[j] == held[hi]) {
+            ++hi;
+            continue;
+        }
         const std::string_view pb = bytes(prompt[j]);
         if (pb.empty()) return false;
         size_t po = 0;

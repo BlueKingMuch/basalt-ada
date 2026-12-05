@@ -49,6 +49,7 @@ pms = "--pms" in args                 # a run that extends an earlier prompt re-
 seen = []                             # prompts (as id lists) of earlier runs
 keep = "--reuse" in args              # a conversation cache: a prompt reuses the longest start some earlier stream had
 share_head = "--share-head" in args   # PMATCH reports the head a conversation shares with a prompt it does not continue
+turn_ckpt = "--turn-ckpt" in args     # each slot keeps its last turn checkpoint (<|im_start|>), never matching system root alone
 held = []                             # streams (prompt + tokens read so far) of earlier requests
 def lcp(a, b):
     k = 0
@@ -108,11 +109,19 @@ def reply(ids):            # the rest of the reply after what the prompt already
     return R[k:]
 active = {}          # slot -> [tokens left, max_new, produced, the prompt's ids, every token it will answer]
 held_slot = {}       # slot -> the ids its idle conversation holds
+turn_slot = {}       # slot -> its turn checkpoint length (before the reply), when --turn-ckpt is on
+def turn_of(pids):
+    # first <|im_start|> after token 1 ends a system prompt (root); the last <|im_start|> opens the assistant reply
+    turns = [i for i, t in enumerate(pids) if int(t) == 256]
+    return turns[-1] if len(turns) >= 2 and turns[-1] > turns[1] else (turns[-1] if turns and turns[-1] > 0 else 0)
 def match(b, ids):   # what a slot's idle conversation continues of a prompt: its whole stream when that starts the
     # prompt, else 0 - a shared head alone is another conversation, as the engine reports it
     h = held_slot.get(b, [])
     if h and len(h) < len(ids) and ids[:len(h)] == h:
         return len(h)
+    t = turn_slot.get(b, 0) if turn_ckpt else 0
+    if t and t < len(ids) and ids[:t] == h[:t]:
+        return t
     if share_head:              # unless asked: the head it shares, a conversation that holds more than the prompt covers
         k = lcp(h, ids)
         return k if 0 < k < len(ids) - 1 and k < len(h) else 0
@@ -152,6 +161,8 @@ def window():        # one batch window: every active slot one token
             wins.pop(b, None)
             print(f"BDONE {b} {produced} {fin} 1.0{counts}", flush=True)
             held_slot[b] = active[b][3] + active[b][4][:produced][:-1]
+            if turn_ckpt:
+                turn_slot[b] = turn_of(active[b][3]) or len(held_slot[b])
             del active[b]
         else:
             active[b][:3] = [left, max_new, produced]
@@ -180,7 +191,12 @@ while True:
         continue
     if line.startswith("PMATCH "):
         pids = prompts[int(line.split()[1])]
-        pairs = " ".join(f"{match(b, pids)}:{len(held_slot.get(b, []))}" for b in range(fit))
+        def fmt_slot(b):
+            h = held_slot.get(b, [])
+            t = turn_slot.get(b, len(h)) if turn_ckpt and h else len(h)
+            m = match(b, pids)
+            return f"{m}:{len(h)}:{t}" if t != len(h) else f"{m}:{len(h)}"
+        pairs = " ".join(fmt_slot(b) for b in range(fit))
         print(f"PMATCH {line.split()[1]} {pairs}".rstrip(), flush=True)
         continue
     if line.startswith(("GEN ", "BGEN ", "SGEN ", "GENI ", "BGENI ", "SGENI ")):
@@ -195,6 +211,7 @@ while True:
             ids = [str(x) for x in prompts[int(hh)]] + [x for x in more.split(",") if x]
         if slot is not None:
             held_slot.pop(slot, None)             # the run overwrites what the slot held
+            turn_slot.pop(slot, None)
         lp = next((int(x[9:]) for x in f if x.startswith("logprobs=")), None)
         lp_top[None] = lp
         if bslot is not None:
@@ -272,6 +289,8 @@ while True:
         print(f"DONE {out} {len(ids)} {pm} {out * STEP * 1000:.1f} {fin} {dc} {reused}{win}", flush=True)
         if slot is not None and bslot is None:         # a solo run in a slot keeps its conversation there
             held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
+            if turn_ckpt:
+                turn_slot[slot] = turn_of(ids) or len(held_slot[slot])
         if s0:
             sstore[0 if slot is None else slot] = [int(x) for x in ids] + toks[:-1]
         if keep:
@@ -283,6 +302,8 @@ while True:
                 active[slot] = [toks[1:], max_new, 1, [int(x) for x in ids], toks]
             else:
                 held_slot[slot] = [int(x) for x in ids] + toks[:out][:-1]
+                if turn_ckpt:
+                    turn_slot[slot] = turn_of(ids) or len(held_slot[slot])
             print(f"BADM {slot} {1 if cont else 0}", flush=True)
         continue
     if line:
@@ -339,13 +360,28 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([4000, 0], 4040), 0)            # all 4000: the conversation's own slot
         self.assertEqual(e.pick_slot([3, 0], len(prompt), "s"), 1)   # and the session's own slot does not change that
 
+    def test_a_turn_checkpoint_continues_its_own_slot_without_matching_a_shared_root(self):
+        e = self.engine(2)
+        e.slot_held = [334768, 0]                   # slot 0 holds prompt + <think>...reply, turn checkpoint at 332182
+        e.slot_turn = [(0, 332182), (0, 0)]
+        e.slot_used = [1.0, 5.0]
+        # Next turn stripped <think> from the last reply: matches the 332182 turn checkpoint -> stays in slot 0.
+        self.assertEqual(e.pick_slot([332182, 0], 337211), 0)
+        self.assertEqual(e.pick_slot([332182, 0], 337211, "s"), 0)
+        # Another chat sharing only the 9125-token system prompt -> takes empty slot 1 (#1183).
+        self.assertEqual(e.pick_slot([9125, 0], 9200), 1)
+        self.assertEqual(e.pick_slot([0, 0], 9200), 1)
+        # Once the slot advances to a new epoch, a stale slot_turn entry is ignored.
+        e._hold(0, 400000)
+        self.assertEqual(e.pick_slot([332182, 0], 410000), 1)
+
 
 class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
               nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False, bwait=0,
-              continuous=False, share_head=False):
+              continuous=False, share_head=False, turn_ckpt=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -367,6 +403,7 @@ class ParallelService(unittest.TestCase):
         extra += ["--bwait", str(bwait)] if bwait else []
         extra += ["--continuous"] if continuous else []
         extra += ["--share-head"] if share_head else []
+        extra += ["--turn-ckpt"] if turn_ckpt else []
         with mock.patch.object(subprocess, "Popen",
                                lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             self.engine = ProcessEngine("basalt", extra)
@@ -976,6 +1013,24 @@ class ParallelService(unittest.TestCase):
         slots = [x.split()[1] for x in self.log.read_text().splitlines() if not x.startswith("YIELD")]
         self.assertNotEqual(slots[0], slots[1], slots)            # the short one took the slot holding nothing
         self.assertEqual(slots[2], slots[0], slots)               # and the long one came back to its own
+
+    def test_a_rewritten_reply_continues_its_slot_turn_checkpoint_without_slot_hopping(self):
+        self.start(2, reuse=True, slot_cache=True, slot0_solo=True, solo_any=True, turn_ckpt=True, ready=200000)
+        sys_msg = {"role": "system", "content": "shared system prompt " + "s" * 9000}
+        a = [sys_msg, {"role": "user", "content": "conversation A " + "a" * 20000}]
+        u1 = self.convo(a, "first")
+        turn_tokens = u1["prompt_tokens"]
+        # Simulate a client stripping <think> / rewriting the assistant's reply: prompt matches up to turn_ckpt < slot_held.
+        a[-1]["content"] = "trimmed reply"
+        # An unrelated short chat sharing the 9K system prompt still takes the empty slot (#1183).
+        u_short = self.convo([sys_msg, {"role": "user", "content": "unrelated question"}], "beside")
+        self.assertLess(u_short["prompt_tokens_details"]["cached_tokens"], 9500, u_short)
+        # Conversation A's next turn matches slot 0's turn checkpoint and stays in slot 0 instead of hopping to slot 1.
+        u2 = self.convo(a, "second turn with stripped thinking")
+        self.assertGreaterEqual(u2["prompt_tokens_details"]["cached_tokens"], turn_tokens - 16, (u2, turn_tokens))
+        slots = [x.split()[1] for x in self.log.read_text().splitlines() if not x.startswith("YIELD")]
+        self.assertNotEqual(slots[0], slots[1], slots)
+        self.assertEqual(slots[2], slots[0], slots)
 
     def test_a_third_conversation_evicts_the_least_recently_used_slot(self):
         self.start(2, reuse=True, slot_cache=True, slot0_solo=True, ready=200000)

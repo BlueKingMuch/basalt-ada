@@ -453,6 +453,7 @@ class ProcessEngine:
         # tokens each slot holds (the engine's count, kept up to date as requests end), when it was last used, and a
         # count of its changes: what a prompt's held prefix said of the slot is stale once the slot changed
         self.slot_held: list[int] = [0] * self.batch
+        self.slot_turn: list[tuple[int, int]] = [(0, 0)] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_epoch = [0] * self.batch
         self.slot_ends = 0                              # BDONE lines so far: a request that got BWAIT waits for the next
@@ -1925,10 +1926,17 @@ class ProcessEngine:
         meet = [0] * self.batch
         try:
             for b, w in enumerate(line.split()[2:self.batch + 2]):
-                match, held = (int(v) for v in w.split(":"))
+                parts = [int(v) for v in w.split(":")]
+                if len(parts) not in (2, 3):
+                    raise ValueError
+                match, held = parts[0], parts[1]
+                turn = parts[2] if len(parts) == 3 else held
                 meet[b] = match
                 if not self.slot_busy[b]:
                     self.slot_held[b] = held
+                    if not hasattr(self, "slot_turn") or len(self.slot_turn) < self.batch:
+                        self.slot_turn = [(0, 0)] * self.batch
+                    self.slot_turn[b] = (self.slot_epoch[b], turn)
         except ValueError:
             raise EngineError(f"the engine's reply to a prompt was not understood: {line}") from None
         return meet
@@ -1952,10 +1960,13 @@ class ProcessEngine:
             return None
 
         def held_prefix(b):
-            # all of what the slot holds, or nothing: a prompt that shares a head with a longer idle conversation would
-            # read a few tokens less and cost that conversation its K/V, so the slot holding nothing goes first
+            # all of what the slot holds (or its last turn checkpoint, before the reply's thinking), else nothing: a
+            # prompt that shares only a head with a longer idle conversation would read a few tokens less and cost that
+            # conversation its K/V, so the slot holding nothing goes first
             m = meet[b]
-            return m if 0 < m < size and m >= self.slot_held[b] else 0
+            st = getattr(self, "slot_turn", ())
+            need = st[b][1] if b < len(st) and st[b][0] == self.slot_epoch[b] and st[b][1] > 0 else self.slot_held[b]
+            return m if 0 < m < size and m >= need else 0
 
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)

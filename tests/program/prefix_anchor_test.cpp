@@ -9,6 +9,8 @@
 #include <vector>
 
 using basalt::program::serve::HeldMeet;
+using basalt::program::serve::map_spliced_pos;
+using basalt::program::serve::media_prefix_matches;
 using basalt::program::serve::meet_held;
 using basalt::program::serve::respell_before_media;
 using basalt::program::serve::respell_fits;
@@ -16,6 +18,11 @@ using basalt::program::serve::shared_start;
 using basalt::program::serve::slot_cover;
 using basalt::program::serve::splice_held;
 using Ids = std::vector<int32_t>;
+struct FakeImg {
+    int64_t start = 0;
+    uint64_t hash = 0;
+    bool operator==(const FakeImg&) const = default;
+};
 
 namespace {
 int failures = 0;
@@ -118,5 +125,48 @@ int run_prefix_anchor_test() {
     check(respell_fits(6, 6, 16, 8 + 6 + 16 - 100), "a prompt that does not grow always fits");
     check(!respell_fits(7, 6, LLONG_MAX, 1024), "respell_fits does not overflow on LLONG_MAX want");
     check(!respell_fits(7, 6, 1, 4), "respell_fits refuses contexts smaller than the 8-token guard");
+    {   // a turn checkpoint or parked conversation whose earlier turn was respelled crosses special tokens (<|im_end|> = 20, <|im_start|> = 21)
+        const Ids held = {10, 11, 1, 2, 20, 5, 21, 6};
+        const Ids prompt = {10, 11, 3, 20, 5, 21, 6, 11, 20};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 8 && m.resume == 7 && m.respelled(),
+              "respelling crosses matching chat-template special tokens into a later turn checkpoint");
+        Ids out;
+        splice_held(held.data(), m, prompt.data(), (int64_t) prompt.size(), out);
+        check(out == Ids({10, 11, 1, 2, 20, 5, 21, 6, 11, 20}),
+              "splicing a checkpoint with an earlier respelled turn keeps its special tokens and tail");
+        check(map_spliced_pos(prompt.data(), (int64_t) prompt.size(), held.data(), m, 7, bytes) == 8 &&
+              map_spliced_pos(prompt.data(), (int64_t) prompt.size(), held.data(), m, 3, bytes) == 4 &&
+              map_spliced_pos(prompt.data(), (int64_t) prompt.size(), held.data(), m, 2, bytes) == 2,
+              "map_spliced_pos shifts positions after a respelled span and keeps positions before it");
+    }
+    {   // multi-turn vision: an earlier respelled text turn before a matched image pad run (12, 12) + a new image pad run in the tail
+        const Ids held = {10, 11, 1, 2, 20, 12, 12, 6, 1, 2};
+        const Ids prompt = {10, 11, 3, 20, 12, 12, 6, 3, 20, 12, 12, 11};
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == 10 && m.resume == 8 && m.respelled(),
+              "respelling crosses an identical earlier image pad run and a second respelled reply");
+        const std::vector<FakeImg> held_imgs = {{5, 0xabcull}};
+        const std::vector<FakeImg> same_imgs = {{4, 0xabcull}, {9, 0xdefull}};
+        const std::vector<FakeImg> diff_hash = {{4, 0x999ull}, {9, 0xdefull}};
+        const std::vector<FakeImg> extra_img = {{4, 0xabcull}, {7, 0x111ull}, {9, 0xdefull}};
+        check(media_prefix_matches(m, held.data(), prompt.data(), held_imgs, same_imgs),
+              "media_prefix_matches accepts the same earlier picture shifted by an earlier respell plus a new tail picture");
+        check(!media_prefix_matches(m, held.data(), prompt.data(), held_imgs, diff_hash),
+              "media_prefix_matches rejects an earlier picture whose content hash changed");
+        check(!media_prefix_matches(m, held.data(), prompt.data(), held_imgs, extra_img),
+              "media_prefix_matches rejects extra pictures inside the matched prefix");
+    }
+    {   // an early respelled reply followed by > kRespellMax identical conversation tokens still meets
+        Ids held = {10, 11, 1, 2}, prompt = {10, 11, 3};
+        for (int i = 0; i < (1 << 17) + 64; ++i) {
+            held.push_back(5);
+            prompt.push_back(5);
+        }
+        prompt.push_back(6);
+        const HeldMeet m = meet(prompt, held);
+        check(m.held == (int64_t) held.size() && m.resume == (int64_t) prompt.size() - 1 && m.respelled(),
+              "an early respelled turn stays matchable past kRespellMax identical tokens");
+    }
     return failures == 0 ? 0 : 1;
 }

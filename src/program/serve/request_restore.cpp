@@ -16,44 +16,88 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 
 // ---- a reply the model wrote in other pieces than the tokenizer cuts it into: the client sends it back unchanged,
 // the prompt is tokenized canonically, and the ids stop matching inside the reply. Where a conversation this request
-// can continue (the live one, or an idle slot's) holds ids that spell exactly the bytes of the prompt's next tokens,
-// ending on a prompt token boundary, the held ids stand for those tokens: the request continues them instead of
-// reading the reply again from a checkpoint (and leaving a copy of the conversation behind in another slot).
-// Pictures inside the respelled span cannot be matched; ones after its end stay in the prompt tail.
+// can continue (the live one, an idle slot's, or a parked one in RAM or on disk) holds ids that spell the exact bytes
+// of the prompt's tokens and align on any earlier pictures, the held ids stand for those tokens: the request continues
+// them instead of reading the history again from an earlier checkpoint.
 void Request::respell_prompt() {
-    if (geni || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
+    if (own_partial || ppl != nullptr || !runtime_.text_tokenizer_note.empty()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
-    const std::vector<int32_t>* best = nullptr;
+    std::vector<int32_t> best_ids;
+    std::vector<ImgKey> best_imgs;
     HeldMeet meet;
-    int from_slot = -1;
-    const auto offer = [&](const std::vector<int32_t>& held, int slot) {
-        if ((int64_t) held.size() <= meet.held) return;
-        const HeldMeet m = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
-        if (m.held > 0) {
-            best = &held;
-            meet = m;
-            from_slot = slot;
+    std::string best_who;
+    const auto offer = [&](const int32_t* held_ptr, int64_t h, const std::vector<ImgKey>& held_imgs,
+                           bool allow_respell, const char* who, int slot) {
+        if (h <= meet.held) return;
+        const HeldMeet m = meet_held(ids32.data(), n, held_ptr, h, allow_respell, bytes);
+        if (m.held <= 0) return;
+        if (!media_prefix_matches(m, held_ptr, ids32.data(), held_imgs, runtime_.req_imgs)) return;
+        meet = m;
+        if (m.respelled()) {
+            best_ids.assign(held_ptr, held_ptr + m.held);
+            best_imgs = runtime_.imgs_below(held_imgs, m.held);
+            best_who = slot >= 0 ? ("slot " + std::to_string(slot)) : std::string(who);
+        } else {
+            best_ids.clear();
+            best_imgs.clear();
+            best_who.clear();
         }
     };
-    if (runtime_.live_ok && runtime_.live_imgs.empty()) offer(runtime_.live, own_slot);
-    if (!in_slot && runtime_.slots_share_cells())
+    if (want_cvec == runtime_.cvec_cached) {
+        if (runtime_.live_ok && !runtime_.live.empty())
+            offer(runtime_.live.data(), (int64_t) runtime_.live.size(), runtime_.live_imgs, true,
+                  "the live conversation", own_slot);
+        for (const ConvCheckpoint& c : runtime_.checks)
+            offer(c.ids.data(), (int64_t) c.ids.size(), c.imgs, c.source != ConvCheckpoint::kRoot,
+                  "the live conversation", own_slot);
+    }
+    if (runtime_.slots_share_cells()) {
         for (int b = 0; b < (int) runtime_.bs.size(); ++b) {
             const BSlot& sl = runtime_.bs[(size_t) b];
-            if (b != own_slot && !sl.active && sl.cached && sl.cvec == want_cvec && sl.imgs.empty()) offer(sl.ids, b);
+            if (b == own_slot || (!sl.active && !sl.cached) || sl.cvec != want_cvec) continue;
+            if (!in_slot && !sl.active && !sl.ids.empty())
+                offer(sl.ids.data(), (int64_t) sl.ids.size(), sl.imgs, true, "slot", b);
+            for (const ConvCheckpoint& c : sl.checks)
+                offer(c.ids.data(), (int64_t) c.ids.size(), c.imgs, c.source != ConvCheckpoint::kRoot, "slot", b);
         }
-    if (best == nullptr) return;
-    const int64_t first_image = runtime_.req_imgs.empty() ? -1 : runtime_.req_imgs.front().start;
-    if (!respell_before_media(meet, first_image)) return;
+        if (in_slot && runtime_.slot0_solo() && solo_book.cvec == want_cvec)
+            for (const ConvCheckpoint& c : solo_book.checks)
+                offer(c.ids.data(), (int64_t) c.ids.size(), c.imgs, c.source != ConvCheckpoint::kRoot, "slot", 0);
+    }
+    if (runtime_.conversations) {
+        const auto& entries = runtime_.conversations->entries();
+        for (size_t i = entries.size(); i-- > 0;) {
+            const auto& e = entries[i];
+            if (e.cvec != want_cvec) continue;
+            if (!e.live.ids.empty())
+                offer(e.live.ids.data(), (int64_t) e.live.ids.size(), e.live.imgs, true,
+                      "a parked conversation", -1);
+            for (const ConvCheckpoint& c : e.checkpoints)
+                offer(c.ids.data(), (int64_t) c.ids.size(), c.imgs, c.source != ConvCheckpoint::kRoot,
+                      "a parked conversation", -1);
+        }
+    }
+    if (runtime_.disk.enabled()) {
+        runtime_.disk.visit_prefixes(want_cvec, [&](const int32_t* p, int64_t len, const std::vector<ImgKey>& imgs, bool is_root) {
+            offer(p, len, imgs, !is_root, "a stored conversation", -1);
+        });
+    }
+    if (!meet.respelled() || best_ids.empty()) return;
     const int64_t grown = meet.held + n - meet.resume;
     const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
     if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, ctx)) return;
-    const int64_t from = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
-    splice_held(best->data(), meet, ids32.data(), n, ids);
+    if (grown > n && !can_grow_prompt(grown)) return;
+    const int64_t from = std::mismatch(best_ids.begin(), best_ids.begin() + std::min<int64_t>((int64_t) best_ids.size(), n), ids32.begin()).first - best_ids.begin();
+    if (req_reply > 0) req_reply = map_spliced_pos(ids32.data(), n, best_ids.data(), meet, req_reply, bytes);
+    const int64_t delta = grown - n;
+    splice_held(best_ids.data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     runtime_.cur = ids;
+    for (size_t i = 0; i < runtime_.req_imgs.size(); ++i)
+        runtime_.req_imgs[i].start = i < best_imgs.size() ? best_imgs[i].start : runtime_.req_imgs[i].start + delta;
+    on_prompt_spliced(best_imgs, delta);
     basalt::log::info("basalt serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
-                      "(%+lld tokens)", from_slot < 0 ? "the live conversation" : ("slot " + std::to_string(from_slot)).c_str(),
-                      (long long) from, (long long) (grown - n));
+                      "(%+lld tokens)", best_who.c_str(), (long long) from, (long long) delta);
     n = grown;
 }
 
@@ -144,7 +188,7 @@ Flow Request::restore() {
     from_live = false;
     // the slot this request reads into: its own conversation is `live` already
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
-    if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) respell_prompt();
+    if (runtime_.o.prompt_cache > 0) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
         if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
         for (const ConvCheckpoint& c : runtime_.checks)

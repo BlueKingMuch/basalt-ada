@@ -311,7 +311,7 @@ public:
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
     struct HeldPrompt {
         std::vector<int32_t> ids;
-        bool media = false;   ///< its pictures are placed by the request that reads it: a held conversation meets it only as an exact prefix
+        bool media = false;   ///< its pictures are placed by the request that reads it (pad runs stand for them here)
     };
     std::map<uint64_t, HeldPrompt> prompts{};
     /// Prompts held at once at most: past it the oldest goes (a request that never freed its prompt). Every slot's request
@@ -322,6 +322,7 @@ public:
     struct SlotMeet {
         int64_t match = 0;   ///< the tokens of the prompt the slot's conversation continues (another conversation sharing a head: 0)
         int64_t held = 0;    ///< the tokens it holds
+        int64_t turn = 0;    ///< the tokens its turn checkpoint holds (before the last reply's thinking), else `held`
     };
     std::vector<SlotMeet> slot_meets(const std::vector<int32_t>& prompt, bool media) const;
     /// Holds a prompt and returns its handle.

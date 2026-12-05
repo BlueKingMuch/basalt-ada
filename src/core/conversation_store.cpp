@@ -700,6 +700,25 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
     return best;
 }
 
+void ConversationStore::visit_prefixes(
+    bool cvec,
+    const std::function<void(const int32_t* ids, int64_t len, const std::vector<ConversationImageKey>& imgs, bool is_root)>& fn) const {
+    if (!open_) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t i = entries_.size(); i-- > 0;) {
+        const Entry& e = *entries_[i];
+        if (!e.mine || e.cvec != cvec || e.ids.empty()) continue;
+        fn(e.ids.data(), (int64_t) e.ids.size(), e.imgs, false);
+        int64_t shortest = std::numeric_limits<int64_t>::max();
+        if (e.checks.size() > 1)
+            for (int64_t c : e.checks)
+                if (c > 0) shortest = std::min(shortest, c);
+        for (int64_t c : e.checks)
+            if (c > 0 && (size_t) c <= e.ids.size())
+                fn(e.ids.data(), c, e.imgs, e.checks.size() > 1 && c == shortest);
+    }
+}
+
 bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
                               bool cvec) const {
     if (!open_) return false;

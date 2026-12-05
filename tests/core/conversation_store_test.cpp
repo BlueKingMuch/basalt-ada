@@ -810,6 +810,14 @@ int main() {
         CHECK(st.put(SavedConversation(sa), 1ull << 30));
         st.flush();
         CHECK(st.stats().files == 1);
+        {
+            std::vector<std::pair<int64_t, bool>> visited;
+            st.visit_prefixes(true, [&](const int32_t*, int64_t len, const std::vector<ConversationImageKey>&, bool is_root) {
+                visited.emplace_back(len, is_root);
+            });
+            CHECK(visited.size() == 3 && visited[0] == std::make_pair(int64_t(600), false) &&
+                  visited[1] == std::make_pair(int64_t(200), true) && visited[2] == std::make_pair(int64_t(600), false));
+        }
 
         // Load with row_cells == 0 works cleanly without divide-by-zero.
         std::vector<int32_t> pa = a;

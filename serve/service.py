@@ -1624,6 +1624,8 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
+        if hasattr(parser, "bind_tokenizer"):
+            parser.bind_tokenizer(self.tok)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
@@ -1655,7 +1657,8 @@ class Service:
         forced_now = bool(force and not thinking)
         opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
-            opening, force = parser.feed(opening_text), None
+            opening = parser.feed_opening(opening_text) if hasattr(parser, "feed_opening") else parser.feed(opening_text)
+            force = None
         reopen_force = None                             # the opening that forces a call when thinking reopens (force_call_on_reopen)
         left_thinking = False                           # a thinking block closed with no answer or call after it
         was_thinking = False                            # the model has thought in this reply
@@ -1895,7 +1898,8 @@ class Service:
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
-                                evs = cut(parser.feed(piece))
+                                evs = cut(parser.feed_token(int(t), piece)
+                                          if hasattr(parser, "feed_token") else parser.feed(piece))
                                 if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                     answered = True
                                 if lp_channels is not None:
@@ -2106,7 +2110,9 @@ class Service:
                             raw_ids.append(t)
                             thinking_n += parser.state == "reasoning"
                             state0 = parser.state
-                            evs = cut(parser.feed(detok.push(t)))
+                            piece_extra = detok.push(t)
+                            evs = cut(parser.feed_token(int(t), piece_extra)
+                                      if hasattr(parser, "feed_token") else parser.feed(piece_extra))
                             if not answered and any(ev.kind in ("content", "tool_start", "tool_call") for ev in evs):
                                 answered = True
                             if lp_channels is not None:       # written by the server: no entry of its own

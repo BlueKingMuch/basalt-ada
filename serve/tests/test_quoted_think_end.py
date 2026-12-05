@@ -142,6 +142,26 @@ class QuoteBeforeTheTag(MentionCase):
         self.check("plan\n" + mention + "\ndone\n" + THINK_END + "\n\nanswer",
                    "plan\n" + mention + "\ndone\n", "answer")
 
+    def test_mid_line_code_mentions_stay_reasoning_and_compact_call_after_think_end_fires(self):
+        from serve.frontend import CALL_END, CALL_START, parse_tool_call
+        thought = "check `foo " + THINK_END + " bar` and:\n```ts\n// strip " + THINK_END + " here\n```\ndone"
+        call = f"{CALL_START}\n<function=ls>\n</function>\n{CALL_END}"
+        for prefix in (thought, "the flag `\\n", 'he opened "'):
+            for width in WIDTHS:
+                p = OutputParser(thinking=True, tools=[{"name": "ls", "parameters": {"properties": {}}}],
+                                 stream_tools=True)
+                full = prefix + THINK_END + call
+                evs = []
+                for i in range(0, len(full), width):
+                    evs += p.feed(full[i:i + width])
+                evs += p.finish()
+                self.assertEqual(joined(evs, "reasoning"), prefix)
+                self.assertEqual(joined(evs, "content"), "")
+                self.assertEqual([e.call.name for e in evs if e.kind == "tool_call"], ["ls"])
+        # Trailing stray `<parameter=` without `>` after `</function>` must not raise ValueError and spill the call.
+        tc = parse_tool_call("<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n<parameter=broken")
+        self.assertEqual((tc.name, tc.arguments), ("f", {"a": 1}))
+
 
 if __name__ == "__main__":
     unittest.main()

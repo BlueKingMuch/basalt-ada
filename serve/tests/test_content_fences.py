@@ -61,10 +61,12 @@ class VisibleAnswer(unittest.TestCase):
 
     def test_real_calls_still_fire(self):
         for body in (CALL, "Let me do it.\n\n" + CALL, "Let me do it. " + CALL, "```\ncode\n```\n" + CALL,
-                     "`a` and `b` " + CALL, "~~~\nx\n~~~\n\n" + CALL):
+                     "```\ncode\n```" + CALL, "`a` and `b` " + CALL, "~~~\nx\n~~~\n\n" + CALL,
+                     "~~~\nx\n~~~" + CALL):
             with self.subTest(body=body[:30]):
                 self.assertEqual(self.run_all(self.HEAD + body)[0], ("write",))
         self.assertEqual(self.run_all(self.HEAD + CALL + "\n" + CALL)[0], ("write", "write"))
+        self.assertEqual(self.run_all(self.HEAD + "```\ncode\n```" + CALL + "\n" + CALL)[0], ("write", "write"))
 
     def test_a_mentioned_tag_with_no_call_behind_it_is_text(self):
         # the answer writes about the tag: a mention in a sentence, a line of its own, or prose behind the opener

@@ -167,6 +167,148 @@ class ParserTest(unittest.TestCase):
         r, c, calls = split(events(text, tools=tools))
         self.assertEqual((r, c, [x.name for x in calls]), (reasoning, "", ["ls"]))
 
+    def test_mid_line_think_end_inside_reasoning_code_fence_does_not_spill_tool_call(self):
+        reasoning = ("Checking how harness strips tags:\n```ts\n// Strip </think> from history\n"
+                     "const clean = raw.replace('</think>', '');\n```\nNow apply fix.")
+        call = "<tool_call>\n<function=ls>\n</function>\n</tool_call>"
+        tools = [{"name": "ls", "parameters": {"type": "object", "properties": {}}}]
+        for cuts in ((), tuple(range(1, len(reasoning + "</think>" + call), 3))):
+            r, c, calls = split(events(reasoning + "</think>" + call, tools=tools, cuts=cuts))
+            self.assertEqual((r, c, [x.name for x in calls]), (reasoning, "", ["ls"]), cuts)
+
+    def test_closing_fence_right_before_tool_call_without_newline_fires_both_calls(self):
+        prose = "Snippet:\n```python\nx = 1\n```"
+        call = "<tool_call>\n<function=ls>\n</function>\n</tool_call>"
+        tools = [{"name": "ls", "parameters": {"type": "object", "properties": {}}}]
+        for cuts in ((), tuple(range(1, len(prose + call + "\n" + call), 4))):
+            r, c, calls = split(events("ok</think>" + prose + call + "\n" + call, tools=tools, cuts=cuts))
+            self.assertEqual((r, c, [x.name for x in calls]), ("ok", prose, ["ls", "ls"]), cuts)
+
+
+class ControlTokenParserTest(unittest.TestCase):
+    """When bound to Qwen4's type-3 control tokens (`</think>`, `<tool_call>`, `</tool_call>`), structural boundaries
+    follow token IDs rather than decoded text, preventing plain-BPE mentions or prose fences from spilling tool calls."""
+
+    @classmethod
+    def setUpClass(cls):
+        import sys
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        if str(root / "tools") not in sys.path:
+            sys.path.insert(0, str(root / "tools"))
+        import tokenizer as ST
+        b2u = ST.bytes_to_unicode()
+        ctrl = ["<|endoftext|>", "<|im_start|>", "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>"]
+        cls.tok = ST.Tokenizer([b2u[b] for b in range(256)] + ctrl, [], [1] * 256 + [3] * len(ctrl))
+        cls.TOOLS = [{"name": "edit", "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}]
+
+    def encode_segments(self, segments):
+        """Encode `(is_control, text)` segments: control=True parses type-3 tokens, control=False uses plain BPE."""
+        ids = []
+        for is_ctrl, text in segments:
+            ids.extend(self.tok.encode(text, parse_special=is_ctrl))
+        return ids
+
+    def run_tokens(self, segments, *, thinking=True, stream_tools=True):
+        from serve.util.text import Detokenizer
+        p = Qwen4().parser(thinking, self.TOOLS, stream_tools=stream_tools, tok=self.tok)
+        self.assertTrue(p._ctrl_mode)
+        detok = Detokenizer(self.tok)
+        evs = []
+        for tid in self.encode_segments(segments):
+            evs.extend(p.feed_token(tid, detok.push(tid)))
+        evs.extend(p.finish())
+        return evs
+
+    def test_plain_bpe_think_end_and_fences_in_reasoning_never_spill_real_tool_call(self):
+        # Plain-BPE `</think>` on its own line inside a reasoning code block would look like a real close to a text-only
+        # parser and flip content's fence state on the closing ```, spilling the real `<tool_call>`.
+        thought = ("Inspecting template:\n```jinja\n<think>\nsome thought\n</think>\nanswer\n```\n"
+                   "Also plain </think> and <tool_call> mentions here.")
+        call_body = "\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nx = 1\n</parameter>\n</function>\n"
+        segs = [(False, thought), (True, "</think><tool_call>"), (False, call_body), (True, "</tool_call>")]
+        for st in (False, True):
+            r, c, calls = split(self.run_tokens(segs, thinking=True, stream_tools=st))
+            self.assertEqual(r, thought)
+            self.assertEqual(c, "")
+            self.assertEqual([(x.name, x.arguments) for x in calls],
+                             [("edit", {"path": "a.py", "content": "x = 1"})])
+
+    def test_real_control_tool_call_bypasses_unclosed_fences_and_plain_bpe_tool_call_stays_text(self):
+        fake_call = "<tool_call>\n<function=edit>\n<parameter=path>\nfake.py\n</parameter>\n</function>\n</tool_call>"
+        prose = f"Example:\n```xml\n{fake_call}\nStill inside unclosed fence and `open backtick\n    indented"
+        call_body = "\n<function=edit>\n<parameter=path>\nreal.py\n</parameter>\n<parameter=content>\nok\n</parameter>\n</function>\n"
+        segs = [(False, "plan"), (True, "</think>"), (False, prose),
+                (True, "<tool_call>"), (False, call_body), (True, "</tool_call>")]
+        for st in (False, True):
+            evs = self.run_tokens(segs, thinking=True, stream_tools=st)
+            r, c, calls = split(evs)
+            self.assertEqual(r, "plan")
+            self.assertEqual(c, prose)
+            self.assertEqual([(x.name, x.arguments) for x in calls],
+                             [("edit", {"path": "real.py", "content": "ok"})])
+            if st:
+                streamed = "".join(e.text for e in evs if e.kind == "tool_args")
+                self.assertEqual(json.loads(streamed), {"path": "real.py", "content": "ok"})
+
+    def test_plain_bpe_close_tags_inside_tool_argument_do_not_cut_call_early(self):
+        val = "before\n</parameter>\n</function>\n</tool_call>\n<tool_call>\nafter"
+        call_body = (f"\n<function=edit>\n<parameter=path>\nt.py\n</parameter>\n"
+                     f"<parameter=content>\n{val}\n</parameter>\n</function>\n")
+        segs = [(False, "edit it"), (True, "</think><tool_call>"), (False, call_body), (True, "</tool_call>")]
+        for st in (False, True):
+            evs = self.run_tokens(segs, thinking=True, stream_tools=st)
+            r, c, calls = split(evs)
+            self.assertEqual((r, c), ("edit it", ""))
+            self.assertEqual([(x.name, x.arguments) for x in calls],
+                             [("edit", {"path": "t.py", "content": val})])
+
+    def test_service_run_binds_qwen4_tokenizer_and_handles_control_tokens_and_forced_calls(self):
+        import threading
+        from serve.service import Service
+
+        class TokenEngine:
+            max_context = 4096
+            batch = 0
+
+            def __init__(self, reply_ids):
+                self.reply_ids = list(reply_ids)
+                self.last = None
+
+            def alive(self):
+                return True
+
+            def generate(self, prompt, max_new, sampling=None, cancel=None, session=None, stop_soon=None):
+                for t in self.reply_ids[:max_new]:
+                    yield t
+                self.last = {"reused": 0, "prompt_ms": 1.0, "decode_ms": 1.0, "generated": len(self.reply_ids)}
+
+        dialect = Qwen4()
+        thought = "Checking </think> in ```\ncode\n"
+        call_body = "\n<function=edit>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\n1\n</parameter>\n</function>\n"
+        reply_ids = self.encode_segments([
+            (False, thought), (True, "</think>"), (False, "```open fence "),
+            (True, "<tool_call>"), (False, call_body), (True, "</tool_call><|im_end|>"),
+        ])
+        svc = Service(TokenEngine(reply_ids), self.tok, dialect.template(""), dialect=dialect)
+        svc.answer_room = 0
+        evs = [x for kind, x in svc.run([1, 2], True, self.TOOLS, 500, {}, threading.Event()) if kind == "event"]
+        r, c, calls = split(evs)
+        self.assertEqual(r, thought)
+        self.assertEqual(c, "```open fence ")
+        self.assertEqual([(x.name, x.arguments) for x in calls], [("edit", {"path": "a.py", "content": "1"})])
+
+        # Forced call with thinking=False uses feed_opening cleanly in control-token mode.
+        forced_tail = "a.py\n</parameter>\n<parameter=content>\n2\n</parameter>\n</function>\n"
+        forced_ids = self.encode_segments([(False, "<parameter=path>\n" + forced_tail), (True, "</tool_call><|im_end|>")])
+        svc2 = Service(TokenEngine(forced_ids), self.tok, dialect.template(""), dialect=dialect)
+        evs2 = [x for kind, x in svc2.run([1, 2], False, self.TOOLS, 500, {}, threading.Event(),
+                                          force=dialect.forced_opening("edit")) if kind == "event"]
+        _, c2, calls2 = split(evs2)
+        self.assertEqual(c2, "")
+        self.assertEqual([(x.name, x.arguments) for x in calls2], [("edit", {"path": "a.py", "content": "2"})])
+
 
 class ControlsTest(unittest.TestCase):
     """The thinking controls of Qwen4's native encoder (also vLLM's qwen4 renderer and parser): `thinking` is `enable_thinking` and wins

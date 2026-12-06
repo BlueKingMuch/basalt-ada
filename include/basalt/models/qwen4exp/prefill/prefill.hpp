@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/weights.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <future>
@@ -80,6 +81,16 @@ public:
     void set_head_chunk(int64_t tokens) { head_chunk_ = tokens; }
     /// Caps each chunk of the next runs to at most `tokens` tokens (0: `chunk()`), without re-laying out the buffers.
     void set_run_chunk(int64_t tokens) { run_chunk_ = tokens; }
+    /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
+    /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+        df_taps_ = taps;
+        df_ld_ = ld;
+        df_rows_ = rows;
+        df_layers_ = std::move(layers);
+    }
+    /// The rows of a chunk of T the taps hold (its last ones).
+    int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
     /// Points the prompt path at another session's state (a view of `ss` with a batch slot's state fields) for the
     /// next runs; the buffers and the layer range stay.
     void set_session(core::SessionState& ss);
@@ -89,8 +100,11 @@ public:
     static void set_pinned_share(double share);
 
     /// The chunk size from which every expert streams (below it only the routed experts are staged and the peer card
-    /// computes the rows of its own); before init, which sizes the buffers by it.
-    static constexpr int64_t kStreamAllMinDefault = 6144;
+    /// computes the rows of its own); before init, which sizes the buffers by it.  One card: every expert is routed
+    /// from a few hundred tokens on, so streaming them all costs the same as staging the routed ones and spares each
+    /// layer's host sync.  With a second card (kStreamAllMinPeer) the chunks below it keep the peer's share.
+    static constexpr int64_t kStreamAllMinDefault = 2048;
+    static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
 
     /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
@@ -206,18 +220,6 @@ public:
     float* hand_buffer(int b) const;
     int64_t hand_rows() const;
 
-    /// DFlash 2 target feature tap for prefill chunks: packs rows overlapping the trailing `cap_rows` of each run.
-    void set_df2_tap(uint16_t* bf16_buf, int64_t cap_rows, const std::vector<int>& targets = {}) {
-        df2_tap_bf16_ = bf16_buf;
-        df2_tap_cap_ = cap_rows;
-        df2_keep0_ = 0;
-        if (targets.size() == 5) {
-            for (size_t k = 0; k < 5; ++k) df2_targets_[k] = targets[k];
-        }
-    }
-    int64_t df2_keep0() const { return df2_keep0_; }
-    int64_t df2_tap_cap() const { return df2_tap_cap_; }
-
 
 private:
     struct Run;
@@ -230,15 +232,17 @@ private:
     int64_t stage_lb_ = 0, stage_le_ = -1;
     int64_t head_chunk_ = 0;
     int64_t run_chunk_ = 0;
+    float* df_taps_ = nullptr;   ///< set_dflash2_taps
+    int64_t df_ld_ = 0, df_rows_ = 0;
+    std::vector<int> df_layers_;
+    uint16_t* df2_tap_bf16_ = nullptr;   ///< legacy inert stub for run.cpp guard
+    int64_t df2_tap_cap_ = 0;
+    int64_t df2_keep0_ = 0;
     Prefill* next_ = nullptr;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool rows_in_place_ = false;        ///< the next run's rows are in this stage's own buffers (continue_in_place)
     bool keep_last_ = false;            ///< set_keep_last
-    uint16_t* df2_tap_bf16_ = nullptr;
-    int64_t df2_tap_cap_ = 0;
-    int64_t df2_keep0_ = 0;
-    std::array<int, 5> df2_targets_ = {5, 15, 25, 35, 45};
 
     std::string next_err_;
     std::future<bool> next_run_;

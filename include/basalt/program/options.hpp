@@ -87,9 +87,8 @@ struct CommonOptions {
     /// --serve runs up to this many sequences at once, one token each per batch window (0 = off).  A request
     /// sent as `BGEN <slot> <max_new> ...` reads its prompt and its first token through the usual path, then
     /// continues in slot <slot> of the batch windows (`BT <slot> <id> [<id> ...]` lines, then `BDONE <slot> ...`).
-    /// A model whose slots come from its KV pool (ModelAdapter::pool_slots) sets it itself: --max-running caps it.
+    /// The model makes its slots from its KV pool (ModelAdapter::pool_slots): --max-running caps them.
     int batch = 0;
-    bool batch_given = false;  ///< --batch on the command line
     /// --max-running N: the most requests a model whose slots come from its KV pool runs at once (vLLM's max_num_seqs;
     /// 0: the model's own most, ModelAdapter::pool_slots)
     int max_running = 0;
@@ -108,10 +107,9 @@ struct CommonOptions {
     bool gpu_plan = false;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
-    std::string model_name;            ///< the adapter's community-row name, for --gpu-plan
+    std::string model_name;            ///< the pack's community-row name from the model registry (empty when unknown), for --gpu-plan
     std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
-    std::string community_quant;       ///< the adapter's quant label for community rows when the pack name has none
-    std::string community_kv;          ///< the adapter's KV format for community rows, for --gpu-plan
+    std::string community_kv;          ///< the model registry's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)
     int plan_spec = 0;                 ///< the verify window this start would run, for --gpu-plan (0: plain decode)
     /// Speculative decoding with a verify window of this many tokens (the last accepted token and spec-1 drafts);
@@ -123,6 +121,10 @@ struct CommonOptions {
     /// of the drafter's drafts, where the draft policy expects it to pay (basalt/spec/draft_policy.hpp).  Read by the models
     /// that take --suffix-draft; 0 = the drafter only.
     int suffix_draft = 3;
+    /// --reproducible: the decisions that otherwise follow measured times (the draft policy's window costs, the batch
+    /// rounds' arms, the adaptive tier's steps, the prompt split's cut, the link speed the expert split plans with) use
+    /// fixed costs, so greedy requests replayed one at a time repeat their text and expert placement.  For benchmarks.
+    bool reproducible = false;
     std::string spec_oracle;
     std::string dspark_file, vision_projector;  // optional DeepSeek auxiliary files
     int draft_experts = 32;            ///< --draft-experts N: the drafter's routed experts each stage keeps (0: all)
@@ -133,7 +135,7 @@ struct CommonOptions {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< --diag-tier-ram / --diag-tier-vram: fixed expert-tier sizes
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
     std::string diag_logits;               ///< --diag-logits FILE: an adapter model writes the logits of each decoded row
-    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --batch (or --max-running) N sessions (model/batch_check.hpp)
+    bool diag_batch_check = false;         ///< --diag-batch-check: the batch conformance check over --max-running N sessions (model/batch_check.hpp)
     bool diag_gpu_check = false;           ///< --diag-gpu-check: the several-GPUs conformance check over --tokens-file (model/gpu_check.hpp)
     bool diag_gpu_same = false;            ///< --diag-gpu-same: gpu-mode split with both stages on one GPU (split_same), the split's bitwise reference
     std::string diag_gpu_trace;            ///< --diag-gpu-trace FILE: the check writes its logits and picks there
@@ -179,6 +181,9 @@ struct CommonOptions {
     /// The token of the role that opens the model's reply after turn_token (the template's TokenNames::reply_role; -1:
     /// none): a boundary that opens the reply is the new turn's header, never the chain's root.
     int64_t reply_role_token = -1;
+    /// The token of the role that opens a system turn after turn_token (TokenNames::system_role; -1: none): the chain's
+    /// root goes past a run of leading system turns, to the end of the last.
+    int64_t system_role_token = -1;
     /// The token that ends the system prompt and opens the first user turn when `turn_token` opens only the model's reply
     /// (TokenNames::root_turn; -1: `turn_token` itself).
     int64_t root_turn_token = -1;

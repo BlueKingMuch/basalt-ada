@@ -502,6 +502,7 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
 // `wait`: step (3) waits for the copies even with the landed words (the batch windows, a drain)
 bool QfnEngine::xq_advance(bool wait) {
     if (xq_stage == 0) return true;
+    ba_join();   // the round's copies may still be queuing on the worker; this step reads and clears what they write
     if (xq_stage == 2) ver.flush_post_launch();
     const bool nowait = xq_stage == 2 && xq_words && !wait && !xq_word_failed;
     if (!nowait && !sync_event(adapt_ev, "adaptive advance sync")) return false;
@@ -541,7 +542,10 @@ bool QfnEngine::xq_advance(bool wait) {
         }
         if (p2p) cudaEventRecord(p2p_ev, adapt_stream);
         const uint32_t* pw = nullptr;   // this round's landed words and number
-        xq_words = xq_pin != nullptr && ver.landed_ok();
+        // the landed words let a window use a swapped-in expert on the GPU the moment its own copy lands, which
+        // rounds differently from the CPU's: off, a swap's experts are used only from the step that lands them
+        constexpr bool kLandedWords = false;
+        xq_words = kLandedWords && xq_pin != nullptr && ver.landed_ok();
         if (xq_words) {
             ++xq_no;
             uint32_t* w = xq_pin + (size_t) (xq_no % kXqPinRounds) * (size_t) (g.n_layers + 1);

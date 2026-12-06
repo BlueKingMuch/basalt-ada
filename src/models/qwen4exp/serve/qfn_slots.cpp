@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
+#include "slot_read.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -16,11 +17,16 @@ using basalt::model::Status;
 basalt::core::SessionState& QfnEngine::slot_state(int b) { return bslot_ss.empty() ? ss : *bslot_ss[0][(size_t) b]; }
 
 // a view of the solo session carrying slot b's state: what the prompt path works on for a prompt read into that slot
-void QfnEngine::make_view(basalt::core::SessionState& v, int b) {
-    const basalt::core::SessionState& t = slot_state(b);
-    v = ss;
+void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
+    // A start without slots has one conversation, and its state on each card is that card's own session (what
+    // `zero_slot` zeroes): a stage's `qsa_ord0` names ordinals of the STAGE's state array, so taking the main card's
+    // here hands the stage value-initialised states (no cells, no pools) for every layer it owns.
+    const basalt::core::SessionState& t = bslot_ss.empty() ? (stage == 0 ? ss : stages[stage - 1]->ss)
+                                                           : *bslot_ss[stage][(size_t) b];
+    v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
     v.qsa_states = t.qsa_states;
+    if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
     v.ple.hist = t.ple_hist;
     v.ple_prev[0] = t.ple_prev[0];
@@ -32,13 +38,10 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
-    df2_solo_pend_ = false;
-    if (!mrope_host.empty() && !vis_set(b, {}, e)) return false;
-    if (mtp_on && mtp.is_dflash2()) {
-        mtp.kv_restore(-1);
-        mtp.kv_restore(0);
-        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, -1, e)) return false;
-    }
+    // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
+    if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
+    if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
+    if (df_on) dflash2.zero_session(b);
     const size_t n_stage = bslot_ss.empty() ? stages.size() + 1 : bslot_ss.size();
     for (size_t k = 0; k < n_stage; ++k) {
         basalt::core::SessionState& u = bslot_ss.empty() ? (k == 0 ? ss : stages[k - 1]->ss) : *bslot_ss[k][(size_t) b];
@@ -49,6 +52,13 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
             e = std::string("zeroing slot ") + std::to_string(b) + "'s state: " + cudaGetErrorString(cudaGetLastError());
             return false;
         }
+    }
+    // A subsequent solo_leave() writes solo_bound_'s PLE window back to slot_state(solo_b_); clear it here so a
+    // previous conversation's last tokens do not leak into the new conversation's prefill.
+    if (solo_bound_ != nullptr && solo_bound_ != &ss && solo_b_ == b) {
+        solo_bound_->ple_prev[0] = -1;
+        solo_bound_->ple_prev[1] = -1;
+        solo_bound_->ple_token = -1;
     }
     return true;
 }
@@ -87,8 +97,10 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
-    if (kv_floor <= 0) return;
     std::string e;
+    if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    if (positions <= 0 && df_on) dflash2.zero_session(b);
+    if (kv_floor <= 0) return;
     basalt::core::SessionState& u = slot_state(b);
     const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
     if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
@@ -160,7 +172,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     basalt::core::ConversationStateSizes z;
     if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
     if (save) {   // the commit of the last window lands, and every stream is idle
-        if (!df2_flush(e) || !commit_settle(e) || !ver.wait_commit(e)) return false;
+        if (!commit_settle(e) || !ver.wait_commit(e)) return false;
         if (cudaDeviceSynchronize() != cudaSuccess) {
             e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
             return false;
@@ -198,7 +210,9 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
         std::memcpy(&n, head + 2 * sizeof(int32_t), sizeof n);
         std::vector<VisImg> imgs((size_t) std::clamp<int32_t>(n, 0, kVisMaxImages));
         if (!imgs.empty()) std::memcpy(imgs.data(), head + 3 * sizeof(int32_t), imgs.size() * sizeof(VisImg));
-        if (!vis_set(b, std::move(imgs), e)) return false;
+        // a picture's rows past `pos` are still to be read: the rows of the table; else the shift
+        const bool rows = std::any_of(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start + im.n > pos; });
+        if (!vis_set(b, std::move(imgs), rows, e)) return false;
     }
     basalt::core::ConversationStateSizes z;
     if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
@@ -206,7 +220,7 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     const size_t row = (size_t) pos / (size_t) basalt::kernels::qsa_real_shapes().idx_block;
     for (int64_t j = 0; z.dead > 0 && j < u.qsa_alloc; ++j) {
         const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
-        if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) g.idx_key_dim, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
+        if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice, nullptr) != cudaSuccess) {
             e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
             return false;
         }
@@ -214,15 +228,6 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
         return false;
-    }
-    if (mtp_on && mtp.is_dflash2()) {
-        if (batch_spec) {
-            if (!mtp.copy_store(b, mtp.main_store(), -1, e)) return false;
-            mtp.kv_restore(pos);
-            if (!mtp.copy_store(mtp.main_store(), b, -1, e)) return false;
-        } else {
-            mtp.kv_restore(pos);
-        }
     }
     return true;
 }
@@ -275,11 +280,8 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
         if (!mtp.use_main(e) || !basalt::core::conversation_kv_restore(kv.back(), mtp.kv_state(), g, positions, false, e) ||
             cudaDeviceSynchronize() != cudaSuccess || (batch_spec && !mtp.copy_store(mtp.main_store(), b, positions, e)))
             return false;
-    } else if (mtp_on && mtp.is_dflash2()) {
-        mtp.kv_restore(-1);
-        mtp.kv_restore(positions);
-        if (batch_spec && !mtp.copy_store(mtp.main_store(), b, -1, e)) return false;
     }
+    if (df_on) dflash2.restore_session(b, positions);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -288,17 +290,11 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
 }
 
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
-    { std::string e; solo_leave(e); (void) df2_flush(e); }
+    { std::string e; solo_leave(e); }
     basalt::core::SessionState& u = slot_state(b);
     u.ple_prev[0] = n >= 2 ? tokens[n - 2] : -1;
     u.ple_prev[1] = n >= 1 ? tokens[n - 1] : -1;
-    if (mtp_on && mtp.is_dflash2() && mtp.dflash2()) {
-        mtp.dflash2()->restore_parked(tokens, n);
-        if (batch_spec) {
-            std::string ce;
-            (void) mtp.copy_store(mtp.main_store(), b, -1, ce);
-        }
-    }
+    if (df_on && tokens != nullptr && n > 0) dflash2.note_prompt(tokens, n);
 }
 
 // ---- the prompt
@@ -307,7 +303,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
-    if (!df2_flush(e) || !commit_settle(e) || !ver.wait_commit(e)) return 1;
+    if (!commit_settle(e) || !ver.wait_commit(e)) return 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
@@ -321,38 +317,31 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
         const size_t had = imgs.size();
         imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
-        if (imgs.size() != had && !vis_set(b, std::move(imgs), e)) return 1;
+        if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return 1;
     }
-    const bool own_table = !mrope_host.empty() && vis_slot[(size_t) b].range != 0;
+    const bool own_table = vis_rope_offset(b) != 0;
+    if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
     read_no_split_ = own_table || sp.embd_rows != nullptr;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
+    // a layer split's later stages read into the slot's own state on their cards too, not their solo session
+    for (size_t k = 0; k < stages.size(); ++k) {
+        make_view(sviews[k][(size_t) b], b, k + 1);
+        stages[k]->sp.set_session(sviews[k][(size_t) b]);
+    }
     read_ids_.resize((size_t) last + 1);
     for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
     const int64_t* ids = read_ids_.data();
     if (mtp_on) {
         mtp.set_ple_session(&view);
-        if (mtp.is_dflash2() && mtp.dflash2()) mtp.dflash2()->set_ple_session(&view);
         if (batch_spec && !mtp.use_store(b, e)) return 1;
         if (!reading_.count(b)) {   // the request's first part: the drafter's row subset learns the prompt
-            if (mtp.is_dflash2()) {
-                if (r.pos <= 0) {
-                    mtp.kv_restore(-1);
-                    mtp.kv_restore(0);
-                } else if (batch_spec) {
-                    if (!mtp.copy_store(b, mtp.main_store(), r.pos, e)) return 1;
-                } else {
-                    mtp.kv_restore(r.pos);
-                }
-            }
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
-        } else if (mtp.is_dflash2() && batch_spec && r.pos > 0) {
-            // Interleaved decode windows between prompt chunks may have switched main_store to another slot via solo_enter
-            if (!mtp.copy_store(b, mtp.main_store(), r.pos, e)) return 1;
-            mtp.set_prompt_len(last + 1);
         }
     }
+    if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
+    df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };
     sp.set_ple_warm(ids, r.pos, r.pos + r.n_tokens, last);
@@ -376,31 +365,27 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         else
             (void) cudaGetLastError();
     }
-    if (self != nullptr && r.n_tokens <= short_cap && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
-        const bool wok = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e) &&
-                         (!mtp_on || !batch_spec || !mtp.is_dflash2() ||
-                          mtp.copy_store(mtp.main_store(), b, r.pos + r.n_tokens, e));
-        sp.should_stop = nullptr;
-        read_no_split_ = false;
-        return wok ? 0 : 1;
-    }
-    struct Unselect {
-        QfnEngine& x;
-        bool on;
-        ~Unselect() { if (on) x.vis_unselect(); }
-    } unselect{*this, own_table};
-    if (own_table) vis_select(b);
-    QfnRead rd(*this, &view, ids, last);
-    bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
-    if (ok) ok = rd.refill(e);
-    if (ok && mtp_on && batch_spec && mtp.is_dflash2()) {
-        ok = mtp.copy_store(mtp.main_store(), b, r.pos + r.n_tokens, e);
-    }
+    const bool window = self != nullptr && r.n_tokens <= short_cap && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const auto read_window = [&] {
+        // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
+        // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
+        QfnRead back(*this, nullptr, nullptr, 0);
+        return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
+    };
+    const auto read_prompt = [&] {
+        QfnRead rd(*this, &view, ids, last);
+        bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        if (ok) ok = rd.refill(e);
+        // the read advanced the PLE hash's token window on the view: it is the slot's
+        slot.ple_prev[0] = view.ple_prev[0];
+        slot.ple_prev[1] = view.ple_prev[1];
+        slot.ple_token = view.ple_token;
+        return ok;
+    };
+    const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
+        if (select) vis_select(b); else vis_unselect();
+    }, read_window, read_prompt);
     sp.should_stop = nullptr;
-    // the read advanced the PLE hash's token window on the view: it is the slot's
-    slot.ple_prev[0] = view.ple_prev[0];
-    slot.ple_prev[1] = view.ple_prev[1];
-    slot.ple_token = view.ple_token;
     read_no_split_ = false;
     return ok ? 0 : 1;
 }
@@ -416,11 +401,6 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // of the cache and no stall of a window's worth of other slots): every token is committed and the picks are discarded, then the
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
-    struct InReadWindows {
-        bool& f;
-        ~InReadWindows() { f = false; }
-    } guard{in_read_windows_};
-    in_read_windows_ = true;
     basalt::model::ModelSession* ms = &self;
     std::vector<int32_t> win((size_t) S), nxt((size_t) S);
     for (int64_t q = a; q < b;) {
@@ -442,7 +422,6 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
         if (!res.ok()) { e = res.message; return false; }
         if (!commit_settle(e)) return false;
         if (mtp_on) {
-            if (mtp.is_dflash2()) mtp.set_ver_tap(ver.df2_tap(), ver.df2_tap_stride_rows());
             // the draft layer's PLE rows follow the slot's own state when the window ran in a batch
             if (!self.solo_now()) mtp.set_ple_session(bslot_ss[0][(size_t) self.slot()].get());
             const bool ok = mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e);
@@ -461,10 +440,8 @@ bool QfnEngine::read_finish(int b, std::string& e) {
     QfnRead rd(*this, nullptr, nullptr, 0);
     const bool ok = rd.finish(e);
     sp.set_session(ss);
-    if (mtp_on) {
-        mtp.set_ple_session(&ss);
-        if (mtp.is_dflash2() && mtp.dflash2()) mtp.dflash2()->set_ple_session(&ss);
-    }
+    for (auto& st : stages) st->sp.set_session(st->ss);
+    if (mtp_on) mtp.set_ple_session(&ss);
     return ok;
 }
 

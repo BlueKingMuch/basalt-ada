@@ -209,6 +209,7 @@ public:
     Clock::time_point gap_start = Clock::now();
     double gap_idle_ms = 0, gap_between_ms = 0, decode_busy_s = 0;
     double gap_work_ms = 0;   ///< decode gaps: batch rounds' time in model decode calls (windows, decode_kept, drafts), a running total
+    double gap_offload_ms = 0;   ///< decode gaps: batch rounds' cpu_offload from the window parts, a running total, the offload inside gap_work_ms
     double gap_emit_ms = 0;   ///< decode gaps: batch rounds' token line writes, a running total
     int64_t decode_tokens = 0;
     Clock::time_point round_end_{};   ///< end of the last batch round (zero: none yet)
@@ -305,7 +306,7 @@ public:
     std::mutex gent_mu{};
     std::map<uint64_t, std::vector<int32_t>> gent_ids{};   // tokenized prompts waiting for their request line, by sequence
     uint64_t gent_seq{};
-    // ---- --batch: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
+    // ---- the slots: a prompt the server sends once (`PROMPT`: text the engine tokenizes, `PROMPTI`: ids) and then names by
     // handle (`#<handle>[+<id>,...]` where a GEN line has its ids), so a request that runs in several engine runs or
     // waits for a slot does not send or tokenize it again.  The input thread takes it in and answers `PROMPT <handle>
     // <n>` at once, even while a request runs; `PMATCH <handle>` then says what each idle slot holds of it.  Guarded by gent_mu.
@@ -345,7 +346,7 @@ public:
     uint64_t ready_rss{};
     uint64_t shed_drop{};
     std::string line{};
-    // ---- --batch: the slots of the batch windows
+    // ---- the slots: the slots of the batch windows
     struct BSlot {
         bool active = false, stop = false;
         int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
@@ -403,7 +404,7 @@ public:
         bool gap_armed = false;
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
-        double work0 = 0, emit0 = 0;   // gap_work_ms / gap_emit_ms at the slot's previous emit
+        double work0 = 0, off0 = 0, emit0 = 0;   // gap_work_ms / gap_offload_ms / gap_emit_ms at the slot's previous emit
         // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
@@ -414,11 +415,12 @@ public:
     std::vector<BSlot> bs{};
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)
     bool lone_round = false;   ///< the round runs one slot: its window and drafts as the solo loop takes them
-    // ---- --batch: the slots' rounds (batch_round.cpp), the same for every model
+    // ---- the slots: the slots' rounds (batch_round.cpp), the same for every model
     /// The session slot `b` decodes in.
     virtual basalt::model::ModelSession& slot_session(int b) = 0;
     /// Slot `b`'s running state at its position, as its conversation's turn checkpoint (a prompt it read in its windows):
-    /// the slot keeps it and its shortest one, as an admission leaves it (select_slot_checkpoints).
+    /// the slot keeps it, its shortest one and its turn end before it, as an admission leaves them
+    /// (select_slot_checkpoints).
     bool slot_turn_checkpoint(int b);
     /// False while active slot `b` sits out the next round (its model cannot run its window yet); it keeps its place.
     virtual bool slot_ready(int b) { (void) b; return true; }
@@ -441,17 +443,27 @@ public:
     int64_t gp_rounds_ = 0;
     GroupPolicy gpolicy{};   ///< how a round's windows are cut into groups, from the windows' measured cost
     SpecPolicy spolicy{};    ///< whether a round's slots draft, from the rounds' measured tokens a ms
-    SerialPolicy serial_policy{};   ///< whether a round runs every ready slot or one in turn, from the rounds' measured tokens a ms
-    int serial_b_ = -1;      ///< the slot the last round of one served
+    int64_t dc_rounds_ = 0;
+    DraftCost dcost{};       ///< full draft windows: a round's draft rows from the windows' calibrated cost
     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
+    /// The window's tokens written to the client (a no-op for a slot reading its prompt, or once written): called ahead of the
+    /// drafts' read so the write overlaps a drafter still running on the GPU; slot_window_end writes it otherwise.
+    void slot_window_emit(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
     /// Active slot `b`'s request ends with finish `fin` (BDONE); the slot keeps its conversation for the next turn.
     void end_slot(int b, const char* fin);
     /// --draft-log FILE when requested, else nullptr.
     virtual FILE* draft_log() { return nullptr; }
+    /// Idle slot `b` keeps no conversation: its bookkeeping goes and its cells go back to the KV pool.
+    void drop_slot(int b);
+    /// At a request's end (no request works in a slot): an idle slot that keeps no conversation backs no KV. Every slot that
+    /// is not running, not cached and (slot 0, the solo session) holds neither a live conversation nor checkpoints is
+    /// dropped. Only conversations leave VRAM when the pool is short (pool_back), so cells that nothing keeps would hold
+    /// the pool for good, whichever way the request ended (finished, cancelled, refused, its restore failed).
+    void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
@@ -471,10 +483,30 @@ public:
         std::vector<ConvCheckpoint> checks;
     };
     SoloBook* solo_out{};
+    /// Clears the solo session's bookkeeping (or its stashed SoloBook while an in-slot request works on slot > 0).
+    /// Must be called whenever slot 0's KV cells are trimmed to 0 / evicted so no stale checkpoints survive in `checks`.
+    void clear_solo_book() {
+        if (solo_out != nullptr) {
+            solo_out->live.clear();
+            solo_out->live_imgs.clear();
+            solo_out->live_ok = false;
+            solo_out->checks.clear();
+        } else {
+            live.clear();
+            live_imgs.clear();
+            live_ok = false;
+            checks.clear();
+        }
+    }
+    std::vector<ConvCheckpoint>& solo_checks() { return solo_out != nullptr ? solo_out->checks : checks; }
+    bool solo_cvec() const { return solo_out != nullptr ? solo_out->cvec : cvec_cached; }
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
     Clock::time_point solo_idle_at{};    ///< wall-clock timestamp when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
+    /// RAM stayed below the guard's floor through a whole admission wait: low is where it sits, not another program's
+    /// peak, so the next requests start without waiting until the guard reads it back above the floor
+    bool ram_low_steady{};
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them)
     double busy_s{};

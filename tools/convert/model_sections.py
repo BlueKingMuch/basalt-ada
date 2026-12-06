@@ -911,17 +911,16 @@ def fp8_e4m3_table() -> np.ndarray:
 IQ4_NL_TABLE = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], np.float32)
 PLE_ROW_BLOCK_BYTES = {"iq4_nl": 18, "q8_0": 34}    # a row of `dim` values is dim / 32 of these (90 and 170 at 160)
 PLE_TYPES = {"iq4_nl": ("IQ4_NL", 20), "q8_0": ("Q8_0", 8)}
+# how each PLE row format is reached from a checkpoint's FP8 codes, as the pack's conversion record states it
+PLE_FP8_METHOD = {"q8_0": "blocks of 32 (ggml reference rounding)",
+                  "iq4_nl": "blocks of 32 (nearest codebook entry, d = amax / 127)"}
 
 
-def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float, chunk: int = 8192) -> bytes:
-    """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each).
-
-    The nearest codebook entry per value against a per-32 scale of amax / 127, the layout of ggml block_iq4_nl. Bounded
-    to `chunk` rows at a time: the codebook distance pass is 32 x 16 per row, and the PLE job's rows run into millions."""
-    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
-    if not np.isfinite(x).all():
-        raise ConvertError("the FP8 table holds a non-finite value")
-    b = x.reshape(-1, 32)
+def iq4_nl(x: np.ndarray, chunk: int = 8192) -> bytes:
+    """float32 values (a multiple of 32) -> IQ4_NL blocks of 18 bytes: the nearest codebook entry per value against a
+    per-32 scale of amax / 127, the layout of ggml block_iq4_nl. Bounded to `chunk` blocks at a time: the codebook
+    distance pass is 32 x 16 per block, and the PLE job's rows run into millions."""
+    b = np.asarray(x, dtype=np.float32).reshape(-1, 32)
     out = np.empty((b.shape[0], 18), np.uint8)
     for i in range(0, b.shape[0], chunk):
         blk = b[i:i + chunk]
@@ -930,6 +929,14 @@ def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float, chunk: int = 8192) -> byte
         out[i:i + chunk, :2] = d.view(np.uint8).reshape(-1, 2)
         out[i:i + chunk, 2:] = q[:, :16] | (q[:, 16:] << 4)
     return out.tobytes()
+
+
+def fp8_rows_to_iq4_nl(raw: np.ndarray, scale: float) -> bytes:
+    """Rows of PLE_DIM FP8 codes times the tensor's scale -> IQ4_NL rows (5 blocks of 18 bytes each)."""
+    x = fp8_e4m3_table()[raw.reshape(-1)] * np.float32(scale)
+    if not np.isfinite(x).all():
+        raise ConvertError("the FP8 table holds a non-finite value")
+    return iq4_nl(x)
 
 
 def fp8_rows_to_q8_0(raw: np.ndarray, scale: float) -> bytes:
@@ -985,7 +992,7 @@ def bounded_imap(pool, fn, jobs, depth: int):
 
 class PleFp8:
     """The PLE n-gram table of a checkpoint that stores it as FP8 shards (`...ngram_embedding.shard_K.weight`) with one
-    BF16 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
+    BF16 or F32 `...ngram_embedding.weight_scale`, as rows of `quant` (Q8_0 by default, IQ4_NL as the engine's own PLE rows
     are): values are code x scale, re-blocked per 32 values.  A release that consolidates its weight files spreads the
     shards over several of them; they are gathered by their index."""
 
@@ -998,7 +1005,7 @@ class PleFp8:
         if isinstance(paths, (str, pathlib.Path)):
             paths = [paths]
         self.paths, self.chunk_rows, self.quant = [pathlib.Path(p) for p in paths], chunk_rows, quant
-        stem, scale, found = None, None, {}
+        stem, scale, scale_dtype, found = None, None, None, {}
         for path in self.paths:
             head, base = read_safetensors_header(path)
             scales = [k for k in head if k.endswith("ngram_embedding.weight_scale")]
@@ -1006,12 +1013,16 @@ class PleFp8:
                 if scale is not None:
                     raise ConvertError(f"{path}: a second ngram_embedding.weight_scale")
                 sc = head[k]
-                if sc["dtype"] != "BF16" or sc["shape"] != [1]:
-                    raise ConvertError(f"{path}: the PLE scale is not one BF16 value")
+                if sc["dtype"] not in ("BF16", "F32") or sc["shape"] != [1]:
+                    raise ConvertError(f"{path}: the PLE scale is not one BF16 or F32 value")
+                scale_dtype = sc["dtype"]
                 with open(path, "rb") as f:
                     f.seek(base + sc["data_offsets"][0])
-                    u = np.frombuffer(f.read(2), dtype="<u2").astype(np.uint32) << 16
-                scale = float(u.view(np.float32)[0])
+                    if sc["dtype"] == "F32":   # Model Optimizer's exports
+                        scale = float(np.frombuffer(f.read(4), dtype="<f4")[0])
+                    else:
+                        u = np.frombuffer(f.read(2), dtype="<u2").astype(np.uint32) << 16
+                        scale = float(u.view(np.float32)[0])
                 stem = k[:-len("weight_scale")]
             if stem is None:      # a file with shards but the scale in another file: its own prefix
                 heads = [k for k in head if "ngram_embedding.shard_" in k]
@@ -1033,13 +1044,15 @@ class PleFp8:
         if missing:
             raise ConvertError(f"the PLE table lacks shards {missing[:8]} of {max(found) + 1}")
         self.scale = scale
+        self.scale_dtype = scale_dtype
         self.shards = [found[i] for i in range(max(found) + 1)]
         self.rows = sum(r for _, _, r in self.shards)
         self.row_bytes = dim // 32 * PLE_ROW_BLOCK_BYTES[quant]
         self.type_name, self.type_id = PLE_TYPES[quant]
         self.nbytes = self.rows * self.row_bytes
-        self.conversion = {"src_type": "F8_E4M3", "dst_type": "Q8_0",
-                           "method": "fp8 code x per-tensor BF16 scale, Q8_0 blocks of 32 (ggml reference rounding)",
+        self.conversion = {"src_type": "F8_E4M3", "dst_type": self.type_name, "scale_dtype": self.scale_dtype,
+                           "method": f"fp8 code x per-tensor {self.scale_dtype} scale, {self.type_name} "
+                                     f"{PLE_FP8_METHOD[quant]}",
                            "scale": self.scale}
 
     def jobs(self):

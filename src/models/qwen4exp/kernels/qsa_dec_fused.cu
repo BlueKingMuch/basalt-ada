@@ -9,6 +9,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 

@@ -1,4 +1,4 @@
-// src/program/serve/prompt_handles.cpp - prompts held by handle, and what the idle slots hold of them (--batch).
+// src/program/serve/prompt_handles.cpp - prompts held by handle, and what the idle slots hold of them (the slots).
 #include "prefix_anchor.hpp"
 #include "prompt_parts.hpp"
 #include "state.hpp"

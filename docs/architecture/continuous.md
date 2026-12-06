@@ -18,7 +18,7 @@ one. It builds on [batched decoding](batching.md): the rounds, the driver and th
   one allocation granule for every granule's worth of positions, not one granule of every cache. A running slot costs its
   region and one granule.
 - **No slot count.** A model whose slots come from its pool returns its most slots from `ModelAdapter::pool_slots` and takes
-  no slot count (it refuses `--batch`, the server's `parallel`). The engine makes up to that many slots, `--max-running` capping
+  no slot count. The engine makes up to that many slots, `--max-running` capping
   them (vLLM's `max_num_seqs`), on one card or several alike, while the pool still holds one conversation of the whole context:
   single-stream context never shrinks for slots. Requests past the slots, or past the pool, queue. A slot's own memory comes
   from the pool when it first holds a position, never at start, so a start's placement (the expert tiers, the RAM floor) is the
@@ -106,8 +106,11 @@ These are the limits a model states today, and why:
 | Qwen3.8-27B with a peer | reads alone (`prefill_window_rows` 0) | the prompt split reads a whole prompt as a pipeline over both cards (two chunks in flight); a grid chunk a call leaves the second card idle |
 | Qwen3.8-27B layer split | no pool: `--max-running N` slots, each with the whole context | each card's sessions hold their own layers' cells; the pool is one card's |
 | Inkling 2 Mini on two cards | reads alone | under a peer a chunk's rows cross to the second card beside the windows' own; the split reads its chunks as a pipeline |
+| Hy4-flash | windows of 64 rows (`batch_rows`); reads alone (`reads_beside` false, `prefill_window_rows` 0) | a window of more rows than a session's own (8) runs on the card's wide buffers, its products in tiles of 8 columns (each row bitwise what it is alone) and its experts asked of the tier once for all its rows (`start_cpu_rows`, `fetch_rows`); the prompt path lends the expert tier and the CPU pool that the windows use |
+| Hy4-flash | a batch window's graphs keyed by a row bucket (multiples of 8) | its layers' graphs are the card's, shared by every slot; the rows past a window's own run the graphs' row-wise kernels and are never read |
 | Qwen3.8-Flash-Next | windows of 64 rows (`batch_rows`); a window of more than 12 rows plans its experts on the host | the device-planned MoE tail (`dec_moe`) holds 12 rows (`kDmCap` entries, one thread an entry); the kernels of 8 columns (`hc_fused`, `dense_tc`, the heads) run a wider window in tiles of 8, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next | reads alone (`reads_beside` false) | the prompt path lends the expert cache's tail and the CPU pool, which the windows use; a peer's prompt split reads a whole part as a pipeline over both cards, which a grid cut for windows between its chunks would restart a chunk at a time (not tried: a decoder waits for a long read) |
+| Qwen4-35B-A3B | windows of 64 rows, as Flash-Next | its hyper-connection reads (`hc8`, at the 2048 widths) run a wider window in tiles of 8 rows, each row bitwise what it is alone |
 | Qwen3.8-Flash-Next, `--kv` q4_0, nvfp4, k8v4 or k8v5 | every slot runs the verifier's solo windows, the slots taking turns (`batch_rows` 0, no `init_slots`) | the segment attention of batch windows reads unrotated INT8 or resident FP16 K/V; the rotated 4-bit and K8Vx formats have no such kernel yet, so their rounds are one window a slot, not one window for the round |
 | Qwen3.8-Flash-Next, `--kv-resident`, `--vram-elastic`, `--gpu-mode split` or a context the elastic base covers | no pool: one slot, `--max-running N` gives N, each holding its whole context (or its resident K/V budget) | the elastic KV maps cells from a shared pool; a resident budget is a fixed per-slot K/V window, and a layer split carves each card's sessions whole |
 
@@ -166,10 +169,8 @@ worth its cost only where a window's row is cheap next to the drafter's pass; on
 experts' bytes a row and whose drafter runs one slot at a time, mid-size rounds run without drafts. A model whose windows' bits
 depend on its drafter having seen every window keeps the default.
 
-Whether a round runs every ready slot or one of them while the others wait is measured the same way (`SerialPolicy`), so a
-batched round is never slower than serving its slots in turn: the slot served keeps its turn while it runs (its solo windows
-stay bound), else the one that started first takes it. Rows of different conversations share few routed experts, so on an offloaded
-MoE a lone slot's window with its full drafts can give more tokens a ms than a batch of a few slots.
+Every round runs every ready slot (vLLM's scheduler): each live slot gets a row before any slot gets draft rows, and no
+slot waits for another's turn.
 
 ## The hooks a model provides
 
@@ -180,7 +181,7 @@ MoE a lone slot's window with its full drafts can give more tokens a ms than a b
 | `running_state(pos, save, rs)`, `running_restored(pos, head)` | the recurrent state's checkpoints |
 | `prefill_window_rows()`, `prefill_beside_rows()`, `prefill_chunk(r)` with `r.beside` | the canonical grid, the shortest chunk read beside windows, and reads beside windows |
 | `batch_rows()`, `round_rows(slots)`, `ModelAdapter::max_slots()` | the rows a batch window holds, the draft rows a round of that many slots fills, the most slots |
-| `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) or one slot while the others wait (`SerialPolicy`) where that measured more tokens a ms |
+| `measured_rounds()` | true when the engine cuts a round into groups by measured cost (`GroupPolicy`) and lets it run one row a slot (`SpecPolicy`) where that measured more tokens a ms |
 | `BatchSession` hooks (`batch_stage`, `batch_forward`, ...) | the decode rows, as in [batched decoding](batching.md) |
 | `round_begin(slots)` | the model's work before a round's windows (an adaptive tier follows what the slots route); runs also when a model's rounds are sequential windows (`batch_rows` 0) |
 | `slot_logit_bias()` | true when each slot's own `logit_bias` applies to its windows (Flash-Next with slots that take turns) |

@@ -21,14 +21,20 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         const core::WeightRef *wg = need(v, "ffn_gate.weight", err), *wu = need(v, "ffn_up.weight", err),
                               *wd = need(v, "ffn_down.weight", err);
         if (!wg || !wu || !wd) return false;
-        if (native_proj2(m.gemm, wg, wu, m.mixed_h, m.sgate, T, 2 * g.n_ff)) {
-            swiglu_pair_strided(m.sgate, m.sh_h, T, m.cs, g.n_ff);
-        } else {
-            if (!native_proj(m.gemm, wg, m.mixed_h, m.sgate, T, v.name("ffn_gate.weight"), err)) return false;
-            if (!native_proj(m.gemm, wu, m.mixed_h, m.sup, T, v.name("ffn_up.weight"), err)) return false;
-            swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs, g.n_ff);
+        const bool pair_ok = g.native_dense && wg->native_data != nullptr && wu->native_data != nullptr &&
+                             wg->ne0 == wu->ne0 &&
+                             m.gemm.native_bf16_pair(m.mixed_h, wg->native_type, wg->native_data, m.sgate, wg->ne1,
+                                                     wu->native_type, wu->native_data, m.sup, wu->ne1, T, wg->ne0);
+        if (!pair_ok &&
+            !dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"ffn_gate.weight", wg, m.sgate}, {"ffn_up.weight", wu, m.sup}},
+                        err, i8::Epilogue::StoreBF16))
+            return false;
+        if (!g.native_dense) {
+            swiglu_pair_i8(m.sgate, m.sup, m.gemm.i8_plane(), T, m.cs, g.n_ff);
+            return dense_proj(m.gemm, false, v, nullptr, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
         }
-        return native_proj(m.gemm, wd, m.sh_h, m.bo, T, v.name("ffn_down.weight"), err);
+        swiglu_pair_f16(m.sgate, m.sup, m.sgate, T, g.n_ff, m.cs);   // native GGUF blocks: the FP16 rows of the product
+        return dense_proj(m.gemm, true, v, m.sgate, T, {{"ffn_down.weight", wd, m.bo}}, err, i8::Epilogue::StoreBF16);
     }
     // ======================= MoE =======================
     const core::WeightRef *wr = need(v, "ffn_gate_inp.weight", err),
@@ -39,7 +45,16 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
     if (!wr || !wgi || !wsg || !wsu || !wsd) return false;
     prof.mark(m.cs, kProfMoeRoute);
     const int64_t ne = m.g->n_expert;
-    if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) return false;
+    // the router and the shared expert's scalar gate read the same rows: one launch when both are resident BF16
+    const bool gate_with_router = wr->i8 == nullptr && wr->kind == core::WeightKind::Bf16InF32 && wr->data &&
+                                  wgi->kind == core::WeightKind::Bf16InF32 && wgi->data && wr->ne0 == wgi->ne0;
+    if (gate_with_router) {
+        const Gemm::BF16Seg segs[2] = {{(const uint16_t*) wr->data, m.logits, wr->ne1 > 0 ? wr->ne1 : 1, 0},
+                                       {(const uint16_t*) wgi->data, m.sg, 1, 1}};
+        m.gemm.bf16_multi(m.mixed_bf, segs, 2, T, wr->ne0);
+    } else if (!bf16_proj(m.gemm, wr, m.mixed_bf, m.logits, T, v.name("ffn_gate_inp.weight"), err)) {
+        return false;
+    }
     route(m.logits, m.ids, m.w, T, ne, K, m.cs, m.g->norm_topk);
     if (m.hist_on) route_count(m.ids, T * K, m.hist + l * ne, (int) ne, m.cs);
     if (!publish_route(l)) return false;
@@ -54,7 +69,7 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         }
     }
     prof.mark(m.cs, kProfMoeShexp);
-    if (!shared_expert(v, wgi, wsg, wsu, wsd)) return false;
+    if (!shared_expert(v, wgi, wsg, wsu, wsd, gate_with_router)) return false;
     prof.mark(m.cs, kProfMoeExp);
     Experts experts(*this, l);
     return experts.execute();

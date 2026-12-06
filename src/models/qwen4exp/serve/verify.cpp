@@ -61,14 +61,7 @@ int QfnEngine::init_verify() {
     // two stages, the drafter and one conversation at a time: windows are pipelined over two chains of verifiers
     pipe_on = pipe_want && n_stages == 2;
     const int solo_max_t = std::min(std::max(o.spec, 2), basalt::kernels::kVerifySegMaxT);
-    const bool full_vram = xcache.slots() >= g.n_layers * g.n_expert && stages.empty();
-    const int win_max_t = o.batch > 0
-        ? (full_vram
-               ? std::min(basalt::kernels::kVerifyMaxT,
-                          std::max({basalt::kernels::kVerifyDmMaxT, solo_max_t * std::min(o.batch, 8),
-                                    std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}))
-               : std::max({basalt::kernels::kVerifyDmMaxT, solo_max_t, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2}))
-        : solo_max_t;
+    const int win_max_t = basalt::models::qwen4exp::window_rows(o);
 
     if (n_stages > 1) {
         const size_t hb = (size_t) basalt::kernels::kVerifyMaxT *
@@ -92,7 +85,6 @@ int QfnEngine::init_verify() {
         for (int st = 0; st < n_stages; ++st) {
             stage_ver(st).set_route_tail_skip(o.route.tail_skip);
             stage_ver(st).set_route_prior(o.route.prior);
-            stage_ver(st).set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
             stage_ver(st).set_solo_max_t(solo_max_t);
             stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                     st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
@@ -141,6 +133,8 @@ int QfnEngine::init_verify() {
             gs.ver_b.set_route_tail_skip(o.route.tail_skip);
             ver_b.set_route_prior(o.route.prior);
             gs.ver_b.set_route_prior(o.route.prior);
+            ver_b.set_solo_max_t(solo_max_t);
+            gs.ver_b.set_solo_max_t(solo_max_t);
             ver_b.set_stage(0, split_at[0], nullptr, hand_b);
             gs.ver_b.set_stage(split_at[0], -1, hand_b, nullptr);
             ver.set_pipelined(pair_snap);
@@ -154,11 +148,7 @@ int QfnEngine::init_verify() {
             vs.slot_off = gs.cache.slot_offsets();
             vs.n_slots = gs.cache.slots();
             if (!fixed_experts(vs, gs.dev)) return 1;
-            ver_b.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
-            gs.ver_b.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
-            ver_b.set_solo_max_t(solo_max_t);
-            gs.ver_b.set_solo_max_t(solo_max_t);
-            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, solo_max_t, err)) {
+            if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_max_t, err)) {
                 basalt::log::error("basalt serve", "pipelined windows, stage 2: %s", err.c_str());
                 return 1;
             }
@@ -175,33 +165,24 @@ int QfnEngine::init_verify() {
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
     ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
-    ver.set_elastic_experts(xcache.segmented());
+    ver.set_elastic_experts((kv_floor > 0 && stages.empty()) || xcache.segmented());
     ver.set_solo_max_t(solo_max_t);
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
         if (xpe->valid()) ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     ver.set_link_gbps(main_link_gbps);
-    ver.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
-    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err)) {
+    if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err) ||
+        (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
+        (df_on && !dflash2.bind(&native_head, n_vocab, err))) {
         basalt::log::error("basalt serve", "%s", err.c_str());
         return 1;
     }
-    if (mtp_on) {
-        if (mtp.is_dflash2()) mtp.set_ver_tap(ver.df2_tap(), ver.df2_tap_stride_rows());
-        if (!mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) {
-            basalt::log::error("basalt serve", "%s", err.c_str());
-            return 1;
-        }
-        if (mtp.is_dflash2()) {
-            sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap(), mtp.dflash2()->targets());
-            if (multi_gpu && !stages.empty())
-                stages.back()->sp.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap(),
-                                              mtp.dflash2()->targets());
-        }
+    if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
+        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
+        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
     }
-    if (pipe_on) ver_b.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
-    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, solo_max_t, err)) {
+    if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
     }
@@ -215,7 +196,7 @@ int QfnEngine::init_verify() {
             const basalt::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
             if (o.vision) vk.set_mrope_stride(mrope_cells());
             if (!vk.init_slots(ptrs, err)) {
-                basalt::log::error("basalt serve", "--batch, stage %zu: %s", k + 1, err.c_str());
+                basalt::log::error("basalt serve", "slots, stage %zu: %s", k + 1, err.c_str());
                 return 1;
             }
         }
@@ -233,8 +214,7 @@ int QfnEngine::init_verify() {
 int QfnEngine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
-    // every solo window width's graph is captured before READY, not by the first request that needs it; a lone request in
-    // another slot session updates the shared solo graphs in place (cudaGraphExecUpdate) instead of keeping a copy per slot
+    // every solo window width's graph is captured before READY, not by the first request that needs it
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;

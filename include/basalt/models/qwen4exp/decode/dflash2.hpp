@@ -1,284 +1,270 @@
+// include/basalt/models/qwen4exp/decode/dflash2.hpp - the DFlash 2 block drafter on the GPU (either the pack's
+// `dflash2` section with meta.dflash2, or an external `--dflash2 FILE` `BSLTDF2\x01` sidecar).
+//
+// Its context is the target: for a few target layers (the taps), the next layer's block input (the hyper-connection
+// read's mixed rows, before attention), per position, projected (fc over the taps side by side), normed (hidden_norm)
+// and, per drafter layer, keyed (k_proj, k_norm, RoPE) and valued (v_proj) into that layer's ring of `window`
+// positions.  A draft is one block of `block` rows at the positions pos .. pos + block - 1: the target's embedding of
+// the anchor (the token at pos), then of the mask token.  Each sliding-window layer wraps its attention and its SwiGLU
+// MLP in a two-tap grouped dynamic convolution along the block's rows (prepare on the normed input, finish on the
+// sublayer's output); the attention reads the context and the block's own keys, causal over the block when the drafter
+// is.  Rows 1 .. block - 1, normed (norm), are scored by the target's head: their top candidates (with the pack's int8 head, its
+// 16 best rows per column on tensor cores without the logits, head_topk.hpp; the selector's softmax over a row's
+// candidates does not change with the row's log-sum-exp, so their raw scores stand for their log probabilities), and the
+// selector's rank-`rank` bilinear walk (candidate_path) picks one path through them, each draft with its chance.
+//
+// Projections run on the window gemm as stored: BF16 as in the checkpoint, or rounded by the converter (Q8_0 read as Q8
+// planes, or NVFP4 planes); drafts only, every draft is verified exactly.  The head is the target's own.  With the
+// pack's draft vocabulary (its mtp/draft_vocab: the base tier) the int8 head scores only the listed tokens' rows and
+// kCtxRows context rows, read from the target's head through an id map: the context rows hold the tokens the list lacks
+// that the conversations used (each draft's anchor, a prompt's latest ones), the oldest replaced first.  One ring set
+// per session (a batch slot or the main sequence).  Every call runs on the stream it is given.
 #pragma once
-// include/basalt/models/qwen4exp/decode/dflash2.hpp - Qwen3.8-Flash-Next DFlash 2 block-diffusion speculative drafter.
+
+#include "basalt/kernels/q8_mma.hpp"
 
 #include "basalt/core/model_file.hpp"
-#include "basalt/models/qwen4exp/kernels/dflash2_kernels.hpp"
+#include "basalt/kernels/window_gemm.hpp"
+#include "basalt/models/qwen4exp/decode/dflash2_vocab.hpp"
+#include "basalt/models/qwen4exp/decode/layout.hpp"
 
-#include <array>
-#include <cstddef>
+#include <algorithm>
+#include <cuda_runtime.h>
+
 #include <cstdint>
-#include <deque>
 #include <functional>
-#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
-struct CUevent_st;
-using cudaEvent_t = CUevent_st*;
-struct CUgraphExec_st;
-using cudaGraphExec_t = CUgraphExec_st*;
-struct CUstream_st;
-using cudaStream_t = CUstream_st*;
-
 namespace basalt::core {
+
 class LoadPlan;
-struct ModelGeometry;
 class NativeHead;
-class WeightTable;
 struct MtpSeqReq;
 struct SessionState;
+class WeightTable;
+
+struct Dflash2Config {
+    int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
+    int rank = 0, top_k = 0;
+    bool causal = false;
+    float theta = 0.0f, eps = 1e-6f;
+    std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
+    /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.
+    static bool from_meta(const Json& meta, const ModelGeometry& g, uint64_t section_bytes, Dflash2Config& out,
+                          std::string& err);
+    /// Reads a standalone `BSLTDF2\x01` sidecar header (or attached `BSLTDF2\x01` section) when `section` begins with
+    /// that magic, else `meta.dflash2`; sets `weight_bytes` to the payload bytes `load` places on the device.
+    static bool from_source(const FileRange& section, const Json& meta, const ModelGeometry& g, Dflash2Config& out,
+                            uint64_t& weight_bytes, std::string& err);
+};
+
+class Dflash2Drafter {
+public:
+    Dflash2Drafter() = default;
+    ~Dflash2Drafter();
+    Dflash2Drafter(const Dflash2Drafter&) = delete;
+    Dflash2Drafter& operator=(const Dflash2Drafter&) = delete;
+
+    /// The bytes `load` and `bind` place on the device for `sessions` ring sets (weights, rings, scratch, the head's
+    /// top-k or logprobs scratch for a head of `head_bytes`).
+    static uint64_t plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
+                               uint64_t head_bytes);
+    /// Reads the section's (or `BSLTDF2\x01` file's) weights to the current device and allocates `sessions` ring sets;
+    /// `vocab`: the draft vocabulary (int32 ids), empty for none.
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// The target's head (int8 rows, Q8_0 bit planes, Q6_K vhead, or GGUF blocks the native MMVQ takes) and its vocabulary.
+    bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
+    void note_prompt(const int32_t* ids, int64_t n);
+    /// Session ring bounds for new / restored / forked conversations.
+    void zero_session(int sess);
+    void restore_session(int sess, int64_t pos);
+    bool copy_session(int from, int to, std::string& err);
+
+    bool on() const { return w_ != nullptr; }
+    const Dflash2Config& config() const { return c_; }
+    int drafts() const { return c_.block - 1; }
+
+    /// The taps: [kTapRows][targets][n_embd] fp32 on the device, one set a lane: lane 0 the windows' (the serving thread's
+    /// drafts), lane 1 the prompt reads' (a read may run beside other slots' windows).  Row r's tap of target slot k is at
+    /// taps(lane) + (r * targets + k) * n_embd.
+    static constexpr int kTapRows = 2048;
+    float* taps(int lane) const { return lane_[lane].taps; }
+    int64_t tap_ld() const { return (int64_t) c_.targets.size() * n_embd_; }
+    /// The tap slot that reads completed layer `l`, or -1.
+    int tap_slot(int64_t l) const;
+
+    /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
+    /// drafter's own stream and returns once it has run.
+    bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
+    /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
+    /// same as `commit` slot by slot), then each slot's rows into its rings.
+    bool commit_window(const int* sess, const int* row0, const int* n, const int64_t* pos, int count, cudaStream_t s,
+                       std::string& err);
+    /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
+    bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
+    /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
+    int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
+    /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
+    /// from anchor[i] at pos[i] takes rows [i * block, +block) of its pass's projections, its own rings in the attention.
+    /// Every pass's drafts land in their own part of pinned memory, read by `take_batch` once `s` has run: the host
+    /// never waits between passes.
+    static constexpr int kBatchSlots = 64;
+    /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
+    static constexpr int kPassRows = 320;
+    int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
+    bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
+    /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
+    /// first call syncs `s`.
+    int take_batch(int i, cudaStream_t s, int32_t* ids, float* conf, int max_n);
+
+    double ms_draft = 0;
+    int64_t rounds = 0;
+
+private:
+    /// A projection as the window gemm reads it: BF16 rows, Q8 planes or NVFP4 planes (`scale` its FP32 multiplier).
+    struct Mat {
+        const uint8_t* w = nullptr;
+        const float* scale = nullptr;
+        kernels::wgemm::Format fmt = kernels::wgemm::Format::Bf16;
+    };
+    struct Layer {
+        Mat q, k, v, o, gate, up, down, conv_a, conv_f;
+        float *attn_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr, *base_a = nullptr, *base_f = nullptr;
+    };
+    struct Ring { uint16_t *k = nullptr, *v = nullptr; };
+    // many rows of a Q8 projection take q8_mma.hpp's tiles, picked from `table`
+    void gemm(const Mat* const* w, const int64_t* rows, float* const* y, int n, int64_t K, const void* act, int T,
+              const kernels::wgemm::Workspace& ws, cudaStream_t s,
+              kernels::q8mma::Table table = kernels::q8mma::Table::Split) const;
+    void* dev(size_t bytes, bool& ok);
+    bool load_bsltdf2(const FileRange& section, const ModelGeometry& g, uint64_t& data_offset, uint64_t& payload_bytes,
+                      Json& root, std::string& err);
+    /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
+    bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
+                    std::string& err);
+
+    Dflash2Config c_;
+    int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
+    std::vector<void*> allocs_;
+    uint8_t* w_ = nullptr;   // the section's bytes on the device
+    Mat fc_, sel_h_;
+    const uint16_t *pred_ = nullptr, *succ_ = nullptr;
+    float *hidden_norm_ = nullptr, *norm_ = nullptr;
+    std::vector<Layer> L_;
+    std::vector<std::vector<Ring>> rings_;   // [session][layer]
+    std::vector<int64_t> min_pos_;           // [session] earliest valid position in ring after unparked restore
+    const NativeHead* head_ = nullptr;
+    // scratch: a lane's taps and commit buffers, lane 0's also the draft's
+    struct Lane {
+        float* taps = nullptr;
+        void* act = nullptr;   // bf16 rows for the window gemm, up to kTapRows x (targets * n_embd)
+        float *ctx = nullptr, *kb = nullptr, *vb = nullptr;
+        int32_t* pos3 = nullptr;
+        int32_t* h_pos = nullptr;   // pinned, a ring of kStages * kTapRows rows: the commits between two syncs fit in it
+        int64_t at = 0;
+        kernels::wgemm::Workspace ws;
+    };
+    static constexpr int kStages = 4;
+    Lane lane_[2];
+    cudaStream_t own_ = nullptr;   // lane 1's stream
+    void* act_ = nullptr;
+    void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
+    float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
+    float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
+    float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
+    float* selh_ = nullptr;
+    float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
+    bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
+    float* pairs_ = nullptr;    // candidate_path's pair scores
+    void* hq_ = nullptr;
+    void* vhead_scr_ = nullptr; // Q6_K two-stage vhead scratch when NativeHead holds vproxy()
+    bool exact_head_ = false;
+    void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
+    const int8_t* i8_codes_ = nullptr;
+    const float* i8_scales_ = nullptr;
+    // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
+    bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
+    FileRange vocab_;
+    int32_t* map_ = nullptr;
+    int64_t n_base_ = 0, n_rows_ = 0;   ///< listed tokens, and the positions the head scores (a multiple of 128)
+    Dflash2CtxRows ctx_;                ///< guarded by ctx_mu_ (prompt reads note into it beside the drafts)
+    std::mutex ctx_mu_;
+    int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
+    cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
+    bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
+    int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
+    int64_t sel_rows_ = 0;
+    float* conf_ = nullptr;
+    int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
+    float* h_conf_ = nullptr;
+    int64_t att_cells_ = 0;
+    int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    bool batch_synced_ = true;
+};
+
 }  // namespace basalt::core
 
 namespace basalt::models::qwen4exp {
 
-struct Dflash2Meta {
-    int n_layers = 5;
-    int block_size = kDf2Block;
-    int32_t mask_token_id = 248077;
-    std::vector<int> targets;
-    int conv_kernel = 2;
-    int conv_group = kDf2ConvGroup;
-    int selector_rank = kDf2Rank;
-    int selector_top_k = kDf2TopK;
-    float logit_softcap = 0.0f;
-    int64_t sliding_window = 2048;
-    int n_head = kDf2Heads;
-    int n_head_kv = kDf2KvHeads;
-    int head_dim = kDf2HeadDim;
-    int hidden_size = kDf2Width;
-    int ffn_length = kDf2FFN;
-    int64_t vocab_size = 248320;
-    float rope_freq_base = 10000.0f;
-    float rms_eps = 1e-6f;
-    uint64_t data_offset = 0;
+inline constexpr int kDf2Targets = 5;
 
-    int q_dim() const { return n_head * head_dim; }
-    int kv_dim() const { return n_head_kv * head_dim; }
-    int conv_groups() const { return hidden_size / conv_group; }
-    int dyn_dim() const { return 4 * conv_groups(); }
-
-    struct TensorInfo {
-        std::string dtype;
-        std::vector<int64_t> shape;
-        uint64_t offset = 0;
-        uint64_t bytes = 0;
-    };
-    std::vector<std::pair<std::string, TensorInfo>> tensors;
-};
-
+/// Legacy stub kept only so untouched MtpDrafter translation units (`df2_`) compile cleanly; runtime DFlash 2 runs
+/// directly through `basalt::core::Dflash2Drafter`.
 class QwenDflash2 {
 public:
     QwenDflash2() = default;
-    ~QwenDflash2();
+    ~QwenDflash2() = default;
     QwenDflash2(const QwenDflash2&) = delete;
     QwenDflash2& operator=(const QwenDflash2&) = delete;
 
-    static bool plan_bytes(const basalt::core::FileRange& range, int n_stores, uint64_t& out, std::string& err);
-
-    void set_stores(int n) { n_stores_ = std::max(0, n); }
-    int main_store() const { return n_stores_; }
-    void set_prompt_len(int64_t n) { prompt_len_ = n; }
-    void set_max_drafts(int k) { max_drafts_ = k; }
-    void set_cum_th(float th) { cum_th_ = th; }
-    void set_ple_session(basalt::core::SessionState* s) { ple_ss_ = s; }
-    void set_launch_hook(std::function<void()> fn) { launch_hook_ = std::move(fn); }
-    void set_ver_tap(const float* tap, int64_t stride_rows) { ver_tap_ = tap; ver_tap_stride_ = stride_rows; }
-
-    bool load(const basalt::core::FileRange& range, const basalt::core::ModelGeometry& g, int max_t,
-              basalt::core::LoadPlan& reads, std::string& err, int64_t window = 2048);
-    bool finish(std::string& err);
-    uint64_t bind_bytes(int head_type, int64_t n_vocab) const;
-    bool bind(const basalt::core::WeightTable& wt, const basalt::core::NativeHead* head, std::string& err);
-    bool prewarm(std::string& err);
-
-    void begin_request(const int64_t* prompt, int64_t n);
-    void kv_restore(int64_t upto);
-    void wrote(int64_t lo, int64_t hi);
-    int64_t main_lo() const;
-    int64_t main_hi() const;
-    void park_store(int store_id, const int32_t* ids, int64_t n);
-    void restore_parked(const int32_t* ids, int64_t upto);
-    int64_t first_needed() const;
-    int device() const { return device_; }
-    uint64_t vram_bytes() const { return vram_; }
-    cudaEvent_t done_event();
-    bool idle(std::string& err);
-
-    // Prefill helper: packs & commits BF16 tap rows accumulated for trailing prompt tokens.
-    uint16_t* prefill_tap_bf16() const { return pf_tap_bf16_; }
-    int64_t prefill_tap_cap() const { return ring_cap_; }
-    int64_t sliding_window() const { return meta_.sliding_window; }
-    int hidden_size() const { return meta_.hidden_size; }
-    const std::vector<int>& targets() const { return meta_.targets; }
-    bool commit_prefill_bf16(int row_off, int rows, int64_t cell0, std::string& err);
-    bool prefill_ver_rows(int rows, int64_t cell0, std::string& err);
-
-    // Solo drafting: commits a+1 kept verify rows from `ver_tap_` at [p .. p+a], then drafts up to n_want tokens.
-    bool draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err, float* probs,
-               int* n_drafts);
-    bool draft_first(int T, int32_t token, int64_t cell, int32_t* drafts, std::string& err, float* probs, int* n_drafts);
-
-    // Batched stores & lockstep block drafting:
-    bool copy_store(int from, int to, int64_t cells, std::string& err);
-    bool draft_seqs(basalt::core::MtpSeqReq* reqs, int count, std::string& err);
-    bool catch_up(int id, int row0, int rows, int64_t cell0, std::string& err);
-
-private:
-    struct LayerWeights {
-        void* conv_a = nullptr;    // Q8 planes [dyn_dim, hidden_size]
-        void* conv_f = nullptr;    // Q8 planes [dyn_dim, hidden_size]
-        float* base_a = nullptr;   // F32 [2, 2, hidden_size]
-        float* base_f = nullptr;   // F32 [2, 2, hidden_size]
-        float* attn_norm = nullptr;
-        float* post_norm = nullptr;
-        float* q_norm = nullptr;
-        float* k_norm = nullptr;
-        void* wq = nullptr;        // NVFP4 (or Q8)
-        void* wk = nullptr;
-        void* wv = nullptr;
-        void* wo = nullptr;
-        void* gate = nullptr;
-        void* up = nullptr;
-        void* down = nullptr;
-        float* fp4_scale = nullptr;  // [7] (q, k, v, o, gate, up, down)
-    };
-
-    struct Store {
-        struct LayerKv {
-            uint16_t* k = nullptr;
-            uint16_t* v = nullptr;
-        };
-        std::vector<LayerKv> layers;
-        int64_t lo = 0;
-        int64_t hi = 0;
-    };
-
-    struct StagePlan;
-
-    void note_store(int id, int64_t pos0, int rows);
-    void window_range(int id, int64_t pos, int64_t& win, bool& block_win) const;
-    bool ensure_vhead_scratch(int head_type, std::string& err);
-    void run_head_and_select(int count, int n_drafts, int max_n, void* stream);
-    void solo_commit_rows(int id, int row0, int rows, int64_t pos0, void* stream, int pos_off = 0);
-    void solo_stage(int k, int n, int store_id, int64_t pos, void* stream);
-    void solo_forward(int n, int store_id, void* stream);
-    bool solo_graph(int n, int store_id, void* stream);
-
-    Dflash2Meta meta_;
-    int device_ = 0;
-    int max_t_ = 8;
-    int max_drafts_ = kDf2Drafts;
-    float cum_th_ = -1.0f;
-    basalt::core::SessionState* ple_ss_ = nullptr;
-    int n_stores_ = 0;
-    int64_t prompt_len_ = 0;
-    int64_t ring_cap_ = 0;
-    int64_t n_vocab_ = 0;
-    uint64_t vram_ = 0;
-    bool q8_backbone_ = false;
-    bool graphs_ = true;
-
-    const basalt::core::WeightTable* wt_ = nullptr;
-    const basalt::core::NativeHead* head_ = nullptr;
-    const float* ver_tap_ = nullptr;
-    int64_t ver_tap_stride_ = 0;
-    std::function<void()> launch_hook_;
-    void run_launch_hook() {
-        if (launch_hook_) {
-            auto f = std::move(launch_hook_);
-            launch_hook_ = nullptr;
-            f();
-        }
+    static bool plan_bytes(const core::FileRange&, int, uint64_t& out, std::string&) { out = 0; return true; }
+    void set_stores(int) {}
+    void set_prompt_len(int64_t) {}
+    bool load(const core::FileRange&, const core::ModelGeometry&, int, core::LoadPlan&, std::string& err, int64_t = 2048) {
+        err = "dflash2: QwenDflash2 is superseded by basalt::core::Dflash2Drafter";
+        return false;
     }
-
-    cudaStream_t cs_ = nullptr;
-    cudaEvent_t ev_done_ = nullptr;
-
-    // Weights arena & temporary Q8 staging (freed after finish()).
-    void* weight_arena_ = nullptr;
-    void* tmp_arena_ = nullptr;
-    struct PendingQ8 {
-        void* src_q8 = nullptr;
-        void* dst_planes = nullptr;
-        int64_t rows = 0;
-        int64_t cols = 0;
-        float* fp4_scale = nullptr;
-        bool as_nvfp4 = false;
-    };
-    std::vector<PendingQ8> pending_q8_;
-    void* fc_q8_raw_ = nullptr;
-    void* fc_planes_ = nullptr;
-    float* hidden_norm_ = nullptr;
-    float* final_norm_ = nullptr;
-    void* sel_hidden_ = nullptr;   // BF16 [256, hidden_size]
-    void* sel_pred_ = nullptr;     // BF16 [n_vocab, 256]
-    void* sel_succ_ = nullptr;     // BF16 [n_vocab, 256]
-    float* mask_emb_ = nullptr;    // FP32 [hidden_size] gathered in bind()
-    std::vector<LayerWeights> layers_;
-
-    std::vector<Store> stores_;
-
-    // Execution scratch (allocated in bind()).
-    void* exec_arena_ = nullptr;
-    uint16_t* pf_tap_bf16_ = nullptr;  // [ring_cap_, 5 * hidden_size] BF16 for prefill tap
-    void* tap_bf16_ = nullptr;
-    float* c_raw_ = nullptr;
-    float* anchor_emb_ = nullptr;
-    float* x_ = nullptr;
-    float* xn_ = nullptr;
-    float* z_ = nullptr;
-    float* dyn_ = nullptr;
-    void* act_a_ = nullptr;
-    void* act_q_ = nullptr;
-    void* act_h_ = nullptr;
-    float* q_ = nullptr;
-    float* qr_ = nullptr;
-    float* kb_ = nullptr;
-    float* vb_ = nullptr;
-    float* attn_ = nullptr;
-    float* att_scr_ = nullptr;
-    int64_t att_cells_ = 0;
-    void* hq_ = nullptr;
-    float* logits_ = nullptr;
-    void* top_scr_ = nullptr;
-    size_t top_scr_bytes_ = 0;
-    void* vhead_scr_ = nullptr;
-    size_t vhead_scr_bytes_ = 0;
-    int head_type_scr_ = -1;
-    int32_t* cand_ = nullptr;
-    float* tail_lse_ = nullptr;
-    float* g_ = nullptr;
-    int32_t* meta_d_ = nullptr;
-    int32_t* meta_h_ = nullptr;
-    int32_t* pos_d_ = nullptr;
-    int32_t* pos_h_ = nullptr;
-    int32_t* ids_d_ = nullptr;
-    int32_t* ids_h_ = nullptr;
-    float* conf_d_ = nullptr;
-    float* conf_h_ = nullptr;
-    int32_t* meta_m_ = nullptr;
-    int32_t* pos_m_ = nullptr;
-    int32_t* ids_m_ = nullptr;
-    float* conf_m_ = nullptr;
-    void* ws_partial_ = nullptr;
-    int32_t* ws_tickets_ = nullptr;
-    size_t ws_partial_floats_ = 0;
-    size_t ws_tickets_n_ = 0;
-    int max_slots_ = 1;
-    int max_rows_ = 16;
-    int pos_cap_ = 0;
-
-    struct ParkedKv {
-        std::vector<int32_t> ids;
-        int64_t lo = 0;
-        int64_t hi = 0;
-        std::vector<uint8_t> k;
-        std::vector<uint8_t> v;
-    };
-    std::deque<ParkedKv> parked_;
-    size_t parked_bytes_ = 0;
-
-    std::vector<cudaGraphExec_t> g_solo_;
+    int device() const { return 0; }
+    uint64_t vram_bytes() const { return 0; }
+    void set_ver_tap(const float*, int64_t) {}
+    void set_cum_th(float) {}
+    void set_ple_session(core::SessionState*) {}
+    void set_max_drafts(int) {}
+    void set_launch_hook(std::function<void()>) {}
+    void wrote(int64_t, int64_t) {}
+    int64_t first_needed() const { return 0; }
+    bool idle(std::string&) { return true; }
+    bool finish(std::string&) { return true; }
+    uint64_t bind_bytes(int, int64_t) const { return 0; }
+    bool bind(const core::WeightTable&, const core::NativeHead*, std::string&) { return true; }
+    bool prewarm(std::string&) { return true; }
+    void begin_request(const int64_t*, int64_t) {}
+    void kv_restore(int64_t) {}
+    bool prefill_ver_rows(int, int64_t, std::string&) { return true; }
+    bool copy_store(int, int, int64_t, std::string&) { return true; }
+    cudaEvent_t done_event() { return nullptr; }
+    bool draft(int, const int32_t*, int64_t, int, int32_t*, std::string& err, float* = nullptr, int* = nullptr) {
+        err = "dflash2: inactive";
+        return false;
+    }
+    bool draft_first(int, int32_t, int64_t, int32_t*, std::string& err, float* = nullptr, int* = nullptr) {
+        err = "dflash2: inactive";
+        return false;
+    }
+    bool draft_seqs(core::MtpSeqReq*, int, std::string& err) {
+        err = "dflash2: inactive";
+        return false;
+    }
+    bool catch_up(int, int, int, int64_t, std::string&) { return true; }
+    bool commit_prefill_bf16(int, int, int64_t, std::string&) { return true; }
+    void restore_parked(const int32_t*, int64_t) {}
+    uint16_t* prefill_tap_bf16() const { return nullptr; }
+    int64_t prefill_tap_cap() const { return 0; }
+    std::vector<int> targets() const { return {}; }
 };
 
 }  // namespace basalt::models::qwen4exp

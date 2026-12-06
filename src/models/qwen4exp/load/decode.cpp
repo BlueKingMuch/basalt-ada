@@ -1,4 +1,3 @@
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -76,12 +75,10 @@ int decode(Context& context) {
         ver.set_cpu_warm(drive.d.pool, drive.d.src);
         ver.set_route_tail_skip(o.route.tail_skip);
         ver.set_route_prior(o.route.prior);
-        ver.set_df2_tap(mtp.is_dflash2(), mtp.is_dflash2() ? mtp.dflash2()->targets() : std::vector<int>{});
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             return fatal_start_error(err);
         }
         const bool use_mtp = !o.mtp.empty();
-        if (use_mtp && mtp.is_dflash2()) mtp.set_ver_tap(ver.df2_tap(), ver.df2_tap_stride_rows());
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             return fatal_start_error(err);
         }
@@ -218,7 +215,7 @@ int decode(Context& context) {
         int32_t x = (int32_t) tok;
         std::vector<int32_t> drafts((size_t) o.spec, 0);
         std::vector<float> dprob((size_t) o.spec, 1.0f);
-        basalt::core::DraftCumAdapt cum_adapt;
+        basalt::core::DraftCumAdapt cum_adapt(basalt::core::DraftCumTable::Mtp);
         std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
         // the first window is the last prompt token alone (it produces the first generated token and the MTP's
         // first cell)
@@ -247,7 +244,7 @@ int decode(Context& context) {
             int T = S_mtp;
             if (use_mtp) {
                 T = 1;
-                while (T < S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
+                while (T < S_mtp && cum_adapt.keep(dprob.data(), T - 1)) ++T;
             }
             if (first_window) T = 1;
             bool from_sfx = false;

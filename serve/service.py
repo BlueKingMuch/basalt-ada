@@ -16,8 +16,8 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import GPROMPT_KEY, REQUEST_KEY as GRAMMAR_KEY
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY
-from serve.frontend import (ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call, images_of,
-                            mark_think_literals, media_of, unmark_think_literals)
+from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, ends_in_a_quote, forced_call,
+                            images_of, mark_think_literals, media_of, unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -79,6 +79,7 @@ REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
 # Automatic answer room: thinking leaves the answer max(512, cap // 4) tokens, at most half the cap; a cap below
 # ANSWER_ROOM_MIN_CAP is too small to split and is left as it is.
+GREEDY_DROPS = ("presence_penalty", "frequency_penalty", "repetition_penalty", "penalty_last_n")  # defaults a greedy request skips
 ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 WRAP_SOFT_MAX = 32          # tokens a budget wrap that stops the engine softly may keep past the budget
@@ -114,7 +115,8 @@ class Service:
         return {"id": self.model, "object": "model", "created": int(self.started_at), "owned_by": "basalt",
                 "status": {"value": value},
                 "asleep": getattr(self.engine, "asleep", False) is True,
-                "meta": {"n_ctx": self.engine.max_context},
+                "meta": {"n_ctx": self.engine.max_context or getattr(self.engine, "known_ctx", 0)
+                         or getattr(self.engine, "configured_ctx", 0)},
                 "architecture": {"input_modalities": ["text", "image"] + (["video"] if self.video_on() else [])
                                  if self.vision is not None else ["text"],
                                  "output_modalities": ["text"]}}
@@ -127,7 +129,27 @@ class Service:
 
     @tok.setter
     def tok(self, value) -> None:
-        self._tok, self._literals, self._stop_ids = value, None, None
+        self._tok, self._literals, self._stop_ids, self._marks = value, None, None, None
+
+    @property
+    def marks(self) -> dict:
+        """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
+        if self._marks is None:
+            marks = {}
+            for tag in self.dialect.marked_controls:
+                ids = self.tok.encode(tag, parse_special=True)
+                if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
+                    raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
+                marks[ids[0]] = LITERAL_TAGS[tag]
+            self._marks = marks
+        return self._marks
+
+    def as_written(self, text: str) -> str:
+        """`text` as the reply parser reads the model's tokens of it (control tokens as their marks)."""
+        if not self.marks:
+            return text
+        detok = Detokenizer(self.tok, self.marks)
+        return "".join(detok.push(t) for t in self.tok.encode(text, parse_special=True))
 
     @property
     def stop_ids(self) -> set:
@@ -177,7 +199,7 @@ class Service:
         self.engine, self.model, self.vision = engine, model_name, vision
         # the tokenizer and the chat template may be `Lazy`: built by the first request that needs one (a start with
         # many models builds none), and so are the control texts read from the tokenizer
-        self._tok, self._template, self._literals = tokenizer, template, None
+        self._tok, self._template, self._literals, self._marks = tokenizer, template, None, None
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
@@ -234,6 +256,7 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.monitor = Monitor(self)
+        self.accounting = self
         self.live_lock = threading.Lock()               # one combined live line per LIVE_EVERY_S, whichever request is first
         self.live_at = 0.0
         # GPU sharing, all off by default: idle unload seconds, min free VRAM to load, a command run before loading
@@ -249,6 +272,14 @@ class Service:
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
+
+    def share_model_state(self, primary: Service) -> None:
+        """Share request bookkeeping across replicas of one model."""
+        self.accounting = primary
+        self.status_lock = primary.status_lock
+        self.history = primary.history
+        self.monitor = primary.monitor
+        self.request_ctx = primary.request_ctx
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -328,15 +359,43 @@ class Service:
             raise ValueError(f"reasoning_budget_tokens: expected a whole number (0 = none), not {value!r}")
         return value if value > 0 else None
 
-    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
-        """Limit thinking to leave answer space; an explicit non-positive request budget opts out."""
+    def with_defaults(self, sampling):
+        """The request's sampling with the server's defaults in the fields it leaves out. A greedy request
+        (temperature 0) takes no default penalty: its own penalties stay, a preset's would still move its argmax."""
+        if not self.sampling_defaults:
+            return sampling
+        req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
+        defaults = self.sampling_defaults
+        temp = req_values.get("temperature")
+        if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp == 0:
+            defaults = {k: v for k, v in defaults.items() if k not in GREEDY_DROPS}
+        return {**defaults, **req_values}
+
+    def answer_reserve(self, max_new: int) -> int:
+        """The tokens of a thinking reply's cap `max_new` kept for its answer (0: none)."""
         if self.answer_room == "auto":
             if max_new < ANSWER_ROOM_MIN_CAP:
-                return budget
-            reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
-        elif self.answer_room > 0:
-            reserve = min(self.answer_room, max_new - 1)       # thinking keeps at least one token
-        else:
+                return 0
+            return min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
+        if self.answer_room > 0:
+            return min(self.answer_room, max_new - 1)          # thinking keeps at least one token
+        return 0
+
+    def wrap_up_cost(self) -> int:
+        """The tokens of the wrap-up the server writes when thinking reaches its budget."""
+        return len(self.tok.encode(self.dialect.reasoning_wrap_up + self.dialect.answer_lead, parse_special=True)) \
+            if self.dialect.reasoning_wrap_up else 0
+
+    def wrap_up_fits(self, max_new: int) -> bool:
+        """Whether a cap `max_new` holds the wrap-up past its answer's reserve; a smaller cap closes the thinking with
+        the bare close."""
+        return max_new - self.answer_reserve(max_new) - self.wrap_up_cost() >= 1
+
+    def answer_budget(self, req, max_new: int, budget: int | None) -> int | None:
+        """Limit thinking to leave answer space; an explicit non-positive request budget opts out. The wrap-up written
+        at the limit is the thinking's: it comes out of the thinking's share, so the answer keeps its whole reserve."""
+        reserve = self.answer_reserve(max_new)
+        if not reserve:
             return budget
         request_budget = self.reasoning_budget(req, use_default=False)
         # None also means an absent field: distinguish it from an explicit opt-out.
@@ -347,6 +406,8 @@ class Service:
         if explicit and request_budget is None:
             return budget
         room = max_new - reserve
+        if self.wrap_up_fits(max_new):
+            room -= self.wrap_up_cost()
         if budget is None or budget > room:
             print(f"[server] thinking budget {room} tokens, output cap {max_new} (answer-room {self.answer_room})",
                   flush=True)
@@ -1083,6 +1144,7 @@ class Service:
 
     def metrics(self, include_slots: bool = False) -> dict:
         """GET /metrics: engine facts, live state, recent requests, hardware and speed history."""
+        account = self.accounting
         with self.status_lock:
             s = dict(self.status)
             if self.live_reqs:                          # parallel: the newest request
@@ -1090,10 +1152,10 @@ class Service:
             # parallel: generating while any slot decodes, though the newest request may still wait or read
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
-            totals = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+            totals = {"since": int(account.started_at), "requests": account.requests_done, **account.totals}
             from serve.totals import totals_with_cost
-            totals_with_cost(totals, self.cost_input_per_million, self.cost_output_per_million,
-                             self.cost_cache_write_per_million, self.cost_cache_hit_per_million)
+            totals_with_cost(totals, account.cost_input_per_million, account.cost_output_per_million,
+                             account.cost_cache_write_per_million, account.cost_cache_hit_per_million)
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -1157,7 +1219,14 @@ class Service:
     def prom_snapshot(self) -> dict:
         """Thread-safe snapshot of Prometheus counters and latency histograms."""
         with self.status_lock:
-            return self.prom.snapshot()
+            snap = self.accounting.prom.snapshot()
+        console = getattr(self.engine, "console", None)
+        if console is not None and hasattr(console, "prom_totals"):
+            snap.update(console.prom_totals())
+        ct = getattr(self.engine, "conversation_totals", None)
+        if isinstance(ct, dict):
+            snap["conversation_totals"] = dict(ct)
+        return snap
 
     def _drop_stale_best(self) -> None:
         """A best is a fact about the engine that produced it: a restarted engine (another model, other flags, a
@@ -1238,13 +1307,17 @@ class Service:
                 "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
-        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
-        (same prefix, cache kept) and follows as a short system turn right before it."""
+    def template_args(self, kwargs) -> dict:
+        """The request's template kwargs as the model's template takes them."""
         kwargs = self.minimal_off(kwargs)
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
-        kwargs = self.dialect.template_kwargs(kwargs)
+        return self.dialect.template_kwargs(kwargs)
+
+    def render_prompt(self, messages, tools, kwargs) -> str:
+        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
+        (same prefix, cache kept) and follows as a short system turn right before it."""
+        kwargs = self.template_args(kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -1258,14 +1331,20 @@ class Service:
         tail = "" if off else self.dialect.effort_turn.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
-    def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
-        """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
-        and control-token text inside messages are text; only the template's own are special."""
+    def render_text(self, messages, tools, kwargs) -> tuple[str, list, list]:
+        """(prompt, plain, cuts): the rendered prompt, the character spans in it where special-token text stays plain
+        text, and the offsets where tokenizing starts afresh. A template of segments (a model's own encoder) says both:
+        its data segments are text, and each segment is tokenized on its own as the model's tokenizer does. Otherwise
+        think tags and control-token text inside messages are text, only the template's own are special, and the
+        prompt is tokenized whole."""
+        segmented = getattr(self.template, "render_spans", None)
+        if segmented is not None:
+            return segmented(messages, tools=tools, **self.template_args(kwargs))
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals, self.dialect.strict_literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
-            return prompt, []
-        return unmark_think_literals(prompt, self.literals)
+            return prompt, [], []
+        return *unmark_think_literals(prompt, self.literals), []
 
     def thinking_on(self, kwargs: dict) -> bool:
         """Whether the reply may open a thinking block. A request's thinking off bans it, except on a template with
@@ -1294,16 +1373,16 @@ class Service:
         put in place of the template's marker before the prompt is tokenized, so its timestamps are tokenized with the
         text around them as the reference processor's are."""
         kwargs = self.thinking_kwargs(kwargs)
-        prompt, plain = self.render_text(messages, tools, kwargs)
+        prompt, plain, cuts = self.render_text(messages, tools, kwargs)
         if videos is not None:
-            prompt, plain = self._splice_videos(prompt, plain, videos)
-        if not plain:
+            prompt, plain, cuts = self._splice_videos(prompt, plain, cuts, videos)
+        if not plain and not cuts:
             return self.tok.encode(prompt, parse_special=True)
-        return self.tok.encode(prompt, parse_special=True, plain=plain)
+        return self.tok.encode(prompt, parse_special=True, plain=plain, cuts=cuts)
 
-    def _splice_videos(self, prompt: str, plain: list, videos: list[str]) -> tuple[str, list]:
-        """Each of the template's video markers replaced by its video's text, in order; the plain spans after each
-        move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
+    def _splice_videos(self, prompt: str, plain: list, cuts: list, videos: list[str]) -> tuple[str, list, list]:
+        """Each of the template's video markers replaced by its video's text, in order; the plain spans and cuts after
+        each move with it. A marker inside message text is plain text, not a video's (render_text marked it)."""
         marker = self.dialect.video_marker
         found, at = [], 0
         while (j := prompt.find(marker, at)) >= 0:
@@ -1318,8 +1397,10 @@ class Service:
             at = j + len(marker)
         out.append(prompt[at:])
         growth = [(j, len(text) - len(marker)) for j, text in zip(found, videos)]
-        spans = [(a + sum(d for j, d in growth if j < a), b + sum(d for j, d in growth if j < a)) for a, b in plain]
-        return "".join(out), spans
+
+        def moved(a):
+            return a + sum(d for j, d in growth if j < a)
+        return "".join(out), [(moved(a), b + moved(a) - a) for a, b in plain], [moved(c) for c in cuts]
 
     def video_on(self) -> bool:
         """Video input works: image input is on, the model reads video and its encoder found FFmpeg."""
@@ -1372,7 +1453,7 @@ class Service:
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
         answer cap with the engine (clip: cut to the room the context leaves)."""
-        text, plain = self.render_text(messages, tools, kwargs)
+        text, plain, cuts = self.render_text(messages, tools, kwargs)
         tail = self.dialect.nothink_lead + force if force and kwargs.get("enable_thinking", True) is False else ""
         ctx = self.engine.max_context
         if ctx <= 0:
@@ -1384,7 +1465,7 @@ class Service:
         unset = max_new is None or max_new <= 0
         if unset:
             max_new = ctx - CTX_SLACK
-        prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens)
+        prompt = PromptText(self.tok, text + tail, plain, tail, clip=unset or self.fit_max_tokens, cuts=cuts)
         prompt.max_new = max_new
         return prompt, self.thinking_on(kwargs), max_new
 
@@ -1601,7 +1682,7 @@ class Service:
         return now
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
-            live=None, stream_tools: bool = True) -> Iterator[tuple[str, object]]:
+            live=None, stream_tools: bool = True, pin_session: bool = False) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
         `force`: the opening of the call the reply must make (see prepare). `live` (serve.live.LiveRequest): the state
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
@@ -1610,23 +1691,21 @@ class Service:
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
-        if not thinking and self.dialect.thinks_in_blocks and self.grammar_engine:
-            # the grammar guard lets a reply of blocks think only when the request does: a request without a grammar
-            # gets the one that only forbids thinking
-            spec = (sampling or {}).get(GRAMMAR_KEY)
+        spec = (sampling or {}).get(GRAMMAR_KEY)
+        if not thinking and self.grammar_engine and (self.dialect.thinks_in_blocks or (
+                self.dialect.grammar_bans_thinking and isinstance(spec, dict))):
+            # the grammar guard lets a reply think only when the request does: it holds the reply from its first token
+            # and never opens a thinking block. A reply of blocks without a grammar gets the one that only forbids
+            # thinking
             sampling = {**(sampling or {}), GRAMMAR_KEY: dict(
                 spec if isinstance(spec, dict) else {"kind": "text", "calls": bool(tools)}, think=False)}
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_asked = budget           # the request's own budget, before the answer room
         budget_req = sampling
         budget_ready = False
-        if self.sampling_defaults:     # the request's own fields win
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            sampling = {**self.sampling_defaults, **req_values}
+        sampling = self.with_defaults(sampling)
         parser = self.dialect.parser(thinking, tools, stream_tools=stream_tools)
-        if hasattr(parser, "bind_tokenizer"):
-            parser.bind_tokenizer(self.tok)
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
         answered = False                               # any content or tool event emitted (for block-structured dialects)
@@ -1657,8 +1736,7 @@ class Service:
         forced_now = bool(force and not thinking)
         opening_text = (self.dialect.nothink_lead + force) if forced_now else ""
         if forced_now:                                  # the parser reads it as if the model had written it
-            opening = parser.feed_opening(opening_text) if hasattr(parser, "feed_opening") else parser.feed(opening_text)
-            force = None
+            opening, force = parser.feed(self.as_written(opening_text)), None
         reopen_force = None                             # the opening that forces a call when thinking reopens (force_call_on_reopen)
         left_thinking = False                           # a thinking block closed with no answer or call after it
         was_thinking = False                            # the model has thought in this reply
@@ -1808,6 +1886,8 @@ class Service:
                         capped = bool(budget) and may_think and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
+                        if pin_session:
+                            more = {**more, "pin_session": True}
                         gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
@@ -1949,7 +2029,7 @@ class Service:
                                     # drains to its own DONE/BDONE and wraps after it (below)
                                     if thought >= budget and not over and not parser.buf and not detok.pending() \
                                             and not (capped and n - n_pass0 >= cap):
-                                        if capped or soft is None or max_new - n < 2 * WRAP_SOFT_MAX:
+                                        if capped or soft is None or max_new - n - self.wrap_up_cost() < 2 * WRAP_SOFT_MAX:
                                             wrap = True
                                             break
                                         # the pass goes on past the budget: the engine stops at its own pace and the
@@ -2070,8 +2150,10 @@ class Service:
                                     return ids, len(ids), ids + self.tok.encode(force, parse_special=True)
                                 return [], 0, self.tok.encode(text + (force or self.dialect.answer_lead), parse_special=True)
                             close_ids, close_n, extra = closing(close)
-                            if close != self.dialect.reasoning_close and max_new - n - len(extra) < 1:
-                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)   # the wrap-up must not cost the answer
+                            if close != self.dialect.reasoning_close and (
+                                    max_new - n - len(extra) < 1 or not self.wrap_up_fits(max_new)):
+                                # the wrap-up must not cost the answer its room: a small cap closes the thinking plainly
+                                close_ids, close_n, extra = closing(self.dialect.reasoning_close)
                             force = None
                             if max_new - n - len(extra) < 1:
                                 break                   # no room to answer: "length"
@@ -2187,19 +2269,20 @@ class Service:
                                 if last.get("offloaded") is not None and routed else None
                             ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
                             seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
-                            self.requests_done += 1
+                            account = self.accounting
+                            account.requests_done += 1
                             for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
-                            self._save_totals()
+                                account.totals[key] += add
+                            account._save_totals()
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"), "at": time.time()}
                             ft = st.get("first_token")
                             ttft = ft - st["started"] if ft and st.get("started") else None
                             now_done = time.time()
-                            self.prom.record(
+                            account.prom.record(
                                 finish=finish,
                                 ttft_s=(ft - arrived) if ft else None,
                                 duration_s=now_done - arrived,
@@ -2209,7 +2292,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(now_done - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),
@@ -2276,8 +2359,7 @@ class Service:
         ("piece", str) per decoded piece, ("ping", None) as heartbeat, ("done", {...}) last (finish,
         completion_tokens, prompt_tokens, reused, timings).  `text` may be a PromptText (the engine tokenizes)
         or a list of ids.  The server's sampling defaults fill the fields the request leaves out, as on the chat path."""
-        if self.sampling_defaults:
-            sampling = {**self.sampling_defaults, **{k: v for k, v in (sampling or {}).items() if v is not None}}
+        sampling = self.with_defaults(sampling)
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
@@ -2466,11 +2548,13 @@ class Service:
                             ssd_share = round(last["file_reads"] / routed, 3) \
                                 if last.get("file_reads") and routed else None
                             seen = prompt_tokens_seen(len(ids), last)
-                            self.requests_done += 1
+                            account = self.accounting
+                            account.requests_done += 1
                             for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
                                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                                              ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
+                                account.totals[key] += add
+                            account._save_totals()
                             if st.get("slot") is not None:
                                 self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
                                                               "accepted": last.get("drafts_accepted"),
@@ -2480,7 +2564,7 @@ class Service:
                             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
                             dl = window_tokens / windows if windows else None
                             self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
+                                "id": f"r_{account.requests_done:04d}", "path": path, "slot": self._slot_of(st),
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
                                 "prompt_ms": last.get("prompt_ms"),

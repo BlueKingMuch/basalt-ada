@@ -14,7 +14,7 @@ namespace basalt::core {
 // The CPU tier's cache warm-up.  After layer l's doorbell the parked pool workers score layer l + 1's router on layer
 // l's FFN input (the ring's q8_1 rows; the router in 4-bit with one scale per 32 values, a prediction only: half the
 // bytes of an 8-bit copy, so the scoring leaves more of the gap to the read), take every token's top k, rank the
-// predicted experts only the CPU holds by their summed weight, and read the likeliest one into their caches.  The next
+// predicted experts only the CPU holds by their summed weight, and read the likeliest ones into their caches.  The next
 // batch stops the work; the experts are computed as before.
 struct CpuWarm {
     std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
@@ -27,7 +27,7 @@ struct CpuWarm {
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
     const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
-    std::vector<float> logits;                        ///< [kVerifyDmMaxT][n_expert]
+    std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
     static constexpr int kMaxBlobs = 4;
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};

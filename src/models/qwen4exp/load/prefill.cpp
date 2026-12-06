@@ -1,4 +1,3 @@
-#include "basalt/models/qwen4exp/decode/dflash2.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 
@@ -81,21 +80,7 @@ int prefill(Context& context) {
             if (!mtp.bind(wt, &native_head, nullptr, err)) {
                 return fatal_start_error(err);
             }
-            if (mtp.is_dflash2()) {
-                prefill.set_df2_tap(mtp.dflash2()->prefill_tap_bf16(), mtp.dflash2()->prefill_tap_cap(),
-                                    mtp.dflash2()->targets());
-            }
             prefill.on_chunk = [&](const float* R_rows, int64_t T, int64_t p0, std::string& e) -> bool {
-                if (mtp.is_dflash2()) {
-                    const int64_t r0 = std::max<int64_t>(0, prefill.df2_keep0() - p0);
-                    if (r0 < T) {
-                        const int64_t off = std::max<int64_t>(0, p0 + r0 - prefill.df2_keep0());
-                        const int64_t rows = std::min<int64_t>(T - r0, prefill.df2_tap_cap() - off);
-                        if (rows > 0 && !mtp.dflash2()->commit_prefill_bf16((int) off, (int) rows, p0 + r0, e))
-                            return false;
-                    }
-                    return true;
-                }
                 // cell i pairs R_i with the token at i + 1 (every such token is in the prompt)
                 std::vector<int32_t> nxt((size_t) T);
                 for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) o.tokens[(size_t) (p0 + t + 1)];

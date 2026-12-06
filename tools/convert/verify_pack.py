@@ -102,6 +102,7 @@ def verify(pack: str, first_gguf, workers: int = 16) -> bool:
     if ext_table:
         own = own | frozenset({ext_table})
     src = S.SourceModel(paths, own, size_of=lambda name, t: arch.own_section_bytes(name, t), external_ple=ext_ple)
+    # The pack names tensors as the converter saw them, after the arch split any the GGUF writes fused.
     src_kv = {k: v for g in src.files for k, v in g.metadata.items()}
     arch.split_source(src, src_kv)
     qwen_nextn = int(src_kv.get("qwen4exp.nextn_predict_layers", 0)) if arch.name == "qwen4exp" else 0

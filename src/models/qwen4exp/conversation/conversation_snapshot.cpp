@@ -90,7 +90,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
 std::array<void*, 5> pools(const QsaState& st, bool resident = false) {
     const bool host = st.kv_mode != 0 && !resident;
     if (st.kv_hybrid) return {st.k_q, st.v_q4, st.k_scale, nullptr, st.idx_pooled};
-    if (st.kv_k8v5) return {st.k_q80, st.v_q51, nullptr, nullptr, st.idx_pooled};
+    if (st.kv_k8v5)
+        return {host ? st.host.k_q80 : st.k_q80, host ? st.host.v_q51 : st.v_q51, nullptr, nullptr, st.idx_pooled};
     if (st.kv_q4)
         return {host ? st.host.k_q4 : st.k_q4, host ? st.host.v_q4 : st.v_q4, nullptr, nullptr, st.idx_pooled};
     if (st.kv_int8)
@@ -177,8 +178,14 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
     return true;
 }
 
-// The pool array i (K, V, their scales: 0..3) of `st` holding `bytes` of image: its page bytes and its pages' stride.
+// The pool array i (K, V, their scales: 0..3; 4 the pooled indexer keys) of `st` holding `bytes` of image: its page bytes
+// (a pooled row for 4) and its pages' stride.
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
+    if (i == 4) {
+        page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
+        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
+        return;
+    }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;
     stride = i < 4 && st.page_mul > 1 && st.kv_group != nullptr ? page * (size_t) st.page_mul : page;
 }

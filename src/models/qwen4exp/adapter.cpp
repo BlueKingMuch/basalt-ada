@@ -53,8 +53,7 @@ public:
     const char* quality_flags() const override { return "--spec 5 --adapt-swaps 0 --peer-adapt-swaps 0 --resident-experts"; }
     int quality_window() const override { return 0; }
 
-    const char* model_name(const core::Json&) const override { return "Qwen3.8-Flash-Next"; }
-
+    // Qwen4-35B-A3B is the 2048-wide shape with routed experts
     std::vector<model::SideTableSpec> side_tables(const model::ModelDesc&) const override {
         return {{model::SideTableSpec::Kind::Ple, "per_layer_token_embd.weight", 0, 0}};
     }
@@ -83,11 +82,11 @@ public:
         core::ModelFile file;
         std::string err;
         if (o.model.empty() || !file.open(o.model, err)) return 0;
-        const bool has_df2 = !qo.dflash2.empty() || file.find("dflash2") != nullptr;
-        if (qo.drafter == "dflash2") return has_df2 ? 8 : 0;
         core::ModelSources srcs;
         core::model_sources(file, srcs);
+        const bool has_df2 = !qo.dflash2.empty() || !qo.dflash2_file.empty() || !srcs.dflash2.empty();
         const bool has_mtp = !srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty();
+        if (qo.drafter == "dflash2") return has_df2 ? 8 : 0;
         if (qo.drafter == "mtp") return has_mtp ? 8 : 0;
         return (has_df2 || has_mtp) ? 8 : 0;
     }

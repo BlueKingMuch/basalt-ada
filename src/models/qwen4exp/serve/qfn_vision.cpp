@@ -2,13 +2,17 @@
 // pictures' rows through the prompt path, and every slot's own rows of the image position table.
 //
 // The rope kernels read a cell's (t, h, w) from one table (basalt/kernels/mrope.hpp).  It holds an identity range, which
-// every slot without a picture reads, and a range for each slot that holds a conversation with pictures (kMropeSlots of
-// them): a slot's windows stage their rotary positions as `range * cells + cell`, and its prompt reads select the range as
-// the table.  A range follows from the slot's pictures alone (their rows, their grids), which is what its running state
-// names, so a conversation parked, restored or continued finds its positions again.
+// every slot without a picture reads, and ranges for the slots whose prompt reads take picture rows (one per slot):
+// a slot's windows stage their rotary positions as `offset + cell`, and its prompt reads select the rows from `offset` on
+// as the table.  With a range the offset is `range * cells`.  A text cell past a slot's pictures rotates by the cell
+// shifted by what its pictures take away, which the identity rows hold too: once its prompt is read, a slot gives its
+// range back and its offset is that shift, so ranges are held only while pictures are read.  Both follow from the slot's
+// pictures alone (their rows, their grids), which is what its running state names, so a conversation parked, restored
+// or continued finds its positions again.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/vision_geometry.hpp"
 #include "qfn_session.hpp"
 
 #include <cstring>
@@ -20,83 +24,43 @@ using basalt::model::Status;
 
 // ---- the table's rows
 
-bool QfnEngine::sync_mrope_slice0(int range, std::string& e) {
-    if (d_mrope == nullptr || mrope_host.empty() || mrope_slice0_ == range) return true;
-    const int64_t cells = mrope_cells();
-    const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
-    if (range < 0 || range >= ranges) range = 0;
-    const size_t off = (size_t) range * (size_t) cells * 3;
-    const size_t bytes = (size_t) cells * 3 * sizeof(int32_t);
-    if (ba_job) { ba_thr.join(); ba_job = false; }
-    if (cudaDeviceSynchronize() != cudaSuccess) {
-        e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
-    }
-    bool ok = true;
-    {
-        const basalt::core::OnDevice on0(0);
-        ok = basalt::core::device_copy(d_mrope, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    for (auto& st : stages) {
-        if (st->mrope == nullptr) continue;
-        const basalt::core::OnDevice on(st->dev);
-        ok = ok && basalt::core::device_copy(st->mrope, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-    }
-    if (!ok) { e = "the image position upload failed"; return false; }
-    mrope_slice0_ = range;
-    return true;
-}
-
-// the slot's pictures as given; slot b owns dedicated slice b + 1 (none left: reset slice b + 1 to identity)
-bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
+bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
     SlotVision& sv = vis_slot[(size_t) b];
-    if (imgs.empty() && sv.range == 0) { sv.imgs.clear(); return true; }
     const int64_t cells = mrope_cells();
     const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
-    const int slot_range = b + 1;
-    if (slot_range < 1 || slot_range >= ranges) {
-        e = "slot index out of range for the image position table";
-        return false;
-    }
-    const size_t off = (size_t) slot_range * (size_t) cells * 3;
-    const size_t bytes = (size_t) cells * 3 * sizeof(int32_t);
-    if (imgs.empty()) {   // restore slice b + 1 (and slice 0 if borrowed) back to the identity rows
-        sv.imgs.clear();
+    if (!rows || imgs.empty()) {   // the identity rows, shifted past the pictures; the range it leaves is the next read's
+        int64_t shift = 0;
+        for (const VisImg& im : imgs)
+            if (im.grid()) shift += std::max(im.nx, im.ny) - im.n;
+        sv.imgs = std::move(imgs);
         sv.range = 0;
-        std::memcpy(mrope_host.data() + off, mrope_host.data(), bytes);
-        if (ba_job) { ba_thr.join(); ba_job = false; }
-        if (cudaDeviceSynchronize() != cudaSuccess) {
-            e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
-        bool ok = true;
-        {
-            const basalt::core::OnDevice on0(0);
-            ok = basalt::core::device_copy(d_mrope + off, mrope_host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        for (auto& st : stages) {
-            if (st->mrope == nullptr) continue;
-            const basalt::core::OnDevice on(st->dev);
-            ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data(), bytes, cudaMemcpyHostToDevice) == cudaSuccess;
-        }
-        if (!ok) { e = "the image position upload failed"; return false; }
-        ver.set_slot_rope_offset(b, 0);
-        if (mtp_on) mtp.set_rope_offset(b, 0);
-        if (mrope_slice0_ == slot_range && !sync_mrope_slice0(0, e)) return false;
+        sv.off = (int32_t) shift;
+        ver.set_slot_rope_offset(b, sv.off);
+        if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
     }
-    sv.range = slot_range;
-    sv.imgs = std::move(imgs);
+    int range = sv.range;
+    if (range == 0) {
+        std::vector<uint8_t> used((size_t) ranges, 0);
+        for (const SlotVision& o2 : vis_slot) used[(size_t) o2.range] = 1;
+        int r = 1;
+        while (r < ranges && used[(size_t) r]) ++r;
+        if (r >= ranges) {
+            e = "no free rows of the image position table: " + std::to_string(ranges - 1) + " slots read pictures";
+            return false;
+        }
+        range = r;
+    }
     // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + off;
+    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
     int64_t delta = 0, c = 0;
     const auto text_to = [&](int64_t end) {
         for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
     };
-    for (const VisImg& im : sv.imgs) {
+    for (const VisImg& im : imgs) {
         text_to(im.start);
         const int64_t p = im.start + delta;
-        const bool grid = im.nx > 0 && im.ny > 0 && (int64_t) im.nx * im.ny == im.n;
+        const bool grid = im.grid();
         for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
             t[c * 3] = (int32_t) (grid ? p : p + j);
             t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
@@ -105,7 +69,8 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
         if (grid) delta += std::max(im.nx, im.ny) - im.n;
     }
     text_to(cells);
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+    const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
+    ba_join();
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     bool ok = true;
     {
@@ -113,20 +78,23 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, std::string& e) {
         ok = basalt::core::device_copy(d_mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     for (auto& st : stages) {
-        if (st->mrope == nullptr) continue;
         const basalt::core::OnDevice on(st->dev);
         ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (!ok) { e = "the image position upload failed"; return false; }
-    ver.set_slot_rope_offset(b, (int32_t) (sv.range * cells));
-    if (mtp_on && !solo()) mtp.set_rope_offset(b, (int32_t) (sv.range * cells));
-    if (mrope_slice0_ == sv.range) mrope_slice0_ = -1;
+    sv.imgs = std::move(imgs);
+    sv.range = range;
+    sv.off = (int32_t) (range * cells);
+    ver.set_slot_rope_offset(b, sv.off);
+    if (mtp_on) mtp.set_rope_offset(b, sv.off);
     return true;
 }
 
-// the prompt path's rope kernels read the slot's rows as their table, until vis_unselect
+// the prompt path's rope kernels read the slot's rows as their table, until vis_unselect.  A shift (a negative offset)
+// starts the table before the identity rows, but a read takes text cells past the slot's pictures only, and those
+// pictures hold at least as many cells as the shift takes away, so no cell reads before the table's start.
 void QfnEngine::vis_select(int b) {
-    const int64_t off = (int64_t) vis_slot[(size_t) b].range * mrope_cells() * 3;
+    const int64_t off = (int64_t) vis_rope_offset(b) * 3;
     {
         const basalt::core::OnDevice on0(0);
         basalt::kernels::mrope_table_set(d_mrope + off);
@@ -167,10 +135,12 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     if (pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
     std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
     imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
+    const std::vector<VisImg> previous_imgs = imgs;
+    const bool previous_rows = vis_slot[(size_t) b].range != 0;
     if ((int) imgs.size() >= kVisMaxImages)
         return {Status::Refused, "the conversation holds " + std::to_string(kVisMaxImages) + " pictures already"};
     imgs.push_back({(int32_t) pos, n_rows, grid.nx, grid.ny});
-    if (!vis_set(b, std::move(imgs), e)) return {Status::Refused, e};
+    if (!vis_set(b, std::move(imgs), true, e)) return {Status::Refused, e};
     // the rows by position, for the prompt path; the tokens are pads (the path takes the rows in their place)
     row_ptr.assign((size_t) (pos + n_rows), nullptr);
     for (int j = 0; j < n_rows; ++j) row_ptr[(size_t) (pos + j)] = rows + (size_t) j * (size_t) g.n_embd;
@@ -186,14 +156,20 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     const int64_t bad = slot_read(b, r, e);
     embedding_read_ = false;
     sp.embd_rows = nullptr;
-    if (bad != 0) return {Status::Error, e};
+    if (bad != 0) {
+        std::string restore_error;
+        if (!vis_set(b, previous_imgs, previous_rows, restore_error))
+            e += "; restoring image state failed: " + restore_error;
+        return {Status::Error, e};
+    }
     return {};
 }
 
 // ---- the encoder
 
-// The encoder works in the last slots of the expert cache, as a prompt read's buffers do: the experts there are marked
-// missing meanwhile, and vis_detach gives each its expert back from RAM.
+// The encoder works in free VRAM above the reserve when it fits (zero expert evictions), or else in the last slots
+// of the expert cache, as a prompt read's buffers do: the experts there are marked missing meanwhile, and vis_detach
+// gives each its expert back from RAM.
 bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     if (!o.vision_in_engine) { e = "this engine was started without --vision"; return false; }
     if (pf_parts.size() != 1 || !stages.empty()) {
@@ -202,7 +178,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     }
     if (vis_attached_tokens >= tokens) return true;
     if (vis_attached_tokens > 0) vis_detach();
-    if (ba_job) { ba_thr.join(); ba_job = false; }
+    ba_join();
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive swap failed"; return false; }
@@ -210,7 +186,7 @@ bool QfnEngine::vis_attach(int64_t tokens, std::string& e) {
     PfPart& p = pf_parts[0];
     if (!p.lent.empty()) { e = "a prompt's loan is still out"; return false; }
     const uint64_t arena_b = vis_enc.arena_bytes(tokens);
-    if (p.first < 0) {
+    {
         const basalt::core::OnDevice on0(0);
         size_t fb = 0, tb = 0;
         const uint64_t reserve = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (256ull << 20);
@@ -320,7 +296,7 @@ Result QfnSession::encode_image(const uint8_t* data, size_t bytes, std::vector<f
     basalt::vision::Image img;
     std::string err;
     if (!basalt::vision::decode_image(data, bytes, img, err)) return {Status::Error, err};
-    const basalt::vision::Geometry geo;
+    const basalt::vision::Geometry geo = vision_geometry();
     const basalt::vision::Size sz = basalt::vision::fit_size(img.w, img.h, geo);
     std::vector<float> planar, patches;
     basalt::vision::normalize_planar(basalt::vision::to_canvas(img, sz), planar);

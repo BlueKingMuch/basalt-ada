@@ -249,7 +249,8 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
+    int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
     int32_t* idx_block_pos = nullptr;
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
@@ -313,6 +314,10 @@ struct QsaKvGroup {
     std::vector<uint64_t> page_bytes;   ///< the arrays' page bytes, one entry for every group of equal size
     std::vector<int64_t> taken;         ///< tenants taken so far per group
     bool refused = false;               ///< the format does not interleave: states keep their own ranges
+    /// The arena's array of every layer's pooled indexer keys, row-interleaved (row r of tenant t at (r * layers + t) rows),
+    /// when a page holds one pooled row; -1: each state keeps its pooled keys in its own range.
+    int pooled = -1;
+    int64_t pooled_taken = 0;           ///< pooled tenants taken so far
 };
 void qsa_set_kv_group(QsaKvGroup* group);
 int64_t qsa_kv_elastic();
@@ -329,15 +334,18 @@ bool qsa_kv_hybrid();
 /// K8V5 (`--kv k8v5`): K in rotated Q8_0 blocks, V in rotated Q5_1 blocks - 928 B per cell.
 void qsa_set_kv_k8v5(bool enabled);
 bool qsa_kv_k8v5();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4).
+/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvK8V5).
 inline int qsa_kv_format(const QsaState& st) {
     // A hybrid K8V4 state is mode 0 only and never reaches the block movers; refuse rather than let it
     // fall through to kKvF16 - a wrong layout silently applied is worse than a hard stop (PR review).
-    if (st.kv_hybrid || st.kv_k8v5) {
-        basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 or K8V5 state must never reach the block movers");
+    if (st.kv_hybrid) {
+        basalt::log::error("basalt", "qsa_kv_format: a hybrid K8V4 state must never reach the block movers");
         std::exit(1);   // the kernels' own "unsupported geometry" convention (kv_q8.cu, qsa_decode_attn.cu)
     }
-    return st.kv_q4 ? basalt::kernels::kKvQ4 : st.kv_int8 ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
+    return st.kv_k8v5 ? basalt::kernels::kKvK8V5
+         : st.kv_q4   ? basalt::kernels::kKvQ4
+         : st.kv_int8 ? basalt::kernels::kKvInt8
+                      : basalt::kernels::kKvF16;
 }
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
                         const QsaState* share_rope = nullptr, int64_t ring_cells = 0);
@@ -357,10 +365,14 @@ uint64_t qsa_prompt_state_carve(const ModelGeometry& g, int64_t max_cells, void*
 void qsa_prompt_state_clear(const QsaState& st, const ModelGeometry& g, void* stream);
 /// A queued copy of device memory between two sessions' cards (`dst`, `src`, bytes); false when it could not be queued.
 using DeviceCopy = std::function<bool(void* dst, const void* src, uint64_t bytes)>;
+/// Optional queued 2D pitched copy between two sessions' cards (`rows` rows of `width` bytes); accelerates strided
+/// QsaKvGroup (`page_mul > 1`) transfers when supplied.
+using DeviceCopy2D =
+    std::function<bool(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t rows)>;
 /// Copies the K/V and pooled keys of cells [cell0, cell1), and the indexer's tail, spare and block position, from `src`
-/// into `dst` (both whole in VRAM, one format) through `copy`.
+/// into `dst` (both whole in VRAM, one format) through `copy` (and `copy_2d` when a side is strided via QsaKvGroup).
 bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometry& g, int64_t cell0, int64_t cell1,
-                          const DeviceCopy& copy, std::string& err);
+                          const DeviceCopy& copy, std::string& err, const DeviceCopy2D& copy_2d = {});
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

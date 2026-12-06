@@ -1,4 +1,4 @@
-"""Config "parallel": N, requests decoding together in the engine's batch slots (--batch N).
+"""Requests decoding together in the engine's batch slots (--max-running N).
 
 A fake engine script speaking GEN / BGEN / BT / BDONE / BADM / BSTOP runs behind the real ProcessEngine and Service."""
 import json
@@ -34,7 +34,7 @@ def print(*a, end="\n", sep=" ", flush=False, file=None):
         if flush:
             out.flush()
 args = sys.argv[1:]
-slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
+slots = int(args[args.index("--max-running") + 1]) if "--max-running" in args else 0
 fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args        # the first window over two slots fails
 ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
@@ -360,20 +360,31 @@ class PickSlot(unittest.TestCase):
         self.assertEqual(e.pick_slot([4000, 0], 4040), 0)            # all 4000: the conversation's own slot
         self.assertEqual(e.pick_slot([3, 0], len(prompt), "s"), 1)   # and the session's own slot does not change that
 
-    def test_a_turn_checkpoint_continues_its_own_slot_without_matching_a_shared_root(self):
-        e = self.engine(2)
-        e.slot_held = [334768, 0]                   # slot 0 holds prompt + <think>...reply, turn checkpoint at 332182
-        e.slot_turn = [(0, 332182), (0, 0)]
-        e.slot_used = [1.0, 5.0]
-        # Next turn stripped <think> from the last reply: matches the 332182 turn checkpoint -> stays in slot 0.
-        self.assertEqual(e.pick_slot([332182, 0], 337211), 0)
-        self.assertEqual(e.pick_slot([332182, 0], 337211, "s"), 0)
-        # Another chat sharing only the 9125-token system prompt -> takes empty slot 1 (#1183).
-        self.assertEqual(e.pick_slot([9125, 0], 9200), 1)
-        self.assertEqual(e.pick_slot([0, 0], 9200), 1)
-        # Once the slot advances to a new epoch, a stale slot_turn entry is ignored.
+    def test_a_turn_checkpoint_continues_its_own_slot(self):
+        e = self.engine(3)
+        e.slot_held = [334768, 0, 340000]           # slot 0 holds prompt + <think>...reply, turn checkpoint at 332182
+        e.slot_turn = [(0, 332182), (0, 0), (0, 338000)]
+        e.slot_used = [5.0, 0.0, 1.0]               # slot 2 is older than slot 0
+        # Next turn stripped <think> from slot 0's last reply: matches the 332182 turn checkpoint -> stays in slot 0
+        # ahead of older shared-head slot 2 and empty slot 1.
+        self.assertEqual(e.pick_slot([332182, 0, 9125], 337211), 0)
+        self.assertEqual(e.pick_slot([332182, 0, 9125], 337211, "s"), 0)
+        # Below SHARED_HEAD_MIN -> takes empty slot 1.
+        self.assertEqual(e.pick_slot([1000, 0, 1000], 9200), 1)
+        self.assertEqual(e.pick_slot([0, 0, 0], 9200), 1)
+        # Once slot 0 advances to a new epoch, its stale slot_turn entry is ignored so older shared-head slot 2 wins.
         e._hold(0, 400000)
-        self.assertEqual(e.pick_slot([332182, 0], 410000), 1)
+        self.assertEqual(e.pick_slot([332182, 0, 332182], 410000), 2)
+        self.assertEqual(e.pick_slot([900, 0, 0], 410000), 1)
+
+    def test_a_long_shared_head_goes_to_the_slot_that_holds_it(self):
+        e = self.engine(3)
+        e.slot_held = [7000, 0, 6900]               # slots 0 and 2 hold chats that start with the same system prompt
+        e.slot_used = [5.0, 0.0, 1.0]
+        self.assertEqual(e.pick_slot([6700, 0, 6700], 6750), 2)     # its checkpoint, not the empty slot; the older chat first
+        self.assertEqual(e.pick_slot([6700, 0, 0], 6750), 0)
+        self.assertEqual(e.pick_slot([1000, 0, 0], 1050), 1)        # below the minimum: the empty slot keeps slot 0's chat
+        self.assertEqual(e.pick_slot([7000, 0, 6700], 7050), 0)     # a continuation still outranks a shared head
 
 
 class ParallelService(unittest.TestCase):
@@ -387,7 +398,7 @@ class ParallelService(unittest.TestCase):
         script.write_text(FAKE_BATCH, encoding="utf-8")
         self.log = Path(self.tmp.name) / "requests.log"
         real = subprocess.Popen
-        extra = ["--batch", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
+        extra = ["--max-running", str(slots)] + (["--fit", str(fit)] if fit is not None else []) + ["--log", str(self.log)]
         extra += ["--slotcache"] if slot_cache else []
         extra += ["--fail-window"] if fail else []
         extra += ["--bdone-drafts"] if drafts else []
@@ -774,7 +785,7 @@ class ParallelService(unittest.TestCase):
         self.assertIn("verify batch: layer 34 never rang (graph finished)", note)
 
     def test_stop_strings_in_a_batch_slot(self):
-        """A stop string cuts the answer in --batch mode too, and the slot is freed for the next request."""
+        """A stop string cuts the answer with slots too, and the slot is freed for the next request."""
         self.start(2)
         body = {"model": "basalt", "messages": [{"role": "user", "content": "hi LONGREPLY"}], "max_tokens": 64, "reasoning_effort": "none",
                 "stop": ["la la"]}
@@ -1124,14 +1135,38 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.engine.slot_owner, {})
 
     def test_the_session_headers_a_load_balancer_sends_all_count(self):
-        self.start(6)
+        self.start(8)
+        hdrs = ("x-opencode-session-id", "x-opencode-session", "x-llm-flow-id", "x-claude-code-session-id",
+                "x-session-id", "x-session-affinity", "x-grok-conv-id", "x-grok-session-id")
         self.together([(lambda h=h, n=n: self.chat_session("turn " * n, {h: "s-" + h}))
-                       for n, h in enumerate(("x-llm-flow-id", "x-claude-code-session-id", "x-session-id",
-                                              "x-session-affinity", "x-grok-conv-id", "x-grok-session-id"))])
+                       for n, h in enumerate(hdrs)])
         owners = set(self.engine.slot_owner.values())
-        for h in ("x-llm-flow-id", "x-claude-code-session-id", "x-session-id", "x-session-affinity",
-                  "x-grok-conv-id", "x-grok-session-id"):
+        for h in hdrs:
             self.assertIn("s-" + h, owners, h)
+
+    def test_opencode_and_custom_session_headers_take_precedence(self):
+        self.start(3)
+        self.together([lambda: self.chat_session("alpha " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-1"}),
+                       lambda: self.chat_session("beta " * 10, {"x-session-id": "parent", "x-opencode-session-id": "child-2"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("child-1", owners)
+        self.assertIn("child-2", owners)
+        self.svc.session_headers = ("x-custom-conv",)
+        self.together([lambda: self.chat_session("gamma " * 10, {"x-opencode-session-id": "child-1", "x-custom-conv": "custom-9"}),
+                       lambda: self.chat_session("delta " * 10, {"x-opencode-session-id": "child-2", "x-custom-conv": "custom-10"})])
+        owners = set(self.engine.slot_owner.values())
+        self.assertIn("custom-9", owners)
+        self.assertIn("custom-10", owners)
+
+    def test_x_session_conversations_1_pins_session_to_one_slot(self):
+        self.start(3)
+        h = {"x-session-id": "pi-1", "x-session-conversations": "1"}
+        out = self.together([lambda: self.chat_session("alpha " * 10, h),
+                             lambda: self.chat_session("beta " * 14, h)])
+        self.assertEqual(len(out), 2)
+        slots = [int(x.split()[1]) for x in self.log.read_text().splitlines() if x.startswith(("BGEN", "SGEN"))]
+        self.assertEqual(len(set(slots)), 1, slots)                  # serialized on its own single slot
+        self.assertEqual(self.slots_of("pi-1"), set(slots))
 
     def test_overlapping_requests_of_one_session_spread_over_slots(self):
         """A session's slot is busy with its first request: the second takes a free slot of its own, without giving
@@ -1473,7 +1508,7 @@ class RestartRaces(unittest.TestCase):
         # force first pick_slot to wait once (releasing ctl -> holding=False), then pick slot 0 on gen 1
         picks = [None, 0, 1]
 
-        def fake_pick(meet, size, session=None):
+        def fake_pick(meet, size, session=None, pin_session=False):
             if picks:
                 val = picks.pop(0)
                 if val is None:

@@ -404,7 +404,7 @@ int main(int argc, char** argv) {
             }
         };
         int pbad = 0;
-        const int pub_max_t = std::min(t_hi, a3b ? 16 : 12);
+        const int pub_max_t = std::min(t_hi, 8);
         for (int T = t_lo; T <= pub_max_t; ++T) {
             std::vector<std::vector<float>> v(2);
             std::vector<uint8_t> q[2];

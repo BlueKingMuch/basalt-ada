@@ -49,13 +49,18 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         err = "verify: the batch segment staging failed";
         return false;
     }
+    segf_cap_ = (int) std::min<int64_t>(max_t_, S);
+    if (!mapped((size_t) segf_cap_ * sizeof(basalt::kernels::SegRow), (void**) &h_segf_, (void**) &m_segf_)) {
+        err = "verify: the batch segment head staging failed";
+        return false;
+    }
+    for (int i = 0; i < segf_cap_; ++i) { h_segf_[i] = basalt::kernels::SegRow{}; h_segf_[i].j = 1; }
     using namespace basalt::kernels;
     if (!mapped((size_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg), (void**) &h_qseg_, (void**) &m_qseg_)) {
         err = "verify: the batch QSA table staging failed";
         return false;
     }
     std::fill_n(h_qseg_, basalt::kernels::kQsaSegMaxRows + kVerifyMaxT, QsaSeg{});
-    // the QSA chain's segment kernels need unrotated INT8 K/V in every slot, resident or streamed (--kv-resident)
     if (!(qsa_dec_fused_supported(s))) {
         err = "verify: batch windows need the native QSA kernels";
         return false;
@@ -71,24 +76,26 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 err = "verify: batch windows do not support ring KV mode";
                 return false;
             }
-            if (!st.kv_int8 && st.kv_mode != 0) {
-                err = "verify: non-INT8 batch windows require resident K/V (drop --kv-resident)";
+            // Streamed resolve copies INT8 or K8V5 pools; other formats require resident K/V.
+            if (!st.kv_int8 && !st.kv_k8v5 && st.kv_mode != 0) {
+                err = "verify: non-INT8/K8V5 batch windows require resident K/V (drop --kv-resident)";
                 return false;
             }
             if (st.kv_rot && !st.kv_k8v5 && !st.kv_q4) {
                 err = "verify: rotated INT8 K/V has no segmented batch kernel";
                 return false;
             }
-            if (st.kv_int8 && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
+            if ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
                 err = "verify: a streamed slot holds too few pages for the resolve; raise --kv-resident";
                 return false;
             }
-            batch_stream_ = batch_stream_ || (st.kv_int8 && st.kv_mode == 1);
+            batch_stream_ = batch_stream_ || ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1);
         }
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
     const uint64_t b = (a + (uint64_t) S * std::max<int64_t>(nQ, 1) * TS * 4 + 255) & ~255ull;
-    const uint64_t b2 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+    const uint64_t b1 = (b + (uint64_t) max_t_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
+    const uint64_t b2 = (b1 + (uint64_t) segf_cap_ * sizeof(basalt::kernels::SegRow) + 255) & ~255ull;
     const uint64_t b3 = (b2 + (uint64_t) (basalt::kernels::kQsaSegMaxRows + kVerifyMaxT) * sizeof(QsaSeg) + 255) & ~255ull;
     const uint64_t HSb = (uint64_t) NG_HIST * ple_hc_dim() * sizeof(float);
     const uint64_t b4 = (b3 + (uint64_t) S * sizeof(float*) + 255) & ~255ull;
@@ -101,6 +108,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     commitb_ = (int32_t*) d;
     tail_snap_b_ = (float*) ((uint8_t*) d + a);
     segb_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b);
+    segf_ = (basalt::kernels::SegRow*) ((uint8_t*) d + b1);
     d_qrows_ = (QsaSeg*) ((uint8_t*) d + b2);
     d_qsegs_ = d_qrows_ + basalt::kernels::kQsaSegMaxRows;
     d_ple_slots_ = (float**) ((uint8_t*) d + b3);
@@ -127,6 +135,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;
                 e.block_pos = st.idx_block_pos; e.max_cells = (int32_t) st.max_cells;
+                e.pooled_stride = (int32_t) st.idx_pooled_stride;
                 e.mrope_off = (int32_t) slot_mrope_off((int) i);
             }
             basalt::core::device_copy(dev, hs.data(), (size_t) S * sizeof(QsaSegSlot), cudaMemcpyHostToDevice);
@@ -145,7 +154,8 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     return true;
 }
 
-bool Verifier::bind_session(SessionState* s, std::string& err) {
+bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
+    (void) fresh;
     if (s == nullptr || ss_ == nullptr) { err = "verify: bind_session without a session"; return false; }
     if (s == ss_) return true;
     if (!wait_commit(err)) return false;   // the last commit still works on the old session's state
@@ -153,7 +163,12 @@ bool Verifier::bind_session(SessionState* s, std::string& err) {
     return true;
 }
 
-bool Verifier::warm_session(SessionState* s, std::string& err) {
+int Verifier::solo_set_count() const {
+    return (exec_[1] != nullptr || exec_nr_[1] != nullptr || commit_exec_ != nullptr) ? 1 : 0;
+}
+
+bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
+    (void) fresh;
     if (s == nullptr || ss_ == nullptr) { err = "verify: warm_session without a session"; return false; }
     if (!wait_commit(err)) return false;
     SessionState* const home = ss_;

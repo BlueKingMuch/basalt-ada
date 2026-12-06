@@ -300,15 +300,18 @@ model::Result DsparkWeights::finish(const void* head_q8, const uint16_t* emb, co
         // Also repack k_ctx_p/v_ctx_p in-place to Q8 planes + transposed scale planes (dropping duplicate Q8_0 copies).
         const uint64_t ff = (uint64_t) geo.n_ff;
         uint64_t reclaimed = 0;
+        int cc_maj = 0, cur_dev = 0;
+        cudaGetDevice(&cur_dev);
+        cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, cur_dev);
         for (DsparkLayer& L : layer) {
             bk::wgemm::q8_planes(L.k_ctx_p, kKV, kE, tmp_ctx, s);
             cudaMemcpyAsync(L.k_ctx_p, tmp_ctx, ctx_b_sz, cudaMemcpyDeviceToDevice, s);
             const uint16_t* ksc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(L.k_ctx_p) + (size_t) kKV * kE);
-            basalt::prefill::q8::transpose_scales(ksc, kKV, kE, L.k_ctx_sc_t, s);
+            if (cc_maj >= 12) basalt::prefill::q8::transpose_scales(ksc, kKV, kE, L.k_ctx_sc_t, s);
             bk::wgemm::q8_planes(L.v_ctx_p, kKV, kE, tmp_ctx, s);
             cudaMemcpyAsync(L.v_ctx_p, tmp_ctx, ctx_b_sz, cudaMemcpyDeviceToDevice, s);
             const uint16_t* vsc = reinterpret_cast<const uint16_t*>(static_cast<const uint8_t*>(L.v_ctx_p) + (size_t) kKV * kE);
-            basalt::prefill::q8::transpose_scales(vsc, kKV, kE, L.v_ctx_sc_t, s);
+            if (cc_maj >= 12) basalt::prefill::q8::transpose_scales(vsc, kKV, kE, L.v_ctx_sc_t, s);
             const struct { void** w; uint64_t rows, K; } m[kFp4Mats] = {
                 {&L.wq, kQ, kE}, {&L.wk, kKV, kE}, {&L.wv, kKV, kE}, {&L.wo, kE, kQ}, {&L.gate, ff, kE}, {&L.up, ff, kE}, {&L.down, kE, ff}};
             for (int i = 0; i < kFp4Mats; ++i) {
@@ -682,6 +685,13 @@ void DsparkHook::commit_prompt(const int32_t* pos_d, int rows, basalt::prefill::
         return;
     }
     if (!w_ || rows <= 0) return;
+    int cc_maj = 0, cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, cur_dev);
+    if (cc_maj < 12) {
+        for (int off = 0; off < rows; off += kSlice) commit(pos_d + off, std::min(kSlice, rows - off), stream);
+        return;
+    }
     if (rows <= kSlice) {
         commit(pos_d, rows, stream);
         return;

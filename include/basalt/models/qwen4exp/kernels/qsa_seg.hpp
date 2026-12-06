@@ -15,8 +15,8 @@
 //   residency (streamed slots)   kv_stream_resolve_seg  (each segment resolves into its own slot's map)
 //   chunks and merge             qsa_dec_attn_seg
 //   commit (tail restore + appends)  native_qsa_indexer_commit_seg
-// A streamed slot (kv_mode 1, INT8) carries its residency map; a resident one a null map, which the resolve skips.
-// Rows are `steps`-indexed as in the single-sequence kernels (the row's own position and counts), INT8 or FP16 pools.
+// A streamed slot (kv_mode 1, INT8 or K8V5) carries its residency map; a resident one a null map, which the resolve skips.
+// Rows are `steps`-indexed as in the single-sequence kernels (the row's own position and counts).
 #pragma once
 
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -30,9 +30,6 @@
 
 #ifdef __CUDACC__
 #include "basalt/kernels/global_ptr.cuh"
-#endif
-
-#ifdef __CUDACC__
 #define QSA_SEG_HD __host__ __device__
 #else
 #define QSA_SEG_HD
@@ -52,7 +49,9 @@ struct QsaSegSlot {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
-    int32_t max_cells = 0, mrope_off = 0;
+    int32_t max_cells = 0;
+    int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next (0: idx_dim)
+    int32_t mrope_off = 0;
     bool kv_fp4 = false;
 
     QSA_SEG_HD QsaAttnPools pools() const {
@@ -79,6 +78,7 @@ __device__ __forceinline__ QsaSegSlot qsa_slot_global(QsaSegSlot s) {
     KvHostPools& h = s.host;
     h.k_pool = global_ptr(h.k_pool); h.v_pool = global_ptr(h.v_pool); h.k_q = global_ptr(h.k_q); h.v_q = global_ptr(h.v_q);
     h.k_scale = global_ptr(h.k_scale); h.v_scale = global_ptr(h.v_scale); h.k_q4 = global_ptr(h.k_q4); h.v_q4 = global_ptr(h.v_q4);
+    h.k_q80 = global_ptr(h.k_q80); h.v_q51 = global_ptr(h.v_q51);
     return s;
 }
 #endif
@@ -100,7 +100,7 @@ struct QsaSegTable {
 };
 
 /// Rows and segments of one batch window the segment tables hold (the verifier's kVerifyMaxT).
-constexpr int kQsaSegMaxRows = 64;
+constexpr int kQsaSegMaxRows = 256;
 
 /// qsa_dec_kv_post's contract with the per-sequence fields (k_q .. block_pos, tail_snap, max_cells) taken from the
 /// row's slot; `a.tail_snap` non-null: each segment's indexer block first copies its slot's tail to the slot's
@@ -115,17 +115,22 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
 void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
                                const QsaShapes& s, float* scores, void* stream);
 
-/// kv_stream_resolve over segments, INT8 pools: segment j's rows (their ids and steps from its first row on) resolve
+/// kv_stream_resolve over segments, INT8 or K8V5 pools: segment j's rows (their ids and steps from its first row on) resolve
 /// into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot what
 /// kv_stream_resolve does over that slot's rows alone.  A segment with a negative slot or no rows, and a resident slot
 /// (null map), are skipped.  Capturable.  Every streamed slot holds at least kKvStreamMinSlots pages.
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences (`kv_mode`: 0=FP16, 1=INT8, 3=K8V4, 5=Q4_0, 6=NVFP4, 7=K8V5).
+/// qsa_dec_attn over rows of different sequences (`kv_mode`: 0=FP16, 1=INT8, 3=K8V4, 5=Q4_0, 6=NVFP4, 7=K8V5; bool false/true -> 0/1).
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
+                      const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
+                      bool rot_out = false);
+
+/// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
+void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,
+                              int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
 struct QsaSegCommitLayer {
     const QsaSegSlot* slots = nullptr;   ///< this layer's slots
@@ -137,6 +142,8 @@ struct QsaSegCommit {
     const QsaSeg* segs = nullptr;
     const int32_t* pos = nullptr;   ///< segment j's rows t: pos[slot * pos_stride + t] (< 0 skipped)
     int pos_stride = 0;
+    const int32_t* rope_pos = nullptr;   ///< the window's K rotary positions by row: rope_pos[row * rope_stride] (null: no offset)
+    int rope_stride = 0;
     float epsilon = 0.0f;
     int n_layers = 0, n_seg = 0;
 };

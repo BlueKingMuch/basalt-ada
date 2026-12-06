@@ -19,6 +19,7 @@
 #include "models/deepseek41/ops.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/on_device.hpp"
+#include "basalt/core/window_sync.hpp"
 
 #include <cuda_runtime.h>
 
@@ -879,10 +880,13 @@ public:
     }
 
     void pre_layer(int il, int T) override {
+        (void) T;
         gpu_planned_layer_ = -1;
         if (!tier_) return;
-        tier_->pre_layer(il - tier_lo_, T > 1 ? 2 + T : 3);
-        if (can_gpu_vram_plan(il)) gpu_planned_layer_ = il;
+        if (can_gpu_vram_plan(il)) {
+            tier_->pre_layer(il - tier_lo_, 0);
+            gpu_planned_layer_ = il;
+        }
     }
 
     bool can_gpu_vram_plan(int il) const override {
@@ -951,18 +955,19 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
-        // the second card's share goes out while the head runs: its kernels wait on the card for the plan
+        // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         PeerArm armed;
+        const bool gpu_planned = (shared_out != nullptr && gpu_planned_layer_ == il);
+        gpu_planned_layer_ = -1;
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        if (!gpu_planned) tier_->pump(tl, 0);   // retire finished promotions before lookup; new copies start behind the layer's sum
         if (peer) {
             kernels::NativeExpertLayout limited = L;
             limited.swiglu_limit = g_.clamp_exp[(size_t) il];
             if (!peer->arm(limited, h_x_, T, K, core::policy::peer_groups(T), err)) return false;
             armed.peer = peer;
         }
-        const bool gpu_planned = (shared_out != nullptr && gpu_planned_layer_ == il);
-        gpu_planned_layer_ = -1;
-        if (!gpu_planned) tier_->pump(tl, 2 + T);   // what this layer's head leaves the bus of the promotions queued before it
         await_ids(st, T * K);
         // the window's distinct experts, each with its entries in row order (start: the entries' ranges, CSR)
         int32_t uniq[core::ExpertTier::kMaxK];
@@ -1080,7 +1085,8 @@ public:
         }
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
-        tier_->mark_gap(st);   // the promotions' copies start behind the sum
+        tier_->mark_gap(st);   // the promotions' copies start behind the sum, overlapping the next layer's attention/head
+        tier_->pump(-1, 2 + T);
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         sc_->ids_read = false;
         return true;
@@ -1090,23 +1096,26 @@ public:
     // A launch that failed never writes them.
     void await_ids(cudaStream_t st, int n_ids) {
         if (sc_->ids_read) {   // a layer that failed left its ids behind
-            cudaStreamSynchronize(st);
+            core::window_sync::host_sync(st);
             return;
         }
         sc_->ids_read = true;
         (void) cudaStreamQuery(st);   // submit the publish before polling its host word
         constexpr int kSpins = 1 << 22;
         const volatile int32_t* ids = h_ids_;
-        for (int s = 0; s < kSpins; ++s) {
-            bool all = true;
-            for (int k = 0; k < n_ids; ++k) all = all && ids[k] != kIdPending;
-            if (all) {
-                std::atomic_thread_fence(std::memory_order_acquire);
-                return;
+        {   // the spin counts as the window's gpu_wait; the fallback sync below times itself
+            core::window_sync::HostSpin spin;
+            for (int s = 0; s < kSpins; ++s) {
+                bool all = true;
+                for (int k = 0; k < n_ids; ++k) all = all && ids[k] != kIdPending;
+                if (all) {
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    return;
+                }
+                platform::cpu_relax();
             }
-            platform::cpu_relax();
         }
-        cudaStreamSynchronize(st);
+        core::window_sync::host_sync(st);
     }
 
     // With `shared_out` set, the head has queued the shared expert, and the weighted sum adds its result.
@@ -1123,21 +1132,22 @@ public:
             return false;
         }
         cudaStream_t st = (cudaStream_t) stream;
-        // the second card's share goes out while the head runs: its kernels wait on the card for the plan
+        // Submit pending copies before arming the next share.
         core::PeerExperts* peer = tier_->peer_for(tl);   // the card that holds this layer's second-card homes
         PeerArm armed;
+        const bool gpu_planned = (shared_out != nullptr && gpu_planned_layer_ == il);
+        gpu_planned_layer_ = -1;
+        if (peer && !peer->prepare_for_copy_pump(err)) return false;
+        if (!gpu_planned) tier_->pump(tl, 0);
         if (peer) {
             kernels::NativeExpertLayout limited = L;
             limited.swiglu_limit = g_.clamp_exp[(size_t) il];
             if (!peer->arm(limited, h_x_, 1, K, core::policy::peer_groups(1), err)) return false;
             armed.peer = peer;
         }
-        const bool gpu_planned = (shared_out != nullptr && gpu_planned_layer_ == il);
-        gpu_planned_layer_ = -1;
-        if (!gpu_planned) tier_->pump(tl, 3);
         const auto ids_started = t1_stamp();
         if (shared_out) await_ids(st, K);
-        else cudaStreamSynchronize(st);
+        else core::window_sync::host_sync(st);
         t1_add(t1_ids_ms_, ids_started);
         core::ExpertTier::Lookup lk;
         if (!(gpu_planned ? tier_->lookup_landed(tl, h_ids_, K, lk, err) : tier_->lookup(tl, h_ids_, K, lk, err))) return false;
@@ -1214,7 +1224,7 @@ public:
                         return false;
                     }
                 }
-                if (cudaGraphLaunch(exec, st) != cudaSuccess) {
+                if (core::window_sync::timed_graph_launch(exec, st) != cudaSuccess) {
                     err = "deepseek41: launching a layer's experts failed";
                     return false;
                 }
@@ -1270,6 +1280,7 @@ public:
         if (peer && !peer->finish(nullptr, err)) return false;
         jw.raise();
         tier_->mark_gap(st);
+        tier_->pump(-1, 3);
         for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
         sc_->ids_read = false;
         if (profile_t1_) {

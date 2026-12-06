@@ -126,10 +126,10 @@ bool Verifier::WindowRecorder::head() {
                 } else if (v_.head_->type() == 13 && q5k_head_supported((int) N, T))   // the same bits, one wave
                     q5k_head_mmvq(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T, cs);
                 else if (v_.head_->type() == 14 && v_.vhead_scratch_ != nullptr &&
-                         q6k_vhead_supported((int) N, (int) v_.n_vocab_, std::min(T, 16))) {
+                         q6k_vhead_supported((int) N, (int) v_.n_vocab_, std::min(T, 32))) {
                     const size_t xrow = native_q8_1_bytes((int) N, 1);
-                    for (int c0 = 0; c0 < T; c0 += 16) {
-                        const int nc = std::min(16, T - c0);
+                    for (int c0 = 0; c0 < T; c0 += 32) {
+                        const int nc = std::min(32, T - c0);
                         q6k_vhead(v_.head_->vproxy(), v_.head_->weights(), (const uint8_t*) v_.xq_ + (size_t) c0 * xrow,
                                   v_.head_logits_ + (size_t) c0 * v_.n_vocab_, (int) N, (int) v_.n_vocab_, nc,
                                   v_.vhead_scratch_, cs, (v_.batch_rec_ || c0 > 0) ? nullptr : v_.head_from_d_);
@@ -142,9 +142,8 @@ bool Verifier::WindowRecorder::head() {
                                       v_.head_logits_ + (size_t) c0 * v_.n_vocab_, (int) N, (int) v_.n_vocab_, nc, cs);
                     }
                 }
-                // the exact list's rows, the rest bounded; a batch window's list length is 0, so with the two-stage
-                // split too every row is scored here on CUDA0
-                else if (v_.head_->planes() && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)   // (a wider window: every row exact, the plain head)
+                // the exact list's rows, the rest bounded; batch verify sets keep = 0 so skip q80p_screen and go straight to q80p_mmvq
+                else if (v_.head_->planes() && !v_.batch_rec_ && v_.head_keep_d_ != nullptr && T <= kVerifySegMaxT)
                     q80p_vhead(v_.head_->weights(), v_.xq_, v_.head_logits_, (int) N, (int) v_.n_vocab_, T,
                                v_.head_keep_d_, v_.vhead_scratch_, cs);
                 else if (v_.head_->planes())

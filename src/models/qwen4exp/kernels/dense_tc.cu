@@ -34,7 +34,7 @@ namespace basalt::kernels {
 namespace {
 
 constexpr int kMaxCols = 8;      // columns per MMA fragment group (also read by mid_chain.cu / qsa_mid.cu)
-constexpr int kDtcMaxCols = 16;  // up to two 8-column groups (CG = 1..2)
+constexpr int kDtcMaxCols = 32;  // up to four 8-column groups (CG = 1, 2, 4)
 constexpr int kQ81 = 36;   // bytes of a q8_1 block: half2 (d, d * sum), 32 codes
 
 template<int TYPE> struct Fmt;
@@ -707,8 +707,8 @@ __device__ __forceinline__ void dense_tc_tile_block(int blk, int nblk, uint8_t* 
         if (i + 2 < mine) issue(i + 2);
         asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
-        if (tid < 16 * MC) {
-            const int row = tid / MC, col = tid % MC;
+        for (int idx = tid; idx < 16 * MC; idx += 256) {
+            const int row = idx / MC, col = idx % MC;
             if (col < ncols && row >= lo && row < lo + rows) {
                 const float* rr = red + row * MC + col;
                 constexpr int WS = 16 * MC;   // one warp's sums
@@ -841,11 +841,20 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
     } else {
         for (; c < nchunk; c += NG) {
             const uint8_t* const p[2] = {rowA + c * CB, rowB + c * CB};
+            if constexpr (CG <= 2) {
 #pragma unroll
-            for (int cg = 0; cg < CG; ++cg) {
-                XFrag xfc;
-                load_x_cg(xfc, c, cg);
-                half_sb_terms<TYPE>(acc[cg], p, n, t, xfc, t0, t1, t2, t3, grid);
+                for (int cg = 0; cg < CG; ++cg) {
+                    XFrag xfc;
+                    load_x_cg(xfc, c, cg);
+                    half_sb_terms<TYPE>(acc[cg], p, n, t, xfc, t0, t1, t2, t3, grid);
+                }
+            } else {
+#pragma unroll 1
+                for (int cg = 0; cg < CG; ++cg) {
+                    XFrag xfc;
+                    load_x_cg(xfc, c, cg);
+                    half_sb_terms<TYPE>(acc[cg], p, n, t, xfc, t0, t1, t2, t3, grid);
+                }
             }
         }
     }
@@ -859,8 +868,8 @@ __device__ __forceinline__ void dense_tc_one_block(int blk, int split, uint8_t* 
         rw[(g + 8) * MC + 8 * cg + 2 * t + 1] = acc[cg][3];
     }
     __syncthreads();
-    if (tid < 16 * MC) {
-        const int row = tid / MC, col = tid % MC;
+    for (int idx = tid; idx < 16 * MC; idx += NW * 32) {
+        const int row = idx / MC, col = idx % MC;
         if (col < ncols && row >= lo && row < lo + rows) {
             constexpr int WS = 16 * MC;   // one warp's sums
             const float* rr = red + row * MC + col;
@@ -1156,8 +1165,8 @@ __device__ __forceinline__ void dense_tc_pair_block(int blk, int nblk, uint8_t* 
         if (i + 2 < mine) issue(i + 2);
         asm volatile("cp.async.commit_group;" ::: "memory");
 #endif
-        if (tid < 16 * MC) {
-            const int row = tid / MC, col = tid % MC;
+        for (int idx = tid; idx < 16 * MC; idx += 256) {
+            const int row = idx / MC, col = idx % MC;
             if (col < ncols && row0 + row < m.n_out) {
                 const float* rr = red + row * MC + col;
                 constexpr int WS = 16 * MC;   // one warp's sums
@@ -1611,7 +1620,8 @@ void launch_s_cg(const void* w, const void* x, float* y, int n_in, int n_out, in
 template<int TYPE, int S, int MT, int KS>
 void launch_s(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (ncols <= 8) launch_s_cg<TYPE, S, MT, KS, 1>(w, x, y, n_in, n_out, ncols, s);
-    else launch_s_cg<TYPE, S, MT, KS, 2>(w, x, y, n_in, n_out, ncols, s);
+    else if (ncols <= 16) launch_s_cg<TYPE, S, MT, KS, 2>(w, x, y, n_in, n_out, ncols, s);
+    else launch_s_cg<TYPE, S, MT, KS, 4>(w, x, y, n_in, n_out, ncols, s);
 }
 
 template<int TYPE, int CG = 1>
@@ -1637,7 +1647,8 @@ void launch_tile_cg(const void* w, const void* x, float* y, int n_in, int n_out,
 template<int TYPE>
 void launch_tile(const void* w, const void* x, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
     if (ncols <= 8) launch_tile_cg<TYPE, 1>(w, x, y, n_in, n_out, ncols, s);
-    else launch_tile_cg<TYPE, 2>(w, x, y, n_in, n_out, ncols, s);
+    else if (ncols <= 16) launch_tile_cg<TYPE, 2>(w, x, y, n_in, n_out, ncols, s);
+    else launch_tile_cg<TYPE, 4>(w, x, y, n_in, n_out, ncols, s);
 }
 
 // the one-tile path takes the shape: a tile per SM of the planning card (core::plan_sms), so a later stage on a smaller
@@ -1683,6 +1694,29 @@ DenseTcLayout layout_of(const void* w, int n_in, int n_out) {
     if (TYPE == 21) return DenseTcLayout::none;   // IQ3_S takes only the one-tile path
     if (((uintptr_t) w & 15) == 0 && 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 90 * 1024) return DenseTcLayout::tile;
     return n_in % 1024 == 0 && (n_out + 15) / 16 < sm_count() ? DenseTcLayout::split2 : DenseTcLayout::split1;
+}
+
+template<int TYPE>
+bool cg4_fits(const void* w, int n_in, int n_out) {
+    const DenseTcLayout l = layout_of<TYPE>(w, n_in, n_out);
+    if (l == DenseTcLayout::tile) return 128 + 8 * 16 * 32 * 4 + 2 * 16 * (n_in / 256) * Fmt<TYPE>::SB <= 99 * 1024;
+    if (l == DenseTcLayout::split2) return smem_bytes<TYPE, 3, 1, 2, 4>() <= 99 * 1024;
+    if (l == DenseTcLayout::split1) return smem_bytes<TYPE, 3, 1, 1, 4>() <= 99 * 1024;
+    return false;
+}
+
+inline int dtc_step_for(int type, const void* w, int n_in, int n_out) {
+    switch (type) {
+        case 12: return cg4_fits<12>(w, n_in, n_out) ? 32 : 16;
+        case 13: return cg4_fits<13>(w, n_in, n_out) ? 32 : 16;
+        case 14: return cg4_fits<14>(w, n_in, n_out) ? 32 : 16;
+        case 21: return cg4_fits<21>(w, n_in, n_out) ? 32 : 16;
+        case 11: return cg4_fits<11>(w, n_in, n_out) ? 32 : 16;
+        case 42: return cg4_fits<42>(w, n_in, n_out) ? 32 : 16;
+        case 8: return cg4_fits<8>(w, n_in, n_out) ? 32 : 16;
+        case kNativeI8Row: return cg4_fits<kNativeI8Row>(w, n_in, n_out) ? 32 : 16;
+        default: return cg4_fits<23>(w, n_in, n_out) ? 32 : 16;
+    }
 }
 
 template<int TYPE>
@@ -1858,9 +1892,10 @@ void dense_tc(int type, const void* w, const void* x, float* y, int n_in, int n_
         return;
     }
     const size_t xrow = (size_t) (n_in / 32) * 36;   // a q8_1 row
-    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kDtcMaxCols)
+    const int step = ncols > 16 ? dtc_step_for(type, w, n_in, n_out) : 16;
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += step)
         dense_tc_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
-                      std::min(kDtcMaxCols, ncols - c0), stream);
+                      std::min(step, ncols - c0), stream);
 }
 
 static void dense_tc_mid_out_tile(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -1892,10 +1927,11 @@ static void dense_tc_mid_out_tile(int type, const void* w, const void* x, float*
 }
 
 void dense_tc_mid_out(int type, const void* w, const void* x, float* y, int n_in, int n_out, int ncols, void* stream) {
+    const int step = 16;
     const size_t xrow = (size_t) (n_in / 32) * 36;
-    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += kDtcMaxCols)
+    for (int c0 = 0; c0 < std::max(ncols, 1); c0 += step)
         dense_tc_mid_out_tile(type, w, (const uint8_t*) x + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in, n_out,
-                              std::min(kDtcMaxCols, ncols - c0), stream);
+                              std::min(step, ncols - c0), stream);
 }
 
 bool dense_tc_pair_supported(int t0, int t1, int n_in) noexcept {
@@ -1915,7 +1951,7 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
         basalt::log::error("basalt", "dense_tc_pair: types %d/%d n_in %d not supported", t0, t1, n_in);
         std::exit(1);
     }
-    const int mc = ncols <= 8 ? 8 : 16;
+    const int mc = ncols <= 8 ? 8 : (ncols <= 16 ? 16 : 32);
     int smem = 128 + 8 * 16 * mc * 4 + 2048 + 2 * 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
     static std::atomic<bool> attr[64];
     const int dev = opt_in_device("dense_tc_pair");
@@ -1926,7 +1962,8 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
             dense_tc_pair_kernel<false, false, false, 1>, dense_tc_pair_kernel<true, false, false, 1>,
             dense_tc_pair_kernel<true, true, false, 1>, dense_tc_pair_kernel<false, false, true, 1>,
             dense_tc_pair_kernel<true, false, true, 1>, dense_tc_pair_kernel<true, true, true, 1>,
-            dense_tc_pair_kernel<false, false, false, 2>, dense_tc_pair_kernel<false, false, true, 2>};
+            dense_tc_pair_kernel<false, false, false, 2>, dense_tc_pair_kernel<false, false, true, 2>,
+            dense_tc_pair_kernel<false, false, false, 4>};
         for (auto k : pair_kernels)
             opt_in_check(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024),
                          "dense_tc_pair");
@@ -1937,9 +1974,10 @@ static void dense_tc_pair_tile(int t0, const void* w0, float* y0, int n_out0, in
     // each warp's x fragments in registers across its tiles, and two warp-sum buffers where the block is alone on its
     // SM either way
     const bool xr = ncols <= 8 && (g_pair & 2) && n_in <= 3072;
-    auto kern = ncols > 8 ? (lq ? dense_tc_pair_kernel<false, false, true, 2> : dense_tc_pair_kernel<false, false, false, 2>)
-                          : lq ? (xr ? dense_tc_pair_kernel<true, false, true, 1> : dense_tc_pair_kernel<false, false, true, 1>)
-                               : (xr ? dense_tc_pair_kernel<true, false, false, 1> : dense_tc_pair_kernel<false, false, false, 1>);
+    auto kern = !lq && ncols > 16 ? dense_tc_pair_kernel<false, false, false, 4>
+              : ncols > 8  ? (lq ? dense_tc_pair_kernel<false, false, true, 2> : dense_tc_pair_kernel<false, false, false, 2>)
+                           : lq ? (xr ? dense_tc_pair_kernel<true, false, true, 1> : dense_tc_pair_kernel<false, false, true, 1>)
+                                : (xr ? dense_tc_pair_kernel<true, false, false, 1> : dense_tc_pair_kernel<false, false, false, 1>);
     int occ = 0;
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kern, 256, smem);
     if (ncols <= 8 && xr && (g_pair & 4) && occ == 1 && smem + 4096 <= 99 * 1024) {
@@ -1977,8 +2015,11 @@ void dense_tc_pair(int t0, const void* w0, float* y0, int n_out0, int t1, const 
         }
         return;
     }
+    auto lq_type = [](int t) { return t == 11 || t == 42 || t == 8 || t == kNativeI8Row; };
+    const bool lq = lq_type(t0) || lq_type(t1);
     const int tb = 16 * (n_in / 256) * std::max(sb_bytes_lq(t0), sb_bytes_lq(t1));
-    const int step = 128 + 8 * 16 * kDtcMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024 ? kDtcMaxCols : kMaxCols;
+    const int step = !lq && 128 + 8 * 16 * kDtcMaxCols * 4 + 2048 + 2 * tb <= 99 * 1024 ? kDtcMaxCols
+                   : 128 + 8 * 16 * 16 * 4 + 2048 + 2 * tb <= 99 * 1024 ? 16 : kMaxCols;
     const size_t xrow = (size_t) (n_in / 32) * 36;
     for (int c0 = 0; c0 < std::max(ncols, 1); c0 += step)
         dense_tc_pair_tile(t0, w0, y0 + (size_t) c0 * n_out0, n_out0, t1, w1, y1 + (size_t) c0 * n_out1, n_out1,

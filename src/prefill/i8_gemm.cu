@@ -49,10 +49,13 @@ struct Seg {
 struct Args {
     TmaDesc tm[1 + kMaxSegments];   // activations, then each segment's weights
     Seg seg[kMaxSegments];
+    const int8_t* act_codes;
+    const int8_t* w_codes[kMaxSegments];
     const float* a_scale;           // [tokens]
     int* part;                      // split K: the splits' int32 sums [split][tokens][part_ld] (each segment's rows from its
                                     // part_off), or null
     int part_ld;
+    int w_cols;
     int nseg, ntok, tok_tiles, k_tiles, epi;
     int tiles, splits;              // the output tiles; the K splits (each k_tiles / splits stages)
     int group;                      // the raster: token tiles a group (raster_group)
@@ -95,6 +98,20 @@ using Mid = Cfg<128, 128, 4, 2, 2>;     // 128x128x128, warps 4x2
 using Small = Cfg<64, 128, 2, 4, 3>;    // 64x128x128, warps 2x4, three stages
 using Tiny = Cfg<32, 128, 1, 4, 3>;     // a few dozen tokens (batch windows)
 
+template <int BT_, int BR_, int WT_, int WR_, int ST_>
+struct Sm89Cfg {
+    static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_, BK_S = 64;
+    static constexpr int NT = WT * WR * 32;
+    static constexpr int WTOK = BT / WT, WROW = BR / WR;
+    static constexpr int MT = WTOK / 16, MR = WROW / 8;
+    static constexpr int ACT = ST * BT * BK_S, WGT = ST * BR * BK_S;
+    static constexpr int SMEM = ACT + WGT;
+    static_assert(WTOK % 16 == 0 && WROW % 8 == 0 && MR % 2 == 0 && SMEM <= 49152);
+};
+using Sm89Mid = Sm89Cfg<128, 128, 4, 4, 3>;     // 49,152 B SMEM, 512 threads, MT=2, MR=4
+using Sm89Small = Sm89Cfg<64, 128, 2, 4, 3>;     // 36,864 B SMEM, 256 threads, >= 2 CTAs/SM
+using Sm89Tiny = Sm89Cfg<32, 128, 1, 4, 3>;      // 30,720 B SMEM, 128 threads, >= 3 CTAs/SM
+
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
 __device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
@@ -104,6 +121,18 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, un
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 1200)
+__device__ __forceinline__ void cp16_cg(void* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(su(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void cp_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+__device__ __forceinline__ int sw_sm89(int row, int byte) { return row * 64 + (byte ^ ((row & 3) << 4)); }
+#endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(su(b)), "r"(n) : "memory");
 }
@@ -123,9 +152,14 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* map, int k, int 
 }
 // the TMA 128-byte swizzle of a [rows][128] tile
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
+#endif
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 900
+    (void) p;
+    __trap();
+#else
     extern __shared__ __align__(1024) unsigned char raw[];
     unsigned char* act = raw;
     unsigned char* wt = raw + C::ACT;
@@ -279,6 +313,171 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
                 }
             }
     });
+#endif
+}
+
+// SM 8.0+ / AD103 (sm_89) 3-stage cp.async + ldmatrix + mma.m16n8k32.s8 kernel (<= 49,152 B SMEM, 0 spills).
+template <class C>
+__global__ void __launch_bounds__(C::NT, (C::BT == 32) ? 3 : ((C::NT == 256) ? 2 : 1))
+gemm_sm89_kernel(const __grid_constant__ Args p) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 800 || __CUDA_ARCH__ >= 1200)
+    (void) p;
+    __trap();
+#else
+    __shared__ __align__(128) unsigned char raw[C::SMEM];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + C::ACT;
+
+    struct Piece {
+        int si, row0, tok0, kt0, kn;
+    };
+    const int row_tiles = p.tiles / p.tok_tiles;
+    auto tile_piece = [&](int row_tile, int tok_tile, int kt0, int kn) {
+        int si = 0;
+        for (int i = 1; i < p.nseg; ++i)
+            if (row_tile >= p.seg[i].tile0) si = i;
+        return Piece{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, kt0, kn};
+    };
+    const bool skc = !p.persist && (int) blockIdx.x >= p.tiles * p.splits;
+    int u0 = 0, u1 = 0, split = 0;
+    if (skc) {
+        const int j = (int) blockIdx.x - p.tiles * p.splits;
+        u0 = (int) ((int64_t) p.sk_units * j / p.sk_ctas);
+        u1 = (int) ((int64_t) p.sk_units * (j + 1) / p.sk_ctas);
+    }
+    auto piece_of = [&](int b) {
+        split = b / p.tiles;
+        const int tile = b - split * p.tiles;
+        const int first = tile / (p.group * row_tiles) * p.group;
+        const int gsz = min(p.group, p.tok_tiles - first), in = tile - first * row_tiles;
+        const int kps = p.k_tiles / p.splits;
+        return tile_piece(in / gsz, first + in % gsz, split * kps, kps);
+    };
+    auto for_pieces = [&](auto&& f) {
+        if (!skc) {
+            if (!p.persist) { f(piece_of((int) blockIdx.x)); return; }
+            for (int b = (int) blockIdx.x; b < p.tiles; b += (int) gridDim.x) f(piece_of(b));
+            return;
+        }
+        for (int u = u0; u < u1;) {
+            const int t = u / p.k_tiles, k0 = u - t * p.k_tiles, kn = min(p.k_tiles - k0, u1 - u);
+            f(tile_piece(t % row_tiles, p.sk_tok0 + t / row_tiles, k0, kn));
+            u += kn;
+        }
+    };
+
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
+    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    const int g = lane >> 2, c2 = 2 * (lane & 3);
+    const int64_t w_cols = (int64_t) p.w_cols;
+
+    for_pieces([&](const Piece& pc) {
+        const Seg sg = p.seg[pc.si];
+        const int kn64 = pc.kn * 2;
+        const int kt64_0 = pc.kt0 * 2;
+
+        auto issue = [&](int kt64, int st_i) {
+            const int k0 = kt64 * C::BK_S;
+            unsigned char* dst_a = act + st_i * C::BT * C::BK_S;
+            unsigned char* dst_w = wt + st_i * C::BR * C::BK_S;
+#pragma unroll
+            for (int i = tid; i < C::BT * 4; i += C::NT) {
+                const int r = i >> 2, c = (i & 3) << 4;
+                const int tok = pc.tok0 + r;
+                if (tok < p.ntok) cp16_cg(dst_a + sw_sm89(r, c), p.act_codes + (int64_t) tok * w_cols + k0 + c);
+            }
+#pragma unroll
+            for (int i = tid; i < C::BR * 4; i += C::NT) {
+                const int r = i >> 2, c = (i & 3) << 4;
+                const int row = pc.row0 + r;
+                if (row < sg.rows) cp16_cg(dst_w + sw_sm89(r, c), p.w_codes[pc.si] + (int64_t) row * w_cols + k0 + c);
+            }
+        };
+
+        int acc[C::MT][C::MR][4] = {};
+        int st = 0;
+        if (kn64 > 0) {
+            issue(kt64_0, 0);
+            cp_commit();
+        }
+        if (kn64 > 1) {
+            issue(kt64_0 + 1, 1);
+            cp_commit();
+        }
+
+        for (int kt = 0; kt < kn64; ++kt) {
+            if (kt + 1 < kn64) cp_wait<1>();
+            else cp_wait<0>();
+            __syncthreads();
+            if (kt + 2 < kn64) {
+                const int st_pref = (st + 2 < C::ST) ? (st + 2) : (st + 2 - C::ST);
+                issue(kt64_0 + kt + 2, st_pref);
+                cp_commit();
+            }
+            const unsigned char* as = act + st * C::BT * C::BK_S;
+            const unsigned char* ws = wt + st * C::BR * C::BK_S;
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                unsigned af[C::MT][4], bf[C::MR][2];
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt)
+                    ldsm4(af[mt][0], af[mt][1], af[mt][2], af[mt][3],
+                          su(as + sw_sm89(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+#pragma unroll
+                for (int mr = 0; mr < C::MR; mr += 2)
+                    ldsm4(bf[mr][0], bf[mr][1], bf[mr + 1][0], bf[mr + 1][1],
+                          su(ws + sw_sm89(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
+#pragma unroll
+                for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr)
+                        mma_s8(acc[mt][mr], af[mt][0], af[mt][1], af[mt][2], af[mt][3], bf[mr][0], bf[mr][1]);
+            }
+            st = (st + 1 < C::ST) ? (st + 1) : 0;
+        }
+
+#pragma unroll
+        for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int tk = pc.tok0 + wtk * C::WTOK + mt * 16 + g + h * 8;
+                if (tk >= p.ntok) continue;
+                if (skc) {
+                    int* prow = p.sk + (int64_t) (tk - p.sk_tok0 * C::BT) * sg.rows;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
+                        if (r < sg.rows) {
+                            atomicAdd(prow + r, acc[mt][mr][2 * h]);
+                            atomicAdd(prow + r + 1, acc[mt][mr][2 * h + 1]);
+                        }
+                    }
+                    continue;
+                }
+                if (p.part != nullptr) {
+                    int* prow = p.part + ((int64_t) split * p.ntok + tk) * p.part_ld + sg.part_off;
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
+                        if (r < sg.rows) *reinterpret_cast<int2*>(prow + r) = make_int2(acc[mt][mr][2 * h], acc[mt][mr][2 * h + 1]);
+                    }
+                    continue;
+                }
+                const float sa = p.a_scale[tk];
+#pragma unroll
+                for (int mr = 0; mr < C::MR; ++mr) {
+                    const int r = pc.row0 + wrw * C::WROW + mr * 8 + c2;
+                    if (r >= sg.rows) continue;
+                    const float2 swv = *reinterpret_cast<const float2*>(sg.scale + r);
+                    i8_store2(sg.dst, sg.ld, tk, r,
+                              make_float2(i8_value(acc[mt][mr][2 * h], sa, swv.x), i8_value(acc[mt][mr][2 * h + 1], sa, swv.y)),
+                              p.epi);
+                }
+            }
+        if (p.persist || skc) __syncthreads();
+    });
+#endif
 }
 
 // The splits' sums of a split-K product added (exact in int32, so in any order) and stored as the GEMM's epilogue would:
@@ -479,32 +678,43 @@ struct StreamK {
     int tok0 = 0, ctas = 0;
     int* sums = nullptr;
 };
-template <class C>
+template <class C, bool UseTma = true>
 void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64_t tokens, Epilogue epi, cudaStream_t stream,
             int splits = 1, int* part = nullptr, StreamK sk = {}, bool persist = false) {
-    static std::atomic<bool> raised[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) { basalt::log::error("basalt", "i8 gemm: device %d out of range", dev); std::exit(1); }
-    if (!raised[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
-            basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
-            std::exit(1);
+    if constexpr (UseTma) {
+        static std::atomic<bool> raised[64];
+        if (!raised[dev].load(std::memory_order_acquire)) {
+            if (cudaFuncSetAttribute(gemm_kernel<C>, cudaFuncAttributeMaxDynamicSharedMemorySize, C::SMEM) != cudaSuccess) {
+                basalt::log::error("basalt", "i8 gemm: shared-memory opt-in failed");
+                std::exit(1);
+            }
+            raised[dev].store(true, std::memory_order_release);
         }
-        raised[dev].store(true, std::memory_order_release);
     }
     Args p{};
-    tmap(&p.tm[0], act, tokens, w_cols, C::BT);
+    if constexpr (UseTma) {
+        tmap(&p.tm[0], act, tokens, w_cols, C::BT);
+    } else {
+        p.act_codes = static_cast<const int8_t*>(act);
+    }
     int tiles = 0;
     for (int i = 0; i < nseg; ++i) {
         const Segment& s = seg[i];
-        tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+        if constexpr (UseTma) {
+            tmap(&p.tm[1 + i], s.w, s.rows, w_cols, C::BR);
+        } else {
+            p.w_codes[i] = static_cast<const int8_t*>(s.w);
+        }
         p.seg[i] = {s.scales ? s.scales : plane_scales(const_cast<void*>(s.w), s.rows, w_cols), s.dst, s.ld_dst, (int) s.rows,
                     tiles, nullptr, p.part_ld};
         tiles += (int) ((s.rows + C::BR - 1) / C::BR);
         p.part_ld += (int) s.rows;
     }
     p.a_scale = plane_scales(const_cast<void*>(act), tokens, w_cols);
+    p.w_cols = (int) w_cols;
     p.nseg = nseg;
     p.ntok = (int) tokens;
     const int tok_all = (int) ((tokens + C::BT - 1) / C::BT);
@@ -524,7 +734,11 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     }
     p.persist = persist;
     const int64_t grid = persist ? std::min<int64_t>(p.tiles, sm_count()) : (int64_t) p.tiles * splits + sk.ctas;
-    gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    if constexpr (UseTma) {
+        gemm_kernel<C><<<(unsigned) grid, C::NT, C::SMEM, stream>>>(p);
+    } else {
+        gemm_sm89_kernel<C><<<(unsigned) grid, C::NT, 0, stream>>>(p);
+    }
     ck("gemm");
     if (sk.ctas > 0) {
         const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);
@@ -544,6 +758,20 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
 }
 
 }  // namespace
+
+bool built() {
+    static std::atomic<int> state[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    if (dev >= 0 && dev < 64) {
+        const int s = state[dev].load(std::memory_order_acquire);
+        if (s != 0) return s > 0;
+    }
+    int major = 0;
+    const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 8;
+    if (dev >= 0 && dev < 64) state[dev].store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
 
 size_t plane_bytes(int64_t rows, int64_t cols) { return scale_off(rows, cols) + (size_t) rows * sizeof(float); }
 float* plane_scales(void* plane, int64_t rows, int64_t cols) {
@@ -599,6 +827,60 @@ void gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
         }
         return split;
     };
+    int dev = 0, major = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+    const bool use_tma = major >= 12;
+    if (major < 8) {
+        basalt::log::error("basalt", "i8 gemm: device %d cc major %d < 8 unsupported", dev, major);
+        std::exit(1);
+    }
+    if (!use_tma) {
+        if (tokens <= 32) {
+            const int sp = split_of(tiles_of<Sm89Tiny>(seg, nseg) * ((tokens + Sm89Tiny::BT - 1) / Sm89Tiny::BT),
+                                    Sm89Tiny::BT, Sm89Tiny::BR);
+            return launch<Sm89Tiny, false>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));
+        }
+        if (tokens < 128) {
+            const int sp = split_of(tiles_of<Sm89Small>(seg, nseg) * ((tokens + Sm89Small::BT - 1) / Sm89Small::BT),
+                                    Sm89Small::BT, Sm89Small::BR);
+            return launch<Sm89Small, false>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));
+        }
+        const int64_t tok_mid = (tokens + Sm89Mid::BT - 1) / Sm89Mid::BT;
+        const int64_t t_mid = tiles_of<Sm89Mid>(seg, nseg) * tok_mid;
+        const int64_t t_sm = tiles_of<Sm89Small>(seg, nseg) * ((tokens + Sm89Small::BT - 1) / Sm89Small::BT);
+        double best = (double) waves(t_mid) * (double) (k_tiles + 1);
+        int split = 1;
+        bool small = false;
+        if (const double c = 0.85 * (double) waves(t_sm) * (double) (k_tiles + 1); c < best) { best = c; small = true; }
+        if (ws != nullptr)
+            for (int s = 2; s <= 16; s *= 2) {
+                if (k_tiles % s != 0 || k_tiles / s < 2 || (size_t) s * (size_t) tokens * (size_t) rows * 4 > ws_bytes) continue;
+                const double c = (double) waves(t_mid * s) * (double) (k_tiles / s + 1);
+                if (c < 0.85 * best) { best = c; split = s; small = false; }
+            }
+        StreamK sk;
+        if (nseg == 1 && ws != nullptr) {
+            const int64_t rt = tiles_of<Sm89Mid>(seg, nseg), dp_tok = t_mid / sms * sms / rt;
+            const int64_t sk_tiles = t_mid - dp_tok * rt, sk_tok = tokens - dp_tok * Sm89Mid::BT;
+            if (dp_tok > 0 && sk_tiles > 0 && (size_t) sk_tok * (size_t) rows * 4 <= ws_bytes) {
+                const double c = (double) waves(dp_tok * rt) * (double) (k_tiles + 1) +
+                                 std::ceil((double) (sk_tiles * k_tiles) / (double) sms) + 2.0 +
+                                 8.0 * (double) sk_tiles / (double) sms;
+                if (c < 0.85 * best) {
+                    best = c;
+                    split = 1;
+                    small = false;
+                    sk = {(int) dp_tok, (int) std::min<int64_t>(sms, sk_tiles * k_tiles), static_cast<int*>(ws)};
+                }
+            }
+        }
+        if (sk.ctas > 0) return launch<Sm89Mid, false>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, sk);
+        if (split > 1) return launch<Sm89Mid, false>(seg, nseg, w_cols, act, tokens, epi, st, split, static_cast<int*>(ws));
+        if (small) return launch<Sm89Small, false>(seg, nseg, w_cols, act, tokens, epi, st);
+        launch<Sm89Mid, false>(seg, nseg, w_cols, act, tokens, epi, st, 1, nullptr, {}, t_mid > sms);
+        return;
+    }
     if (tokens <= 32) {
         const int sp = split_of(tiles_of<Tiny>(seg, nseg) * ((tokens + Tiny::BT - 1) / Tiny::BT), Tiny::BT, Tiny::BR);
         return launch<Tiny>(seg, nseg, w_cols, act, tokens, epi, st, sp, static_cast<int*>(ws));

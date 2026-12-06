@@ -330,18 +330,45 @@ index_key_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__
 #endif
 }
 
-// Separate grids provide the cross-block ordering on devices without clusters. The projection's warp reduction
-// and the finish block's thread count/order match index_key_kernel. Separate scratch preserves ckv for window commit.
+// Fused index key kernel on devices without cluster_2: reads comp_pre once into SMEM, computes index_key_row in the
+// exact same strided FP32 order and 32 * kKeyRows block_sum as index_key_kernel, and writes the normed/rotated index
+// key directly without touching intermediate global `keys`.
 __global__ void __launch_bounds__(32 * kKeyRows)
-index_key_project_kernel(const float* pre, const int32_t* row_of, const uint16_t* w, float* keys) {
-    const int t = blockIdx.y;
-    if (row_of[t] < 0) return;
+index_key_sm89_fused_kernel(const float* __restrict__ comp_pre, const int32_t* __restrict__ row_of,
+                            const int32_t* __restrict__ pos, int ratio, float eps, const uint16_t* __restrict__ w,
+                            const float* __restrict__ norm_w, const float* __restrict__ freq, uint8_t* __restrict__ comp_ik,
+                            bool packed) {
+    const int t = blockIdx.x;
+    const int row = row_of[t];
+    if (row < 0) return;
     __shared__ float x[kLatent];
-    for (int i = threadIdx.x; i < kLatent; i += blockDim.x) x[i] = pre[(size_t) t * kLatent + i];
+    __shared__ float y[kIdxDim];
+    __shared__ float red[32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    for (int i = tid; i < kLatent; i += 32 * kKeyRows) x[i] = comp_pre[(size_t) t * kLatent + i];
     __syncthreads();
-    const int o = blockIdx.x * kKeyRows + (threadIdx.x >> 5);
-    const float v = index_key_row(w, x, o);
-    if ((threadIdx.x & 31) == 0) keys[(size_t) t * kIdxDim + o] = v;
+    for (int b = 0; b < kKeyBlocks; ++b) {
+        const int o = b * kKeyRows + warp;
+        const float p = index_key_row(w, x, o);
+        if (lane == 0) y[o] = p;
+    }
+    __syncthreads();
+    const float v = tid < kIdxDim ? y[tid] : 0.f;
+    const float ss = block_sum(v * v, red);
+    const float r = 1.0f / sqrtf(ss / kIdxDim + eps);
+    if (tid < kIdxDim) y[tid] = v * r * norm_w[tid];
+    __syncthreads();
+    if (tid < kIdxDim) {
+        const int c = tid;
+        float o = y[c];
+        if (c >= kIdxDim - kRopeDim) {
+            const int p = (c - (kIdxDim - kRopeDim)) >> 1;
+            float x0 = y[kIdxDim - kRopeDim + 2 * p], x1 = y[kIdxDim - kRopeDim + 2 * p + 1];
+            rotate_pair(x0, x1, (float) (pos[t] + 1 - ratio), freq[p]);
+            o = (c & 1) ? x1 : x0;
+        }
+        put_idx(o, c, comp_ik, (size_t) row, packed);
+    }
 }
 
 __global__ void __launch_bounds__(32 * kKeyRows)
@@ -1261,6 +1288,15 @@ __device__ __forceinline__ int sel_rows(int n, const int32_t* pos, int ratio, in
     return block_size ? (rows + block_size - 1) / block_size : rows;
 }
 
+// Single-CTA per token top-k using per-token pos[t]: avoids the 7-kernel select_top sequence on sm_89 when n <= 32768.
+__global__ void __launch_bounds__(kTopkThreads) topk_fast_kernel(
+    const float* __restrict__ scores, int n, int K, int32_t* __restrict__ out, int out_ld,
+    int32_t* __restrict__ out_n, const int32_t* __restrict__ pos, int ratio, int block_size) {
+    const int t = blockIdx.x;
+    const int rows = pos ? sel_rows(n, pos + t, ratio, block_size) : n;
+    topk_block_impl(scores + (size_t) t * n, rows, K, out + (size_t) t * out_ld, out_ld, out_n + t);
+}
+
 // token blockIdx.y's state: the regions follow each other `stride` bytes apart
 __device__ __forceinline__ SelState* sel_state(SelState* st, size_t stride) {
     return reinterpret_cast<SelState*>(reinterpret_cast<char*>(st) + stride * blockIdx.y);
@@ -1713,11 +1749,17 @@ void index_keys(const CompressArgs& a, const float* pre, const int32_t* row_of, 
     cudaGetDevice(&device);
     cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
     if (major < 9) {
-        index_key_project_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, a.w_idx_k, keys);
-        check_launch("index_key_project");
-        index_key_finish_kernel<<<n_tokens, 32 * kKeyRows, 0, s>>>(keys, row_of, pos, a.ratio, a.rms_eps,
-            a.idx_k_norm_w, a.rope_freq, a.comp_ik, a.format == CacheFormat::Fp8);
-        check_launch("index_key_finish");
+        if (n_tokens >= 16) {
+            gemm_bf16(a.w_idx_k, pre, n_tokens, kLatent, kIdxDim, keys, s);
+            index_key_finish_kernel<<<n_tokens, kIdxDim, 0, s>>>(keys, row_of, pos, a.ratio, a.rms_eps, a.idx_k_norm_w,
+                                                                 a.rope_freq, a.comp_ik, a.format == CacheFormat::Fp8);
+            check_launch("index_key_finish");
+        } else {
+            index_key_sm89_fused_kernel<<<n_tokens, 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
+                                                                 a.idx_k_norm_w, a.rope_freq, a.comp_ik,
+                                                                 a.format == CacheFormat::Fp8);
+            check_launch("index_key_sm89_fused");
+        }
         return;
     }
     index_key_kernel<<<dim3(kKeyBlocks, n_tokens), 32 * kKeyRows, 0, s>>>(pre, row_of, pos, a.ratio, a.rms_eps, a.w_idx_k,
@@ -1810,6 +1852,13 @@ IdxWs carve(void* base, int max_comp) {
 // how many each token sees.
 void select_top(const float* scores, int n, int K, int32_t* out, int out_ld, int32_t* out_n, const int32_t* pos, int ratio,
                 int block_size, SelState* st, int n_tok, cudaStream_t s) {
+    int device = 0, major = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device);
+    if (major < 9 && n <= 32768 && K <= kTopkMax) {
+        topk_fast_kernel<<<n_tok, kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size);
+        return;
+    }
     const size_t stride = sel_stride(n);
     const int grid = std::min((n + kSelThreads - 1) / kSelThreads, kSelBlocks);
     select_begin_kernel<<<dim3(1, n_tok), kTopkThreads, 0, s>>>(scores, n, K, out, out_ld, out_n, pos, ratio, block_size,

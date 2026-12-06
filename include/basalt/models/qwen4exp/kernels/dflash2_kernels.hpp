@@ -12,7 +12,10 @@ constexpr int kDf2Width = 2560;
 constexpr int kDf2WidthA3b = 2048;
 constexpr int kDf2Block = 8;
 constexpr int kDf2Drafts = kDf2Block - 1;
-constexpr int kDf2Targets = 5;
+#ifndef BASALT_QWEN4EXP_KDF2TARGETS_DEFINED
+#define BASALT_QWEN4EXP_KDF2TARGETS_DEFINED
+inline constexpr int kDf2Targets = 5;
+#endif
 constexpr int kDf2MaxLayers = 8;
 constexpr int kDf2Heads = 32;
 constexpr int kDf2KvHeads = 8;
@@ -39,6 +42,14 @@ struct Df2CommitSegs {
 struct Df2BatchKv {
     uint16_t* k[kDf2Block] = {};
     uint16_t* v[kDf2Block] = {};
+};
+
+struct Df2CommitSlot {
+    uint16_t* k = nullptr;
+    uint16_t* v = nullptr;
+    int64_t pos0 = 0;
+    int32_t row0 = 0;
+    int32_t n = 0;
 };
 
 /// Gathers the five slot-major target feature taps (tap + slot * tap_stride + r * width, slot = 0..4)
@@ -72,6 +83,14 @@ void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dy
                                  int count, float* x, const float* norm_w, float eps, void* act_bf16, float* xn_out,
                                  void* stream, int width = kDf2Width);
 
+/// Fused residual add + RMSNorm + BF16 pack (`x += res`, `act_bf16 = bf16(rms_norm(x, norm_w))`).
+void dflash2_rms_norm_add_pack(const float* res, const float* norm_w, float eps, int rows, float* x, void* act_bf16,
+                               float* xn_out, void* stream, int width = kDf2Width);
+
+/// Fused SwiGLU + BF16 pack (`act_bf16 = bf16(silu(gate) * up)`, optional FP32 `h_opt`).
+void dflash2_swiglu_pack(const float* gate, const float* up, int rows, int ff, void* act_bf16, float* h_opt,
+                         void* stream);
+
 /// Batched QK RMSNorm + NeoX RoPE + ring KV write across `count` active sequences (meta[2*s+1] = pos0[s]).
 void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* vb, const float* q_norm, const float* k_norm,
                                  float eps, float rope_base, const int32_t* meta, int block, int count, float* q_out,
@@ -85,6 +104,11 @@ void dflash2_norm_draft_pack(const float* x, const float* norm_w, float eps, int
 /// Commits K/V rows (`k_norm` RMSNorm + NeoX RoPE at `pos[t]`) into segment ring KV stores.
 void dflash2_kv_commit_batch(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
                              const int32_t* pos, const Df2CommitSegs& segs, int64_t cap, int rows, void* stream,
+                             int n_head_kv = kDf2KvHeads);
+
+/// Commits K/V rows across `count` session slots described in device `slots_dev[0..count-1]` in a single launch.
+void dflash2_kv_commit_slots(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
+                             const Df2CommitSlot* slots_dev, int count, int max_n, int64_t cap, void* stream,
                              int n_head_kv = kDf2KvHeads);
 
 size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab);

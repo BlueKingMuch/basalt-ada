@@ -71,7 +71,7 @@ __device__ __forceinline__ void tile_prefetch(const uint8_t* src, unsigned bytes
 template<int K, int CT>
 struct NvCols {
     uint32_t b[CT][kNvSteps<K>];
-    float d0[CT][kNvSteps<K>], d1[CT][kNvSteps<K>];
+    uint32_t d01[CT][kNvSteps<K>];
 };
 template<int K, bool GU, int CT>
 __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1* __restrict__ xq, const int32_t* __restrict__ ent, int e,
@@ -89,8 +89,9 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
         for (int j = 0; j < kNvSteps<K>; ++j) {
             const int kk = wp + 8 * j, yb = kk >> 1, a_off = 1 + 4 * ((kk & 3) & 1) + t;
             x.b[ct][j] = xg ? __ldg(xg + 9 * yb + a_off) : 0u;
-            x.d0[ct][j] = x0 ? __low2float(*reinterpret_cast<const half2*>(x0 + 9 * yb)) : 0.0f;
-            x.d1[ct][j] = x1 ? __low2float(*reinterpret_cast<const half2*>(x1 + 9 * yb)) : 0.0f;
+            const uint32_t h0 = x0 ? (__ldg(x0 + 9 * yb) & 0xFFFFu) : 0u;
+            const uint32_t h1 = x1 ? (__ldg(x1 + 9 * yb) & 0xFFFFu) : 0u;
+            x.d01[ct][j] = h0 | (h1 << 16);
         }
     }
 }
@@ -100,7 +101,7 @@ __device__ __forceinline__ void nv_cols_load(NvCols<K, CT>& x, const block_q8_1*
 template<int K, int CU, int CT>
 __device__ __forceinline__ void nv_tile_mma(const uint8_t* wra, const uint8_t* wrb, const NvCols<K, CT>& x, int wp, int t,
                                             float (&acc)[CT][4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll
     for (int j = 0; j < kNvSteps<K>; ++j) {
         const int s = j & 3, kk = wp + 8 * j;
@@ -111,7 +112,8 @@ __device__ __forceinline__ void nv_tile_mma(const uint8_t* wra, const uint8_t* w
         const float d4a = nvfp4_scale_dev(ba->d[iqs]), d4b = nvfp4_scale_dev(bb->d[iqs]);
 #pragma unroll
         for (int ct = 0; ct < CU; ++ct) {
-            const float d8_0 = x.d0[ct][j], d8_1 = x.d1[ct][j];
+            const half2 d01 = *reinterpret_cast<const half2*>(&x.d01[ct][j]);
+            const float d8_0 = __low2float(d01), d8_1 = __high2float(d01);
             int si[4];
             mma_s8_k16(si, a0, a1, x.b[ct][j]);
             acc[ct][s][0] += d8_0 * d4a * (float) si[0];
@@ -206,7 +208,7 @@ __device__ __forceinline__ uint32_t ue4m3_half2(uint32_t x) {
 template<int TY, int K, int CU, int CT>
 __device__ __forceinline__ void mx_tile_mma(const uint8_t* wra, const uint8_t* wrb, const MxCols<K, CT>& x, int wp, int t,
                                             float (&acc)[CT][4][4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #pragma unroll
     for (int j = 0; j < kMxSteps<K>; ++j) {
         const int u = wp + 8 * j;
@@ -265,6 +267,14 @@ __device__ __forceinline__ void mx_tile_mma(const uint8_t* wra, const uint8_t* w
 
 // A call's groups at most (the stage's prefix of their chunks sits in shared memory)
 constexpr int kNvMaxGroups = 256;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+__device__ __forceinline__ void nv_cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+template <int N>
+__device__ __forceinline__ void nv_cp_wait() {
+    asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory");
+}
+#endif
 
 // TY: 40 NVFP4 or 46 MXFP8. GU: gate/up (K = n_embd 2304, rows 2 n_ff, entries' tokens `ent`, out0 gate and out1 up [entry][n_ff]); else down (K =
 // n_ff 1152, rows n_embd, entries' destinations `ent`, out0 [dest][n_embd]). DEP: a programmatic dependent, its weights
@@ -403,6 +413,132 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
             else dst[(size_t) ent[e + col] * L.n_embd + r0 + row] = v;
         }
         __syncthreads();   // the sums are read before the next ones
+    }
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (DEP) {
+        pdl_wait();
+        pdl_launch_dependents();
+    } else {
+        pdl_launch_dependents();
+    }
+    constexpr int RB = kNvRowBytes<TY, K>, TB = kNvTileBytes<TY, K>, NS = kNvStages<GU>;
+    constexpr int C = 8 * CT;
+    __shared__ int s_pre[kNvMaxGroups + 1];
+    __shared__ int s_wsum[8];
+    const int ng = *n_groups;
+    const int nx = (GU ? 2 * (int) L.n_ff : (int) L.n_embd) / kNvSubRows;
+    const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    {
+        int v = tid < ng ? (grp_start[tid + 1] - grp_start[tid] + C - 1) / C * nx : 0;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int u = __shfl_up_sync(0xffffffffu, v, o);
+            if (lane >= o) v += u;
+        }
+        if (lane == 31) s_wsum[wp] = v;
+        __syncthreads();
+        int before = 0;
+        for (int w = 0; w < wp; ++w) before += s_wsum[w];
+        if (tid < ng) s_pre[tid + 1] = before + v;
+        if (tid == 0) s_pre[0] = 0;
+        __syncthreads();
+    }
+    const int total = s_pre[ng];
+    const int per = (total + blocks - 1) / blocks;
+    const int i0 = block * per, i1 = min(total, i0 + per);
+    if (i0 >= i1) return;
+    float* s_part = reinterpret_cast<float*>(smem + NS * TB);
+    const auto locate = [&](int i, int& gi, int& e, int& row0) {
+        while (i >= s_pre[gi + 1]) ++gi;
+        const int u = i - s_pre[gi], c = u / nx;
+        e = grp_start[gi] + c * C;
+        row0 = (u - c * nx) * kNvSubRows;
+    };
+    const auto src = [&](int gi, int row0) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[gi];
+        if constexpr (GU) {
+            const bool is_up = row0 >= (int) L.n_ff;
+            return blob + (is_up ? L.up_off : 0) + (size_t) (is_up ? row0 - (int) L.n_ff : row0) * L.gu_row;
+        } else {
+            return blob + L.down_off + (size_t) row0 * L.d_row;
+        }
+    };
+    const auto cp_tile = [&](int item_idx, int slot, int start_g) {
+        int e_a, r_a;
+        locate(item_idx, start_g, e_a, r_a);
+        const uint8_t* g_src = src(start_g, r_a);
+        uint8_t* s_dst = smem + slot * TB;
+#pragma unroll 1
+        for (int off = tid * 16; off < TB; off += 256 * 16) {
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                         ::"r"((unsigned) __cvta_generic_to_shared(s_dst + off)), "l"(g_src + off) : "memory");
+        }
+    };
+    for (int j = 0; j < NS && i0 + j < i1; ++j) {
+        cp_tile(i0 + j, j, 0);
+        nv_cp_commit();
+    }
+    constexpr bool kInt8 = TY == 40 && GU;
+    std::conditional_t<kInt8, NvCols<K, CT>, MxCols<K, CT>> x;
+    int held_e = -1, gi = 0;
+    for (int i = i0, k = 0; i < i1; ++i, ++k) {
+        int e, row0;
+        locate(i, gi, e, row0);
+        const bool is_up = GU && row0 >= (int) L.n_ff;
+        const int r0 = is_up ? row0 - (int) L.n_ff : row0;
+        float* dst = is_up ? out1 : out0;
+        const float sc = TY == 40 ? nvfp4_tail((const void*) grp_ptr[gi], L)[GU ? (is_up ? 1 : 0) : 2] : 1.0f;
+        const int ne = min(C, grp_start[gi + 1] - e);
+        if (held_e != e) {
+            if constexpr (kInt8) nv_cols_load<K, GU, CT>(x, xq, ent, e, ne, wp, g, t);
+            else mx_cols_load<TY, K, GU, CT>(x, xq, ent, e, ne, wp, g, t);
+            held_e = e;
+        }
+        const int rem = min(NS - 1, (i1 - 1) - i);
+        if (rem == 0) nv_cp_wait<0>();
+        else if (rem == 1) nv_cp_wait<1>();
+        else nv_cp_wait<2>();
+        __syncthreads();
+        uint8_t* tile = smem + (k % NS) * TB;
+        const uint8_t* wra = tile + (size_t) g * RB;
+        const uint8_t* wrb = wra + 8 * RB;
+        float acc[CT][4][4] = {};
+        if constexpr (kInt8) {
+            if (CT == 1 || ne <= 8) nv_tile_mma<K, 1, CT>(wra, wrb, x, wp, t, acc);
+            else nv_tile_mma<K, CT, CT>(wra, wrb, x, wp, t, acc);
+        } else {
+            if (CT == 1 || ne <= 8) mx_tile_mma<TY, K, 1, CT>(wra, wrb, x, wp, t, acc);
+            else mx_tile_mma<TY, K, CT, CT>(wra, wrb, x, wp, t, acc);
+        }
+#pragma unroll
+        for (int ct = 0; ct < CT; ++ct) {
+            if (8 * ct >= ne) break;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int col = 8 * ct + 2 * t + (q & 1);
+                if (col < ne) {
+                    const int row = 8 * (q >> 1) + g;
+                    const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
+                    const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
+                    s_part[(col * kNvSubRows + row) * 9 + wp] = __fadd_rn(u0, u1);
+                }
+            }
+        }
+        __syncthreads();
+        if (i + NS < i1) {
+            cp_tile(i + NS, k % NS, gi);
+            nv_cp_commit();
+        }
+        for (int idx = tid; idx < ne * kNvSubRows; idx += 256) {
+            const int row = idx & (kNvSubRows - 1), col = idx / kNvSubRows;
+            const float* p = s_part + (col * kNvSubRows + row) * 9;
+            const float r4_0 = __fadd_rn(p[0], p[4]), r4_1 = __fadd_rn(p[1], p[5]);
+            const float r4_2 = __fadd_rn(p[2], p[6]), r4_3 = __fadd_rn(p[3], p[7]);
+            const float r2_0 = __fadd_rn(r4_0, r4_2), r2_1 = __fadd_rn(r4_1, r4_3);
+            const float v = TY == 40 ? __fmul_rn(__fadd_rn(r2_0, r2_1), sc) : __fadd_rn(r2_0, r2_1);
+            if constexpr (GU) dst[(size_t) (e + col) * L.n_ff + r0 + row] = v;
+            else dst[(size_t) ent[e + col] * L.n_embd + r0 + row] = v;
+        }
     }
 #else
     (void) block; (void) blocks; (void) tid; (void) smem; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent;

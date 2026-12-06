@@ -52,12 +52,12 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
     } else {
-        // native GGUF blocks: the norm's BF16 rows as the FP16 rows of the dequantized product
+        // native GGUF blocks: pass the norm's BF16 rows directly into the out projection
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr);
-        bf16_to_f16(m.yn, m.yn, T * K, m.cs);
         prof.mark(m.cs, kProfGdnOut);
-        if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
+        if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16,
+                        /*act_bf16=*/true))
             return false;
     }
     ++gdn_index;

@@ -101,7 +101,8 @@ basalt::kernels::HcFusedArgs batch_hcf_args(const basalt::kernels::FusedGrArgs* 
 
 bool MtpDrafter::batch_seg_ok() const {
     if (df2_) return n_stores_ > 0;
-    if (n_stores_ <= 0 || d_qslots_ == nullptr || st_.kv_mode != 0 || st_.kv_q4 || st_.kv_rot || diag_ != nullptr)
+    if (n_stores_ <= 0 || d_qslots_ == nullptr || st_.kv_mode != 0 || st_.kv_q4 ||
+        (st_.kv_rot && !st_.kv_k8v5) || diag_ != nullptr)
         return false;
     const basalt::kernels::QsaShapes s = shapes_of(*g_);
     return basalt::kernels::qsa_dec_fused_supported(s) &&
@@ -165,9 +166,9 @@ bool MtpDrafter::record_batch_catchup(int T, std::string& err) {
         native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), T, cs_);
         QsaDecKvPost kp;
         kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos_; kp.pos_stride = (int) NH;
-        kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step_; kp.eps = EPS;
+        kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step_; kp.eps = EPS; kp.kv_fp4 = st_.kv_fp4;
         const QsaSegTable qt{d_qslots_, d_qrows_, d_qsegs_, T, T};
-        qsa_dec_kv_post_seg(kp, qt, T, s, rope_scaling(), st_.kv_int8, cs_);
+        qsa_dec_kv_post_seg(kp, qt, T, s, rope_scaling(), st_.kv_int8 || st_.kv_k8v5, cs_);
     } catch (const std::exception& e) {
         err = std::string("mtp batch catchup: ") + e.what();
         return false;
@@ -185,8 +186,10 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
                      (basalt::models::qwen4exp::shape_is_flash() ||
                       basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape);
     const QsaSegTable qt{d_qslots_, d_qrows_, d_qsegs_, S, S};
-    qsa_dec_attn_seg(qcur_, qt, st_.kv_int8, ident_, step_, cap_, s, attn_scratch_, attn_, S, cs_, qfull_, attn32_,
-                     (void*) xq_);
+    const int seg_kv_mode = st_.kv_k8v5 ? 7 : st_.kv_hybrid ? 3 : st_.kv_q4 ? (st_.kv_fp4 ? 6 : 5) : st_.kv_int8 ? 1 : 0;
+    const bool rot_out = st_.kv_rot || st_.kv_hybrid;
+    qsa_dec_attn_seg(qcur_, qt, seg_kv_mode, ident_, step_, cap_, s, attn_scratch_, attn_, S, cs_, qfull_, attn32_,
+                     (void*) xq_, rot_out);
     native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, S, cs_);
     bool routed = false;
     {
@@ -401,15 +404,16 @@ bool MtpDrafter::record_batch_step(int S, std::string& err) {
         native_mmvq(GGML_Q8_0, q8("self_attn.v_proj.weight"), xq_, vcur_, (int) N, (int) (NKV * HD), S, cs2_);
         QsaDecKvPost kp;
         kp.kcur = kcur_; kp.vcur = vcur_; kp.pos_k = pos_; kp.pos_stride = (int) NH;
-        kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step_; kp.eps = EPS;
+        kp.k_norm = f32("self_attn.k_norm.weight"); kp.steps = step_; kp.eps = EPS; kp.kv_fp4 = st_.kv_fp4;
         const QsaSegTable qt{d_qslots_, d_qrows_, d_qsegs_, S, S};
-        qsa_dec_kv_post_seg(kp, qt, S, s, rope_scaling(), st_.kv_int8, cs2_);
+        qsa_dec_kv_post_seg(kp, qt, S, s, rope_scaling(), st_.kv_int8 || st_.kv_k8v5, cs2_);
         if (S == 1)
             native_q8_0_mmvq_stream(q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), cs_);
         else
             native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), S, cs_);
         QsaDecQPost qp;
         qp.q_full = qfull_; qp.qcur = qcur_; qp.pos_q = pos_; qp.q_norm = f32("self_attn.q_norm.weight"); qp.eps = EPS;
+        qp.rot = st_.kv_rot;
         qsa_dec_q_post(qp, S, s, rope_scaling(), cs_);
         if (window_ > 0) window_ids(step_, S, (int) window_, ident_, cap_, cs_);
         join(cs_);

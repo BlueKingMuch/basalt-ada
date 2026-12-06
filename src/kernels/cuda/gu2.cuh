@@ -369,6 +369,23 @@ __device__ __forceinline__ const uint32_t* table_grid() {
 // rows r0, r0 + 1 (gate or up rows r of `dst`; row A at rowA, row B row_bytes after it) for the n <= NC entries
 // from e: entry e + c's activation is xq + ent_tok[e + c] * kc (KC calls a row, one q8_1 block each: 64, 80 or 160;
 // KC == 0 selects runtime kc in {64, 80})
+template<typename F, int NC>
+__device__ __forceinline__ void rows2_step(const uint8_t* rowA, const uint8_t* rowB, const block_q8_1* const (&xc)[NC],
+                                           float (&sA)[NC], float (&sB)[NC], int n, const uint32_t* grid, int k) {
+    const typename F::W wa = F::load(rowA, k, grid);
+    const typename F::W wb = F::load(rowB, k, grid);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < n) {
+            float d, f;
+            F::apply(wa, xc[c] + k, d, f);
+            sA[c] = __fmaf_rn(d, f, sA[c]);
+            F::apply(wb, xc[c] + k, d, f);
+            sB[c] = __fmaf_rn(d, f, sB[c]);
+        }
+    }
+}
+
 template<int TY, int NC, int KC>
 __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r, int e, int n,
                                       const int32_t* __restrict__ ent_tok, const block_q8_1* __restrict__ xq,
@@ -385,22 +402,18 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 0 || KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
     constexpr int kPasses = KC == 0 ? 2 : (KC / 32);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+    if constexpr (KC == 160) {
+#pragma unroll 1
+        for (int it = 0; it < kPasses; ++it) rows2_step<F, NC>(rowA, rowB, xc, sA, sB, n, grid, lane + 32 * it);
+    } else {
 #pragma unroll
-    for (int it = 0; it < kPasses; ++it) {
-        const int k = lane + 32 * it;
-        const typename F::W wa = F::load(rowA, k, grid);
-        const typename F::W wb = F::load(rowB, k, grid);
-#pragma unroll
-        for (int c = 0; c < NC; ++c) {
-            if (c < n) {
-                float d, f;
-                F::apply(wa, xc[c] + k, d, f);
-                sA[c] = __fmaf_rn(d, f, sA[c]);
-                F::apply(wb, xc[c] + k, d, f);
-                sB[c] = __fmaf_rn(d, f, sB[c]);
-            }
-        }
+        for (int it = 0; it < kPasses; ++it) rows2_step<F, NC>(rowA, rowB, xc, sA, sB, n, grid, lane + 32 * it);
     }
+#else
+#pragma unroll
+    for (int it = 0; it < kPasses; ++it) rows2_step<F, NC>(rowA, rowB, xc, sA, sB, n, grid, lane + 32 * it);
+#endif
     if constexpr (KC == 0 || KC % 32 != 0) {
         if (KC != 0 || kc == 80) {
             const int k2 = (KC == 0 ? 80 : KC) - 16 + (lane & 15);
@@ -431,7 +444,13 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 }
 
 // gate/up rows row, row + 1 (0 .. 2 n_ff: both gate or both up rows) of the expert at `blob`, entries [e0, e1)
-template<int TY, int KC = 80, int MAX_NC = (KC == 160 ? 3 : 6)>
+template<int TY, int KC = 80,
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+         int MAX_NC = (KC == 160 ? 2 : 6)
+#else
+         int MAX_NC = (KC == 160 ? 3 : 6)
+#endif
+         >
 __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                      const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                      float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
@@ -463,7 +482,13 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
 }
 
 // pair() for a layer with gate rows of TG and up rows of TU: the up rows read TU's grid from the device table
-template<int TG, int TU, int KC = 80, int MAX_NC = (KC == 160 ? 3 : 6)>
+template<int TG, int TU, int KC = 80,
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+         int MAX_NC = (KC == 160 ? 2 : 6)
+#else
+         int MAX_NC = (KC == 160 ? 3 : 6)
+#endif
+         >
 __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                         const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                                         float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
@@ -484,7 +509,13 @@ template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
 // IQ3_S's would spill); the 2560-value rows as they were
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+// On sm_89 (AD103, 65536 regs/SM), KC == 160 keeps 2 CTAs/SM (128 regs, MAX_NC = 2, unroll 1), while KC != 160 keeps
+// full MAX_NC = 6 reuse with minBlocks = 1 so no TG instantiation spills to local stack.
+template<int TG, int KC> inline constexpr int kGu2MinBlocks = (KC == 160 ? 2 : 1);
+#else
 template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+#endif
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>

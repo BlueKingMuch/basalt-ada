@@ -37,6 +37,10 @@
 #include <string>
 #include <vector>
 
+namespace basalt::models::qwen4exp {
+struct Df2CommitSlot;
+}
+
 namespace basalt::core {
 
 class LoadPlan;
@@ -146,6 +150,25 @@ private:
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
                     std::string& err);
+    bool record_layers(int count, const int* sess, const int64_t* min_p, const int32_t* pos3, cudaStream_t s);
+    bool record_draft_body(int sess, cudaStream_t s, std::string& err);
+    bool record_pass_body(const int* sess, int count, cudaStream_t s, std::string& err);
+
+    static constexpr int kGraphSlots = 8;
+    static constexpr int kGraphCacheCap = 32;
+    struct CapturedGraph {
+        int count = 0;
+        int flags = 0;   // bit0: exact_head, bit1: has_map, bit2: solo_draft
+        int sess[kGraphSlots] = {};
+        int64_t min_pos[kGraphSlots] = {};
+        cudaGraphExec_t exec = nullptr;
+        uint64_t stamp = 0;
+    };
+    void destroy_graphs();
+    void invalidate_graphs(int sess);
+    template <class RecordFn>
+    bool run_captured_graph(int count, int flags, const int* sess, const int64_t* min_p, cudaStream_t s,
+                            const RecordFn& record, std::string& err);
 
     Dflash2Config c_;
     int64_t n_embd_ = 0, n_vocab_ = 0, cap_ = 0;
@@ -204,13 +227,21 @@ private:
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
     bool batch_synced_ = true;
+    models::qwen4exp::Df2CommitSlot* d_cslots_ = nullptr;
+    models::qwen4exp::Df2CommitSlot* h_cslots_ = nullptr;   // pinned [kStages][layers * kBatchSlots]
+    int cslots_stage_ = 0;
+    std::vector<CapturedGraph> graphs_;
+    uint64_t graph_lru_ = 0;
 };
 
 }  // namespace basalt::core
 
 namespace basalt::models::qwen4exp {
 
+#ifndef BASALT_QWEN4EXP_KDF2TARGETS_DEFINED
+#define BASALT_QWEN4EXP_KDF2TARGETS_DEFINED
 inline constexpr int kDf2Targets = 5;
+#endif
 
 /// Legacy stub kept only so untouched MtpDrafter translation units (`df2_`) compile cleanly; runtime DFlash 2 runs
 /// directly through `basalt::core::Dflash2Drafter`.

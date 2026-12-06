@@ -231,8 +231,8 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
     static_assert(W % 512 == 0 && W % kDf2ConvGroup == 0, "W must divide 512 and kDf2ConvGroup");
     constexpr int kPer512 = W / 512;
     constexpr int kConvGroups = W / kDf2ConvGroup;
+    pdl_wait();
     __shared__ float red[16];
-    pdl_launch_dependents();
     const int tid = threadIdx.x;
     const float* b2 = base + 2 * W;
     float wv[kPer512], b0v[kPer512], b1v[kPer512];
@@ -243,7 +243,6 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
         b0v[j] = b2[c];
         b1v[j] = b2[W + c];
     }
-    pdl_wait();
     const int r = (int) blockIdx.x;
     const int t = r % block;
     const float* dr = dyn + (int64_t) r * ld_dyn + 2 * kConvGroups;
@@ -265,6 +264,7 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
     const float inv = rsqrtf(block_sum512(ss, red) / (float) W + eps);
     uint16_t* ar = act_bf16 + (int64_t) r * W;
     float* yr = xn_out ? xn_out + (int64_t) r * W : nullptr;
+    pdl_launch_dependents();
 #pragma unroll
     for (int j = 0; j < kPer512; ++j) {
         const int c = tid + j * 512;
@@ -272,6 +272,75 @@ __global__ void __launch_bounds__(512) conv2_add_norm_pack_kernel(const float* _
         if (yr) yr[c] = v;
         ar[c] = f2bf16(v);
     }
+}
+
+template <int W>
+__global__ void __launch_bounds__(512) rms_norm_add_pack_kernel(const float* __restrict__ res,
+                                                                 const float* __restrict__ norm_w, float eps,
+                                                                 float* __restrict__ x, uint16_t* __restrict__ act_bf16,
+                                                                 float* __restrict__ xn_out) {
+    static_assert(W % 512 == 0, "W must divide 512");
+    constexpr int kPer512 = W / 512;
+    pdl_wait();
+    __shared__ float red[16];
+    const int tid = threadIdx.x;
+    float wv[kPer512];
+#pragma unroll
+    for (int j = 0; j < kPer512; ++j) wv[j] = norm_w[tid + j * 512];
+    const int r = (int) blockIdx.x;
+    float* xr = x + (int64_t) r * W;
+    const float* rr = res + (int64_t) r * W;
+    float xv[kPer512];
+    float ss = 0.f;
+#pragma unroll
+    for (int j = 0; j < kPer512; ++j) {
+        const int c = tid + j * 512;
+        xv[j] = xr[c] + rr[c];
+        xr[c] = xv[j];
+        ss = fmaf(xv[j], xv[j], ss);
+    }
+    const float inv = rsqrtf(block_sum512(ss, red) / (float) W + eps);
+    uint16_t* ar = act_bf16 + (int64_t) r * W;
+    float* yr = xn_out ? xn_out + (int64_t) r * W : nullptr;
+    pdl_launch_dependents();
+#pragma unroll
+    for (int j = 0; j < kPer512; ++j) {
+        const int c = tid + j * 512;
+        const float v = xv[j] * inv * wv[j];
+        if (yr) yr[c] = v;
+        ar[c] = f2bf16(v);
+    }
+}
+
+__global__ void __launch_bounds__(256) swiglu_pack_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                          int64_t total, uint16_t* __restrict__ act_bf16,
+                                                          float* __restrict__ h_opt) {
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total) {
+        const float gv = gate[i], uv = up[i];
+        const float hv = gv / (1.0f + expf(-gv)) * uv;
+        act_bf16[i] = f2bf16(hv);
+        if (h_opt) h_opt[i] = hv;
+    }
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(256) swiglu_pack_vec4_kernel(const float4* __restrict__ gate, const float4* __restrict__ up,
+                                                               int64_t total4, uint2* __restrict__ act_bf16,
+                                                               float4* __restrict__ h_opt) {
+    pdl_wait();
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total4) {
+        const float4 g = gate[i], u = up[i];
+        const float4 h = make_float4(g.x / (1.0f + expf(-g.x)) * u.x, g.y / (1.0f + expf(-g.y)) * u.y,
+                                     g.z / (1.0f + expf(-g.z)) * u.z, g.w / (1.0f + expf(-g.w)) * u.w);
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(h.x, h.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(h.z, h.w);
+        act_bf16[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
+        if (h_opt) h_opt[i] = h;
+    }
+    pdl_launch_dependents();
 }
 
 // ---- block QK RMSNorm + NeoX RoPE + ring KV write --------------------------------------------------------------------
@@ -354,6 +423,35 @@ __global__ void __launch_bounds__(kDf2HeadDim) kv_commit_batch_kernel(
     const int64_t at = (cell * KVH + head) * kDf2HeadDim + d;
     reinterpret_cast<__half*>(segs.k[sk])[at] = __float2half_rn(y);
     reinterpret_cast<__half*>(segs.v[sk])[at] = __float2half_rn(vb[((int64_t) t * KVH + head) * kDf2HeadDim + d]);
+}
+
+__global__ void __launch_bounds__(kDf2HeadDim) kv_commit_slots_kernel(
+    const float* __restrict__ kb, const float* __restrict__ vb, const float* __restrict__ k_norm, float eps,
+    const __grid_constant__ Df2RopeFreq rope, const Df2CommitSlot* __restrict__ slots, int64_t cap) {
+    pdl_wait();
+    __shared__ float red[kDf2HeadDim / 32];
+    __shared__ float xs[kDf2HeadDim];
+    const Df2CommitSlot sl = slots[blockIdx.z];
+    const int t = (int) blockIdx.x;
+    if (t >= sl.n) return;
+    const int head = (int) blockIdx.y, d = (int) threadIdx.x, n_kv = (int) gridDim.y;
+    const int row = sl.row0 + t;
+    const float x = kb[((int64_t) row * n_kv + head) * kDf2HeadDim + d];
+    const float inv = rsqrtf(block_sum128(x * x, red) / (float) kDf2HeadDim + eps);
+    float y = x * inv * k_norm[d];
+    xs[d] = y;
+    __syncthreads();
+    constexpr int half = kDf2HeadDim / 2;
+    const int i = d < half ? d : d - half;
+    const int64_t p = sl.pos0 + t;
+    float sn = 0.f, cs = 1.f;
+    __sincosf((float) p * rope.inv[i], &sn, &cs);
+    y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
+    const int64_t cell = cap > 0 ? p % cap : p;
+    const int64_t at = (cell * n_kv + head) * kDf2HeadDim + d;
+    reinterpret_cast<__half*>(sl.k)[at] = __float2half_rn(y);
+    reinterpret_cast<__half*>(sl.v)[at] = __float2half_rn(vb[((int64_t) row * n_kv + head) * kDf2HeadDim + d]);
+    pdl_launch_dependents();
 }
 
 // ---- fused draft-row RMSNorm + BF16 & Q8_1 packing -------------------------------------------------------------------
@@ -911,6 +1009,41 @@ void dflash2_conv2_add_norm_pack(const float* z, const float* dyn, int64_t ld_dy
     check("conv2_add_norm_pack");
 }
 
+void dflash2_rms_norm_add_pack(const float* res, const float* norm_w, float eps, int rows, float* x, void* act_bf16,
+                               float* xn_out, void* stream, int width) {
+    if (rows <= 0) return;
+    if (width == 2560) {
+        launch_pdl(rms_norm_add_pack_kernel<2560>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, res,
+                   norm_w, eps, x, static_cast<uint16_t*>(act_bf16), xn_out);
+    } else if (width == 2048) {
+        launch_pdl(rms_norm_add_pack_kernel<2048>, dim3((unsigned) rows), dim3(512), 0, (cudaStream_t) stream, res,
+                   norm_w, eps, x, static_cast<uint16_t*>(act_bf16), xn_out);
+    } else {
+        throw std::runtime_error("dflash2_rms_norm_add_pack: unsupported width " + std::to_string(width));
+    }
+    if (!stream) cudaDeviceSynchronize();
+    check("rms_norm_add_pack");
+}
+
+void dflash2_swiglu_pack(const float* gate, const float* up, int rows, int ff, void* act_bf16, float* h_opt,
+                         void* stream) {
+    const int64_t total = (int64_t) rows * ff;
+    if (total <= 0) return;
+    const bool vec4 = (ff % 4 == 0) && (((uintptr_t) gate & 15) == 0) && (((uintptr_t) up & 15) == 0) &&
+                      (((uintptr_t) act_bf16 & 7) == 0) && (!h_opt || ((uintptr_t) h_opt & 15) == 0);
+    if (vec4) {
+        const int64_t total4 = total / 4;
+        launch_pdl(swiglu_pack_vec4_kernel, dim3((unsigned) ((total4 + 255) / 256)), dim3(256), 0,
+                   (cudaStream_t) stream, reinterpret_cast<const float4*>(gate), reinterpret_cast<const float4*>(up),
+                   total4, static_cast<uint2*>(act_bf16), reinterpret_cast<float4*>(h_opt));
+    } else {
+        launch_pdl(swiglu_pack_kernel, dim3((unsigned) ((total + 255) / 256)), dim3(256), 0, (cudaStream_t) stream,
+                   gate, up, total, static_cast<uint16_t*>(act_bf16), h_opt);
+    }
+    if (!stream) cudaDeviceSynchronize();
+    check("swiglu_pack");
+}
+
 void dflash2_block_qk_prep_batch(const float* q, const float* kb, const float* vb, const float* q_norm, const float* k_norm,
                                  float eps, float rope_base, const int32_t* meta, int block, int count, float* q_out,
                                  const Df2BatchKv& kv, int64_t cap, void* stream, int n_head, int n_head_kv) {
@@ -964,6 +1097,17 @@ void dflash2_kv_commit_batch(const float* kb, const float* vb, const float* k_no
     }
     if (!stream) cudaDeviceSynchronize();
     check("kv_commit_batch");
+}
+
+void dflash2_kv_commit_slots(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
+                             const Df2CommitSlot* slots_dev, int count, int max_n, int64_t cap, void* stream,
+                             int n_head_kv) {
+    if (count <= 0 || max_n <= 0 || n_head_kv <= 0) return;
+    launch_pdl(kv_commit_slots_kernel, dim3((unsigned) max_n, (unsigned) n_head_kv, (unsigned) count),
+               dim3(kDf2HeadDim), 0, (cudaStream_t) stream, kb, vb, k_norm, eps, make_df2_rope(rope_base), slots_dev,
+               cap);
+    if (!stream) cudaDeviceSynchronize();
+    check("kv_commit_slots");
 }
 
 size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab) {

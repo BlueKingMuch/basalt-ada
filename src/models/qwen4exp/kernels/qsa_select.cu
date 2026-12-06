@@ -270,22 +270,16 @@ __global__ void __launch_bounds__(128) block_scores_tc_kernel(const float* __res
 }
 
 
-// the tail block n_bid of each query: exactly block_scores_kernel's arithmetic for that block
-__global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __restrict__ dead,
-                                                               const float* __restrict__ q_idx,
-                                                               const int32_t* __restrict__ steps,
-                                                               int64_t max_blocks, float* __restrict__ out) {
-    const int64_t qi = blockIdx.x;
-    const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
-    if (n_bid >= max_blocks) return;
+// the tail block n_bid of a query: block_scores_kernel's exact arithmetic for that block
+__device__ __forceinline__ void score_tail_row(const float* __restrict__ dead, const float* __restrict__ q,
+                                               int64_t n_kv, int64_t n_bid, float* __restrict__ dst) {
     const int lane = threadIdx.x & 31;
     const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
-    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
+    const float* ql = q + lane * 4;
     float score = 0.0f;
 #pragma unroll
     for (int h = 0; h < IDX_HEADS; ++h) {
-        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+        const float4 q4 = *reinterpret_cast<const float4*>(ql + h * IDX_DIM);
         float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
@@ -293,8 +287,48 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
     }
     if (lane == 0) {
         if (n_kv % R != 0) score += 1e9f;
-        out[qi * max_blocks + n_bid] = score;
+        *dst = score;
     }
+}
+
+__global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __restrict__ dead,
+                                                               const float* __restrict__ q_idx,
+                                                               const int32_t* __restrict__ steps,
+                                                               int64_t max_blocks, float* __restrict__ out,
+                                                               int skip_identity = 0) {
+    pdl_wait();
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    if ((skip_identity && n_kv <= st[kStepWidth]) || n_bid >= max_blocks) {
+        pdl_launch_dependents();
+        return;
+    }
+    score_tail_row(dead, q_idx + qi * IDX_HEADS * IDX_DIM, n_kv, n_bid, out + qi * max_blocks + n_bid);
+    pdl_launch_dependents();
+}
+
+__global__ void __launch_bounds__(32) block_scores_seg_tail_kernel(QsaSegTable tab,
+                                                                   const float* __restrict__ q_idx,
+                                                                   const int32_t* __restrict__ steps,
+                                                                   int64_t max_blocks, float* __restrict__ out,
+                                                                   int skip_identity) {
+    pdl_wait();
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    if ((skip_identity && n_kv <= st[kStepWidth]) || n_bid >= max_blocks) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int sl_idx = tab.rows[qi].slot;
+    if (sl_idx < 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const float* dead = global_ptr(tab.slots[sl_idx].dead);
+    score_tail_row(dead, q_idx + qi * IDX_HEADS * IDX_DIM, n_kv, n_bid, out + qi * max_blocks + n_bid);
+    pdl_launch_dependents();
 }
 
 // ---- the block scores in BF16 MMA, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
@@ -319,53 +353,23 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
-                                                                const float* __restrict__ q_idx,
-                                                                const int32_t* __restrict__ steps, int64_t nq,
-                                                                int64_t max_blocks, int64_t reach,
-                                                                float* __restrict__ out) {
-    extern __shared__ __align__(16) float bsm[];
-    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
-    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
-    // the key range: blocks below the tile's largest n_bid (each query writes below its own)
-    __shared__ int s_hi;
-    if (t == 0) s_hi = 0;
-    __syncthreads();
-    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
-    __syncthreads();
-    const int64_t hi = s_hi < reach ? s_hi : reach;
-    const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
-    if (first >= hi) return;
-    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
-    uint32_t qa[IDX_DIM / 16][4];
-    int nbid[2];
-    int64_t qrow[2];
-#pragma unroll
-    for (int half = 0; half < 2; ++half) {
-        const int r = warp * 16 + gid + half * 8;
-        qrow[half] = q0 + r / 4;
-        nbid[half] = qrow[half] < nq ? steps[qrow[half] * kStepCount + kStepNBid] : 0;
-        const float* qp = q_idx + (qrow[half] < nq ? qrow[half] : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
-#pragma unroll
-        for (int k = 0; k < IDX_DIM / 16; ++k)
-#pragma unroll
-            for (int col = 0; col < 2; ++col) {
-                float2 v = make_float2(0.f, 0.f);
-                if (qrow[half] < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
-                qa[k][half + 2 * col] = bf2(v.x, v.y);
-            }
-    }
+// Shared BF16 MMA tile walker for both solo and segment-major block-scores kernels.
+__device__ __forceinline__ void bf16_score_tile(const float* __restrict__ pooled, int64_t ps, int hi,
+                                                int first, int stride, float* __restrict__ out0, int nbid0,
+                                                float* __restrict__ out1, int nbid1,
+                                                const uint32_t (&qa)[IDX_DIM / 16][4], uint16_t* ksm) {
+    const int t = threadIdx.x, lane = t & 31, gid = lane >> 2, lid = lane & 3;
     // keys converted to BF16 as they are staged (NInfer stages BF16 keys): the next stage's rows load into registers
     // under this stage's MMAs, then go to the other buffer
-    uint16_t* ksm = reinterpret_cast<uint16_t*>(bsm);
-    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
-    float4 pf[PF];
-    auto load = [&](int64_t b0) {
+    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage (converted to bf16x2 in registers)
+    uint2 pf[PF];
+    auto load = [&](int b0) {
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
-                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+            const float4 v = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (int64_t) (b0 + row) * ps + c))
+                                           : make_float4(0.f, 0.f, 0.f, 0.f);
+            pf[i] = make_uint2(bf2(v.x, v.y), bf2(v.z, v.w));
         }
     };
     auto store = [&](int buf) {
@@ -373,14 +377,14 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
 #pragma unroll
         for (int i = 0; i < PF; ++i) {
             const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = pf[i];
         }
     };
     load(first);
     store(0);
     __syncthreads();
     int buf = 0;
-    for (int64_t b0 = first; b0 < hi; b0 += stride) {
+    for (int b0 = first; b0 < hi; b0 += stride) {
         const bool more = b0 + stride < hi;
         if (more) load(b0 + stride);
         const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
@@ -403,16 +407,172 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 float v = fmaxf(acc[n][j], 0.f);
                 v += __shfl_xor_sync(0xffffffffu, v, 4);
                 v += __shfl_xor_sync(0xffffffffu, v, 8);
-                const int half = j / 2;
-                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
-                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
+                const int b = b0 + n * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0) {
+                    if (j < 2) {
+                        if (b < nbid0) out0[b] = v;
+                    } else {
+                        if (b < nbid1) out1[b] = v;
+                    }
+                }
             }
         }
         if (more) store(1 - buf);
         __syncthreads();
         buf = 1 - buf;
     }
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                                const float* __restrict__ q_idx,
+                                                                const int32_t* __restrict__ steps, int64_t nq,
+                                                                int64_t max_blocks, int64_t reach,
+                                                                float* __restrict__ out, int skip_identity) {
+    extern __shared__ __align__(16) float bsm[];
+    __shared__ int s_hi;
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
+    // the key range: blocks below the tile's largest active n_bid (each query writes below its own)
+    if (t == 0) s_hi = 0;
+    __syncthreads();
+    if (t < BF_QT && q0 + t < nq) {
+        const int32_t* qst = steps + (q0 + t) * kStepCount;
+        if (!skip_identity || qst[kStepNKv] > qst[kStepWidth]) atomicMax(&s_hi, qst[kStepNBid]);
+    }
+    __syncthreads();
+    const int hi = s_hi < reach ? s_hi : (int) reach;
+    const int64_t first64 = (int64_t) blockIdx.x * BF_NB;
+    if (first64 >= hi) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int first = (int) first64, stride = (int) ((int64_t) gridDim.x * BF_NB);
+    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
+    uint32_t qa[IDX_DIM / 16][4];
+    float* out_row[2] = {nullptr, nullptr};
+    int nbid[2] = {0, 0};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        const int64_t qr = q0 + r / 4;
+        const int32_t* qst = qr < nq ? steps + qr * kStepCount : nullptr;
+        const bool skip = qst == nullptr || (skip_identity && qst[kStepNKv] <= qst[kStepWidth]);
+        const int nb = skip ? 0 : qst[kStepNBid];
+        nbid[half] = nb < max_blocks ? nb : (int) max_blocks;
+        out_row[half] = nbid[half] > 0 ? out + qr * max_blocks : nullptr;
+        const float* qp = q_idx + (qr < nq ? qr : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k)
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (qr < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = bf2(v.x, v.y);
+            }
+    }
+    bf16_score_tile(pooled, ps, hi, first, stride, out_row[0], nbid[0], out_row[1], nbid[1], qa,
+                    reinterpret_cast<uint16_t*>(bsm));
+    pdl_launch_dependents();
+}
+
+// Segment-major BF16 MMA block scores: partitions t.rows[0..nq-1] into contiguous runs of equal slot up to BF_QT
+// rows each so every slot's pooled keys are read once per tile, never scanning past short slots' n_bid.
+__global__ void __launch_bounds__(256, 2) block_scores_seg_bf16_kernel(QsaSegTable tab,
+                                                                     const float* __restrict__ q_idx,
+                                                                     const int32_t* __restrict__ steps, int nq,
+                                                                     int64_t max_blocks, float* __restrict__ out,
+                                                                     int skip_identity) {
+    extern __shared__ __align__(16) float bsm[];
+    __shared__ int s_slot[kQsaSegMaxRows];
+    __shared__ int s_nbid[kQsaSegMaxRows];
+    __shared__ const float* s_pooled;
+    __shared__ int64_t s_ps;
+    __shared__ int s_tile_begin, s_tile_cnt, s_tile_slot, s_tile_hi;
+    pdl_wait();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    for (int i = t; i < nq; i += 256) {
+        const int sl = tab.rows[i].slot;
+        const int32_t* qst = steps + i * kStepCount;
+        const int nkv = qst[kStepNKv], width = qst[kStepWidth], nbid = qst[kStepNBid];
+        s_slot[i] = sl;
+        const bool skip = (sl < 0) || (skip_identity && nkv <= width);
+        s_nbid[i] = skip ? 0 : nbid;
+    }
+    __syncthreads();
+    if (t == 0) {
+        int tile_idx = 0;
+        int my_begin = -1, my_cnt = 0, my_slot = -1, my_hi = 0;
+        int r = 0;
+        while (r < nq) {
+            const int sl = s_slot[r];
+            int r_end = r + 1;
+            while (r_end < nq && s_slot[r_end] == sl && (r_end - r) < BF_QT) ++r_end;
+            if (tile_idx == (int) blockIdx.y) {
+                my_begin = r;
+                my_cnt = r_end - r;
+                my_slot = sl;
+                int hi = 0;
+                for (int k = r; k < r_end; ++k)
+                    if (s_nbid[k] > hi) hi = s_nbid[k];
+                my_hi = hi;
+                break;
+            }
+            ++tile_idx;
+            r = r_end;
+        }
+        s_tile_begin = my_begin;
+        s_tile_cnt = my_cnt;
+        s_tile_slot = my_slot;
+        s_tile_hi = my_hi;
+        if (my_begin >= 0 && my_slot >= 0 && my_hi > 0) {
+            const QsaSegSlot sl = qsa_slot_global(tab.slots[my_slot]);
+            s_pooled = sl.pooled;
+            s_ps = sl.pooled_stride > 0 ? (int64_t) sl.pooled_stride : (int64_t) IDX_DIM;
+        } else {
+            s_pooled = nullptr;
+            s_ps = IDX_DIM;
+        }
+    }
+    __syncthreads();
+    if (s_tile_begin < 0 || s_tile_slot < 0) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int hi = s_tile_hi < max_blocks ? s_tile_hi : (int) max_blocks;
+    const int64_t first64 = (int64_t) blockIdx.x * BF_NB;
+    if (first64 >= hi) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int first = (int) first64, stride = (int) ((int64_t) gridDim.x * BF_NB);
+    const float* __restrict__ pooled = global_ptr(s_pooled);
+    const int64_t ps = s_ps;
+    const int q_begin = s_tile_begin, q_cnt = s_tile_cnt;
+    uint32_t qa[IDX_DIM / 16][4];
+    float* out_row[2] = {nullptr, nullptr};
+    int nbid[2] = {0, 0};
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        const int local_q = r / 4;
+        const int qr = q_begin + local_q;
+        const int nb = local_q < q_cnt ? s_nbid[qr] : 0;
+        nbid[half] = nb < max_blocks ? nb : (int) max_blocks;
+        out_row[half] = nbid[half] > 0 ? out + (int64_t) qr * max_blocks : nullptr;
+        const float* qp = q_idx + (int64_t) (local_q < q_cnt ? qr : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k)
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (local_q < q_cnt) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = bf2(v.x, v.y);
+            }
+    }
+    bf16_score_tile(pooled, ps, hi, first, stride, out_row[0], nbid[0], out_row[1], nbid[1], qa,
+                    reinterpret_cast<uint16_t*>(bsm));
+    pdl_launch_dependents();
 }
 
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
@@ -843,115 +1003,128 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
     }
 }
 
-// Segment-aware block-scores kernel for AD103 (80 SMs, 128 KB L1/SMEM, 64 MiB L2):
-// Stages up to NQ=8 queries in 16 KB shared memory (zero register pressure -> REG ~48, STACK: 0, up to 6 CTAs/SM!),
-// resolves slot pointers to .global (LDG.E.128), uses heads_score (9 shuffles instead of 20, bitwise identical),
-// software-prefetches pooled keys when all rows in the tile belong to one slot, and reuses k4 in registers across
-// consecutive rows of the same slot when a tile spans multiple slots.
-template <int NQ>
+// Slot-run-aligned segment block-scores kernel for nq <= 64 (CUDA-Graph-safe, 100% FP32-bitwise exact):
+// At CTA entry (after pdl_wait), groups contiguous runs of equal slot in t.rows[0..nq-1] into sub-tiles of up to
+// RG=8 rows so every tile shares one slot (one pooled, one pooled_stride, one dead), skips identity rows when
+// skip_identity is set, loads each float4 key once per tile with prefetching, and exits at the tile's own
+// slot_max_nbid.
+constexpr int RG_MAX_NQ = 64;
+
+template <int RG>
 __global__ void __launch_bounds__(SCORE_WARPS * 32)
-    block_scores_seg_fast_kernel(QsaSegTable tab, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
-                                 int nq, int64_t max_blocks, float* __restrict__ out, int skip_identity) {
-    __shared__ __align__(16) float qs[NQ * IDX_HEADS * IDX_DIM];
-    __shared__ int64_t s_nkv[NQ], s_nbid[NQ];
-    __shared__ const float* s_pooled[NQ];
-    __shared__ int64_t s_ps[NQ];
-    __shared__ const float* s_dead[NQ];
-    __shared__ int s_slot[NQ];
-    __shared__ int s_same_slot;
+    block_scores_seg_rg_kernel(QsaSegTable tab, const float* __restrict__ q_idx, const int32_t* __restrict__ steps,
+                               int nq, int64_t max_blocks, float* __restrict__ out, int skip_identity) {
+    __shared__ __align__(16) float qs[RG * IDX_HEADS * IDX_DIM];
+    __shared__ int s_row_slot[RG_MAX_NQ];
+    __shared__ int s_row_nbid[RG_MAX_NQ];
+    __shared__ int s_row_nkv[RG_MAX_NQ];
+    __shared__ int s_row_width[RG_MAX_NQ];
+    __shared__ int64_t s_nb[RG];
+    __shared__ int64_t s_nkv[RG];
+    __shared__ int s_qrow[RG];
+    __shared__ const float* s_pooled;
+    __shared__ const float* s_dead;
+    __shared__ int64_t s_ps;
+    __shared__ int64_t s_slot_max_nbid;
+    __shared__ int s_qcnt;
     pdl_launch_dependents();
     pdl_wait();
-    const int q0 = (int) blockIdx.y * NQ;
-    if (q0 >= nq) return;
-    tab.rows += q0;
-    q_idx += (size_t) q0 * IDX_HEADS * IDX_DIM;
-    steps += (size_t) q0 * kStepCount;
-    out += (size_t) q0 * max_blocks;
-    const int nq_cta = nq - q0 < NQ ? nq - q0 : NQ;
-    if (skip_identity) {
-        bool all = true;
-        for (int q = 0; q < nq_cta; ++q) all = all && steps[q * kStepCount + kStepNKv] <= steps[q * kStepCount + kStepWidth];
-        if (all) return;
-    }
-    if (threadIdx.x < nq_cta) {
-        const int sl_idx = tab.rows[threadIdx.x].slot;
-        const QsaSegSlot sl = qsa_slot_global(tab.slots[sl_idx]);
-        s_slot[threadIdx.x] = sl_idx;
-        s_nkv[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNKv];
-        s_nbid[threadIdx.x] = steps[threadIdx.x * kStepCount + kStepNBid];
-        s_pooled[threadIdx.x] = sl.pooled;
-        s_ps[threadIdx.x] = sl.pooled_stride > 0 ? sl.pooled_stride : IDX_DIM;
-        s_dead[threadIdx.x] = sl.dead;
+    const int tid = threadIdx.x;
+    if (tid < nq) {
+        s_row_slot[tid] = tab.rows[tid].slot;
+        const int32_t* st = steps + tid * kStepCount;
+        s_row_nkv[tid] = st[kStepNKv];
+        s_row_nbid[tid] = st[kStepNBid];
+        s_row_width[tid] = st[kStepWidth];
     }
     __syncthreads();
-    int64_t top = 0;
-    int same = 1;
-    for (int q = 0; q < nq_cta; ++q) {
-        top = s_nbid[q] > top ? s_nbid[q] : top;
-        same = same && (s_slot[q] == s_slot[0]);
-    }
-    const int64_t lim = top < max_blocks - 1 ? top : max_blocks - 1;
-    if ((int64_t) blockIdx.x * SCORE_WARPS > lim) return;
-    if (threadIdx.x == 0) s_same_slot = same;
-    for (int i = threadIdx.x; i < nq_cta * IDX_HEADS * IDX_DIM; i += SCORE_WARPS * 32) qs[i] = q_idx[i];
-    __syncthreads();
-    const int lane = threadIdx.x & 31;
-    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
-    int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
-    if (b > lim) return;
-    if (s_same_slot) {
-        const float* __restrict__ pooled = s_pooled[0];
-        const int64_t ps = s_ps[0];
-        const float4 kd = *reinterpret_cast<const float4*>(s_dead[0] + lane * 4);
-        float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
-        for (; b <= lim; b += wstride) {
-            const float4 cur = kp;
-            if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
-            for (int qi = 0; qi < nq_cta; ++qi) {
-                const int64_t nb = s_nbid[qi];
-                if (b > nb) continue;
-                const float4 k4 = (b == nb) ? kd : cur;
-                const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
-                float dd[IDX_HEADS];
-#pragma unroll
-                for (int h = 0; h < IDX_HEADS; ++h) {
-                    const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-                    dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-                }
-                float score = heads_score(dd[0], dd[1], dd[2], dd[3], lane);
-                if (lane == 0) {
-                    if (b == nb && s_nkv[qi] % R != 0) score += 1e9f;
-                    out[qi * max_blocks + b] = score;
-                }
+    if (tid == 0) {
+        int run_idx = 0;
+        int my_begin = -1, my_cnt = 0, my_slot = -1;
+        int r = 0;
+        while (r < nq) {
+            const int sl = s_row_slot[r];
+            if (sl < 0) { ++r; continue; }
+            int r_end = r + 1;
+            while (r_end < nq && s_row_slot[r_end] == sl && (r_end - r) < RG) ++r_end;
+            if (run_idx == (int) blockIdx.y) {
+                my_begin = r;
+                my_cnt = r_end - r;
+                my_slot = sl;
+                break;
+            }
+            ++run_idx;
+            r = r_end;
+        }
+        int active = 0;
+        int64_t max_nb = -1;
+        if (my_begin >= 0 && my_slot >= 0) {
+            for (int k = 0; k < my_cnt; ++k) {
+                const int qr = my_begin + k;
+                const int nkv = s_row_nkv[qr];
+                if (skip_identity && nkv <= s_row_width[qr]) continue;
+                const int nb = s_row_nbid[qr];
+                s_qrow[active] = qr;
+                s_nb[active] = nb;
+                s_nkv[active] = nkv;
+                if (nb > max_nb) max_nb = nb;
+                ++active;
+            }
+            if (active > 0) {
+                const QsaSegSlot sl = qsa_slot_global(tab.slots[my_slot]);
+                s_pooled = sl.pooled;
+                s_ps = sl.pooled_stride > 0 ? (int64_t) sl.pooled_stride : (int64_t) IDX_DIM;
+                s_dead = sl.dead;
             }
         }
-    } else {
-        for (; b <= lim; b += wstride) {
-            int prev_slot = -1;
-            float4 prev_k4 = make_float4(0.f, 0.f, 0.f, 0.f);
-            for (int qi = 0; qi < nq_cta; ++qi) {
-                const int64_t nb = s_nbid[qi];
-                if (b > nb) continue;
-                const int sl = s_slot[qi];
-                float4 k4;
-                if (b < nb && sl == prev_slot) {
-                    k4 = prev_k4;
-                } else {
-                    k4 = *reinterpret_cast<const float4*>((b == nb ? s_dead[qi] : s_pooled[qi] + b * s_ps[qi]) + lane * 4);
-                    if (b < nb) { prev_slot = sl; prev_k4 = k4; }
-                }
-                const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
-                float dd[IDX_HEADS];
+        s_qcnt = active;
+        s_slot_max_nbid = max_nb;
+    }
+    __syncthreads();
+    const int q_cnt = s_qcnt;
+    const int64_t slot_max_nbid = s_slot_max_nbid;
+    const int64_t lim = slot_max_nbid < max_blocks - 1 ? slot_max_nbid : max_blocks - 1;
+    if (q_cnt <= 0 || (int64_t) blockIdx.x * SCORE_WARPS > lim) return;
+    constexpr int Q_F4 = (IDX_HEADS * IDX_DIM) / 4;
+    const int total_f4 = q_cnt * Q_F4;
+    float4* qs4 = reinterpret_cast<float4*>(qs);
+    for (int idx = tid; idx < total_f4; idx += SCORE_WARPS * 32) {
+        const int r = idx / Q_F4;
+        const int c = idx % Q_F4;
+        const int qr = s_qrow[r];
+        qs4[idx] = *reinterpret_cast<const float4*>(q_idx + (int64_t) qr * IDX_HEADS * IDX_DIM + c * 4);
+    }
+    __syncthreads();
+    const int lane = tid & 31;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (tid >> 5);
+    if (b > lim) return;
+    const float* __restrict__ pooled = global_ptr(s_pooled);
+    const float* __restrict__ dead = global_ptr(s_dead);
+    const int64_t ps = s_ps;
+    const int64_t pooled_lim = (slot_max_nbid - 1) < (max_blocks - 1) ? (slot_max_nbid - 1) : (max_blocks - 1);
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+    float4 kp = b <= pooled_lim ? *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4)
+                                : make_float4(0.f, 0.f, 0.f, 0.f);
+    for (; b <= lim; b += wstride) {
+        const float4 cur = kp;
+        if (b + wstride <= pooled_lim)
+            kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
+        for (int qi = 0; qi < q_cnt; ++qi) {
+            const int64_t nb = s_nb[qi];
+            if (b > nb) continue;
+            const float4 k4 = (b == nb) ? kd : cur;
+            const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
+            float dd[IDX_HEADS];
 #pragma unroll
-                for (int h = 0; h < IDX_HEADS; ++h) {
-                    const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
-                    dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-                }
-                float score = heads_score(dd[0], dd[1], dd[2], dd[3], lane);
-                if (lane == 0) {
-                    if (b == nb && s_nkv[qi] % R != 0) score += 1e9f;
-                    out[qi * max_blocks + b] = score;
-                }
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+                dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            }
+            float score = heads_score(dd[0], dd[1], dd[2], dd[3], lane);
+            if (lane == 0) {
+                if (b == nb && s_nkv[qi] % R != 0) score += 1e9f;
+                out[(int64_t) s_qrow[qi] * max_blocks + b] = score;
             }
         }
     }
@@ -1282,6 +1455,9 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
         else if (nq <= 4)
             launch_pdl(block_scores_rg_kernel<4>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx,
                        steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+        else if (nq <= 8)
+            launch_pdl(block_scores_rg_kernel<8>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx,
+                       steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         else {   // rows of four queries side by side, the grid's CTAs split between them; a later row's key reads
                  // mostly hit L2
             const unsigned rows = (unsigned) ((nq + 3) / 4);
@@ -1321,9 +1497,9 @@ void qsa_block_scores_seg(const QsaSegTable& t, const float* q_idx, const int32_
             if (sms <= 0) sms = 80;
             sms_of[dev].store(sms, std::memory_order_release);
         }
-        const unsigned rows = (unsigned) ((nq + 7) / 8);
-        const unsigned gx = (unsigned) std::max(64, (4 * sms) / (int) rows);
-        launch_pdl(block_scores_seg_fast_kernel<8>, dim3(gx, rows), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t,
+        const unsigned rows_est = (unsigned) ((nq + 3) / 4);
+        const unsigned gx = (unsigned) std::max(64, (4 * sms) / (int) rows_est);
+        launch_pdl(block_scores_seg_rg_kernel<8>, dim3(gx, (unsigned) nq), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, t,
                    q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
     } else {
         launch_pdl(block_scores_seg_kernel, dim3(256, (unsigned) ((nq + MQS - 1) / MQS)), dim3(SCORE_WARPS * 32), 0,
@@ -1383,52 +1559,116 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
     return true;
 }
 
-bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || !tc_device_ok()) return false;
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+namespace {
+std::atomic<int> bf16_sms_cache[64];
+std::atomic<int> g_bf16_state[64];
+std::atomic<int> g_seg_bf16_state[64];
+
+int bf16_cached_sms(int dev) {
+    int sms = bf16_sms_cache[dev].load(std::memory_order_acquire);
+    if (sms == 0) {
+        int n = 0;
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) cudaGetLastError();
+        sms = n > 0 ? n : 80;
+        bf16_sms_cache[dev].store(sms, std::memory_order_release);
+    }
+    return sms;
+}
+
+bool bf16_device_ready(const void* kernel, std::atomic<int> (&state)[64], int& dev_out) {
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
-    if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    dev_out = dev;
+    const int cur = state[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur == 1;
+    std::lock_guard<std::mutex> lk(opt_in_mutex());
+    const int cur2 = state[dev].load(std::memory_order_relaxed);
+    if (cur2 != 0) return cur2 == 1;
+    int major = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (major < 8) {
+        state[dev].store(2, std::memory_order_release);
+        return false;
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, kernel) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (fa.maxDynamicSharedSizeBytes < BF_SMEM) {
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
-        attr[dev].store(true, std::memory_order_release);
     }
+    (void) bf16_cached_sms(dev);
+    state[dev].store(1, std::memory_order_release);
     return true;
 }
 
-bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
-    if (nq <= 0) return true;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT) return false;
-    if (!tc_device_ok()) return false;
-    static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
+bool bf16_ready_impl(const QsaShapes& s, const void* kernel, std::atomic<int> (&state)[64], int& dev_out) {
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) return false;
+    return bf16_device_ready(kernel, state, dev_out);
+}
+}  // namespace
+
+bool qsa_block_scores_bf16_ready(const QsaShapes& s) {
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) return false;
-    if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(block_scores_bf16_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, BF_SMEM) !=
-            cudaSuccess) {
-            cudaGetLastError();
-            return false;
-        }
-        attr[dev].store(true, std::memory_order_release);
-    }
+    return bf16_ready_impl(s, (const void*) block_scores_bf16_kernel, g_bf16_state, dev);
+}
+
+bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           bool skip_identity) {
+    if (nq <= 0) return true;
+    if (nq > 65535 * BF_QT || pooled_stride < IDX_DIM || max_blocks <= 0 || max_blocks > 0x7fffffffll) return false;
+    int dev = 0;
+    if (!bf16_ready_impl(s, (const void*) block_scores_bf16_kernel, g_bf16_state, dev)) return false;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    int sms = 0;
-    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    const int sms = bf16_sms_cache[dev].load(std::memory_order_acquire);
     // stripes of key stages per query tile: about four CTAs an SM over the call (NInfer's worker count)
     const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
     int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
     if (stripes > stages / 8) stripes = stages / 8;   // at least eight stages a CTA: its queries' fragments amortized
     if (stripes < 1) stripes = 1;
-    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, (cudaStream_t) stream>>>(
-        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
-    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks, scores);
+    const cudaStream_t st = (cudaStream_t) stream;
+    launch_pdl(block_scores_bf16_kernel, dim3((unsigned) stripes, (unsigned) tiles), dim3(256), BF_SMEM, st,
+               pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores, skip_identity ? 1 : 0);
+    launch_pdl(block_scores_tail_kernel, dim3((unsigned) nq), dim3(32), 0, st,
+               dead, q_idx, steps, max_blocks, scores, skip_identity ? 1 : 0);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
+bool qsa_block_scores_seg_bf16_ready(const QsaShapes& s) {
+    int dev = 0;
+    return bf16_ready_impl(s, (const void*) block_scores_seg_bf16_kernel, g_seg_bf16_state, dev);
+}
+
+bool qsa_block_scores_seg_bf16(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                               bool skip_identity) {
+    if (nq <= 0) return true;
+    if (nq > kQsaSegMaxRows || t.n_rows < nq || max_blocks <= 0 || max_blocks > 0x7fffffffll) return false;
+    int dev = 0;
+    if (!bf16_ready_impl(s, (const void*) block_scores_seg_bf16_kernel, g_seg_bf16_state, dev)) return false;
+    const int sms = bf16_sms_cache[dev].load(std::memory_order_acquire);
+    const int64_t stages = (max_blocks + BF_NB - 1) / BF_NB;
+    const int64_t est_tiles = nq < 16 ? nq : 16;
+    int64_t stripes = (4 * (int64_t) sms + est_tiles - 1) / est_tiles;
+    if (stripes > stages / 8) stripes = stages / 8;
+    if (stripes < 1) stripes = 1;
+    const cudaStream_t st = (cudaStream_t) stream;
+    launch_pdl(block_scores_seg_bf16_kernel, dim3((unsigned) stripes, (unsigned) nq), dim3(256), BF_SMEM, st,
+               t, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
+    launch_pdl(block_scores_seg_tail_kernel, dim3((unsigned) nq), dim3(32), 0, st,
+               t, q_idx, steps, max_blocks, scores, skip_identity ? 1 : 0);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "qsa_block_scores_seg_bf16: %s", cudaGetErrorString(e)); std::exit(1); }
     return true;
 }
 

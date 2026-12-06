@@ -153,6 +153,20 @@ void norm_rope(const float* src, int64_t s_ld, int64_t s_hs, float* dst, int64_t
 void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs, const float* w,
                int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream);
+/// Fused BF16 RMSNorm + RoPE + 256-point orthonormal FWHT (scale 1/16) over Q rows [T, heads, 256].
+/// Returns false if dim != 256, heads <= 0, pointers are null, or pointers/strides are unaligned.
+bool norm_rope_fwht_q_bf16(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs,
+                           const float* w, int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                           const basalt::kernels::RopeScaling& scaling, void* stream);
+/// Fused BF16 RMSNorm + RoPE (K) + 256-point orthonormal FWHT (scale 1/16) + K8V5 encode/append (Q8_0 for K, Q5_1
+/// for V) to paged VRAM pools and optional host/staging pools. Returns false if unsupported (dim != 256, head_kv != 2,
+/// missing pointers, or unaligned rows/strides).
+bool norm_rope_fwht_append_k8v5_bf16(const uint16_t* K, int64_t k_ld, int64_t k_hs, const uint16_t* V, int64_t v_ld,
+                                     int64_t v_hs, const float* w_k_norm, int64_t T, int64_t head_kv, int64_t dim,
+                                     float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+                                     const int32_t* page_table, int64_t page_size, uint8_t* k_q80, uint8_t* v_q51,
+                                     void* stream, const basalt::kernels::KvHostPools* host = nullptr,
+                                     const basalt::kernels::KvHostPools* stage = nullptr);
 /// q_full [T, 24, 512] (q | gate per head) -> q [T, 24, 256]
 void split_q(const float* q_full, float* q, int64_t T, void* stream);
 /// attn[t, h, d] *= sigmoid(q_full[t, h, 256 + d]) -> out16 (fp16 bits: the o-projection is quantized)

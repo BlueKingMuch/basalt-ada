@@ -956,6 +956,171 @@ __global__ void norm_rope_kernel(const ST* __restrict__ src, int64_t s_ld, int64
         st_el(o + c, y);
     }
 }
+template <bool TAB>
+__device__ __forceinline__ void rope_cs(int pos_t, int pair, float theta_scale, float freq_scale, float corr_low,
+                                        float corr_high, float ext_factor, float mscale, basalt::kernels::RopeTab rt,
+                                        float& cs, float& sn) {
+    if (!(TAB && basalt::kernels::rope_tab_cs(rt, pos_t, pair, cs, sn))) {
+        const float theta_extrap = (float) pos_t * powf(theta_scale, (float) pair);
+        basalt::kernels::rope_scaled_angle(theta_extrap, freq_scale, corr_low, corr_high, ext_factor, mscale, pair, cs,
+                                           sn);
+    }
+}
+// Orthonormal 256-point FWHT matching kv_q4.cu's fwht256_kernel (reg[i] = dim i*32 + lane, scale = 1/16).
+__device__ __forceinline__ void fwht256_warp(float (&reg)[8], int lane) {
+    constexpr float kScale = 1.0f / 16.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) reg[i] *= kScale;
+#pragma unroll
+    for (int h = 1; h < 32; h <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float val = reg[j];
+            const float val2 = __shfl_xor_sync(0xffffffffu, val, h);
+            reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
+        }
+    }
+#pragma unroll
+    for (int step = 1; step < 8; step <<= 1) {
+#pragma unroll
+        for (int j = 0; j < 8; j += 2 * step) {
+#pragma unroll
+            for (int k = 0; k < step; ++k) {
+                const float x = reg[j + k];
+                const float y = reg[j + k + step];
+                reg[j + k] = x + y;
+                reg[j + k + step] = x - y;
+            }
+        }
+    }
+}
+template <bool TAB>
+__global__ __launch_bounds__(128) void norm_rope_fwht_q_bf16_kernel(
+    const uint16_t* __restrict__ src, int64_t s_ld, int64_t s_hs, uint16_t* __restrict__ dst, int64_t d_ld,
+    int64_t d_hs, const float* __restrict__ w, int64_t T, int64_t heads, float eps, int64_t pos0, float theta_scale,
+    float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt) {
+    const int64_t r = (int64_t) blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= T * heads) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t t = r / heads, h = r % heads;
+    const uint16_t* sr = src + t * s_ld + h * s_hs;
+    float v[8];
+    float sq = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        v[i] = bfv(sr[i * 32 + lane]);
+        sq += v[i] * v[i];
+    }
+    const float rms = rsqrtf(warp_sum(sq) * (1.0f / 256.0f) + eps);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = rms * v[i] * w[i * 32 + lane];
+    float cs, sn;
+    rope_cs<TAB>(basalt::kernels::mrope_pos(mtab, (int) (pos0 + t), lane), lane, theta_scale, freq_scale, corr_low,
+                 corr_high, ext_factor, mscale, rt, cs, sn);
+    const float a = v[0], b = v[1];
+    v[0] = a * cs - b * sn;
+    v[1] = a * sn + b * cs;
+    fwht256_warp(v, lane);
+    uint16_t* dr = dst + t * d_ld + h * d_hs;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) dr[i * 32 + lane] = bf(v[i]);
+}
+template <bool TAB>
+__global__ __launch_bounds__(128) void norm_rope_fwht_append_k8v5_bf16_kernel(
+    const uint16_t* __restrict__ K, int64_t k_ld, int64_t k_hs, const uint16_t* __restrict__ V, int64_t v_ld,
+    int64_t v_hs, const float* __restrict__ w_k, int64_t T, int64_t head_kv, float eps, int64_t pos0,
+    float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    const int32_t* __restrict__ mtab, basalt::kernels::RopeTab rt, const int32_t* __restrict__ table,
+    int64_t page_size, uint8_t* __restrict__ k_q80, uint8_t* __restrict__ v_q51,
+    basalt::kernels::KvHostPools host, basalt::kernels::KvHostPools stage) {
+    const int64_t r = (int64_t) blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= T * head_kv) return;
+    const int lane = threadIdx.x & 31;
+    const int64_t t = r / head_kv, h = r % head_kv;
+    const int64_t pos = pos0 + t;
+    const int64_t blk = pos / page_size;
+    const int64_t page = table[blk];
+    const bool do_k = page >= 0 || host.k_q80 != nullptr || stage.k_q80 != nullptr;
+    const bool do_v = page >= 0 || host.v_q51 != nullptr || stage.v_q51 != nullptr;
+    if (!do_k && !do_v) return;
+    const int64_t row = (page * head_kv + h) * page_size + (pos % page_size);
+    const int64_t hrow = (blk * head_kv + h) * page_size + (pos % page_size);
+    if (do_k) {
+        constexpr uint64_t kKeyRowBytes = basalt::kernels::kv8_key_bytes(256);
+        const uint16_t* kr = K + t * k_ld + h * k_hs;
+        float v[8];
+        float sq = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            v[i] = bfv(kr[i * 32 + lane]);
+            sq += v[i] * v[i];
+        }
+        const float rms = rsqrtf(warp_sum(sq) * (1.0f / 256.0f) + eps);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = rms * v[i] * w_k[i * 32 + lane];
+        float cs, sn;
+        rope_cs<TAB>(basalt::kernels::mrope_pos(mtab, (int) pos, lane), lane, theta_scale, freq_scale, corr_low,
+                     corr_high, ext_factor, mscale, rt, cs, sn);
+        const float a = v[0], b = v[1];
+        v[0] = a * cs - b * sn;
+        v[1] = a * sn + b * cs;
+        fwht256_warp(v, lane);
+#pragma unroll
+        for (int b_idx = 0; b_idx < 8; ++b_idx) {
+            uint16_t d;
+            const int8_t q = basalt::kernels::kv8_q8_lane(v[b_idx], d);
+            if (page >= 0) {
+                basalt::kernels::kv8_store_q8(
+                    reinterpret_cast<basalt::kernels::block_q8_0_kv*>(k_q80 + (uint64_t) row * kKeyRowBytes) + b_idx,
+                    lane, d, q);
+            }
+            if (host.k_q80 != nullptr) {
+                basalt::kernels::kv8_store_q8(
+                    reinterpret_cast<basalt::kernels::block_q8_0_kv*>(host.k_q80 + (uint64_t) hrow * kKeyRowBytes) +
+                        b_idx,
+                    lane, d, q);
+            }
+            if (stage.k_q80 != nullptr) {
+                basalt::kernels::kv8_store_q8(
+                    reinterpret_cast<basalt::kernels::block_q8_0_kv*>(stage.k_q80 + (uint64_t) hrow * kKeyRowBytes) +
+                        b_idx,
+                    lane, d, q);
+            }
+        }
+    }
+    if (do_v) {
+        constexpr uint64_t kValRowBytes = basalt::kernels::kv8_value_bytes(256);
+        const uint16_t* vr = V + t * v_ld + h * v_hs;
+        float v[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) v[i] = bfv(vr[i * 32 + lane]);
+        fwht256_warp(v, lane);
+#pragma unroll
+        for (int b_idx = 0; b_idx < 8; ++b_idx) {
+            uint16_t d, m;
+            uint32_t qh;
+            const uint8_t byte = basalt::kernels::kv8_q5_lane(v[b_idx], d, m, qh);
+            if (page >= 0) {
+                basalt::kernels::kv8_store_q5(
+                    reinterpret_cast<basalt::kernels::block_q5_1_kv*>(v_q51 + (uint64_t) row * kValRowBytes) + b_idx,
+                    lane, d, m, qh, byte);
+            }
+            if (host.v_q51 != nullptr) {
+                basalt::kernels::kv8_store_q5(
+                    reinterpret_cast<basalt::kernels::block_q5_1_kv*>(host.v_q51 + (uint64_t) hrow * kValRowBytes) +
+                        b_idx,
+                    lane, d, m, qh, byte);
+            }
+            if (stage.v_q51 != nullptr) {
+                basalt::kernels::kv8_store_q5(
+                    reinterpret_cast<basalt::kernels::block_q5_1_kv*>(stage.v_q51 + (uint64_t) hrow * kValRowBytes) +
+                        b_idx,
+                    lane, d, m, qh, byte);
+            }
+        }
+    }
+}
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * NH * 256) return;
@@ -1396,6 +1561,78 @@ void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, i
                int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
                void* stream) {
     norm_rope_t(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
+}
+bool norm_rope_fwht_q_bf16(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs,
+                           const float* w, int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                           const basalt::kernels::RopeScaling& scaling, void* stream) {
+    if (T <= 0) return true;
+    auto aligned = [](const void* p, uintptr_t align) {
+        return p != nullptr && (reinterpret_cast<uintptr_t>(p) & (align - 1)) == 0;
+    };
+    if (dim != 256 || heads <= 0 || !aligned(src, 16) || !aligned(dst, 16) || !aligned(w, 4) || (s_ld & 7) != 0 ||
+        (s_hs & 7) != 0 || (d_ld & 7) != 0 || (d_hs & 7) != 0)
+        return false;
+    if (const char* why = basalt::kernels::rope_scaling_invalid(scaling)) {
+        basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+    const unsigned blocks = (unsigned) ((T * heads + 3) / 4);
+    if (rt.cos != nullptr)
+        norm_rope_fwht_q_bf16_kernel<true><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+            src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+            k.corr_high, k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+    else
+        norm_rope_fwht_q_bf16_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+            src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+            k.corr_high, k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt);
+    check("norm_rope_fwht_q_bf16");
+    return true;
+}
+bool norm_rope_fwht_append_k8v5_bf16(const uint16_t* K, int64_t k_ld, int64_t k_hs, const uint16_t* V, int64_t v_ld,
+                                     int64_t v_hs, const float* w_k_norm, int64_t T, int64_t head_kv, int64_t dim,
+                                     float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+                                     const int32_t* page_table, int64_t page_size, uint8_t* k_q80, uint8_t* v_q51,
+                                     void* stream, const basalt::kernels::KvHostPools* host,
+                                     const basalt::kernels::KvHostPools* stage) {
+    if (T <= 0) return true;
+    auto aligned = [](const void* p, uintptr_t align) {
+        return p != nullptr && (reinterpret_cast<uintptr_t>(p) & (align - 1)) == 0;
+    };
+    auto aligned_opt = [](const void* p, uintptr_t align) {
+        return p == nullptr || (reinterpret_cast<uintptr_t>(p) & (align - 1)) == 0;
+    };
+    if (dim != 256 || head_kv != 2 || page_size <= 0 || !aligned(K, 16) || !aligned(V, 16) || !aligned(w_k_norm, 4) ||
+        !aligned(page_table, 4) || !aligned(k_q80, 16) || !aligned(v_q51, 16) || (k_ld & 7) != 0 ||
+        (k_hs & 7) != 0 || (v_ld & 7) != 0 || (v_hs & 7) != 0)
+        return false;
+    const basalt::kernels::KvHostPools h = host ? *host : basalt::kernels::KvHostPools{};
+    const basalt::kernels::KvHostPools st = stage ? *stage : basalt::kernels::KvHostPools{};
+    if (!aligned_opt(h.k_q80, 16) || !aligned_opt(h.v_q51, 16) || !aligned_opt(st.k_q80, 16) ||
+        !aligned_opt(st.v_q51, 16))
+        return false;
+    if (const char* why = basalt::kernels::rope_scaling_invalid(scaling)) {
+        basalt::log::error("basalt", "prefill rope: invalid rope scaling: %s", why);
+        std::exit(1);
+    }
+    const float theta_scale = powf((float) scaling.freq_base, -2.0f / 64.0f);
+    const basalt::kernels::RopeKernelArgs k = scaling.kernel_args(64);
+    const basalt::kernels::RopeTab rt = basalt::kernels::rope_table_for(scaling);
+    const unsigned blocks = (unsigned) ((T * head_kv + 3) / 4);
+    if (rt.cos != nullptr)
+        norm_rope_fwht_append_k8v5_bf16_kernel<true><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+            K, k_ld, k_hs, V, v_ld, v_hs, w_k_norm, T, head_kv, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+            k.corr_high, k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, page_table, page_size, k_q80,
+            v_q51, h, st);
+    else
+        norm_rope_fwht_append_k8v5_bf16_kernel<false><<<blocks, 128, 0, (cudaStream_t) stream>>>(
+            K, k_ld, k_hs, V, v_ld, v_hs, w_k_norm, T, head_kv, eps, pos0, theta_scale, k.freq_scale, k.corr_low,
+            k.corr_high, k.ext_factor, k.attn_factor, basalt::kernels::mrope_table(), rt, page_table, page_size, k_q80,
+            v_q51, h, st);
+    check("norm_rope_fwht_append_k8v5_bf16");
+    return true;
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     split_q_kernel<<<blocks_for(T * NH * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);

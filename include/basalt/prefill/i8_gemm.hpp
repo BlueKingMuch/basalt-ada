@@ -10,6 +10,9 @@
 
 namespace basalt::prefill::i8 {
 
+/// True when the active CUDA device supports the W8A8 int8 tensor-core prefill path (SM 8.0+ / AD103 sm_89 and SM 12.0+).
+bool built();
+
 /// Bytes of a plane of `rows` rows of `cols` values: the codes, then the scales.
 size_t plane_bytes(int64_t rows, int64_t cols);
 /// The scales inside a plane.

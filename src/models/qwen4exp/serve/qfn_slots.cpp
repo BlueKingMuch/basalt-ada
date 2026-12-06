@@ -355,10 +355,14 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
     int64_t short_cap = o.short_read;
     if (short_cap > 0 && r.n_tokens > short_cap && r.n_tokens <= 512 && pf_parts.size() == 1 && pf_parts[0].first >= 0 &&
-        pf_parts[0].own == nullptr) {
+        pf_parts[0].own == nullptr && !ss.ple.ready() && !src.complement_ready()) {
         size_t free_b = 0, total_b = 0;
+        const bool thin_ring = slots_running_ > 0 || (xcache.full_slots() > 0 && xcache.slots() == xcache.full_slots());
+        basalt::prefill::Prefill::set_ring_depth(thin_ring ? kRingDecoding : (1 << 20));
+        const int64_t want_w = (r.n_tokens + 255) & ~int64_t{255};
+        const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *pf_parts[0].ses, want_w);
+        basalt::prefill::Prefill::set_ring_depth(1 << 20);
         const uint64_t reserve = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
-        const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *pf_parts[0].ses, 256);
         if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
             (uint64_t) free_b < reserve + (128ull << 20) + need)
             short_cap = 512;

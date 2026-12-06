@@ -1003,7 +1003,7 @@ private:
                 rms_norm_q8_1_prompt(in[2], wn[2], rows, g_.rms_eps, b().xqd, strm());
                 product(w.proj + (size_t) kRowV * row_bytes, kProjKV, E, rows, b().yv);
             }
-        } else if (m_.blackwell()) {
+        } else if (m_.blackwell() || q8::available()) {
             if (one) {
                 rms_norm_q8_planes_prompt(in[0], w.attn_norm, rows, g_.rms_eps, b().xqd, strm());
                 const q8::Segment segs[3] = {
@@ -1141,7 +1141,7 @@ private:
         if (aa.v_q4) rotate_heads(b().attn, rows, strm());   // out of the values' rotation, before the gate
         if (c.ring) stage_to_ring(b().k_stage, b().v_stage, chunk_, c.k, c.v, c.cap, pos0, rows,
                                   (int) std::min<int64_t>(c.cap, chunk_), kv_cache_row_bytes(fp8, int8, nvfp4), strm());
-        if (m_.blackwell()) {
+        if (m_.dense_planes() && (m_.blackwell() || q8::available())) {
             attn_gate_q8_planes_prompt(b().attn, b().yq, fused ? kProj : kProjQ, rows, b().xqd, strm());
             q8::gemm(reinterpret_cast<const int8_t*>(w.out), w.out_sc_t, E, kOut, b().xqd, rows, b().o, E,
                      q8::Epilogue::Store, strm());

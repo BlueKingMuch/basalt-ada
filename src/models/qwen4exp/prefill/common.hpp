@@ -93,7 +93,7 @@ struct DenseOut {
 /// (Q6_K, Q8_0): each weight dequantized to FP16 against X.  False (nothing run, err set) when a weight lacks that form.
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
                 std::initializer_list<DenseOut> outs, std::string& err,
-                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store);
+                prefill::i8::Epilogue epi = prefill::i8::Epilogue::Store, bool act_bf16 = false);
 bool native_proj2(Gemm& gm, const core::WeightRef* w1, const core::WeightRef* w2, const uint16_t* X, float* Y,
                   int64_t T, int64_t ldy = 0);
 bool bf16_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y, int64_t T, const std::string& name,

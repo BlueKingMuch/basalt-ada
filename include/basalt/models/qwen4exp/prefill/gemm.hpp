@@ -80,7 +80,7 @@ public:
     /// theirs) at row stride ldy (0: N): W dequantized once, the tokens run against it as many at a time as the bound
     /// buffer holds; a token's rows do not depend on how many share the product.
     void native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
-                     int64_t ldy = 0);
+                     int64_t ldy = 0, bool act_bf16 = false);
     /// Fused sm_89+ FP8 E4M3 `[W1; W2]` pair writing separate BF16 outputs `Y1 [T, N1]` and `Y2 [T, N2]`; false when
     /// FP8 prefill is off or the pair does not fit scratch, leaving the caller to run `dense_proj`.
     bool native_bf16_pair(const uint16_t* X, int type1, const void* W1, uint16_t* Y1, int64_t N1, int type2,

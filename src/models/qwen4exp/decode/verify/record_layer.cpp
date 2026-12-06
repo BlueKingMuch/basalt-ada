@@ -14,6 +14,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -152,7 +153,10 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     const bool read_q8 = dec_hc && hc_fused_q8_rows_ok();
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     const bool router_multi = w_router != nullptr && native_router_supported(NE, K);
-    const bool router_hc = router_multi && g.norm_topk && basalt::models::qwen4exp::shape_is_flash() && NE == 512 && K == 10;   // the fused hc read's router is built for Flash-Next (512 experts, 10 picks)
+    const bool router_hc = router_multi && g.norm_topk &&
+                           ((basalt::models::qwen4exp::shape_is_flash() && NE == 512 && K == 10) ||
+                            (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape &&
+                             N == 2048 && NE == 256 && K == 8 && n <= 8 && !hc_fp8_mix_has(wd[1]->data)));
     // the GDN mixer split by key head: the layer's q8_1 rows and a doorbell for the peer's key heads; in a batch
     // window CUDA0 runs the whole layer and the doorbell only passes
     const bool gs_ring = dm && v_.gs_nk0_ > 0 && !is_qsa_layer(g, l);
@@ -296,6 +300,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     stamp(l, 16);
     bool routed = false;   // the fused read ran the router too
     bool nat_xq_fused = false;
+    bool sh_xq_fused = false;
     const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr &&
                           v_.ev_join_ != nullptr;
     cudaStream_t sh_stream = sh_fork ? (v_.sh_hi_ != nullptr ? v_.sh_hi_ : v_.sh_cs_) : cs;
@@ -337,8 +342,14 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                     h.w_gate_sh = (const uint16_t*) w_gi->data;
                     h.gate_sh = v_.sh_g_;
                     h.xq_sh = v_.sh_xq_;
+                } else if (read_q8 && !g.dense()) {
+                    h.xq_sh = sh_fork ? v_.sh_xq_ : v_.xq_;
+                    sh_xq_fused = true;
                 }
                 routed = true;
+            } else if (read_q8 && !g.dense()) {
+                h.xq = sh_fork ? v_.sh_xq_ : v_.xq_;
+                sh_xq_fused = true;
             }
             const WeightRef* next_norm = nullptr;
             if (l + 1 < g.n_layers) next_norm = LayerView(wt, l + 1).get("hc_attn_norm.weight");
@@ -503,10 +514,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             if (sh_read)
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream, v_.sh_hi2_,
                                          v_.ev_sh2_);
-            else
+            else {
+                if (sh_xq_fused) nsw.x_q8_1_in = nsw.q8_1;
                 shared_expert_multi(n, xm, nsw, sh_pair ? nullptr : (const uint16_t*) wgi->data, v_.sh_gate_,
                                     v_.sh_up_, v_.sh_g_, v_.shared_, N, g.n_ff, sh_stream,
                                     sh_pair && sh_fork ? (void*) v_.ev_rg_ : nullptr);
+            }
         } catch (const std::exception& e) {
             err = std::string("verify shared expert: ") + e.what();
             return false;

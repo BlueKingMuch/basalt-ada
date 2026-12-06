@@ -26,4 +26,9 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
          const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
 
+/// Compact two-pass top-K for small column counts (`<= 24`): striding producer CTAs save `[columns, grid_x, kTop]`
+/// partial keys, merged by one final CTA per column without intermediate reduce kernels.
+void head_topk_compact(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
+                       const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
+
 }  // namespace basalt::kernels::head_topk

@@ -10,6 +10,7 @@
 // `width` cells). Each 4096-block partition of a query keeps its K best; a query with more than one partition then
 // selects among the partitions' candidates. The kept blocks' cells go out in ascending order.
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
+#include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 
 #include <cub/block/block_scan.cuh>
@@ -26,7 +27,8 @@ constexpr int PART = 4096;         // blocks a partition
 constexpr int PITEMS = PART / PT;  // keys a thread in a partition
 constexpr int KMAX = 513;          // blocks kept: 512 complete ones and the one that gives the last cells
 constexpr int RB = 4;              // cells a block
-constexpr int MAXW = 2048;         // bitmap words for the ascending emit (65536 blocks)
+constexpr int FANIN = 16;          // stage-2 reduction fan-in (up to 256 partitions = 1M+ blocks / 4M+ cells)
+constexpr int MAXPARTS = 256;
 
 using Scan = cub::BlockScan<int, PT>;
 
@@ -251,53 +253,56 @@ __device__ __forceinline__ Query query_of(const int32_t* steps, int64_t qi) {
     return q;
 }
 
-// The kept blocks (sel[0..K), any order) as cells in ascending order: block ids into a bitmap, its words scanned;
-// the smallest key (the K-th best) gives its first last_cells cells; the tail block's cells close the row.
-struct Emit {
-    unsigned bits[MAXW];
-    unsigned long long low;
-};
-__device__ void emit_cells(const uint64_t* sel, const Query& q, Emit& e, Storage& s, int32_t* out) {
+// The kept blocks (sel[0..K), any order) as cells in ascending order: sort the K <= 513 block indices in shared
+// memory (no context-size bitmap limit); the smallest key (the K-th best) gives its first last_cells cells; the tail
+// block's cells close the row.
+__device__ void emit_cells(const uint64_t* sel, const Query& q, Storage& s, int32_t* out) {
+    static_assert(KMAX <= 3 * PT);
+    static_assert(sizeof(s.temp.ties) >= (size_t) KMAX * sizeof(int));
     const int tid = threadIdx.x;
-    const int words = (q.n_bid + 31) / 32;
-    for (int i = tid; i < words; i += PT) e.bits[i] = 0u;
-    if (tid == 0) e.low = ~0ull;
+    if (tid == 0) s.anchor = ~0ull;
     __syncthreads();
+    int* s_b = reinterpret_cast<int*>(s.temp.ties);
+    uint64_t local_min = ~0ull;
     for (int i = tid; i < q.K; i += PT) {
-        const int b = key_id(sel[i]);
-        atomicOr(&e.bits[b >> 5], 1u << (b & 31));
-        atomicMin(&e.low, (unsigned long long) sel[i]);
+        const uint64_t k = sel[i];
+        if (k < local_min) local_min = k;
+        s_b[i] = key_id(k);
+    }
+    if (local_min != ~0ull) atomicMin((unsigned long long*) &s.anchor, (unsigned long long) local_min);
+    __syncthreads();
+    const int last_b = key_id(s.anchor);
+    const int i0 = tid, i1 = tid + PT, i2 = tid + 2 * PT;
+    const int b0 = i0 < q.K ? s_b[i0] : 0;
+    const int b1 = i1 < q.K ? s_b[i1] : 0;
+    const int b2 = i2 < q.K ? s_b[i2] : 0;
+    int r0 = 0, r1 = 0, r2 = 0;
+    for (int p = 0; p < q.K; ++p) {
+        const int op = s_b[p];
+        r0 += (op < b0);
+        r1 += (op < b1);
+        r2 += (op < b2);
     }
     __syncthreads();
-    const int last = key_id((uint64_t) e.low);
-    // per thread a run of consecutive words
-    const int per = (words + PT - 1) / PT, w0 = tid * per, w1 = min(words, w0 + per);
-    int c = 0;
-    for (int w = w0; w < w1; ++w) c += __popc(e.bits[w]);
-    int run;
-    Scan(s.temp.scan).ExclusiveSum(c, run);
-    for (int w = w0; w < w1; ++w) {
-        unsigned m = e.bits[w];
-        while (m) {
-            const int bit = __ffs(m) - 1;
-            m &= m - 1;
-            const int b = w * 32 + bit;
-            int at = run * RB;
-            if (b > last) at -= RB - q.last_cells;
-            const int nc = b == last ? q.last_cells : RB;
-            for (int k = 0; k < nc; ++k) out[at + k] = b * RB + k;
-            ++run;
-        }
+    if (i0 < q.K) s_b[r0] = b0;
+    if (i1 < q.K) s_b[r1] = b1;
+    if (i2 < q.K) s_b[r2] = b2;
+    __syncthreads();
+    const int diff = RB - q.last_cells;
+    for (int i = tid; i < q.K; i += PT) {
+        const int b = s_b[i];
+        const int at = i * RB - (b > last_b ? diff : 0);
+        const int nc = b == last_b ? q.last_cells : RB;
+        for (int k = 0; k < nc; ++k) out[at + k] = b * RB + k;
     }
     const int head = q.width - q.tail_cells;
     for (int k = tid; k < q.tail_cells; k += PT) out[head + k] = q.n_bid * RB + k;
 }
 
-// the selection's keys and the emit's bitmap side by side: the emit reads the keys
+// the selection's keys alongside storage: emit_cells sorts block ids in s.temp.ties after selection finishes
 struct SmemSplit {
     Storage s;
     uint64_t sel[KMAX];
-    Emit e;
 };
 
 // one CTA per (query, partition)
@@ -305,6 +310,7 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
                                                        int64_t max_blocks, int64_t cap, int parts,
                                                        uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
     __shared__ SmemSplit m;
+    pdl_wait();
     const int64_t qi = blockIdx.x / parts;
     const int part = blockIdx.x % parts;
     const Query q = query_of(steps, qi);
@@ -313,10 +319,14 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
     if (q.n_kv <= q.width) {   // every cell: the identity
         if (part == 0)
             for (int j = tid; j < q.n_kv; j += PT) out[j] = j;
+        pdl_launch_dependents();
         return;
     }
     const int first = part * PART;
-    if (first >= q.n_bid) return;
+    if (first >= q.n_bid) {
+        pdl_launch_dependents();
+        return;
+    }
     const int count = min(PART, q.n_bid - first);
     const float* sc = scores + qi * max_blocks + first;
     uint64_t keys[PITEMS];
@@ -328,45 +338,98 @@ __global__ void __launch_bounds__(PT) partition_kernel(const float* __restrict__
     if (q.n_bid <= PART) {
         select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
         __syncthreads();
-        emit_cells(m.sel, q, m.e, m.s, out);
+        emit_cells(m.sel, q, m.s, out);
     } else {
         // a discarded key has K better ones in its own partition: it cannot be among the query's K
         uint64_t* dst = cand + ((int64_t) qi * parts + part) * KMAX;
         select_topk_fast(keys, count, q.K, m.s, [&](int r, uint64_t k) { dst[r] = k; });
     }
+    pdl_launch_dependents();
 }
 
-// one CTA per query of more than one partition: the K best of the partitions' candidates
+// intermediate fan-in=16 reduction when parts > 16: m_parts = (parts + 15) / 16 <= 16 CTAs per query
 template <int Items>
-__global__ void __launch_bounds__(PT) finish_kernel(const int32_t* __restrict__ steps, int64_t cap, int parts,
-                                                    const uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
-    __shared__ SmemSplit m;
-    const int64_t qi = blockIdx.x;
+__global__ void __launch_bounds__(PT) reduce_part_kernel(const int32_t* __restrict__ steps, int parts, int m_parts,
+                                                         const uint64_t* __restrict__ cand1,
+                                                         uint64_t* __restrict__ cand2) {
+    __shared__ Storage s;
+    pdl_wait();
+    const int64_t qi = blockIdx.x / m_parts;
+    const int mp = blockIdx.x % m_parts;
     const Query q = query_of(steps, qi);
-    if (q.n_kv <= q.width || q.n_bid <= PART) return;
+    if (q.n_kv <= q.width || q.n_bid <= PART) {
+        pdl_launch_dependents();
+        return;
+    }
     const int qparts = (q.n_bid + PART - 1) / PART;
-    // the last partition may hold fewer than K keys: the rest of its slots are stale
-    const int last_n = min(q.K, q.n_bid - (qparts - 1) * PART);
-    const int count = (qparts - 1) * q.K + last_n;
-    const uint64_t* src = cand + (int64_t) qi * parts * KMAX;
+    const int p0 = mp * FANIN;
+    if (p0 >= qparts) {
+        pdl_launch_dependents();
+        return;
+    }
+    const int p1 = min(qparts, p0 + FANIN);
+    const int gparts = p1 - p0;
+    const int last_g = (p1 == qparts) ? min(q.K, q.n_bid - (qparts - 1) * PART) : q.K;
+    const int count = (gparts - 1) * q.K + last_g;
+    const uint64_t* src = cand1 + ((int64_t) qi * parts + p0) * KMAX;
+    uint64_t* dst = cand2 + ((int64_t) qi * m_parts + mp) * KMAX;
     const int tid = threadIdx.x;
     uint64_t keys[Items];
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
         const int i = j * PT + tid;
         const int p = i / q.K, r = i % q.K;
-        keys[j] = i < count ? src[p * KMAX + r] : 0ull;
+        keys[j] = i < count ? src[(int64_t) p * KMAX + r] : 0ull;
+    }
+    select_topk(keys, count, q.K, s, [&](int r, uint64_t k) { dst[r] = k; });
+    pdl_launch_dependents();
+}
+
+// one CTA per query of more than one partition: the K best of the partitions' candidates
+template <int Items, bool Reduced>
+__global__ void __launch_bounds__(PT) finish_kernel(const int32_t* __restrict__ steps, int64_t cap, int in_parts,
+                                                    const uint64_t* __restrict__ cand, int32_t* __restrict__ ids) {
+    __shared__ SmemSplit m;
+    pdl_wait();
+    const int64_t qi = blockIdx.x;
+    const Query q = query_of(steps, qi);
+    if (q.n_kv <= q.width || q.n_bid <= PART) {
+        pdl_launch_dependents();
+        return;
+    }
+    int qparts, last_n;
+    if constexpr (Reduced) {
+        const int q1 = (q.n_bid + PART - 1) / PART;
+        const int last1 = min(q.K, q.n_bid - (q1 - 1) * PART);
+        qparts = (q1 + FANIN - 1) / FANIN;
+        last_n = (q1 - (qparts - 1) * FANIN == 1) ? last1 : q.K;
+    } else {
+        qparts = (q.n_bid + PART - 1) / PART;
+        last_n = min(q.K, q.n_bid - (qparts - 1) * PART);
+    }
+    const int count = (qparts - 1) * q.K + last_n;
+    const uint64_t* src = cand + (int64_t) qi * in_parts * KMAX;
+    const int tid = threadIdx.x;
+    uint64_t keys[Items];
+#pragma unroll
+    for (int j = 0; j < Items; ++j) {
+        const int i = j * PT + tid;
+        const int p = i / q.K, r = i % q.K;
+        keys[j] = i < count ? src[(int64_t) p * KMAX + r] : 0ull;
     }
     select_topk(keys, count, q.K, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
     __syncthreads();
-    emit_cells(m.sel, q, m.e, m.s, ids + qi * cap);
+    emit_cells(m.sel, q, m.s, ids + qi * cap);
+    pdl_launch_dependents();
 }
 
 }  // namespace
 
 uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks) {
     const int64_t parts = (max_blocks + PART - 1) / PART;
-    return parts > 1 ? (uint64_t) nq * (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
+    if (parts <= 1) return 0;
+    const int64_t slots = parts > FANIN ? parts + (parts + FANIN - 1) / FANIN : parts;
+    return (uint64_t) nq * (uint64_t) slots * KMAX * sizeof(uint64_t);
 }
 
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -374,12 +437,14 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
                          int64_t active_blocks) {
     if (nq <= 0) return true;
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    if (reach <= 0) return false;
     const int64_t parts = (reach + PART - 1) / PART;
-    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || parts > 16 ||
-        reach > (int64_t) MAXW * 32 || nq * parts > 0x7fffffff)
+    if (s.idx_block != RB || s.idx_top_k != 2048 || cap < qsa_selection_width(kTopkMaxCells, s) || parts > MAXPARTS ||
+        nq * parts > 0x7fffffff)
         return false;
     // the candidates of as many queries at a time as the scratch holds
-    const uint64_t per_q = parts > 1 ? (uint64_t) parts * KMAX * sizeof(uint64_t) : 0;
+    const int64_t m_parts = parts > FANIN ? (parts + FANIN - 1) / FANIN : 0;
+    const uint64_t per_q = parts > 1 ? (uint64_t) (parts + m_parts) * KMAX * sizeof(uint64_t) : 0;
     const int64_t sub = per_q ? (int64_t) (scratch ? scratch_bytes / per_q : 0) : nq;
     if (sub < 1) return false;
     cudaStream_t st = (cudaStream_t) stream;
@@ -388,15 +453,26 @@ bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, 
         const int32_t* st0 = steps + q0 * kStepCount;
         const float* sc0 = scores + q0 * max_blocks;
         int32_t* ids0 = ids + q0 * cap;
-        partition_kernel<<<(unsigned) (n * parts), PT, 0, st>>>(sc0, st0, max_blocks, cap, (int) parts,
-                                                                (uint64_t*) scratch, ids0);
-        if (parts > 1) {
-            if (parts <= 7)
-                finish_kernel<(7 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts,
-                                                                                   (const uint64_t*) scratch, ids0);
+        uint64_t* cand1 = (uint64_t*) scratch;
+        launch_pdl(partition_kernel, dim3((unsigned) (n * parts)), dim3(PT), 0, st, sc0, st0, max_blocks, cap,
+                   (int) parts, cand1, ids0);
+        if (parts > FANIN) {
+            uint64_t* cand2 = cand1 + (int64_t) n * parts * KMAX;
+            launch_pdl(reduce_part_kernel<(FANIN * KMAX + PT - 1) / PT>, dim3((unsigned) (n * m_parts)), dim3(PT), 0,
+                       st, st0, (int) parts, (int) m_parts, cand1, cand2);
+            if (m_parts <= 7)
+                launch_pdl(finish_kernel<(7 * KMAX + PT - 1) / PT, true>, dim3((unsigned) n), dim3(PT), 0, st, st0,
+                           cap, (int) m_parts, cand2, ids0);
             else
-                finish_kernel<(16 * KMAX + PT - 1) / PT><<<(unsigned) n, PT, 0, st>>>(st0, cap, (int) parts,
-                                                                                    (const uint64_t*) scratch, ids0);
+                launch_pdl(finish_kernel<(16 * KMAX + PT - 1) / PT, true>, dim3((unsigned) n), dim3(PT), 0, st, st0,
+                           cap, (int) m_parts, cand2, ids0);
+        } else if (parts > 1) {
+            if (parts <= 7)
+                launch_pdl(finish_kernel<(7 * KMAX + PT - 1) / PT, false>, dim3((unsigned) n), dim3(PT), 0, st, st0,
+                           cap, (int) parts, cand1, ids0);
+            else
+                launch_pdl(finish_kernel<(16 * KMAX + PT - 1) / PT, false>, dim3((unsigned) n), dim3(PT), 0, st, st0,
+                           cap, (int) parts, cand1, ids0);
         }
     }
     const cudaError_t e = cudaGetLastError();

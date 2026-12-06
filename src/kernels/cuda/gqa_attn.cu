@@ -59,6 +59,16 @@ __device__ __forceinline__ int64_t row_pos0(const Range& r) { return r.pos_dev ?
 // Resolve device-parameterized sliding-window range (called after pdl_wait so earlier writes to meta_dev/lo_dev are visible).
 // When meta_dev != nullptr, r.hi holds T and r.window holds max_window.
 __device__ __forceinline__ Range resolve_range(const Range& r) {
+    if (r.pos_dev && r.window > 0) {
+        Range out = r;
+        const int64_t pos0 = (int64_t) *r.pos_dev;
+        const int64_t lo = max(r.min_pos, pos0 - r.window + 1);
+        out.pos0 = pos0;
+        out.hi = pos0 + r.hi;
+        out.base = (int) (lo / CHUNK);
+        out.pos_dev = nullptr;
+        return out;
+    }
     if (!r.meta_dev) return r;
     Range out = r;
     const int64_t pos0 = (int64_t) r.meta_dev[1];
@@ -248,7 +258,8 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     const int* rows0 = seg_row0(segs);
     const int sk = seg_of(tile0, seg_n(segs), (int) blockIdx.z), row0 = rows0[sk], T = rows0[sk + 1] - row0;
     const Range r_in = seg_range(segs, sk);
-    if (r_in.meta_dev != nullptr) pdl_wait();
+    const bool dev_win = r_in.meta_dev != nullptr || (r_in.pos_dev != nullptr && r_in.window > 0);
+    if (dev_win) pdl_wait();
     const Range r = resolve_range(r_in);
     const __half* kc = seg_kc(segs, sk);
     const __half* vc = seg_vc(segs, sk);
@@ -408,7 +419,7 @@ __global__ void __launch_bounds__(128, HD == 128 ? 3 : 1)
     const int64_t own = row_pos0(r);   // cells from the window's first position on are this window's (written just before)
     const int pre = (int) max((int64_t) 0, min((int64_t) CHUNK, own - first_c0));
     if ((int) blockIdx.x < n_chunks && first_c0 < hi_max && pre > 0) load_kv(first_c0, hi_max, 0, pre);
-    if (r_in.meta_dev == nullptr) pdl_wait();
+    if (!dev_win) pdl_wait();
     for (int idx = tid; idx < R * HD; idx += 128) {
         const int i = idx / HD, d = idx - i * HD, m = m0 + i;
         const float v = m < M ? q[((int64_t) (m / G) * n_head + kvh * G + m % G) * HD + d] * scale : 0.0f;

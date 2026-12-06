@@ -128,6 +128,119 @@ int main(int argc, char** argv) {
         g_fail += !ok;
         std::printf("%-30s decode vs reference: %s; vs CPU double: max |d| %.3g, max rel %.3g  %s\n", c.label,
                     same ? "bitwise" : "DIFFERS", max_abs, max_rel, ok ? "ok" : "FAIL");
+        if (k::qsa_block_scores_bf16_ready(S_)) {
+            for (bool sk : {false, true}) {
+                ck(cudaMemset(d_a, 0, (size_t) c.nq * MAXB * 4), "z");
+                const bool launched = k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, c.nq, MAXB, S_,
+                                                               d_a, st, sk ? -1 : active, sk);
+                ck(cudaStreamSynchronize(st), "sync bf16");
+                const auto bf = down(d_a, (size_t) c.nq * MAXB);
+                double bmax_abs = 0, bmax_rel = 0;
+                bool tail_exact = true, id_ok = true, scores_ok = true;
+                for (int i = 0; i < c.nq; ++i) {
+                    const bool is_id = steps[i * k::kStepCount + k::kStepNKv] <= steps[i * k::kStepCount + k::kStepWidth];
+                    if (sk && is_id) {
+                        for (int64_t b = 0; b < MAXB; ++b) id_ok = id_ok && bf[(size_t) i * MAXB + b] == 0.0f;
+                        continue;
+                    }
+                    for (int b = 0; b <= c.nbid[i]; ++b) {
+                        const double r = ref[(size_t) i * MAXB + b], g = bf[(size_t) i * MAXB + b];
+                        if (b == c.nbid[i]) {
+                            tail_exact = tail_exact && std::memcmp(&bf[(size_t) i * MAXB + b], &ref[(size_t) i * MAXB + b], 4) == 0;
+                        } else {
+                            const double d = std::fabs(g - r);
+                            const double rel = d / std::max(2.0, std::fabs(r));
+                            bmax_abs = std::max(bmax_abs, d);
+                            bmax_rel = std::max(bmax_rel, rel);
+                            scores_ok = scores_ok && std::isfinite(g) && (d <= 0.50 || rel <= 0.05);
+                        }
+                    }
+                }
+                const bool bok = launched && id_ok && tail_exact && scores_ok;
+                g_fail += !bok;
+                if (!bok || sk)
+                    std::printf("%-30s bf16 vs FP32 (skip=%d): tail %s, max |d| %.3g, max rel %.3g  %s\n",
+                                c.label, sk ? 1 : 0, tail_exact ? "bitwise" : "DIFFERS", bmax_abs, bmax_rel,
+                                bok ? "ok" : "FAIL");
+            }
+        }
+    }
+
+    if (k::qsa_block_scores_bf16_ready(S_)) {   // skip_identity mixed + CUDA Graph capture/replay for nq = 5, 8
+        for (int nq : {5, 8}) {
+            std::vector<float> q((size_t) nq * IQ * ID);
+            for (auto& x : q) x = nd(rng);
+            up(d_q, q);
+            std::vector<int32_t> steps((size_t) nq * k::kStepCount, 0);
+            for (int i = 0; i < nq; ++i) {
+                const int nkv = (i & 1) ? (32000 + i * 7) : 2000;   // even rows are identity (n_kv <= 2051)
+                steps[i * k::kStepCount + k::kStepNKv] = nkv;
+                steps[i * k::kStepCount + k::kStepNBid] = nkv / R;
+                steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
+            }
+            up(d_steps, steps);
+            std::vector<float> sentinel((size_t) nq * MAXB, -77.0f);
+            up(d_a, sentinel);
+            ck(cudaMemset(d_b, 0, (size_t) nq * MAXB * 4), "z");
+            k::qsa_block_scores(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_b, st, -1, false);
+            const bool ok_launch =
+                k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_a, st, -1, true);
+            ck(cudaStreamSynchronize(st), "sync skip");
+            const auto bf = down(d_a, (size_t) nq * MAXB), ref = down(d_b, (size_t) nq * MAXB);
+            bool id_untouched = true, tail_exact = true, scores_ok = true;
+            double bmax_abs = 0, bmax_rel = 0;
+            for (int i = 0; i < nq; ++i) {
+                const bool is_id = steps[i * k::kStepCount + k::kStepNKv] <= steps[i * k::kStepCount + k::kStepWidth];
+                if (is_id) {
+                    for (int64_t b = 0; b < MAXB; ++b)
+                        id_untouched = id_untouched && bf[(size_t) i * MAXB + b] == -77.0f;
+                } else {
+                    for (int b = 0; b <= steps[i * k::kStepCount + k::kStepNBid]; ++b) {
+                        if (b == steps[i * k::kStepCount + k::kStepNBid])
+                            tail_exact = tail_exact && std::memcmp(&bf[(size_t) i * MAXB + b], &ref[(size_t) i * MAXB + b], 4) == 0;
+                        else {
+                            const double r = ref[(size_t) i * MAXB + b], g = bf[(size_t) i * MAXB + b];
+                            const double d = std::fabs(g - r);
+                            const double rel = d / std::max(2.0, std::fabs(r));
+                            bmax_abs = std::max(bmax_abs, d);
+                            bmax_rel = std::max(bmax_rel, rel);
+                            scores_ok = scores_ok && std::isfinite(g) && (d <= 0.50 || rel <= 0.05);
+                        }
+                    }
+                }
+            }
+            // Capture and replay with updated steps on the same graph
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "cap begin");
+            const bool cap_ok =
+                k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_a, st, -1, true);
+            ck(cudaStreamEndCapture(st, &gr), "cap end");
+            ck(cudaGraphInstantiate(&gx, gr, 0), "inst");
+            cudaGraphDestroy(gr);
+            for (int i = 0; i < nq; ++i) {
+                const int nkv = 32700 + i;
+                steps[i * k::kStepCount + k::kStepNKv] = nkv;
+                steps[i * k::kStepCount + k::kStepNBid] = nkv / R;
+                steps[i * k::kStepCount + k::kStepWidth] = (int) k::qsa_selection_width(nkv, S_);
+            }
+            up(d_steps, steps);
+            up(d_a, sentinel);
+            ck(cudaGraphLaunch(gx, st), "graph launch");
+            ck(cudaStreamSynchronize(st), "graph sync");
+            const auto gr_out = down(d_a, (size_t) nq * MAXB);
+            up(d_a, sentinel);
+            k::qsa_block_scores_bf16(d_pooled, (int64_t) ID, d_dead, d_q, d_steps, nq, MAXB, S_, d_a, st, -1, true);
+            ck(cudaStreamSynchronize(st), "direct sync");
+            const auto dir_out = down(d_a, (size_t) nq * MAXB);
+            cudaGraphExecDestroy(gx);
+            const bool graph_bitwise = std::memcmp(gr_out.data(), dir_out.data(), gr_out.size() * 4) == 0;
+            const bool ok = ok_launch && cap_ok && id_untouched && tail_exact && scores_ok && graph_bitwise;
+            g_fail += !ok;
+            std::printf("bf16 nq=%d skip_identity+graph: id_skip=%s, tail=%s, graph=%s, max |d| %.3g  %s\n", nq,
+                        id_untouched ? "ok" : "FAIL", tail_exact ? "bitwise" : "DIFFERS",
+                        graph_bitwise ? "bitwise" : "DIFFERS", bmax_abs, ok ? "ok" : "FAIL");
+        }
     }
 
     {   // the segment entry: rows on two slots with different keys and lengths, against the reference kernel per slot
@@ -307,6 +420,14 @@ int main(int argc, char** argv) {
                                           [&] { k::qsa_block_scores(d_k, (int64_t) ID, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
                 std::printf("bench scores %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
                             (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
+            }
+            if ((nq == 5 || nq == 8) && k::qsa_block_scores_bf16_ready(S_)) {
+                for (int cold = 0; cold < 2; ++cold) {
+                    const double us = time_us(st, iters, cold ? flush : nullptr, flush_n,
+                                              [&] { k::qsa_block_scores_bf16(d_k, (int64_t) ID, d_dead, d_q, d_steps, nq, mb, S_, d_s, st, -1, true); });
+                    std::printf("bench bf16   %d rows, %6lld cells, keys %-5s: %7.2f us/call, keys %.1f MB = %.0f GB/s\n", nq,
+                                (long long) ctx, cold ? "cold" : "warm", us, bytes / 1e6, bytes / us / 1e3);
+                }
             }
         }
     }

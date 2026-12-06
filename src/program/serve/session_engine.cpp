@@ -849,14 +849,34 @@ public:
     /// idle conversations other than b's leave VRAM, the longest idle first - a read without that room borrows the
     /// experts' and gives them back after it, which costs more than parking cached KV. As in pool_yield, one neither RAM
     /// nor the disk tier keeps stays (pool_park's yield): its next turn would read it all again.
-    void pool_yield_read(int b, int64_t tokens) {
+    void pool_yield_read(int b, int64_t tokens, bool window_eligible = true) {
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
-        if (s.prompt_room_wanted(tokens) == 0) return;
+        constexpr uint64_t kMaxCost = (std::numeric_limits<uint64_t>::max)();
+        uint64_t loan_cost = kMaxCost;
+        if (s.prompt_room_wanted(tokens, window_eligible, &loan_cost) == 0) return;
+        const auto now = Clock::now();
         int parked = 0;
+        uint64_t parked_cost = 0;
         for (const auto& it : pool_idle(b, b != 0)) {
-            if (park_refused(it.second) || !pool_park(it.second, true)) continue;
+            if (park_refused(it.second)) continue;
+            if (loan_cost < kMaxCost) {
+                const int idx = it.second >= 0 ? it.second : 0;
+                const int64_t idle_toks = (int64_t) (it.second >= 0 ? bs[(size_t) it.second].ids.size() : live.size());
+                const uint64_t kv_bytes = sessions_[(size_t) idx]->running_bytes() +
+                                          sessions_[(size_t) idx]->cells_bytes(idle_toks);
+                const auto idle_at = it.second >= 0 ? bs[(size_t) it.second].idle_at : solo_idle_at;
+                const bool hot = idle_at.time_since_epoch().count() > 0 &&
+                                 std::chrono::duration<double>(now - idle_at).count() < 15.0;
+                const uint64_t this_cost = hot && kv_bytes <= kMaxCost / 2 ? kv_bytes * 2 : kv_bytes;
+                if (this_cost > loan_cost - std::min(parked_cost, loan_cost)) continue;
+                if (!pool_park(it.second, true)) continue;
+                parked_cost += this_cost;
+            } else {
+                if (!pool_park(it.second, true)) continue;
+            }
             ++parked;
-            if (s.prompt_room_wanted(tokens) == 0) break;
+            loan_cost = kMaxCost;
+            if (s.prompt_room_wanted(tokens, window_eligible, &loan_cost) == 0) break;
         }
         if (parked > 0)
             basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
@@ -1599,7 +1619,8 @@ Flow SessionRequest::read_to(int64_t to) {
         return Flow::quit;
     };
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
-    if (at < to) rt_.pool_yield_read(rt_.active_slot(), n - at);
+    const bool has_images = next_block_ < blocks_.size() && blocks_[next_block_].at < to;
+    if (at < to) rt_.pool_yield_read(rt_.active_slot(), to - at, !has_images);
     bool after_image = false;
     while (at < to) {
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;

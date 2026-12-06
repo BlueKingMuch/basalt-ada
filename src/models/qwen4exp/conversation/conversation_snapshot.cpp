@@ -33,8 +33,8 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
         error = "conversation snapshot: hybrid K8V4 requires an identity layout and distinct format flags";
         return false;
     }
-    if (st.kv_k8v5 && (st.kv_mode != 0 || st.kv_q4 || st.kv_int8 || st.kv_hybrid)) {
-        error = "conversation snapshot: K8V5 requires an identity layout and distinct format flags";
+    if (st.kv_k8v5 && ((st.kv_mode != 0 && st.kv_mode != 1) || st.kv_q4 || st.kv_int8 || st.kv_hybrid)) {
+        error = "conversation snapshot: K8V5 requires resident or streamed layout and distinct format flags";
         return false;
     }
     const auto s = basalt::kernels::qsa_real_shapes();

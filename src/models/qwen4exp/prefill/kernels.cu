@@ -1,5 +1,6 @@
 // src/models/qwen4exp/prefill/kernels.cu - see include/basalt/models/qwen4exp/prefill/kernels.hpp.
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/router_top10.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
@@ -366,6 +367,42 @@ void norm_rope(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, i
         case kMoeShape: prefill_moe::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream); break;
         case kA3bShape: prefill_a3b::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream); break;
         default: prefill_flash::norm_rope(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0, scaling, stream);
+    }
+}
+bool norm_rope_fwht_q_bf16(const uint16_t* src, int64_t s_ld, int64_t s_hs, uint16_t* dst, int64_t d_ld, int64_t d_hs,
+                           const float* w, int64_t T, int64_t heads, int64_t dim, float eps, int64_t pos0,
+                           const basalt::kernels::RopeScaling& scaling, void* stream) {
+    switch (shape_index()) {
+        case kMoeShape:
+            return prefill_moe::norm_rope_fwht_q_bf16(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0,
+                                                      scaling, stream);
+        case kA3bShape:
+            return prefill_a3b::norm_rope_fwht_q_bf16(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0,
+                                                      scaling, stream);
+        default:
+            return prefill_flash::norm_rope_fwht_q_bf16(src, s_ld, s_hs, dst, d_ld, d_hs, w, T, heads, dim, eps, pos0,
+                                                        scaling, stream);
+    }
+}
+bool norm_rope_fwht_append_k8v5_bf16(const uint16_t* K, int64_t k_ld, int64_t k_hs, const uint16_t* V, int64_t v_ld,
+                                     int64_t v_hs, const float* w_k_norm, int64_t T, int64_t head_kv, int64_t dim,
+                                     float eps, int64_t pos0, const basalt::kernels::RopeScaling& scaling,
+                                     const int32_t* page_table, int64_t page_size, uint8_t* k_q80, uint8_t* v_q51,
+                                     void* stream, const basalt::kernels::KvHostPools* host,
+                                     const basalt::kernels::KvHostPools* stage) {
+    switch (shape_index()) {
+        case kMoeShape:
+            return prefill_moe::norm_rope_fwht_append_k8v5_bf16(K, k_ld, k_hs, V, v_ld, v_hs, w_k_norm, T, head_kv, dim,
+                                                                eps, pos0, scaling, page_table, page_size, k_q80,
+                                                                v_q51, stream, host, stage);
+        case kA3bShape:
+            return prefill_a3b::norm_rope_fwht_append_k8v5_bf16(K, k_ld, k_hs, V, v_ld, v_hs, w_k_norm, T, head_kv, dim,
+                                                                eps, pos0, scaling, page_table, page_size, k_q80,
+                                                                v_q51, stream, host, stage);
+        default:
+            return prefill_flash::norm_rope_fwht_append_k8v5_bf16(K, k_ld, k_hs, V, v_ld, v_hs, w_k_norm, T, head_kv,
+                                                                  dim, eps, pos0, scaling, page_table, page_size, k_q80,
+                                                                  v_q51, stream, host, stage);
     }
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {

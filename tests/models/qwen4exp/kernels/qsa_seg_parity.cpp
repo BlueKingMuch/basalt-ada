@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -594,6 +595,187 @@ int main(int argc, char** argv) {
         if (ctot || rtot) ++g_fail;
         std::printf("compact %-22s S 4, 16 windows: solo==seg %s, seg==ref(1e-5) %s\n", mname,
                     ctot ? "FAIL" : "bitwise", rtot ? "FAIL" : "exact");
+    }
+
+    if (k::qsa_block_scores_seg_bf16_ready(S_) && k::qsa_block_scores_bf16_ready(S_)) {
+        // Mixed block-count segment BF16 test: 131072 + 3 * 32768 blocks (with tail sizes 3, 0, 1, 2), multi-tile >32
+        // rows on a slot, skip_identity on partial identity rows, and CUDA Graph capture/replay.
+        const int64_t nbid_s[4] = {131072, 32768, 32768, 32768};
+        const int64_t nkv_s[4] = {131072 * 4 + 3, 32768 * 4 + 0, 32768 * 4 + 1, 32768 * 4 + 2};
+        const int64_t max_b = 131074;
+        std::normal_distribution<float> nd(0.f, 1.f);
+        float *sp_pool[4] = {}, *sp_dead[4] = {};
+        k::QsaSegSlot h_sl[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const size_t rows_i = (size_t) (nbid_s[i] + 2);
+            std::vector<float> hp(rows_i * ID), hd(ID);
+            for (auto& v : hp) v = nd(rng);
+            for (auto& v : hd) v = nd(rng);
+            sp_pool[i] = dalloc<float>(rows_i * ID);
+            sp_dead[i] = dalloc<float>(ID);
+            up(sp_pool[i], hp);
+            up(sp_dead[i], hd);
+            h_sl[i].pooled = sp_pool[i];
+            h_sl[i].dead = sp_dead[i];
+            h_sl[i].pooled_stride = (int32_t) ID;
+            h_sl[i].max_cells = (int32_t) (nbid_s[i] * 4 + 4);
+        }
+        k::QsaSegSlot* d_sl4 = dalloc<k::QsaSegSlot>(4);
+        ck(cudaMemcpy(d_sl4, h_sl, sizeof h_sl, cudaMemcpyHostToDevice), "slots4");
+        constexpr int MAX_Q = 48;
+        k::QsaSeg* d_r4 = dalloc<k::QsaSeg>(MAX_Q);
+        float* d_q4 = dalloc<float>((size_t) MAX_Q * IQ * ID);
+        int32_t* d_st4 = dalloc<int32_t>((size_t) MAX_Q * k::kStepCount);
+        float* d_sc_seg = dalloc<float>((size_t) MAX_Q * max_b);
+        float* d_sc_fp32 = dalloc<float>((size_t) MAX_Q * max_b);
+        float* d_sc_solo = dalloc<float>((size_t) MAX_Q * max_b);
+        {
+            std::vector<float> hq((size_t) MAX_Q * IQ * ID);
+            for (auto& v : hq) v = nd(rng);
+            up(d_q4, hq);
+        }
+        auto check_seg_bf16 = [&](const char* label, const std::vector<int>& slot_of, const std::vector<bool>& id_row,
+                                  bool skip_id) {
+            const int nq = (int) slot_of.size();
+            std::vector<k::QsaSeg> hr(nq);
+            std::vector<int32_t> hst((size_t) nq * k::kStepCount, 0);
+            for (int r = 0; r < nq; ++r) {
+                const int sl = slot_of[r];
+                hr[r] = {sl, 0, nq, 0};
+                const int64_t nkv = id_row[r] ? 2000 : (nkv_s[sl] - (r % 4) * 4);
+                hst[r * k::kStepCount + k::kStepNKv] = (int32_t) nkv;
+                hst[r * k::kStepCount + k::kStepNBid] = (int32_t) (nkv / 4);
+                hst[r * k::kStepCount + k::kStepWidth] = (int32_t) k::qsa_selection_width(nkv, S_);
+            }
+            up(d_r4, hr);
+            up(d_st4, hst);
+            std::vector<float> sent((size_t) nq * max_b, -999.0f);
+            up(d_sc_seg, sent);
+            up(d_sc_solo, sent);
+            ck(cudaMemset(d_sc_fp32, 0, (size_t) nq * max_b * 4), "z fp32");
+            k::QsaSegTable tab{d_sl4, d_r4, d_r4, nq, nq};
+            const bool ok_seg = k::qsa_block_scores_seg_bf16(tab, d_q4, d_st4, nq, max_b, S_, d_sc_seg, cs, skip_id);
+            k::qsa_block_scores_seg(tab, d_q4, d_st4, nq, max_b, S_, d_sc_fp32, cs, false);
+            for (int r0 = 0; r0 < nq;) {
+                int r1 = r0 + 1;
+                while (r1 < nq && slot_of[r1] == slot_of[r0]) ++r1;
+                const int sl = slot_of[r0];
+                k::qsa_block_scores_bf16(h_sl[sl].pooled, (int64_t) ID, h_sl[sl].dead, d_q4 + (size_t) r0 * IQ * ID,
+                                         d_st4 + r0 * k::kStepCount, r1 - r0, max_b, S_, d_sc_solo + (size_t) r0 * max_b,
+                                         cs, -1, skip_id);
+                r0 = r1;
+            }
+            ck(cudaStreamSynchronize(cs), "sync seg bf16");
+            const auto got = down(d_sc_seg, (size_t) nq * max_b);
+            const auto solo = down(d_sc_solo, (size_t) nq * max_b);
+            const auto fp32 = down(d_sc_fp32, (size_t) nq * max_b);
+            bool bitwise_solo = true, tail_exact = true, sentinel_ok = true, scores_ok = true;
+            double max_abs = 0.0, max_rel = 0.0;
+            for (int r = 0; r < nq; ++r) {
+                const int nbid = hst[r * k::kStepCount + k::kStepNBid];
+                const bool skipped = skip_id && hst[r * k::kStepCount + k::kStepNKv] <= hst[r * k::kStepCount + k::kStepWidth];
+                if (skipped) {
+                    for (int64_t b = 0; b < max_b; ++b)
+                        sentinel_ok = sentinel_ok && got[(size_t) r * max_b + b] == -999.0f;
+                    continue;
+                }
+                for (int b = 0; b <= nbid; ++b) {
+                    const size_t idx = (size_t) r * max_b + b;
+                    bitwise_solo = bitwise_solo && std::memcmp(&got[idx], &solo[idx], 4) == 0;
+                    if (b == nbid) {
+                        tail_exact = tail_exact && std::memcmp(&got[idx], &fp32[idx], 4) == 0;
+                    } else {
+                        const double g = (double) got[idx], f = (double) fp32[idx];
+                        const double d = std::fabs(g - f);
+                        const double rel = d / std::max(2.0, std::fabs(f));
+                        max_abs = std::max(max_abs, d);
+                        max_rel = std::max(max_rel, rel);
+                        scores_ok = scores_ok && std::isfinite(g) && (d <= 0.50 || rel <= 0.05);
+                    }
+                }
+                for (int64_t b = nbid + 1; b < max_b; ++b)
+                    sentinel_ok = sentinel_ok && got[(size_t) r * max_b + b] == -999.0f;
+            }
+            const bool ok = ok_seg && bitwise_solo && tail_exact && sentinel_ok && scores_ok;
+            g_fail += !ok;
+            std::printf("seg_bf16 %-26s (%d rows): solo_bf16=%s tail_fp32=%s bounds=%s max|d|=%.3g  %s\n",
+                        label, nq, bitwise_solo ? "bitwise" : "DIFFERS", tail_exact ? "bitwise" : "DIFFERS",
+                        sentinel_ok ? "ok" : "OOB", max_abs, ok ? "ok" : "FAIL");
+        };
+        check_seg_bf16("131072+3*32768 (8 rows)", {0, 0, 1, 1, 2, 2, 3, 3}, std::vector<bool>(8, false), true);
+        check_seg_bf16("mixed order + id skip", {2, 2, 0, 0, 0, 3, 1, 1},
+                       {true, true, false, true, false, false, false, true}, true);
+        {
+            std::vector<int> slots44(44, 0);
+            for (int i = 35; i < 38; ++i) slots44[i] = 1;
+            for (int i = 38; i < 41; ++i) slots44[i] = 2;
+            for (int i = 41; i < 44; ++i) slots44[i] = 3;
+            check_seg_bf16("multi-tile >32 (44 rows)", slots44, std::vector<bool>(44, false), false);
+        }
+        {   // CUDA Graph capture & replay with swapped slot order and lengths
+            const int nq = 8;
+            std::vector<k::QsaSeg> hr(nq);
+            std::vector<int32_t> hst((size_t) nq * k::kStepCount, 0);
+            for (int r = 0; r < nq; ++r) {
+                const int sl = r / 2;
+                hr[r] = {sl, 0, nq, 0};
+                hst[r * k::kStepCount + k::kStepNKv] = (int32_t) nkv_s[sl];
+                hst[r * k::kStepCount + k::kStepNBid] = (int32_t) nbid_s[sl];
+                hst[r * k::kStepCount + k::kStepWidth] = (int32_t) k::qsa_selection_width(nkv_s[sl], S_);
+            }
+            up(d_r4, hr); up(d_st4, hst);
+            k::QsaSegTable tab{d_sl4, d_r4, d_r4, nq, nq};
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            ck(cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal), "seg cap");
+            const bool cap_ok = k::qsa_block_scores_seg_bf16(tab, d_q4, d_st4, nq, max_b, S_, d_sc_seg, cs, true);
+            ck(cudaStreamEndCapture(cs, &gr), "seg end cap");
+            ck(cudaGraphInstantiate(&gx, gr, 0), "seg inst");
+            cudaGraphDestroy(gr);
+            // Replay with long slot moved to the end and slot 1..3 reordered
+            const int perm[8] = {3, 3, 1, 1, 2, 2, 0, 0};
+            for (int r = 0; r < nq; ++r) {
+                const int sl = perm[r];
+                hr[r] = {sl, 0, nq, 0};
+                hst[r * k::kStepCount + k::kStepNKv] = (int32_t) nkv_s[sl];
+                hst[r * k::kStepCount + k::kStepNBid] = (int32_t) nbid_s[sl];
+                hst[r * k::kStepCount + k::kStepWidth] = (int32_t) k::qsa_selection_width(nkv_s[sl], S_);
+            }
+            up(d_r4, hr); up(d_st4, hst);
+            ck(cudaMemset(d_sc_seg, 0, (size_t) nq * max_b * 4), "z gr");
+            ck(cudaMemset(d_sc_solo, 0, (size_t) nq * max_b * 4), "z dir");
+            ck(cudaGraphLaunch(gx, cs), "seg gr launch");
+            k::qsa_block_scores_seg_bf16(tab, d_q4, d_st4, nq, max_b, S_, d_sc_solo, cs, true);
+            ck(cudaStreamSynchronize(cs), "seg gr sync");
+            cudaGraphExecDestroy(gx);
+            const auto gr_out = down(d_sc_seg, (size_t) nq * max_b);
+            const auto dir_out = down(d_sc_solo, (size_t) nq * max_b);
+            const bool graph_bitwise = cap_ok && std::memcmp(gr_out.data(), dir_out.data(), gr_out.size() * 4) == 0;
+            g_fail += !graph_bitwise;
+            std::printf("seg_bf16 graph capture+replay (131072+3*32768): %s\n", graph_bitwise ? "bitwise ok" : "FAIL");
+            // Microbench seg FP32 vs seg BF16 on 131072 + 3 * 32768
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            auto bench = [&](auto&& fn) {
+                fn();
+                ck(cudaStreamSynchronize(cs), "warm");
+                cudaEventRecord(e0, cs);
+                for (int it = 0; it < iters; ++it) fn();
+                cudaEventRecord(e1, cs);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                return 1e3 * ms / iters;
+            };
+            const double us_fp32 = bench([&] { k::qsa_block_scores_seg(tab, d_q4, d_st4, nq, max_b, S_, d_sc_fp32, cs, true); });
+            const double us_bf16 = bench([&] { k::qsa_block_scores_seg_bf16(tab, d_q4, d_st4, nq, max_b, S_, d_sc_seg, cs, true); });
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            std::printf("bench seg 131072+3*32768 (8 rows): fp32 %7.1f us -> bf16 %7.1f us (%.2fx)\n",
+                        us_fp32, us_bf16, us_fp32 / us_bf16);
+        }
+        for (int i = 0; i < 4; ++i) { cudaFree(sp_pool[i]); cudaFree(sp_dead[i]); }
+        cudaFree(d_sl4); cudaFree(d_r4); cudaFree(d_q4); cudaFree(d_st4);
+        cudaFree(d_sc_seg); cudaFree(d_sc_fp32); cudaFree(d_sc_solo);
     }
 
     std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");

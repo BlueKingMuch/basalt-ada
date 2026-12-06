@@ -14,6 +14,7 @@
 // then times both over a prompt chunk (the old one in batches of 32, as src/models/qwen4exp/prefill/qsa.cpp calls it).
 // Usage: qsa_prompt_attn_parity [context=32768] [queries=2048] [reps=5]
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -44,6 +45,234 @@ template <typename T> T* up(const std::vector<T>& h) {
 }
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
+uint16_t f2bf(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+float bf2f(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+void host_fwht256(double (&vec)[256]) {
+    for (double& x : vec) x *= 1.0 / 16.0;
+    for (int h = 1; h < 256; h <<= 1) {
+        for (int i = 0; i < 256; i += 2 * h) {
+            for (int j = 0; j < h; ++j) {
+                const double u = vec[i + j], v = vec[i + j + h];
+                vec[i + j] = u + v;
+                vec[i + j + h] = u - v;
+            }
+        }
+    }
+}
+
+int run_k8v5() {
+    k::QsaShapes s = k::qsa_real_shapes();
+    s.n_head_kv = 2;
+    s.n_head = 16;
+    s.head_dim = 256;
+    s.idx_block = 4;
+    const int64_t HD = s.head_dim, NKV = s.n_head_kv, NH = s.n_head, PS = s.page_size;
+    const int64_t ctx = 8192, nq = 16;
+    const int64_t pages = (ctx + PS - 1) / PS, rows = pages * NKV * PS;
+    const int64_t kstride = (int64_t) k::kv8_key_bytes((uint64_t) HD);
+    const int64_t vstride = (int64_t) k::kv8_value_bytes((uint64_t) HD);
+    std::mt19937 rng(777);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> byte(0, 255), q8c(-127, 127), q5c(0, 31);
+    std::uniform_real_distribution<float> kd(0.005f, 0.03f), vm(-0.4f, 0.4f);
+
+    std::vector<uint8_t> kq80((size_t) (rows * kstride), 0), vq51((size_t) (rows * vstride), 0);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int b = 0; b < 8; ++b) {
+            k::block_q8_0_kv kb{};
+            kb.d = f2h(kd(rng));
+            for (int e = 0; e < 32; ++e) kb.qs[e] = (int8_t) q8c(rng);
+            std::memcpy(kq80.data() + r * kstride + b * sizeof(kb), &kb, sizeof(kb));
+
+            k::block_q5_1_kv vb{};
+            vb.d = f2h(kd(rng));
+            vb.m = f2h(vm(rng));
+            uint32_t qh = 0;
+            for (int e = 0; e < 32; ++e) {
+                const int code = q5c(rng);
+                if (code & 16) qh |= 1u << e;
+                if (e < 16) vb.qs[e] = (uint8_t) (code & 15);
+                else vb.qs[e - 16] |= (uint8_t) ((code & 15) << 4);
+            }
+            for (int j = 0; j < 4; ++j) vb.qh[j] = (uint8_t) (qh >> (8 * j));
+            std::memcpy(vq51.data() + r * vstride + b * sizeof(vb), &vb, sizeof(vb));
+        }
+    }
+    auto k8_val = [&](int64_t row, int64_t d) {
+        k::block_q8_0_kv kb{};
+        std::memcpy(&kb, kq80.data() + row * kstride + (d / 32) * sizeof(kb), sizeof(kb));
+        return (double) kb.qs[d % 32] * h2f(kb.d);
+    };
+    auto v5_val = [&](int64_t row, int64_t d) {
+        k::block_q5_1_kv vb{};
+        std::memcpy(&vb, vq51.data() + row * vstride + (d / 32) * sizeof(vb), sizeof(vb));
+        const int e = (int) (d % 32);
+        const uint32_t qh = (uint32_t) vb.qh[0] | ((uint32_t) vb.qh[1] << 8) | ((uint32_t) vb.qh[2] << 16) |
+                            ((uint32_t) vb.qh[3] << 24);
+        const int code = ((vb.qs[e & 15] >> (e < 16 ? 0 : 4)) & 15) | (int) (((qh >> e) & 1u) << 4);
+        return h2f(vb.d) * (double) code + h2f(vb.m);
+    };
+
+    std::vector<int32_t> table(pages);
+    for (int64_t i = 0; i < pages; ++i) table[i] = (int32_t) i;
+    std::shuffle(table.begin(), table.end(), rng);
+
+    const int64_t cap = k::qsa_selection_width(ctx, s);
+    std::vector<int32_t> ids((size_t) (nq * cap), 0), steps((size_t) (nq * k::kStepCount), 0);
+    // Tile 0 (q = 0..7): shared 64 cells (16 blocks <= ULIMIT) -> union_attn_kernel unless BASALT_QSA_UNION_CAP=1.
+    for (int64_t i = 0; i < 8; ++i) {
+        steps[i * k::kStepCount + k::kStepWidth] = 64;
+        for (int64_t c = 0; c < 64; ++c) ids[i * cap + c] = (int32_t) c;
+    }
+    // Tile 1 (q = 8..15): 200 disjoint 4-cell blocks per query (1600 blocks > ULIMIT) -> split_d_kernel.
+    for (int64_t i = 8; i < 16; ++i) {
+        const int64_t q_loc = i - 8;
+        steps[i * k::kStepCount + k::kStepWidth] = 800;
+        for (int64_t blk = 0; blk < 200; ++blk) {
+            const int64_t cell0 = (q_loc + blk * 8) * 4;
+            for (int r = 0; r < 4; ++r) ids[i * cap + blk * 4 + r] = (int32_t) (cell0 + r);
+        }
+    }
+
+    std::vector<float> q((size_t) (nq * NH * HD)), qf((size_t) (nq * NH * 2 * HD));
+    for (auto& x : q) x = nd(rng) * 1.5f;
+    for (auto& x : qf) x = nd(rng) * 2.0f;
+    std::vector<uint16_t> q_bf(q.size()), qf_bf(qf.size());
+    for (size_t i = 0; i < q.size(); ++i) q_bf[i] = f2bf(q[i]);
+    for (size_t i = 0; i < qf.size(); ++i) qf_bf[i] = f2bf(qf[i]);
+
+    k::QsaAttnPools pl;
+    pl.k_q80 = up(kq80);
+    pl.v_q51 = up(vq51);
+    pl.page_table = up(table);
+    const int32_t* d_ids = up(ids);
+    const int32_t* d_steps = up(steps);
+    const float* d_q = up(q);
+    const float* d_qf = up(qf);
+    const uint16_t* d_q_bf = up(q_bf);
+    const uint16_t* d_qf_bf = up(qf_bf);
+    const uint64_t sc_bytes = k::qsa_prompt_union_scratch_bytes(nq);
+    void* d_scratch = nullptr;
+    float *d_attn = nullptr, *d_q_scales = nullptr;
+    uint16_t *d_o16_f32 = nullptr, *d_o16_bf = nullptr;
+    int8_t* d_q_codes = nullptr;
+    ck(cudaMalloc(&d_scratch, sc_bytes), "k8v5 scratch");
+    ck(cudaMalloc(&d_attn, (size_t) nq * NH * HD * sizeof(float)), "k8v5 attn");
+    ck(cudaMalloc(&d_o16_f32, (size_t) nq * NH * HD * sizeof(uint16_t)), "k8v5 o16 f32");
+    ck(cudaMalloc(&d_o16_bf, (size_t) nq * NH * HD * sizeof(uint16_t)), "k8v5 o16 bf");
+    ck(cudaMalloc(&d_q_codes, (size_t) nq * NH * HD * sizeof(int8_t)), "k8v5 q_codes");
+    ck(cudaMalloc(&d_q_scales, (size_t) nq * sizeof(float)), "k8v5 q_scales");
+
+    if (!k::qsa_prompt_attn_union(d_q, pl, d_ids, d_steps, cap, s, d_attn, nullptr, nullptr, nq, d_scratch, sc_bytes,
+                                  nullptr) ||
+        !k::qsa_prompt_attn_union(d_q, pl, d_ids, d_steps, cap, s, nullptr, d_qf, d_o16_f32, nq, d_scratch, sc_bytes,
+                                  nullptr) ||
+        !k::qsa_prompt_attn_union_bf16(d_q_bf, pl, d_ids, d_steps, cap, s, d_qf_bf, d_o16_bf, nq, d_scratch, sc_bytes,
+                                       nullptr, d_q_codes, d_q_scales)) {
+        std::fprintf(stderr, "qsa_prompt_attn_union refused k8v5 pools\n");
+        std::exit(2);
+    }
+    ck(cudaDeviceSynchronize(), "k8v5 run");
+
+    std::vector<float> h_attn((size_t) nq * NH * HD), h_q_scales((size_t) nq);
+    std::vector<uint16_t> h_o16_f32((size_t) nq * NH * HD), h_o16_bf((size_t) nq * NH * HD);
+    std::vector<int8_t> h_q_codes((size_t) nq * NH * HD);
+    ck(cudaMemcpy(h_attn.data(), d_attn, h_attn.size() * sizeof(float), cudaMemcpyDeviceToHost), "down attn");
+    ck(cudaMemcpy(h_o16_f32.data(), d_o16_f32, h_o16_f32.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "down o16 f32");
+    ck(cudaMemcpy(h_o16_bf.data(), d_o16_bf, h_o16_bf.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "down o16 bf");
+    ck(cudaMemcpy(h_q_codes.data(), d_q_codes, h_q_codes.size() * sizeof(int8_t), cudaMemcpyDeviceToHost), "down q_codes");
+    ck(cudaMemcpy(h_q_scales.data(), d_q_scales, h_q_scales.size() * sizeof(float), cudaMemcpyDeviceToHost), "down q_scales");
+
+    auto ref_for = [&](bool is_bf) {
+        double max_err = 0.0, max_scale = 0.0;
+        for (int64_t i = 0; i < nq; ++i) {
+            const int64_t w = steps[i * k::kStepCount + k::kStepWidth];
+            const int32_t* sel = ids.data() + i * cap;
+            for (int64_t h = 0; h < NH; ++h) {
+                const int64_t kvh = h / (NH / NKV);
+                std::vector<double> sco((size_t) w);
+                double mx = -1e300;
+                for (int64_t c = 0; c < w; ++c) {
+                    const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                    double a = 0.0;
+                    for (int64_t d = 0; d < HD; ++d) {
+                        const double qv = is_bf ? (double) bf2f(q_bf[(i * NH + h) * HD + d])
+                                                : (double) q[(i * NH + h) * HD + d];
+                        a += qv * k8_val(row, d);
+                    }
+                    sco[c] = a / 16.0;
+                    mx = std::max(mx, sco[c]);
+                }
+                double l = 0.0;
+                for (auto& x : sco) { x = std::exp(x - mx); l += x; }
+                double out[256] = {};
+                for (int64_t d = 0; d < HD; ++d) {
+                    double a = 0.0;
+                    for (int64_t c = 0; c < w; ++c) {
+                        const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
+                        a += sco[c] * v5_val(row, d);
+                    }
+                    out[d] = a / l;
+                }
+                host_fwht256(out);
+                for (int64_t d = 0; d < HD; ++d) {
+                    const size_t at = (size_t) ((i * NH + h) * HD + d);
+                    const double r = out[d];
+                    if (!is_bf) {
+                        max_scale = std::max(max_scale, std::fabs(r));
+                        max_err = std::max(max_err, std::fabs((double) h_attn[at] - r));
+                    }
+                    const double gv = is_bf ? (double) bf2f(qf_bf[(i * NH + h) * 512 + 256 + d])
+                                            : (double) qf[(i * NH + h) * 512 + 256 + d];
+                    const double rg = r / (1.0 + std::exp(-gv));
+                    max_scale = std::max(max_scale, std::fabs(rg));
+                    const double got_g = (double) h2f(is_bf ? h_o16_bf[at] : h_o16_f32[at]);
+                    max_err = std::max(max_err, std::fabs(got_g - rg));
+                }
+            }
+        }
+        return std::pair<double, double>{max_err, max_scale};
+    };
+
+    const auto [err_f32, scale_f32] = ref_for(false);
+    const auto [err_bf, scale_bf] = ref_for(true);
+
+    bool rowq_ok = true;
+    for (int64_t i = 0; i < nq; ++i) {
+        float amax = 0.0f;
+        for (int64_t j = 0; j < NH * HD; ++j) amax = std::max(amax, std::fabs(h2f(h_o16_bf[i * NH * HD + j])));
+        const float expected_scale = amax / 127.0f;
+        if (std::fabs(h_q_scales[i] - expected_scale) > 1e-6f * std::max(1.0f, expected_scale)) rowq_ok = false;
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        for (int64_t j = 0; j < NH * HD; ++j) {
+            const float scaled = h2f(h_o16_bf[i * NH * HD + j]) * inv;
+            const int qexp = (int) std::max(-127.0f, std::min(127.0f, std::nearbyintf(scaled)));
+            if (std::abs((int) h_q_codes[i * NH * HD + j] - qexp) > 1) rowq_ok = false;
+        }
+    }
+
+    const bool ok = err_f32 <= 3e-3 * scale_f32 && err_bf <= 3e-3 * scale_bf && rowq_ok;
+    const char* cap_env = std::getenv("BASALT_QSA_UNION_CAP");
+    std::printf("%s k8v5 union+splitD (cap=%s): BF=false err %.3g (scale %.3g); BF=true err %.3g (scale %.3g); rowq=%s\n",
+                ok ? "PASS" : "FAIL", cap_env ? cap_env : "1280", err_f32, scale_f32, err_bf, scale_bf,
+                rowq_ok ? "ok" : "FAIL");
+
+    cudaFree((void*) pl.k_q80); cudaFree((void*) pl.v_q51); cudaFree((void*) pl.page_table);
+    cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree((void*) d_qf);
+    cudaFree((void*) d_q_bf); cudaFree((void*) d_qf_bf); cudaFree(d_scratch); cudaFree(d_attn);
+    cudaFree(d_o16_f32); cudaFree(d_o16_bf); cudaFree(d_q_codes); cudaFree(d_q_scales);
+    return ok ? 0 : 1;
+}
 
 int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
     if (fmt == 2) {   // mode 4 (Q4_0 KV) needs int8 tensor cores: without them the dispatcher keeps the old kernel
@@ -299,6 +528,7 @@ int main(int argc, char** argv) {
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+    fails += run_k8v5();
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }

@@ -40,7 +40,8 @@ bool qsa_prompt_attn_gated(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, const float* q_full, uint16_t* out16, int64_t n_q,
                            void* stream);
 
-/// Query-tile block-union attention (16 query heads over 2 KV heads, INT8 or FP16 KV; adapted from NInfer's
+/// Query-tile block-union attention (16 query heads over 2 KV heads; MODE 0 FP16, MODE 1 INT8, or MODE 7 K8V5 KV
+/// where the normalized 256-point FWHT epilogue also un-rotates the attention output; adapted from NInfer's
 /// block_union, qsa_prompt_union.cu): eight adjacent queries of the call share one CTA per KV head that walks the union
 /// of their selections once. `q_full` non-null: the gated FP16 output into out16 (as qsa_prompt_attn_gated);
 /// null: FP32 rows into attn. `scratch` holds the unions (qsa_prompt_union_scratch_bytes). A query's bits depend on

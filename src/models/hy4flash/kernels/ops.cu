@@ -100,12 +100,19 @@ __device__ void l2_read_ahead_block(const L2Ranges& r, uint32_t* mark, uint32_t 
         for (uint64_t o = o0; o < o1;) {
             int i = 0;
             uint64_t ro = o;
-            while (i < kL2Ranges - 1 && ro >= r.n[i]) {
-                ro -= r.n[i];
-                ++i;
+            const void* src_base = r.p[0];
+            uint64_t r_len = r.n[0];
+#pragma unroll
+            for (int j = 0; j < kL2Ranges - 1; ++j) {
+                if (i == j && ro >= r_len) {
+                    ro -= r_len;
+                    i = j + 1;
+                    src_base = r.p[j + 1];
+                    r_len = r.n[j + 1];
+                }
             }
-            const uint64_t take = min(min(o1 - o, r.n[i] - ro), (uint64_t) 32768);
-            const char* src = (const char*) r.p[i] + ro;
+            const uint64_t take = min(min(o1 - o, r_len - ro), (uint64_t) 32768);
+            const char* src = (const char*) src_base + ro;
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
             asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(src), "r"((unsigned) take) : "memory");
 #else
@@ -458,30 +465,17 @@ __device__ __forceinline__ int q8x_word_b2(const int8_t* qs, int i) {
 
 template <int NC, int R, int IT>
 __global__ void __launch_bounds__(128) hy4_q8x_kernel(Q8xArgs a) {
+    bk::pdl_launch_dependents();
+    bk::pdl_wait();
     int m = 0;
     while (m < a.n - 1 && (int) blockIdx.x >= a.end[m]) ++m;
     const int bx = (int) blockIdx.x - (m ? a.end[m - 1] : 0);
     const Q80B* __restrict__ w = a.w[m];
+    const Q81B* __restrict__ x = a.x[m];
     const int n_out = a.n_out[m], row0 = bx * R;
     const int tid = 32 * (int) threadIdx.y + (int) threadIdx.x;
     const int kbx0 = tid >> 2, kqs = 2 * (tid & 3);
     constexpr int bpr = IT * 32;
-    int v0[R][IT], v1[R][IT];
-    float d0[R][IT];
-#pragma unroll
-    for (int r = 0; r < R; ++r) {
-        const int row = min(row0 + r, n_out - 1);
-#pragma unroll
-        for (int it = 0; it < IT; ++it) {
-            const Q80B* b = w + (size_t) row * bpr + kbx0 + 32 * it;
-            v0[r][it] = q8x_word_b2(b->qs, kqs);
-            v1[r][it] = q8x_word_b2(b->qs, kqs + 1);
-            d0[r][it] = __half2float(b->d);
-        }
-    }
-    bk::pdl_launch_dependents();
-    bk::pdl_wait();
-    const Q81B* __restrict__ x = a.x[m];
     float tmp[NC][R];
 #pragma unroll
     for (int j = 0; j < NC; ++j)
@@ -490,18 +484,29 @@ __global__ void __launch_bounds__(128) hy4_q8x_kernel(Q8xArgs a) {
 #pragma unroll
     for (int it = 0; it < IT; ++it) {
         const int kbx = kbx0 + 32 * it;
+        int u0[NC], u1[NC];
+        float d1[NC];
 #pragma unroll
         for (int j = 0; j < NC; ++j) {
             const Q81B* xj = x + (size_t) j * bpr + kbx;
             const int* u = reinterpret_cast<const int*>(xj->qs);
-            const int u0 = u[kqs], u1 = u[kqs + 1];
-            const float d1 = __low2float(xj->ds);
+            u0[j] = __ldg(u + kqs);
+            u1[j] = __ldg(u + kqs + 1);
+            d1[j] = __low2float(__ldg(&xj->ds));
+        }
 #pragma unroll
-            for (int r = 0; r < R; ++r) {
+        for (int r = 0; r < R; ++r) {
+            const int row = min(row0 + r, n_out - 1);
+            const Q80B* b = w + (size_t) row * bpr + kbx;
+            const int v0 = q8x_word_b2(b->qs, kqs);
+            const int v1 = q8x_word_b2(b->qs, kqs + 1);
+            const float d0 = __half2float(__ldg(&b->d));
+#pragma unroll
+            for (int j = 0; j < NC; ++j) {
                 int sumi = 0;
-                sumi = DP4A(v0[r][it], u0, sumi);
-                sumi = DP4A(v1[r][it], u1, sumi);
-                tmp[j][r] += d0[r][it] * d1 * float(sumi);
+                sumi = DP4A(v0, u0[j], sumi);
+                sumi = DP4A(v1, u1[j], sumi);
+                tmp[j][r] += d0 * d1[j] * float(sumi);
             }
         }
     }

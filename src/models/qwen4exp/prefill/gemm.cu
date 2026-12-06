@@ -215,6 +215,9 @@ __global__ void __launch_bounds__(256) quant_act_gen_kernel(const uint16_t* __re
     }
 }
 
+__constant__ int8_t kv_iq4nl_fp8[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                          1,    13,   25,  38,  53,  69,  89,  113};
+
 template <int TYPE>
 __device__ __forceinline__ void decode_sub8_f32(const uint8_t* row, int64_t k0, float (&out)[8]) {
     const int64_t gi_in_row = k0 >> 5;
@@ -248,6 +251,34 @@ __device__ __forceinline__ void decode_sub8_f32(const uint8_t* row, int64_t k0, 
         for (int k = 0; k < 8; ++k) {
             const int nib = hi ? (ql[k] >> 4) : (ql[k] & 0xF);
             out[k] = d1 * (float) (nib + ((qh[k] & u) ? 16 : 0)) - m1;
+        }
+    } else if constexpr (TYPE == 14) {
+        const uint8_t* b = row + (size_t) (gi_in_row / 8) * 210;
+        const int gi = (int) (gi_in_row & 7), n = gi >> 2, qu = gi & 3;
+        const uint8_t* ql = b + 64 * n + ((qu & 1) ? 32 : 0) + l0;
+        const uint8_t* qh = b + 128 + 32 * n + l0;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(b + 192) + 8 * n;
+        const float ds = h2f_bytes(b + 208) * (float) sc[(l0 >> 4) + 2 * qu];
+        const int ql_sh = (qu >= 2) ? 4 : 0;
+        const int qh_sh = 2 * qu;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int q = ((ql[k] >> ql_sh) & 0xF) | (((qh[k] >> qh_sh) & 3) << 4);
+            out[k] = ds * (float) (q - 32);
+        }
+    } else if constexpr (TYPE == 23) {
+        const uint8_t* b = row + (size_t) (gi_in_row / 8) * 136;
+        const int ib = (int) (gi_in_row & 7);
+        const float d = h2f_bytes(b);
+        const uint16_t scales_h = (uint16_t) (b[2] | (b[3] << 8));
+        const int ls = ((b[4 + (ib >> 1)] >> (4 * (ib & 1))) & 0xF) | (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl = d * (float) (ls - 32);
+        const uint8_t* qs = b + 8 + 16 * ib + (l0 & 8);
+        const bool hi = l0 >= 16;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const uint8_t byte = qs[k];
+            out[k] = dl * (float) kv_iq4nl_fp8[hi ? (byte >> 4) : (byte & 0xF)];
         }
     }
 }
@@ -391,11 +422,28 @@ __global__ void __launch_bounds__(256) fp8_scale_epilogue_scalar_kernel(float* _
     Y[t * ldy + n] *= sx[t] * sw[n];
 }
 
-int ggml_fp8_row_bytes(int type, int64_t K) noexcept {
+int ggml_fp8_row_bytes(int type, int64_t K, int fmode = 1) noexcept {
     if (type == 8 && K % 32 == 0) return (int) (K / 32 * 34);
     if (type == 12 && K % 256 == 0) return (int) (K / 256 * 144);
     if (type == 13 && K % 256 == 0) return (int) (K / 256 * 176);
+    if (fmode >= 3 && type == 14 && K % 256 == 0) return (int) (K / 256 * 210);
+    if (fmode >= 3 && type == 23 && K % 256 == 0) return (int) (K / 256 * 136);
     return 0;
+}
+
+void launch_dequant_w_e4m3(int type, const void* W1, int64_t N1, const void* W2, int64_t N_tot, int64_t K, int rb,
+                           uint8_t* w8, float* sw, cudaStream_t st) {
+    const unsigned w_grid = (unsigned) ((N_tot + 1) / 2);
+    const auto* p1 = static_cast<const uint8_t*>(W1);
+    const auto* p2 = static_cast<const uint8_t*>(W2);
+    switch (type) {
+        case 8: dequant_w_e4m3_kernel<8><<<w_grid, 256, 0, st>>>(p1, N1, p2, N_tot, K, rb, w8, sw); break;
+        case 12: dequant_w_e4m3_kernel<12><<<w_grid, 256, 0, st>>>(p1, N1, p2, N_tot, K, rb, w8, sw); break;
+        case 13: dequant_w_e4m3_kernel<13><<<w_grid, 256, 0, st>>>(p1, N1, p2, N_tot, K, rb, w8, sw); break;
+        case 14: dequant_w_e4m3_kernel<14><<<w_grid, 256, 0, st>>>(p1, N1, p2, N_tot, K, rb, w8, sw); break;
+        case 23: dequant_w_e4m3_kernel<23><<<w_grid, 256, 0, st>>>(p1, N1, p2, N_tot, K, rb, w8, sw); break;
+        default: break;
+    }
 }
 
 struct Fp8Plan {
@@ -1234,7 +1282,7 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     const bool peer_pin = device_ != 0 && basalt::core::diagnostics().main_card_bits;
     if (cc_ >= 89 && fp8_lt_ != nullptr && fmode >= 1 && shape_wins_fp8 && !peer_pin && beta == 0.0f && T >= 64 &&
         (N & 15) == 0 && scratch_ != nullptr) {
-        const int rb = ggml_fp8_row_bytes(ggml_type, K);
+        const int rb = ggml_fp8_row_bytes(ggml_type, K, fmode);
         const size_t cap = (size_t) scratch_elems_ * 2;
         const size_t w8_b = al256((size_t) N * (size_t) K);
         const size_t sw_b = al256((size_t) N * sizeof(float));
@@ -1246,14 +1294,8 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             float* sw = (float*) (raw + w8_b);
             float* sx = (float*) (raw + cap - sx_b);
             uint8_t* x8 = raw + cap - sx_b - x8_b;
-            const unsigned w_grid = (unsigned) ((N + 1) / 2);
             cudaStream_t st = (cudaStream_t) stream_;
-            if (ggml_type == 8)
-                dequant_w_e4m3_kernel<8><<<w_grid, 256, 0, st>>>((const uint8_t*) W_blocks, N, nullptr, N, K, rb, w8, sw);
-            else if (ggml_type == 12)
-                dequant_w_e4m3_kernel<12><<<w_grid, 256, 0, st>>>((const uint8_t*) W_blocks, N, nullptr, N, K, rb, w8, sw);
-            else
-                dequant_w_e4m3_kernel<13><<<w_grid, 256, 0, st>>>((const uint8_t*) W_blocks, N, nullptr, N, K, rb, w8, sw);
+            launch_dequant_w_e4m3(ggml_type, W_blocks, N, nullptr, N, K, rb, w8, sw, st);
 
             bool act_ok = (act_x_ == X && act_T_ == T && act_K_ == K && !act_bf16_);
             if (!act_ok) {
@@ -1298,7 +1340,7 @@ bool Gemm::native2(const uint16_t* X, int type1, const void* W1, int64_t N1, int
     const bool peer_pin = device_ != 0 && basalt::core::diagnostics().main_card_bits;
     if (cc_ >= 89 && fp8_lt_ != nullptr && fmode >= 1 && shape_wins_fp8 && !peer_pin && type1 == type2 && T >= 64 &&
         (N_tot & 15) == 0) {
-        const int rb = ggml_fp8_row_bytes(type1, K);
+        const int rb = ggml_fp8_row_bytes(type1, K, fmode);
         const size_t cap = (size_t) scratch_elems_ * 2;
         const size_t w8_b = al256((size_t) N_tot * (size_t) K);
         const size_t sw_b = al256((size_t) N_tot * sizeof(float));
@@ -1310,14 +1352,8 @@ bool Gemm::native2(const uint16_t* X, int type1, const void* W1, int64_t N1, int
             float* sw = (float*) (raw + w8_b);
             float* sx = (float*) (raw + cap - sx_b);
             uint8_t* x8 = raw + cap - sx_b - x8_b;
-            const unsigned w_grid = (unsigned) ((N_tot + 1) / 2);
             cudaStream_t st = (cudaStream_t) stream_;
-            if (type1 == 8)
-                dequant_w_e4m3_kernel<8><<<w_grid, 256, 0, st>>>((const uint8_t*) W1, N1, (const uint8_t*) W2, N_tot, K, rb, w8, sw);
-            else if (type1 == 12)
-                dequant_w_e4m3_kernel<12><<<w_grid, 256, 0, st>>>((const uint8_t*) W1, N1, (const uint8_t*) W2, N_tot, K, rb, w8, sw);
-            else
-                dequant_w_e4m3_kernel<13><<<w_grid, 256, 0, st>>>((const uint8_t*) W1, N1, (const uint8_t*) W2, N_tot, K, rb, w8, sw);
+            launch_dequant_w_e4m3(type1, W1, N1, W2, N_tot, K, rb, w8, sw, st);
 
             bool act_ok = (act_x_ == X && act_T_ == T && act_K_ == K && !act_bf16_);
             if (!act_ok) {
@@ -1380,7 +1416,7 @@ unsigned blocks_of(int64_t n) { return (unsigned) ((n + 255) / 256); }
 }  // namespace
 
 void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, uint16_t* Y, int64_t T, int64_t N, int64_t K,
-                       int64_t ldy) {
+                       int64_t ldy, bool act_bf16) {
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 
@@ -1389,7 +1425,7 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
     const bool peer_pin = device_ != 0 && basalt::core::diagnostics().main_card_bits;
     if (cc_ >= 89 && fp8_lt_ != nullptr && fmode >= 1 && shape_wins_fp8 && !peer_pin && T >= 64 && (N & 15) == 0 &&
         scratch_ != nullptr && nat_ != nullptr && nat_elems_ >= N) {
-        const int rb = ggml_fp8_row_bytes(ggml_type, K);
+        const int rb = ggml_fp8_row_bytes(ggml_type, K, fmode);
         int64_t tb = nat_elems_ / N;
         if (tb < T) tb &= ~int64_t{15};
         const size_t cap = (size_t) scratch_elems_ * 2;
@@ -1403,23 +1439,17 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
             float* sw = (float*) (raw + w8_b);
             float* sx = (float*) (raw + cap - sx_b);
             uint8_t* x8 = raw + cap - sx_b - x8_b;
-            const unsigned w_grid = (unsigned) ((N + 1) / 2);
             cudaStream_t st = (cudaStream_t) stream_;
-            if (ggml_type == 8)
-                dequant_w_e4m3_kernel<8><<<w_grid, 256, 0, st>>>((const uint8_t*) W_blocks, N, nullptr, N, K, rb, w8, sw);
-            else if (ggml_type == 12)
-                dequant_w_e4m3_kernel<12><<<w_grid, 256, 0, st>>>((const uint8_t*) W_blocks, N, nullptr, N, K, rb, w8, sw);
-            else
-                dequant_w_e4m3_kernel<13><<<w_grid, 256, 0, st>>>((const uint8_t*) W_blocks, N, nullptr, N, K, rb, w8, sw);
+            launch_dequant_w_e4m3(ggml_type, W_blocks, N, nullptr, N, K, rb, w8, sw, st);
 
-            bool act_ok = (act_x_ == X && act_T_ == T && act_K_ == K && !act_bf16_);
+            bool act_ok = (act_x_ == X && act_T_ == T && act_K_ == K && act_bf16_ == act_bf16);
             if (!act_ok) {
-                act_ok = prepare_act_fp8(X, T, K, false, x8, sx);
+                act_ok = prepare_act_fp8(X, T, K, act_bf16, x8, sx);
                 if (act_ok) {
                     act_x_ = X;
                     act_T_ = T;
                     act_K_ = K;
-                    act_bf16_ = false;
+                    act_bf16_ = act_bf16;
                 }
             }
             bool all_ok = cudaGetLastError() == cudaSuccess && act_ok;
@@ -1439,19 +1469,36 @@ void Gemm::native_bf16(const uint16_t* X, int ggml_type, const void* W_blocks, u
 
     reset_act_cache();
     // the weight's rows dequantized once (in row slices when the scratch cannot hold them all), then every token of the
-    // chunk against them, as many at a time as the FP32 buffer holds
-    const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
+    // chunk against them, as many at a time as the FP32 buffer holds.  When X is BF16, dequantize weights directly to
+    // BF16 (`dequant_bf16`) or stage converted FP16 activation slices into `scratch_` for iq-only types.
+    const bool use_bf16 = false;
+    const bool stage_x_f16 = act_bf16;
+    const int64_t total_rows = scratch_ != nullptr && K > 0 ? scratch_elems_ / K : 0;
+    const int64_t x_rows = !stage_x_f16 ? 0
+                         : (N + T <= total_rows ? T : std::min<int64_t>(T, std::max<int64_t>(1, total_rows / 4)));
+    const int64_t rows = std::min<int64_t>(N, total_rows - x_rows);
     if (rows <= 0 || scratch_ == nullptr || nat_ == nullptr || nat_elems_ < rows) {
         basalt::log::error("basalt", "prefill gemm: no buffer for a native product of %lld x %lld", (long long) N, (long long) K);
         std::exit(1);
     }
     for (int64_t r0 = 0; r0 < N; r0 += rows) {
         const int64_t n = std::min<int64_t>(rows, N - r0);
-        basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-        const int64_t tb = nat_elems_ / n;
+        if (use_bf16) basalt::kernels::dequant_bf16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        else basalt::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+        const int64_t tb = stage_x_f16 ? std::min<int64_t>(nat_elems_ / n, x_rows) : (nat_elems_ / n);
+        uint16_t* x_f16 = scratch_ + n * K;
         for (int64_t t0 = 0; t0 < T; t0 += tb) {
             const int64_t m = std::min<int64_t>(tb, T - t0);
-            f16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            if (use_bf16) {
+                bf16(X + t0 * K, scratch_, nat_, m, n, K, n);
+            } else {
+                const uint16_t* xm = X + t0 * K;
+                if (stage_x_f16) {
+                    bf16_to_f16(xm, x_f16, m * K, stream_);
+                    xm = x_f16;
+                }
+                f16(xm, scratch_, nat_, m, n, K, n);
+            }
             narrow_bf16_kernel<<<blocks_of(m * n), 256, 0, (cudaStream_t) stream_>>>(nat_, Y + t0 * ldy + r0, m, n, ldy);
         }
     }
@@ -1467,7 +1514,7 @@ bool Gemm::native_bf16_pair(const uint16_t* X, int type1, const void* W1, uint16
     if (cc_ < 89 || fp8_lt_ == nullptr || fmode < 1 || !shape_wins_fp8 || peer_pin || type1 != type2 || T < 64 ||
         (N_tot & 15) != 0 || nat_elems_ < N_tot)
         return false;
-    const int rb = ggml_fp8_row_bytes(type1, K);
+    const int rb = ggml_fp8_row_bytes(type1, K, fmode);
     int64_t tb = nat_elems_ / N_tot;
     if (tb < T) tb &= ~int64_t{15};
     const size_t cap = (size_t) scratch_elems_ * 2;
@@ -1482,14 +1529,8 @@ bool Gemm::native_bf16_pair(const uint16_t* X, int type1, const void* W1, uint16
     float* sw = (float*) (raw + w8_b);
     float* sx = (float*) (raw + cap - sx_b);
     uint8_t* x8 = raw + cap - sx_b - x8_b;
-    const unsigned w_grid = (unsigned) ((N_tot + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream_;
-    if (type1 == 8)
-        dequant_w_e4m3_kernel<8><<<w_grid, 256, 0, st>>>((const uint8_t*) W1, N1, (const uint8_t*) W2, N_tot, K, rb, w8, sw);
-    else if (type1 == 12)
-        dequant_w_e4m3_kernel<12><<<w_grid, 256, 0, st>>>((const uint8_t*) W1, N1, (const uint8_t*) W2, N_tot, K, rb, w8, sw);
-    else
-        dequant_w_e4m3_kernel<13><<<w_grid, 256, 0, st>>>((const uint8_t*) W1, N1, (const uint8_t*) W2, N_tot, K, rb, w8, sw);
+    launch_dequant_w_e4m3(type1, W1, N1, W2, N_tot, K, rb, w8, sw, st);
 
     bool act_ok = (act_x_ == X && act_T_ == T && act_K_ == K && !act_bf16_);
     if (!act_ok) {

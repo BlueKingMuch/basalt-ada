@@ -632,7 +632,7 @@ int main(int argc, char** argv) {
     }
     std::printf("GPU: %s (sm_%d%d, %d SMs)\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount);
     std::mt19937 rng(42);
-    if (prop.major >= 12) {
+    if (basalt::prefill::q8::available()) {
         test_case(rng, 1, 18, 64, false);
         test_case(rng, 7, 66, 192, false);
         test_case(rng, 63, 64, 128, true, 4);
@@ -642,12 +642,12 @@ int main(int argc, char** argv) {
         test_case(rng, 257, 6552, 2304, false);
         test_invariance_and_segmented(rng);
     } else {
-        std::printf("SKIP prefill::q8 TMA tests: requires Blackwell (sm_120+)\n");
+        std::printf("SKIP prefill::q8 tests: requires Ampere+ (sm_80+)\n");
     }
     test_q8_planes_mmvq_parity(rng);
     test_i8row_window_invariance(rng);
     for (int i = 1; i < argc; ++i) {
-        if (std::strcmp(argv[i], "--bench") == 0 && prop.major >= 12) run_bench(rng);
+        if (std::strcmp(argv[i], "--bench") == 0 && basalt::prefill::q8::available()) run_bench(rng);
         if (std::strcmp(argv[i], "--bench-planes") == 0) run_bench_planes(rng);
     }
     std::printf("ALL Q8 GEMM TESTS PASSED\n");

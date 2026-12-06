@@ -269,6 +269,38 @@ int main(int argc, char** argv) {
         std::printf("gqa_window_attn_segs: %d segments of %d rows in one launch = each alone: %s (%d differ)\n", NSEG, T,
                     seg_diff ? "NO" : "yes", seg_diff);
         if (seg_diff) ++fails;
+        {
+            std::vector<int32_t> hpos(NSEG);
+            for (int k = 0; k < NSEG; ++k) hpos[k] = (int32_t) segs[k].pos0;
+            int32_t* dpos = dev<int32_t>(NSEG);
+            ck(cudaMemcpy(dpos, hpos.data(), NSEG * sizeof(int32_t), cudaMemcpyHostToDevice), "copy pos_dev");
+            basalt::kernels::GqaWindowSeg segs_dev[NSEG];
+            for (int k = 0; k < NSEG; ++k) {
+                segs_dev[k] = segs[k];
+                segs_dev[k].pos0 = 0;
+                segs_dev[k].hi = T;
+                segs_dev[k].pos_dev = dpos + k;
+            }
+            std::vector<float> all_wide(sq.size()), all_dev(sq.size());
+            basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs, NSEG, sscr, scells, dso, S, true);
+            ck(cudaStreamSynchronize(S), "segments attention host wide");
+            ck(cudaMemcpy(all_wide.data(), dso, all_wide.size() * 4, cudaMemcpyDeviceToHost), "copy host wide");
+            int dev_diff = 0, dev_wide_diff = 0;
+            basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs_dev, NSEG, sscr, scells, dso, S, false);
+            ck(cudaStreamSynchronize(S), "segments attention pos_dev");
+            ck(cudaMemcpy(all_dev.data(), dso, all_dev.size() * 4, cudaMemcpyDeviceToHost), "copy pos_dev");
+            for (size_t i = 0; i < all.size(); ++i)
+                if (std::memcmp(&all_dev[i], &all[i], sizeof(float))) ++dev_diff;
+            basalt::kernels::gqa_window_attn_segs(dsq, NH, NKV, HD, segs_dev, NSEG, sscr, scells, dso, S, true);
+            ck(cudaStreamSynchronize(S), "segments attention pos_dev wide");
+            ck(cudaMemcpy(all_dev.data(), dso, all_dev.size() * 4, cudaMemcpyDeviceToHost), "copy pos_dev wide");
+            for (size_t i = 0; i < all_wide.size(); ++i)
+                if (std::memcmp(&all_dev[i], &all_wide[i], sizeof(float))) ++dev_wide_diff;
+            std::printf("gqa_window_attn_segs (pos_dev deep ring): %s (%d host differ, %d wide differ)\n",
+                        (dev_diff || dev_wide_diff) ? "NO" : "yes", dev_diff, dev_wide_diff);
+            if (dev_diff || dev_wide_diff) ++fails;
+            cudaFree(dpos);
+        }
         if (bench) {
             cudaEvent_t e0, e1;
             cudaEventCreate(&e0);

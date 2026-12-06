@@ -1,15 +1,18 @@
-// include/basalt/prefill/q8_gemm.hpp - a prompt chunk's products against Q8_0 matrices in planes on Blackwell int8
-// tensor cores (mma m16n8k32 s8). Weights use wgemm::q8_planes int8 codes [rows][K] alongside coalesced transposed
-// fp16 block scales [K / 32][scale_plane_ld(rows)]. Activations are quantized per 32-value block to int8 codes
-// [rows][K] with coalesced fp32 block scales [K / 32][act_scale_ld(rows)]. Each K=32 integer dot product is scaled
-// by a_scale * w_scale and accumulated in fp32 in K order, so a row's bits do not depend on chunk length or tile
-// placement.
+// include/basalt/prefill/q8_gemm.hpp - a prompt chunk's products against Q8_0 matrices in planes on int8
+// tensor cores (mma m16n8k32 s8; cp.async on SM 8.0+ / AD103 sm_89, TMA on SM 12.0+ Blackwell). Weights use
+// wgemm::q8_planes int8 codes [rows][K] alongside coalesced transposed fp16 block scales [K / 32][scale_plane_ld(rows)].
+// Activations are quantized per 32-value block to int8 codes [rows][K] with coalesced fp32 block scales
+// [K / 32][act_scale_ld(rows)]. Each K=32 integer dot product is scaled by a_scale * w_scale and accumulated in fp32
+// in K order, so a row's bits do not depend on chunk length or tile placement.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
 namespace basalt::prefill::q8 {
+
+/// True when the active CUDA device supports the Q8 tensor-core prefill path (SM 8.0+ / AD103 sm_89 and SM 12.0+).
+bool available();
 
 /// Row stride (in elements) of coalesced activation scales [cols / 32][act_scale_ld(rows)].
 inline int64_t act_scale_ld(int64_t rows) { return (rows + 127) & ~int64_t(127); }

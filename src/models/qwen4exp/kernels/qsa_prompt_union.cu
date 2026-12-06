@@ -9,6 +9,7 @@
 // NInfer's hash table. A tile whose union passes the cap (ULIMIT blocks, or less) takes NInfer's split-D kernel instead,
 // per query.
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
+#include "basalt/kernels/kv_k8v5.cuh"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/log.hpp"
 #include "basalt/prefill/i8_rows.cuh"
@@ -51,15 +52,15 @@ struct RowQ {
     int* count;       // [n_q]: the row's CTAs that finished (zero at launch)
     float* pamax;     // [n_q][n_kv_heads]: each part's amax
 };
-// After the CTA stored its rows' FP16 values and each part's amax: true on the row's last CTA (all threads call it).
-__device__ __forceinline__ bool rowq_last(const RowQ& rq, int key, int n_kv_heads) {
-    __shared__ int last;
+// After the CTA stored its rows' FP16 values and each part's amax: true on the row's last CTA (all threads call it;
+// `last_sh` is caller-owned shared memory so the kernels carry zero static shared bytes).
+__device__ __forceinline__ bool rowq_last(const RowQ& rq, int key, int n_kv_heads, int* last_sh) {
     __threadfence();
     __syncthreads();
-    if (threadIdx.x == 0) last = atomicAdd(rq.count + key, 1) == n_kv_heads - 1;
+    if (threadIdx.x == 0) *last_sh = atomicAdd(rq.count + key, 1) == n_kv_heads - 1;
     __syncthreads();
-    if (last) __threadfence();
-    return last;
+    if (*last_sh) __threadfence();
+    return *last_sh != 0;
 }
 // Row qi's codes and scale from its FP16 values in o16, by `nt` threads (`i` this one's index; the bits of i8::quantize
 // over those values).
@@ -222,30 +223,124 @@ __global__ void __launch_bounds__(256) union_kernel(const int32_t* __restrict__ 
     }
 }
 
+// Decode 8 consecutive values of one K8V5 row (`codes_row` points to this row's 272B Q8_0 or 192B Q5_1 blocks).
+template <bool KEY>
+__device__ __forceinline__ uint4 expand_k8v5_8(const uint8_t* codes_row, int d) {
+    const int b = d >> 5, at = d & 31;
+    if constexpr (KEY) {
+        const uint8_t* blk = codes_row + b * (int) sizeof(block_q8_0_kv);
+        const __half sc = __ushort_as_half(*reinterpret_cast<const uint16_t*>(blk));
+        const __half2 sc2 = __halves2half2(sc, sc);
+        const uint16_t* qsp = reinterpret_cast<const uint16_t*>(blk + 2 + at);
+        const unsigned p0 = (unsigned) qsp[0] | ((unsigned) qsp[1] << 16);
+        const unsigned p1 = (unsigned) qsp[2] | ((unsigned) qsp[3] << 16);
+        unsigned out[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned word = (j < 2 ? p0 : p1) ^ 0x80808080u;
+            const unsigned bytes = __byte_perm(word, 0x64646464u, (j & 1) ? 0x4342 : 0x4140);
+            const unsigned bias = 0x64806480u;
+            const __half2 codes = __hsub2(*reinterpret_cast<const __half2*>(&bytes),
+                                          *reinterpret_cast<const __half2*>(&bias));
+            const __half2 v = __hmul2(codes, sc2);
+            out[j] = *reinterpret_cast<const unsigned*>(&v);
+        }
+        return make_uint4(out[0], out[1], out[2], out[3]);
+    } else {
+        const uint8_t* blk = codes_row + b * (int) sizeof(block_q5_1_kv);
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(blk));
+        const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk + 4);
+        const uint2 qs2 = *reinterpret_cast<const uint2*>(blk + 8 + (at & 8));
+        const int sh = (at < 16) ? 0 : 4;
+        unsigned out[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w = (j < 2) ? qs2.x : qs2.y;
+            const uint32_t bp = (j & 1) ? (w >> 16) : w;
+            const int c0 = (int) ((bp >> sh) & 15u) | (int) (((qh >> (at + 2 * j)) & 1u) << 4);
+            const int c1 = (int) ((bp >> (8 + sh)) & 15u) | (int) (((qh >> (at + 2 * j + 1)) & 1u) << 4);
+            out[j] = pack_h2(fmaf(dm.x, (float) c0, dm.y), fmaf(dm.x, (float) c1, dm.y));
+        }
+        return make_uint4(out[0], out[1], out[2], out[3]);
+    }
+}
+
+template <int STEP>
+__device__ __forceinline__ void fwht_n_step(float (&acc)[16][4]) {
+#pragma unroll
+    for (int n0 = 0; n0 < 16; n0 += 2 * STEP) {
+#pragma unroll
+        for (int k = 0; k < STEP; ++k) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = acc[n0 + k][j], y = acc[n0 + k + STEP][j];
+                acc[n0 + k][j] = x + y;
+                acc[n0 + k + STEP][j] = x - y;
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void fwht_union_acc(float (&acc)[16][4], int lane) {
+#pragma unroll
+    for (int o = 4; o <= 16; o <<= 1) {
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = acc[n][j];
+                const float y = __shfl_xor_sync(0xffffffffu, x, o);
+                acc[n][j] = (lane & o) == 0 ? x + y : y - x;
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < 16; ++n) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const float x = acc[n][h], y = acc[n][2 + h];
+            acc[n][h] = x + y;
+            acc[n][2 + h] = x - y;
+        }
+    }
+    fwht_n_step<1>(acc);
+    fwht_n_step<2>(acc);
+    fwht_n_step<4>(acc);
+    fwht_n_step<8>(acc);
+}
+
 // ---- the attention over a tile's union: one CTA per (tile, KV head), a warp per query ----
-template <bool Q8>
+template <int MODE>
 struct UnionSmem {
-    static constexpr int N = Q8 ? 64 : 32;   // keys a stage
+    static constexpr int N = (MODE == 1 || MODE == 7) ? 64 : 32;   // keys a stage
     union {
         struct {
-            // Q8: dec holds the decoded FP16 tile (K, then V); the packed slot behind it the next codes and scales.
-            // FP16: K in dec[0, N*256), V in dec[N*256, 2*N*256).
-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
-            alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
-            alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
+            // MODE 1 (INT8) / 7 (K8V5): dec holds the decoded FP16 tile (K, then V); the packed slot behind it holds
+            // the next stage's codes (and scales for INT8).
+            // MODE 0 (FP16): K in dec[0, N*256), V in dec[N*256, 2*N*256).
+            alignas(16) uint16_t dec[(MODE == 0) ? 2 * N * 256 : N * 256];
+            union {
+                struct {
+                    alignas(16) uint8_t codes[MODE == 1 ? N * 256 : 16];
+                    alignas(16) uint16_t scales[MODE == 1 ? N * 4 : 8];
+                } q8;
+                alignas(16) uint8_t k8v5_codes[MODE == 7 ? N * (int) kv8_key_bytes(256) : 16];
+            };
         } c;
         alignas(16) uint16_t queries[8 * UHEADS * 256];
     };
     int rows[N];
     unsigned mask[N / 4];
 };
+static_assert(2 * sizeof(UnionSmem<1>) <= 101376, "union INT8 shared memory past two CTAs on sm_89");
+static_assert(2 * sizeof(UnionSmem<7>) <= 101376, "union K8V5 shared memory past two CTAs on sm_89");
 
-template <bool Q8, bool GATE, bool BF>
+template <int MODE, bool GATE, bool BF>
 __global__ void __launch_bounds__(256, 1)
     union_attn_kernel(const void* __restrict__ q, QsaAttnPools p, const UnionTile* __restrict__ tiles, int n_q,
                       int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                       uint16_t* __restrict__ o16, RowQ rq) {
-    using S = UnionSmem<Q8>;
+    using S = UnionSmem<MODE>;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
@@ -327,26 +422,37 @@ __global__ void __launch_bounds__(256, 1)
         }
         __syncthreads();
     };
-    // Q8: codes and scales into the packed slot; FP16: rows into dec (K first half, V second)
-    auto stage = [&](bool key) {
-        if constexpr (Q8) {
-            const int8_t* codes = key ? kq : vq;
-            const uint16_t* sc = key ? ksc : vsc;
+    // MODE 1: codes & scales into q8 slot; MODE 7: Q8_0 (272B) or Q5_1 (192B) into k8v5_codes; MODE 0: FP16 into dec
+    auto stage = [&]<bool KEY>() {
+        if constexpr (MODE == 1) {
+            const int8_t* codes = KEY ? kq : vq;
+            const uint16_t* sc = KEY ? ksc : vsc;
             for (int i = t; i < N * 16; i += 256) {
                 const int row = i / 16, c = i % 16;
                 const long long r = s.rows[row];
-                uint8_t* dst = s.c.codes + row * 256 + c * 16;
+                uint8_t* dst = s.c.q8.codes + row * 256 + c * 16;
                 if (r >= 0) cp16(dst, codes + (size_t) r * 256 + c * 16);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
             if (t < N) {
                 const long long r = s.rows[t];
-                if (r >= 0) cp8(s.c.scales + t * 4, sc + (size_t) r * 4);
-                else *reinterpret_cast<uint2*>(s.c.scales + t * 4) = make_uint2(0, 0);
+                if (r >= 0) cp8(s.c.q8.scales + t * 4, sc + (size_t) r * 4);
+                else *reinterpret_cast<uint2*>(s.c.q8.scales + t * 4) = make_uint2(0, 0);
+            }
+        } else if constexpr (MODE == 7) {
+            constexpr int stride = KEY ? (int) kv8_key_bytes(256) : (int) kv8_value_bytes(256);
+            constexpr int chunks = stride / 16;
+            const uint8_t* pool = KEY ? p.k_q80 : p.v_q51;
+            for (int i = t; i < N * chunks; i += 256) {
+                const int row = i / chunks, c = i % chunks;
+                const long long r = s.rows[row];
+                uint8_t* dst = s.c.k8v5_codes + row * stride + c * 16;
+                if (r >= 0) cp16(dst, pool + (size_t) r * stride + c * 16);
+                else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
         } else {
-            const uint16_t* pool = key ? kh : vh;
-            uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+            const uint16_t* pool = KEY ? kh : vh;
+            uint16_t* base = s.c.dec + (KEY ? 0 : N * 256);
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
                 const long long r = s.rows[row];
@@ -356,13 +462,13 @@ __global__ void __launch_bounds__(256, 1)
             }
         }
     };
-    // Q8: the packed codes times their per-64 scale, as FP16, into dec (exact codes 1024 + (c + 128) - 1152)
-    auto expand = [&]() {
-        if constexpr (Q8) {
+    // MODE 1/7: the packed codes into dec (FP16 swizzled layout)
+    auto expand = [&]<bool KEY>() {
+        if constexpr (MODE == 1) {
             for (int i = t; i < N * 32; i += 256) {
                 const int row = i / 32, d = (i % 32) * 8;
-                const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
-                const __half sc = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
+                const uint2 packed = *reinterpret_cast<const uint2*>(s.c.q8.codes + row * 256 + d);
+                const __half sc = __ushort_as_half(s.c.q8.scales[row * 4 + d / 64]);
                 const __half2 sc2 = __halves2half2(sc, sc);
                 unsigned out[4];
 #pragma unroll
@@ -378,6 +484,14 @@ __global__ void __launch_bounds__(256, 1)
                 *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = make_uint4(out[0], out[1], out[2], out[3]);
             }
             __syncthreads();
+        } else if constexpr (MODE == 7) {
+            constexpr int stride = KEY ? (int) kv8_key_bytes(256) : (int) kv8_value_bytes(256);
+            for (int i = t; i < N * 32; i += 256) {
+                const int row = i / 32, d = (i % 32) * 8;
+                *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) =
+                    expand_k8v5_8<KEY>(s.c.k8v5_codes + row * stride, d);
+            }
+            __syncthreads();
         }
     };
 
@@ -390,16 +504,15 @@ __global__ void __launch_bounds__(256, 1)
     Rows ahead{};
     if (end > 0) {
         publish(fetch(0));
-        stage(true);
+        stage.template operator()<true>();
         cp_commit();
         ahead = fetch(N);
     }
     for (int start = 0; start < end; start += N) {
         cp_wait0();
         __syncthreads();
-        expand();   // K decoded (Q8)
-        if constexpr (Q8) stage(false);   // V's codes into the packed slot
-        else stage(false);
+        expand.template operator()<true>();   // K decoded (MODE 1/7)
+        stage.template operator()<false>();   // V into packed slot or second half of dec
         cp_commit();
         // a stage none of this warp's query's cells reach leaves its state as it is (alpha 1, p 0): skip its MMAs
         const bool mine = __any_sync(0xffffffffu, lane < N / 4 && (s.mask[lane] & (0x01010101u << warp)));
@@ -425,11 +538,11 @@ __global__ void __launch_bounds__(256, 1)
         }
         cp_wait0();
         __syncthreads();   // every warp's QK is done with K; V has arrived
-        expand();          // V decoded (Q8)
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
+        expand.template operator()<false>();   // V decoded (MODE 1/7)
+        const uint16_t* vs = s.c.dec + (MODE == 0 ? N * 256 : 0);
         if (start + N < end) {
             publish(ahead);   // FP16: the K half is free, QK is done in every warp (the sync above)
-            stage(true);
+            stage.template operator()<true>();
             cp_commit();
             ahead = fetch(start + 2 * N);
         }
@@ -494,14 +607,19 @@ __global__ void __launch_bounds__(256, 1)
             float l = sum[h];
 #pragma unroll
             for (int o = 4; o <= 16; o <<= 1) l += __shfl_xor_sync(0xffffffffu, l, o);
-            inv[h] = l > 0.0f ? 1.0f / l : 0.0f;
+            inv[h] = l > 0.0f ? (MODE == 7 ? 1.0f / (l * 16.0f) : 1.0f / l) : 0.0f;
         }
+#pragma unroll
+        for (int n = 0; n < 16; ++n)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) acc[n][j] *= inv[j % 2];
+        if constexpr (MODE == 7) fwht_union_acc(acc, lane);
         // acc[n][j]: dim 16 n + gid + 8 (j / 2), head 2 lid + j % 2; lanes of even gid write the pair (dim, dim + 1)
 #pragma unroll
         for (int n = 0; n < 16; ++n) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float x = acc[n][j] * inv[j % 2];
+                const float x = acc[n][j];
                 const float y = __shfl_xor_sync(0xffffffffu, x, 4);
                 if (!(gid & 1)) {
                     const int h = head * UHEADS + lid * 2 + j % 2, d = n * 16 + gid + (j / 2) * 8;
@@ -532,7 +650,7 @@ __global__ void __launch_bounds__(256, 1)
         if (rq.codes == nullptr) return;
         pmax = basalt::prefill::i8::warp_amax(pmax);
         if (lane == 0 && qi < n_q) rq.pamax[(size_t) qi * n_kv_heads + head] = pmax;
-        if (!rowq_last(rq, group * UQ, n_kv_heads)) return;
+        if (!rowq_last(rq, group * UQ, n_kv_heads, &s.rows[0])) return;
         if (qi < n_q) rowq_emit(rq, o16, qi, n_kv_heads, lane, 32);
     }
 }
@@ -542,33 +660,43 @@ __global__ void __launch_bounds__(256, 1)
 // warps as four sequence warps (16 keys of a 64-key stage each) times two D warps (a half of the head dimension each).
 // The D warps of a sequence warp add their partial logits through shared memory, then each accumulates its half of the
 // value rows; the four sequence states merge at the end. Every MMA column is a query head (QK = K Q^T, PV = V^T P).
-template <bool Q8>
+template <int MODE>
 struct SplitSmem {
     static constexpr int N = 64;
     union {
         struct {
-            alignas(16) uint16_t dec[Q8 ? N * 256 : 2 * N * 256];
-            alignas(16) uint8_t codes[Q8 ? N * 256 : 16];
-            alignas(16) uint16_t scales[Q8 ? N * 4 : 8];
+            alignas(16) uint16_t dec[(MODE == 0) ? 2 * N * 256 : N * 256];
+            union {
+                struct {
+                    alignas(16) uint8_t codes[MODE == 1 ? N * 256 : 16];
+                    alignas(16) uint16_t scales[MODE == 1 ? N * 4 : 8];
+                } q8;
+                // MODE 7: 16 rows * 272B = 4352B per sequence-warp pair (V uses the first 16*192 = 3072B of the same
+                // per-pair slice so async seq pairs never collide on K vs V byte strides).
+                alignas(16) uint8_t k8v5_codes[MODE == 7 ? N * (int) kv8_key_bytes(256) : 16];
+            };
         } c;
         alignas(16) uint16_t queries[UHEADS * 256];
         struct {
             alignas(16) float out[4 * UHEADS * 256];
             float mxs[4 * UHEADS], sums[4 * UHEADS];
+            float red[8];
+            int last;
         } fin;
     };
 };
-// INT8: two CTAs an SM (sm_120 has 100 KiB of shared memory an SM, 1 KiB of it reserved per CTA); the D warps' logits
-// go through each warp's expired K slice (NInfer's ReuseKeyTile) to stay within it
-static_assert(sizeof(SplitSmem<true>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
+// INT8 and K8V5: two CTAs an SM (sm_120 has 100 KiB of shared memory an SM, 1 KiB of it reserved per CTA;
+// `red` and `last` live inside SplitSmem::fin so total dynamic+static SMEM stays <= 50176).
+static_assert(sizeof(SplitSmem<1>) + 64 <= 50176, "split-D INT8 shared memory past two CTAs an SM");
+static_assert(sizeof(SplitSmem<7>) <= 50176, "split-D K8V5 shared memory past two CTAs an SM");
 
-template <bool Q8, bool GATE, bool BF>
+template <int MODE, bool GATE, bool BF>
 __global__ void __launch_bounds__(256, 2)
     split_d_kernel(const void* __restrict__ q, QsaAttnPools p, const int32_t* __restrict__ ids,
                    const int32_t* __restrict__ steps, int cap, const UnionTile* __restrict__ tiles, int n_q,
                    int n_kv_heads, int page_size, float* __restrict__ attn, const void* __restrict__ qfull,
                    uint16_t* __restrict__ o16, RowQ rq) {
-    using S = SplitSmem<Q8>;
+    using S = SplitSmem<MODE>;
     constexpr int N = S::N;
     extern __shared__ __align__(16) unsigned char smem_raw[];
     S& s = *reinterpret_cast<S*>(smem_raw);
@@ -629,27 +757,56 @@ __global__ void __launch_bounds__(256, 2)
     const auto make_row = [&](int cell, int page) {
         return cell != kNoCell ? (page * n_kv_heads + head) * page_size + (cell % page_size) : -1;
     };
-    auto stage = [&](bool key, int rows) {
-        if constexpr (Q8) {
-            const int8_t* codes = key ? p.k_q : p.v_q;
-            const uint16_t* sc = key ? p.k_scale : p.v_scale;
+    auto stage = [&]<bool KEY>(int rows) {
+        if constexpr (MODE == 1) {
+            const int8_t* codes = KEY ? p.k_q : p.v_q;
+            const uint16_t* sc = KEY ? p.k_scale : p.v_scale;
             // each D warp stages its own half's codes and scales: the half it decodes for K
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int k = j * 4 + (lane >> 3), c = slice * 8 + (lane & 7);
                 const int r = __shfl_sync(0xffffffffu, rows, k);
-                uint8_t* dst = s.c.codes + (first_key + k) * 256 + c * 16;
+                uint8_t* dst = s.c.q8.codes + (first_key + k) * 256 + c * 16;
                 if (r >= 0) cp16(dst, codes + (size_t) r * 256 + c * 16);
                 else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
             }
             if (lane < 16) {
-                uint16_t* dst = s.c.scales + (first_key + lane) * 4 + slice * 2;
+                uint16_t* dst = s.c.q8.scales + (first_key + lane) * 4 + slice * 2;
                 if (rows >= 0) cp4(dst, sc + (size_t) rows * 4 + slice * 2);
                 else *reinterpret_cast<unsigned*>(dst) = 0u;
             }
+        } else if constexpr (MODE == 7) {
+            constexpr int kKeyStride = (int) kv8_key_bytes(256);
+            constexpr int kValStride = (int) kv8_value_bytes(256);
+            uint8_t* slot = s.c.k8v5_codes + first_key * kKeyStride;
+            const int tid64 = slice * 32 + lane;
+            const int k = tid64 >> 2;
+            const int r = __shfl_sync(0xffffffffu, rows, k);
+            if constexpr (KEY) {
+                const int c0 = (tid64 & 3) * 4;
+#pragma unroll 1
+                for (int j = 0; j < 4; ++j) {
+                    uint8_t* dst = slot + k * kKeyStride + (c0 + j) * 16;
+                    if (r >= 0) cp16(dst, p.k_q80 + (size_t) r * kKeyStride + (c0 + j) * 16);
+                    else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                }
+                if (tid64 < 16) {
+                    uint8_t* dst = slot + tid64 * kKeyStride + 256;
+                    if (rows >= 0) cp16(dst, p.k_q80 + (size_t) rows * kKeyStride + 256);
+                    else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                }
+            } else {
+                const int c0 = (tid64 & 3) * 3;
+#pragma unroll 1
+                for (int j = 0; j < 3; ++j) {
+                    uint8_t* dst = slot + k * kValStride + (c0 + j) * 16;
+                    if (r >= 0) cp16(dst, p.v_q51 + (size_t) r * kValStride + (c0 + j) * 16);
+                    else *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0);
+                }
+            }
         } else {
-            const uint16_t* pool = key ? p.k_pool : p.v_pool;
-            uint16_t* base = s.c.dec + (key ? 0 : N * 256);
+            const uint16_t* pool = KEY ? p.k_pool : p.v_pool;
+            uint16_t* base = s.c.dec + (KEY ? 0 : N * 256);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int k = slice * 8 + j, row = first_key + k, d = lane * 8;
@@ -661,13 +818,13 @@ __global__ void __launch_bounds__(256, 2)
         }
     };
     // decodes one D half of the pair's 16 rows (the swizzle stays inside the half)
-    auto expand = [&](int half) {
-        if constexpr (Q8) {
+    auto expand = [&]<bool KEY>(int half) {
+        if constexpr (MODE == 1) {
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const int row = first_key + j * 2 + (lane >> 4), d = half * 128 + (lane & 15) * 8;
-                const uint2 packed = *reinterpret_cast<const uint2*>(s.c.codes + row * 256 + d);
-                const __half sc = __ushort_as_half(s.c.scales[row * 4 + d / 64]);
+                const uint2 packed = *reinterpret_cast<const uint2*>(s.c.q8.codes + row * 256 + d);
+                const __half sc = __ushort_as_half(s.c.q8.scales[row * 4 + d / 64]);
                 const __half2 sc2 = __halves2half2(sc, sc);
                 unsigned out[4];
 #pragma unroll
@@ -682,6 +839,16 @@ __global__ void __launch_bounds__(256, 2)
                 }
                 *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) = make_uint4(out[0], out[1], out[2], out[3]);
             }
+        } else if constexpr (MODE == 7) {
+            constexpr int kKeyStride = (int) kv8_key_bytes(256);
+            constexpr int stride = KEY ? kKeyStride : (int) kv8_value_bytes(256);
+            uint8_t* slot = s.c.k8v5_codes + first_key * kKeyStride;
+#pragma unroll 1
+            for (int j = 0; j < 8; ++j) {
+                const int k = j * 2 + (lane >> 4), row = first_key + k, d = half * 128 + (lane & 15) * 8;
+                *reinterpret_cast<uint4*>(s.c.dec + row * 256 + swz(row, d)) =
+                    expand_k8v5_8<KEY>(slot + k * stride, d);
+            }
         }
     };
 
@@ -693,7 +860,7 @@ __global__ void __launch_bounds__(256, 2)
 
     int cell0 = load_cell(0);
     int rows = make_row(cell0, load_page(cell0));
-    stage(true, rows);
+    stage.template operator()<true>(rows);
     cp_commit();
     int a_cell = load_cell(N);
     int a_page = load_page(a_cell);
@@ -701,9 +868,10 @@ __global__ void __launch_bounds__(256, 2)
     for (int start = 0; start < end; start += N) {
         cp_wait0();
         pair_sync();   // K arrived (and the previous stage's PV is done with the decoded tile)
-        expand(slice);   // each D warp decodes the K half it staged and reads
-        __syncwarp();   // ... and only then stages V's codes over that half
-        stage(false, rows);
+        expand.template operator()<true>(slice);   // each D warp decodes the K half it staged and reads
+        if constexpr (MODE == 7) pair_sync();   // MODE 7 V stride (192B) differs from K (272B) inside the pair's slot
+        else __syncwarp();
+        stage.template operator()<false>(rows);
         cp_commit();
         float score[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
@@ -733,12 +901,12 @@ __global__ void __launch_bounds__(256, 2)
         // each D warp decodes V into the partner's half: the only bytes of it still read are the partner's logits,
         // which this warp has just read
         __syncwarp();
-        expand(slice ^ 1);
+        expand.template operator()<false>(slice ^ 1);
         pair_sync();   // V decoded (and the K area's logits read before the next K lands)
-        const uint16_t* vs = s.c.dec + (Q8 ? 0 : N * 256);
+        const uint16_t* vs = s.c.dec + (MODE == 0 ? N * 256 : 0);
         if (start + N < end) {
             rows = make_row(a_cell, a_page);
-            stage(true, rows);
+            stage.template operator()<true>(rows);
             cp_commit();
             a_cell = c2;
             a_page = load_page(a_cell);
@@ -818,7 +986,7 @@ __global__ void __launch_bounds__(256, 2)
             wt[w] = mw == -INFINITY ? 0.0f : ex2(mw - M);
             denom = __fmaf_rn(wt[w], s.fin.sums[w * UHEADS + h], denom);
         }
-        const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+        const float inv = denom > 0.0f ? (MODE == 7 ? 1.0f / (denom * 16.0f) : 1.0f / denom) : 0.0f;
         float v[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -826,6 +994,30 @@ __global__ void __launch_bounds__(256, 2)
 #pragma unroll
             for (int w = 0; w < 4; ++w) a = __fmaf_rn(wt[w], s.fin.out[(w * UHEADS + h) * 256 + lane * 8 + i], a);
             v[i] = a * inv;
+        }
+        if constexpr (MODE == 7) {
+            // Zero-SMEM inverse orthonormal 256-point FWHT in v[0..7]: d = (lane << 3) | i
+#pragma unroll
+            for (int step = 1; step < 8; step <<= 1) {
+#pragma unroll
+                for (int j = 0; j < 8; j += 2 * step) {
+#pragma unroll
+                    for (int k = 0; k < step; ++k) {
+                        const float x = v[j + k], y = v[j + k + step];
+                        v[j + k] = x + y;
+                        v[j + k + step] = x - y;
+                    }
+                }
+            }
+#pragma unroll 1
+            for (int o = 1; o < 32; o <<= 1) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const float x = v[i];
+                    const float y = __shfl_xor_sync(0xffffffffu, x, o);
+                    v[i] = (lane & o) == 0 ? x + y : y - x;
+                }
+            }
         }
         const int hh = head * UHEADS + h;
         const size_t at = ((size_t) qi * n_head + hh) * 256 + lane * 8;
@@ -860,25 +1052,24 @@ __global__ void __launch_bounds__(256, 2)
     }
     if constexpr (GATE) {
         if (rq.codes == nullptr) return;
-        __shared__ float red[8];
-        pmax = basalt::prefill::i8::block_amax<256>(pmax, red);
+        pmax = basalt::prefill::i8::block_amax<256>(pmax, s.fin.red);
         if (t == 0) rq.pamax[(size_t) qi * n_kv_heads + head] = pmax;
-        if (!rowq_last(rq, qi, n_kv_heads)) return;
+        if (!rowq_last(rq, qi, n_kv_heads, &s.fin.last)) return;
         rowq_emit(rq, o16, qi, n_kv_heads, t, 256);
     }
 }
 
 // The shared-memory opt-in of a kernel, once a device (it also loads the kernel: lazy loading takes tens of milliseconds
 // at the first call, which qsa_prompt_union_warm moves to the start)
-template <bool Q8, bool GATE, bool BF>
+template <int MODE, bool GATE, bool BF>
 bool split_d_ready() {
     static std::atomic<bool> attr[64];
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(split_d_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(SplitSmem<Q8>)) != cudaSuccess) {
+        if (cudaFuncSetAttribute(split_d_kernel<MODE, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(SplitSmem<MODE>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -886,15 +1077,15 @@ bool split_d_ready() {
     }
     return true;
 }
-template <bool Q8, bool GATE, bool BF>
+template <int MODE, bool GATE, bool BF>
 bool union_attn_ready() {
     static std::atomic<bool> attr[64];   // the shared-memory opt-in is per device
     int dev = 0;
     cudaGetDevice(&dev);
     if (dev < 0 || dev >= 64) return false;
     if (!attr[dev].load(std::memory_order_acquire)) {
-        if (cudaFuncSetAttribute(union_attn_kernel<Q8, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 (int) sizeof(UnionSmem<Q8>)) != cudaSuccess) {
+        if (cudaFuncSetAttribute(union_attn_kernel<MODE, GATE, BF>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 (int) sizeof(UnionSmem<MODE>)) != cudaSuccess) {
             cudaGetLastError();
             return false;
         }
@@ -903,26 +1094,34 @@ bool union_attn_ready() {
     return true;
 }
 
-template <bool Q8, bool GATE, bool BF>
+template <int MODE, bool GATE, bool BF>
 bool launch_split_d(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                     const UnionTile* tiles, int64_t n_q, const QsaShapes& s, float* attn, const void* qf,
                     uint16_t* o16, RowQ rq, cudaStream_t st) {
-    if (!split_d_ready<Q8, GATE, BF>()) return false;
-    const int bytes = (int) sizeof(SplitSmem<Q8>);
+    if (!split_d_ready<MODE, GATE, BF>()) return false;
+    const int bytes = (int) sizeof(SplitSmem<MODE>);
     // one KV head's pages stay resident across neighboring query CTAs (z is the head)
-    split_d_kernel<Q8, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    split_d_kernel<MODE, GATE, BF><<<dim3((unsigned) n_q, 1, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, ids, steps, (int) cap, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
 }
 
-template <bool Q8, bool GATE, bool BF>
+template <int MODE, bool GATE, bool BF>
 bool launch_attn(const void* q, const QsaAttnPools& pools, const UnionTile* tiles, int groups, int64_t n_q,
                  const QsaShapes& s, float* attn, const void* qf, uint16_t* o16, RowQ rq, cudaStream_t st) {
-    if (!union_attn_ready<Q8, GATE, BF>()) return false;
-    const int bytes = (int) sizeof(UnionSmem<Q8>);
-    union_attn_kernel<Q8, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
+    if (!union_attn_ready<MODE, GATE, BF>()) return false;
+    const int bytes = (int) sizeof(UnionSmem<MODE>);
+    union_attn_kernel<MODE, GATE, BF><<<dim3((unsigned) groups, (unsigned) s.n_head_kv), 256, bytes, st>>>(
         q, pools, tiles, (int) n_q, (int) s.n_head_kv, (int) s.page_size, attn, qf, o16, rq);
     return true;
+}
+
+template <int MODE, bool GATE, bool BF>
+bool launch_mode_pair(const void* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                      const UnionTile* tiles, int groups, int64_t n_q, const QsaShapes& s, float* attn,
+                      const void* q_full, uint16_t* out16, RowQ rq, cudaStream_t st) {
+    return launch_attn<MODE, GATE, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
+           launch_split_d<MODE, GATE, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
 }
 
 template <bool BF>
@@ -935,9 +1134,11 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
         !steps || !pools.page_table || cap > 4 * 513 || scratch == nullptr ||
         scratch_bytes < qsa_prompt_union_scratch_bytes(n_q) || (q_codes && (!q_full || !q_scales || s.n_head_kv > 8)))
         return false;
-    if (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51) return false;
-    const bool q8 = pools.k_q != nullptr;
-    if (q8 ? (!pools.v_q || !pools.k_scale || !pools.v_scale) : (!pools.k_pool || !pools.v_pool)) return false;
+    const bool k8v5 = pools.k_q80 != nullptr && pools.v_q51 != nullptr && !pools.k_q4 && !pools.v_q4;
+    if (!k8v5 && (pools.k_q80 || pools.k_q4 || pools.v_q4 || pools.v_q51)) return false;
+    const bool q8 = !k8v5 && pools.k_q != nullptr;
+    if (q8 && (!pools.v_q || !pools.k_scale || !pools.v_scale)) return false;
+    if (!k8v5 && !q8 && (!pools.k_pool || !pools.v_pool)) return false;
     cudaStream_t st = (cudaStream_t) stream;
     UnionTile* tiles = reinterpret_cast<UnionTile*>(((uintptr_t) scratch + 255) & ~(uintptr_t) 255);
     const int groups = (int) ((n_q + UQ - 1) / UQ);
@@ -952,16 +1153,21 @@ bool union_impl(const void* q, const QsaAttnPools& pools, const int32_t* ids, co
     }();
     union_kernel<<<groups, 256, 0, st>>>(ids, steps, (int) n_q, (int) cap, limit, tiles);
     const bool gate = q_full != nullptr;
-    bool ok;
     // the tiles within the cap walk their union; the wider ones take split-D, per query
-    if (q8) ok = gate ? launch_attn<true, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                            launch_split_d<true, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                      : launch_attn<true, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                            launch_split_d<true, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
-    else ok = gate ? launch_attn<false, true, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                         launch_split_d<false, true, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st)
-                   : launch_attn<false, false, BF>(q, pools, tiles, groups, n_q, s, attn, q_full, out16, rq, st) &&
-                         launch_split_d<false, false, BF>(q, pools, ids, steps, cap, tiles, n_q, s, attn, q_full, out16, rq, st);
+    const bool ok = k8v5
+                        ? (gate ? launch_mode_pair<7, true, BF>(q, pools, ids, steps, cap, tiles, groups, n_q, s, attn,
+                                                               q_full, out16, rq, st)
+                                : launch_mode_pair<7, false, BF>(q, pools, ids, steps, cap, tiles, groups, n_q, s, attn,
+                                                                 q_full, out16, rq, st))
+                  : q8
+                        ? (gate ? launch_mode_pair<1, true, BF>(q, pools, ids, steps, cap, tiles, groups, n_q, s, attn,
+                                                               q_full, out16, rq, st)
+                                : launch_mode_pair<1, false, BF>(q, pools, ids, steps, cap, tiles, groups, n_q, s, attn,
+                                                                 q_full, out16, rq, st))
+                        : (gate ? launch_mode_pair<0, true, BF>(q, pools, ids, steps, cap, tiles, groups, n_q, s, attn,
+                                                               q_full, out16, rq, st)
+                                : launch_mode_pair<0, false, BF>(q, pools, ids, steps, cap, tiles, groups, n_q, s, attn,
+                                                                 q_full, out16, rq, st));
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "qsa_prompt_attn_union: %s", cudaGetErrorString(e));
@@ -976,9 +1182,11 @@ void qsa_prompt_union_warm() {
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, union_kernel);
     (void) cudaGetLastError();
-    // the int8 KV's gated kernels (the prompt's default): their first call otherwise loads them inside the first prompt
-    (void) union_attn_ready<true, true, true>();
-    (void) split_d_ready<true, true, true>();
+    // the int8 and k8v5 KV gated BF16 kernels: their first call otherwise loads them inside the first prompt
+    (void) union_attn_ready<1, true, true>();
+    (void) split_d_ready<1, true, true>();
+    (void) union_attn_ready<7, true, true>();
+    (void) split_d_ready<7, true, true>();
 }
 uint64_t qsa_prompt_union_scratch_bytes(int64_t n_q) {
     // the tiles, then RowQ's per-row counters and part amaxes (up to 8 KV heads)

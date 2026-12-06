@@ -48,15 +48,17 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     if (m.qsa_bf16) {
         // q_full, K and V leave the product as BF16 rows; the indexer's two products reuse the plane the first one
         // filled and stay FP32 (their rows are small)
-        if (!dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T, {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb},
-                                                                  {"attn_v.weight", wv, m.Vb}}, err, i8::Epilogue::StoreBF16) ||
-            !(idx_i8 ? dense_proj(m.gemm, false, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
-                                                                 {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
-                     : indexer_bf16()))
+        const bool qkv_ok = dense_proj(m.gemm, g.native_dense, v, m.mixed_h, T,
+                                       {{"attn_q.weight", wq, m.Qfb}, {"attn_k.weight", wk, m.Kb}, {"attn_v.weight", wv, m.Vb}},
+                                       err, i8::Epilogue::StoreBF16);
+        if (!qkv_ok || !(idx_i8 ? dense_proj(m.gemm, false, v, nullptr, T, {{"indexer.q_proj.weight", wiq, m.q_idx},
+                                                                             {"indexer.k_proj.weight", wik, m.idx_raw}}, err)
+                                 : indexer_bf16()))
             return false;
         prof.mark(m.cs, kProfQsaAttn);
-        norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
-                  basalt::kernels::rope_scaling(), m.cs);
+        if (!st.kv_k8v5)
+            norm_rope(m.Kb, 512, 256, m.Kb, 512, 256, (const float*) wkn->data, T, 2, 256, EPS, p0,
+                      basalt::kernels::rope_scaling(), m.cs);
     } else {
         if (idx_i8) {
             if (!dense_proj(m.gemm, false, v, m.mixed_h, T,
@@ -81,10 +83,19 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
-    if (m.qsa_bf16) {   // the default int8 / FP16 KV
-        kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
-                  st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                  host_w, staged ? &m.stage : nullptr);
+    if (m.qsa_bf16) {   // INT8 / FP16 KV, or fused norm + RoPE + FWHT + K8V5 append
+        if (st.kv_k8v5) {
+            if (!norm_rope_fwht_append_k8v5_bf16(m.Kb, 512, 256, m.Vb, 512, 256, (const float*) wkn->data, T, 2, 256,
+                                                 EPS, p0, basalt::kernels::rope_scaling(), st.page_table, s.page_size,
+                                                 st.k_q80, st.v_q51, m.cs, host_w, staged ? &m.stage : nullptr)) {
+                err = "prefill: " + v.name("attn_k.weight") + ": fused k8v5 BF16 norm/rope/append did not run";
+                return false;
+            }
+        } else {
+            kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
+                      st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
+                      host_w, staged ? &m.stage : nullptr);
+        }
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
@@ -109,14 +120,23 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &m.stage : nullptr);
     }
-    // q from q_full's q halves, normed and rotated
-    if (m.qsa_bf16)
-        norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
-                  basalt::kernels::rope_scaling(), m.cs);
-    else
+    // q from q_full's q halves, normed and rotated (and FWHT-rotated when K8V5 BF16)
+    if (m.qsa_bf16) {
+        if (st.kv_k8v5) {
+            if (!norm_rope_fwht_q_bf16(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS,
+                                       p0, basalt::kernels::rope_scaling(), m.cs)) {
+                err = "prefill: " + v.name("attn_q.weight") + ": fused k8v5 BF16 Q norm/rope/fwht did not run";
+                return false;
+            }
+        } else {
+            norm_rope(m.Qfb, NH * 512, 512, m.qb, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
+                      basalt::kernels::rope_scaling(), m.cs);
+        }
+    } else {
         norm_rope(m.Qf, NH * 512, 512, m.q, ZV, 256, (const float*) wqn->data, T, NH, 256, EPS, p0,
                   basalt::kernels::rope_scaling(), m.cs);
-    if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+        if (st.kv_rot) basalt::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+    }
     norm_rope(m.q_idx, IDXQ, IDXD, m.q_idx, IDXQ, IDXD, (const float*) wiqn->data, T, 4, IDXD, EPS, p0,
               basalt::kernels::rope_scaling(), m.cs);
     // the indexer appends, token by token; then scores + selection for many queries at once:

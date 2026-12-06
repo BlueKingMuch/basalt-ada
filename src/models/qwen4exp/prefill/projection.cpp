@@ -41,7 +41,7 @@ const core::WeightRef* need(const core::LayerView& v, const char* suffix, std::s
     return r;
 }
 bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t* X, int64_t T,
-                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi) {
+                std::initializer_list<DenseOut> outs, std::string& err, prefill::i8::Epilogue epi, bool act_bf16) {
     Gemm::I8Out o[5];
     int n = 0;
     int64_t K = 0;
@@ -59,19 +59,25 @@ bool dense_proj(Gemm& gm, bool native, const core::LayerView& v, const uint16_t*
         o[n++] = {p.w->i8, p.w->i8_scales, p.w->ne1, p.Y, p.ldy};
     }
     if (!native) {
-        gm.i8_multi(X, 1, T, K, o, n, epi);
+        gm.i8_multi(X, act_bf16 ? 2 : 1, T, K, o, n, epi);
         return true;
     }
-    // native GGUF blocks (Q6_K, Q8_0): each weight dequantized to FP16 once, against the FP16 rows
+    // native GGUF blocks (Q6_K, Q8_0): each weight dequantized to FP16 once, against the FP16 rows (or BF16 when act_bf16)
     if (X == nullptr) {
         err = "prefill: " + v.name(outs.begin()->suffix) + ": a native product needs its FP16 rows";
         return false;
     }
     for (const DenseOut& p : outs) {
         if (epi == prefill::i8::Epilogue::StoreBF16)
-            gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
-        else
+            gm.native_bf16(X, p.w->native_type, p.w->native_data, static_cast<uint16_t*>(p.Y), T, p.w->ne1, p.w->ne0,
+                           p.ldy, act_bf16);
+        else {
+            if (act_bf16) {
+                err = "prefill: " + v.name(p.suffix) + ": act_bf16 is only supported with StoreBF16";
+                return false;
+            }
             gm.native(X, p.w->native_type, p.w->native_data, static_cast<float*>(p.Y), T, p.w->ne1, p.w->ne0, p.ldy);
+        }
     }
     return true;
 }

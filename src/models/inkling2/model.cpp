@@ -1237,13 +1237,14 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
                 kernels::wgemm::q8_planes(w.out, E, 3072, tmp, nullptr);
                 basalt::core::device_copy(w.out, tmp, out_b, cudaMemcpyDeviceToDevice);
                 const uint16_t* proj_sc = reinterpret_cast<const uint16_t*>(w.proj + (size_t) kProj * (size_t) E);
-                if (blackwell()) {
+                if (blackwell() || prefill::q8::available()) {
                     prefill::q8::transpose_scales(proj_sc, kProjQ, E, w.proj_q_sc_t, nullptr);
                     prefill::q8::transpose_scales(proj_sc + (size_t) kRowK * nb_e, kProjKV, E, w.proj_k_sc_t, nullptr);
                     prefill::q8::transpose_scales(proj_sc + (size_t) kRowV * nb_e, kProjKV, E, w.proj_v_sc_t, nullptr);
                 }
                 const uint16_t* out_sc = reinterpret_cast<const uint16_t*>(w.out + (size_t) E * 3072);
-                if (blackwell()) prefill::q8::transpose_scales(out_sc, E, 3072, w.out_sc_t, nullptr);
+                if (blackwell() || prefill::q8::available())
+                    prefill::q8::transpose_scales(out_sc, E, 3072, w.out_sc_t, nullptr);
             }
             cudaDeviceSynchronize();
             cudaFree(tmp);

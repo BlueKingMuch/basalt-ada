@@ -17,7 +17,8 @@ public:
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override {
         return (!e_.solo() && !e_.turns && e_.stages.empty())
-                   ? (int) std::min<int64_t>(4096, std::max<int64_t>(256, e_.o.prefill_chunk))
+                   ? (int) std::min<int64_t>(e_.slots_running_ > 0 ? 2048 : 4096,
+                                             std::max<int64_t>(256, e_.o.prefill_chunk))
                    : 0;
     }
     int prefill_alone_rows() const override { return 0; }
@@ -55,7 +56,7 @@ public:
     std::string kv_pool_line() const override;
     int64_t kv_bytes() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
-    uint64_t prompt_room_wanted(int64_t tokens) override;
+    uint64_t prompt_room_wanted(int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     size_t running_bytes() const override;

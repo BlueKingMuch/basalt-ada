@@ -54,31 +54,32 @@ __device__ __forceinline__ int8_t q8_1_quant_fm(const float xi, const float d, c
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 
-// conv1d over [hist(3) | x_0 .. x_t] of one channel (xv[t] = its raw projection of token t), then SiLU:
+// conv1d over [hist(3) | x_0 .. x_t] of one channel (xv(t) = its raw projection of token t), then SiLU:
 // gdn_conv_l2_multi_kernel's expression
-template<int MAXT>
-__device__ __forceinline__ float conv_silu(const float (&hist)[3], const float (&w)[4], const float (&xv)[MAXT], int t) {
+template<int M, int STRIDE>
+__device__ __forceinline__ float conv_silu_smem(const float (&hist)[3], const float (&w)[4], const float (&xv)[M][STRIDE],
+                                                int col, int t) {
     float win[3];
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         const int src = t + j;
-        win[j] = src < 3 ? hist[src] : xv[src - 3];
+        win[j] = src < 3 ? hist[src] : xv[src - 3][col];
     }
-    const float v0 = win[0], v1 = win[1], v2 = win[2], x = xv[t];
+    const float v0 = win[0], v1 = win[1], v2 = win[2], x = xv[t][col];
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + x * w[3];
     return sum / (1.0f + __expf(-sum));
 }
 
-template<int MAXT>
-__device__ __forceinline__ float conv_silu_tree(const float (&hist)[3], const float (&w)[4], const float (&xv)[MAXT],
-                                                int t, const int32_t* par) {
+template<int M, int STRIDE>
+__device__ __forceinline__ float conv_silu_tree_smem(const float (&hist)[3], const float (&w)[4],
+                                                     const float (&xv)[M][STRIDE], int col, int t, const int32_t* par) {
     const int p1 = par[t];
     const int p2 = p1 >= 0 ? par[p1] : -1;
     const int p3 = p2 >= 0 ? par[p2] : -1;
-    const float v2 = p1 >= 0 ? xv[p1] : hist[2];
-    const float v1 = p2 >= 0 ? xv[p2] : (p1 >= 0 ? hist[2] : hist[1]);
-    const float v0 = p3 >= 0 ? xv[p3] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
-    float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t] * w[3];
+    const float v2 = p1 >= 0 ? xv[p1][col] : hist[2];
+    const float v1 = p2 >= 0 ? xv[p2][col] : (p1 >= 0 ? hist[2] : hist[1]);
+    const float v0 = p3 >= 0 ? xv[p3][col] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
+    float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t][col] * w[3];
     return sum / (1.0f + __expf(-sum));
 }
 
@@ -257,18 +258,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     const int C = a.C, CL = hm.cl;
     // ---- constants (the state too: the window does not write it)
     float s[RPG];
-    const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
-    const size_t row_stride = (size_t) a.h_v * S;
-#pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    // Load state & conv constants after ab_pair (still before pdl_wait) so ab_pair's registers do not collide with s[RPG] / conv.
     const float* hist = a.state + (size_t) S * a.h_v * S;
     const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + gh * S + col;
     const int lcq = hm.lq * S + tid, lck = hm.nkl * S + hm.lq * S + tid, lcv = 2 * hm.nkl * S + head * S + col;
-    float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
-#pragma unroll
-    for (int j = 0; j < 4; ++j) { wq[j] = a.conv_w[cq * 4 + j]; wk[j] = a.conv_w[ck * 4 + j]; wv[j] = a.conv_w[cv * 4 + j]; }
-#pragma unroll
-    for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
     // the alpha/beta rows into shared memory (GROUPS: the block's threads fill the groups' one copy)
     for (int i = GROUPS ? (int) threadIdx.x : tid; !GIN && i < 2 * 32 * NJ; i += GROUPS ? 4 * S : S) {
         const int r = i / (32 * NJ), k = i % (32 * NJ);
@@ -317,6 +310,24 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
         asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");   // waited on before the gates are read
 #endif
     }
+    // Load state and conv constants after ab_pair (still before pdl_wait) so ab_pair registers do not collide.
+    const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        wq[j] = a.conv_w[cq * 4 + j];
+        wk[j] = a.conv_w[ck * 4 + j];
+        if (rg == 1) wv[j] = a.conv_w[cv * 4 + j];
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        hq[j] = hist[cq * 3 + j];
+        hk[j] = hist[ck * 3 + j];
+        if (rg == 1) hv[j] = hist[cv * 3 + j];
+    }
     pdl_wait();
     if constexpr (GROUPS) {
         __syncthreads();   // every group's gates are in (the cluster kernel's acquire)
@@ -330,25 +341,25 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     }
     stamp<GROUPS>(a, 2);
 
-    // ---- every load of the previous kernels' outputs, issued together
-    float xq[MAXT], xk[MAXT], xv[MAXT], zz[MAXT];
-#pragma unroll
-    for (int t = 0; t < MAXT; ++t) {
-        xq[t] = t < T ? a.qkv[(size_t) t * CL + lcq] : 0.0f;
-        xk[t] = t < T ? a.qkv[(size_t) t * CL + lck] : 0.0f;
-        xv[t] = t < T && rg == 1 ? a.qkv[(size_t) t * CL + lcv] : 0.0f;
-        zz[t] = t < T && rg == 0 && !SPLIT ? a.z[(size_t) t * value_dim + head * S + col] : 0.0f;
-    }
-    stamp<GROUPS>(a, 3);
-    if (a.qkv_out != nullptr) {   // the raw channels at the full layout, for the commit
-        const bool own_qk = rank == 0 && head < hm.nkl;
-#pragma unroll
-        for (int t = 0; t < MAXT; ++t) {
-            if (t >= T) break;
-            if (own_qk) { a.qkv_out[(size_t) t * C + cq] = xq[t]; a.qkv_out[(size_t) t * C + ck] = xk[t]; }
-            if (rg == 1) a.qkv_out[(size_t) t * C + cv] = xv[t];
+    // ---- every load of the previous kernels' outputs, staged into smem (avoids local spills from tree indexing)
+    const bool own_qk = rank == 0 && head < hm.nkl;
+    const int loop_t = T < MAXT ? T : MAXT;
+    for (int t = 0; t < loop_t; ++t) {
+        const float xq_t = a.qkv[(size_t) t * CL + lcq];
+        const float xk_t = a.qkv[(size_t) t * CL + lck];
+        sm.qn[t][tid] = xq_t;
+        sm.kn[t][tid] = xk_t;
+        if (rg == 1) {
+            const float xv_t = a.qkv[(size_t) t * CL + lcv];
+            sm.oc[t][lane] = xv_t;
+            if (a.qkv_out != nullptr) a.qkv_out[(size_t) t * C + cv] = xv_t;
+        }
+        if (a.qkv_out != nullptr && own_qk) {
+            a.qkv_out[(size_t) t * C + cq] = xq_t;
+            a.qkv_out[(size_t) t * C + ck] = xk_t;
         }
     }
+    stamp<GROUPS>(a, 3);
 
     // ---- conv + SiLU of the head's q and k channels (L2-normalized) and of the block's v columns
     float yq[MAXT], yk[MAXT];
@@ -356,8 +367,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 #pragma unroll
     for (int t = 0; t < MAXT; ++t) {
         if (t >= T) break;
-        yq[t] = is_tree ? conv_silu_tree<MAXT>(hq, wq, xq, t, a.tree_parent) : conv_silu<MAXT>(hq, wq, xq, t);
-        yk[t] = is_tree ? conv_silu_tree<MAXT>(hk, wk, xk, t, a.tree_parent) : conv_silu<MAXT>(hk, wk, xk, t);
+        yq[t] = is_tree ? conv_silu_tree_smem(hq, wq, sm.qn, tid, t, a.tree_parent)
+                        : conv_silu_smem(hq, wq, sm.qn, tid, t);
+        yk[t] = is_tree ? conv_silu_tree_smem(hk, wk, sm.kn, tid, t, a.tree_parent)
+                        : conv_silu_smem(hk, wk, sm.kn, tid, t);
         float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
         for (int o = 16; o > 0; o >>= 1) {
             sq += __shfl_xor_sync(0xffffffffu, sq, o);
@@ -365,10 +378,24 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
         }
         if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         if (rg == 1) {
-            const float yv = is_tree ? conv_silu_tree<MAXT>(hv, wv, xv, t, a.tree_parent) : conv_silu<MAXT>(hv, wv, xv, t);
+            const float yv = is_tree ? conv_silu_tree_smem(hv, wv, sm.oc, lane, t, a.tree_parent)
+                                     : conv_silu_smem(hv, wv, sm.oc, lane, t);
             sm.v[t][lane] = yv;
             a.h[(size_t) t * C + cv] = yv;
         }
+    }
+    if (!SPLIT && !is_tree && a.state_out != nullptr) {   // capture new conv history before overwriting sm.qn/sm.kn/sm.oc
+        auto hist_at = [&](const float (&h)[3], int src) { return src == 0 ? h[0] : src == 1 ? h[1] : h[2]; };
+        float nhq[3], nhk[3], nhv[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int src = T + j;
+            nhq[j] = src < 3 ? hist_at(hq, src) : sm.qn[src - 3][tid];
+            nhk[j] = src < 3 ? hist_at(hk, src) : sm.kn[src - 3][tid];
+            nhv[j] = rg == 1 ? (src < 3 ? hist_at(hv, src) : sm.oc[src - 3][lane]) : 0.0f;
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j) { hq[j] = nhq[j]; hk[j] = nhk[j]; hv[j] = nhv[j]; }
     }
     rec_sync<SUB, GROUPS>(rank);
     const bool write_qk = rank == 0 && head < hm.nkl;
@@ -487,21 +514,13 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 #pragma unroll
         for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
         float* oh = a.state_out + (size_t) S * a.h_v * S;
-        const auto last3 = [&](const float (&h)[3], const float (&x)[MAXT], int j) {   // of [h | x_0 .. x_{T-1}]
-            const int src = T + j;
-            float v = src < 3 ? h[src < 3 ? src : 0] : 0.0f;
-#pragma unroll
-            for (int t = 0; t < MAXT; ++t)
-                if (src >= 3 && t == src - 3) v = x[t];
-            return v;
-        };
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             if (rank == 0 && head < hm.nkl) {
-                oh[cq * 3 + j] = last3(hq, xq, j);
-                oh[ck * 3 + j] = last3(hk, xk, j);
+                oh[cq * 3 + j] = hq[j];
+                oh[ck * 3 + j] = hk[j];
             }
-            if (rg == 1) oh[cv * 3 + j] = last3(hv, xv, j);
+            if (rg == 1) oh[cv * 3 + j] = hv[j];
         }
     }
     if constexpr (SPLIT) {
@@ -543,11 +562,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 
     // ---- the gated RMS norm and the q8_1 of the output: one warp, one q8_1 block per token
     if (rg == 0) {
-#pragma unroll
-        for (int t = 0; t < MAXT; ++t) {
-            if (t >= T) break;
+        for (int t = 0; t < loop_t; ++t) {
             const float ss = sm.wsum[t][0] + sm.wsum[t][1] + sm.wsum[t][2] + sm.wsum[t][3];
-            norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, zz[t]);
+            const float zt = a.z[(size_t) t * value_dim + head * S + col];
+            norm_q8(a, t, head, hm.nvl, rank, lane, sm.oc[t][lane], ss, gam, zt);
         }
     }
     stamp<GROUPS>(a, 8);
@@ -578,7 +596,7 @@ __global__ void DM_REC_CLUSTER __launch_bounds__(S) rec_tree32_kernel(const DecR
 }
 
 template<int MAXT, int NJ>
-__global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+__global__ void __launch_bounds__(S, 2) rec_split_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
 }

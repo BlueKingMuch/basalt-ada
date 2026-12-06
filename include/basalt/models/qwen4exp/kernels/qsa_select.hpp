@@ -23,6 +23,8 @@
 
 namespace basalt::kernels {
 
+struct QsaSegTable;
+
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount]. Every entry
 /// below reads pooled row b at pooled + b * pooled_stride (idx_dim: contiguous; a session's interleaved layers: wider).
 void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
@@ -48,13 +50,21 @@ bool qsa_block_scores_tc(const float* pooled, int64_t pooled_stride, const float
 /// Whether qsa_block_scores_bf16 runs on the current device for these shapes (it opts in its shared memory once per device).
 bool qsa_block_scores_bf16_ready(const QsaShapes& s);
 bool qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
-                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);
+                           int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks,
+                           bool skip_identity = false);
+
+/// Segment-major BF16 MMA block scores (qsa_block_scores_bf16 over rows of different sequences from QsaSegTable).
+/// Capturable once ready. False (nothing launched) on unsupported geometry/device.
+bool qsa_block_scores_seg_bf16_ready(const QsaShapes& s);
+bool qsa_block_scores_seg_bf16(const QsaSegTable& t, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                               bool skip_identity = false);
 
 /// The prompt path's top-k as a partitioned radix select (adapted from NInfer's indexer select; qsa_topk_part.cu):
 /// the same ids as qsa_block_topk (block keys are unique: score order over the block index). Each 4096-block partition
 /// keeps its best blocks, a query of several partitions then selects among them; `scratch` holds those candidates
 /// (qsa_block_topk_part_scratch_bytes for the whole call; a smaller scratch runs the call a slice of queries at a time,
-/// none is needed within one partition). False (nothing launched) for another geometry, past 16 partitions, or a
+/// none is needed within one partition). False (nothing launched) for another geometry, past 256 partitions, or a
 /// scratch too small for one query.
 uint64_t qsa_block_topk_part_scratch_bytes(int64_t nq, int64_t max_blocks);
 bool qsa_block_topk_part(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

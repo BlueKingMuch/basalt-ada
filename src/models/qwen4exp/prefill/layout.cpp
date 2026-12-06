@@ -114,17 +114,19 @@ uint64_t hc_set_bytes(size_t T, bool hc_bf16, uint64_t moe_bytes) {
     e.take<float>(T * N, ok);   // the embedding rows (before the first layer), over the same bytes
     return std::max({a.used, e.used, hc_bf16 ? moe_bytes + x.used : 0});
 }
-// The QSA layer's rows in BF16 and the attention without an FP32 output: the default int8 / FP16 KV (no rotation, no
-// hybrid, no Q4 or K8V5 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the decode
-// kernels' fallbacks.
+// The QSA layer's rows in BF16 and the attention without an FP32 output: int8 / FP16 / K8V5 KV (only K8V5 may carry
+// rotation; no hybrid, Q4, or FP4 pools) on the union kernels' geometry.  The other KV forms keep the FP32 rows and the
+// decode kernels' fallbacks.
 bool qsa_bf16_layout(const core::SessionState& ss, const basalt::kernels::QsaShapes& s, int64_t cap) {
     const core::QsaState& q = ss.qsa_states[ss.qsa_primary()];
-    return !q.kv_rot && !q.kv_hybrid && !q.kv_q4 && !q.kv_k8v5 && s.head_dim == 256 && s.n_head == 8 * s.n_head_kv &&
-           s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
+    return (!q.kv_rot || q.kv_k8v5) && !q.kv_hybrid && !q.kv_q4 && !q.kv_fp4 && s.head_dim == 256 &&
+           s.n_head == 8 * s.n_head_kv && s.n_head_kv <= 8 && s.idx_block == 4 && cap > 0 && cap <= 4 * 513;
 }
-// the bytes of `attn` on the BF16 path: the union tiles and the partitioned select's candidates
+// the bytes of `attn` on the BF16 path: the union tiles, the partitioned select's candidates, and the 512 KiB floor
+// required so `qsa_block_topk_part` has at least one candidate chunk even at small T up to 2M context.
 uint64_t qsa_attn_bytes(size_t T) {
-    return std::max<uint64_t>((uint64_t) T * ZV * sizeof(uint16_t), basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512);
+    return std::max<uint64_t>({(uint64_t) T * ZV * sizeof(uint16_t),
+                               basalt::kernels::qsa_prompt_union_scratch_bytes((int64_t) T) + 512, 524288ull});
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s, bool bf) {
@@ -344,9 +346,9 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok); m.bo = o.take<uint16_t>(T * N, ok);
     m.steps_dev = o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
-    // the int8 image of a product's activations (prefill/i8_gemm.hpp), as wide as the widest product input
-    m.act_i8 = o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
-    m.gemm.bind_i8(m.act_i8, i8::plane_bytes((int64_t) T, D));
+    // the int8 image of a product's activations (prefill/i8_gemm.hpp), skipped when every dense and hc product is native/BF16
+    m.act_i8 = (!g.native_dense || !g.hc_bf16) ? o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok) : nullptr;
+    m.gemm.bind_i8(m.act_i8, m.act_i8 ? i8::plane_bytes((int64_t) T, D) : 0);
     if (m.g->native_dense) {   // native GGUF blocks' FP32 products, rounded to BF16 rows
         m.nat = o.take<float>(native_floats(), ok);
         m.gemm.bind_native(m.nat, (int64_t) native_floats());
@@ -436,7 +438,11 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
+    if (mmq_plan().fallback) {
+        for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
+    } else {
+        for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = nullptr; m.dq_d[i] = nullptr; }
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -520,7 +526,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     f(T * D);
     f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
     o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
-    o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
+    if (!g.native_dense || !g.hc_bf16) o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
     if (g.native_dense) f(native_floats());
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
@@ -531,7 +537,9 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    if (mmq_plan().fallback) {
+        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);

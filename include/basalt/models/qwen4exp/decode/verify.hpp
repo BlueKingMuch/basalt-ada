@@ -169,6 +169,8 @@ public:
     /// kVerifyMaxT only bounds the graphs, not this verifier.
     int max_t() const { return max_t_; }
     bool all_resident_on() const { return ar_on(); }
+    bool dm_active() const { return dm_ != nullptr; }
+    void set_elastic_experts(bool on) { elastic_experts_ = on; if (next_) next_->set_elastic_experts(on); }
     uint64_t batch_captures() const { return batch_captures_; }
     void set_solo_max_t(int t) { solo_max_t_ = t; if (next_) next_->set_solo_max_t(t); }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
@@ -285,7 +287,7 @@ public:
     bool commit_defer(int n_keep, std::string& err);
     bool commit_flush(std::string& err);
     /// the residency tables uploaded now (between windows) rather than at the next run()
-    bool dm_presync(std::string& err) { return dm_ == nullptr || (dm_sync(err) && dm_stage_places(err)); }
+    bool dm_presync(std::string& err) { return ar_on() || dm_ == nullptr || (dm_sync(err) && dm_stage_places(err)); }
     /// Work queued on `s` after this call starts only once the window stream has run everything queued on it so far (the
     /// residency uploads of dm_presync), so a large copy on `s` cannot hold the small uploads back in the copy queue.
     bool dm_fence(cudaStream_t s);
@@ -430,6 +432,7 @@ private:
     basalt::kernels::cpu::ExpertPool* warm_pool_ = nullptr;
     ExpertSource* warm_src_ = nullptr;
     DecMoe* dm_ = nullptr;   // the device-planned MoE tail (null: off)
+    bool elastic_experts_ = false;
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
     void hs_init();

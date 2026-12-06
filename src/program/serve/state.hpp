@@ -359,6 +359,7 @@ public:
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         double idle_busy = 0;          ///< the busy clock (busy_now) when it last became idle holding `ids`
+        Clock::time_point idle_at{};   ///< wall-clock timestamp when it last became idle holding `ids`
         double park_noted = -1;        ///< the idle_busy whose stay in VRAM for want of RAM was logged
         bool cvec = true;              ///< the control vector setting `ids` were read with
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
@@ -472,6 +473,7 @@ public:
     SoloBook* solo_out{};
     bool solo_busy{};                    ///< a request reads or decodes in the solo session
     double solo_idle_busy{};             ///< the busy clock when the solo conversation last became idle
+    Clock::time_point solo_idle_at{};    ///< wall-clock timestamp when the solo conversation last became idle
     double solo_park_noted = -1;         ///< as BSlot::park_noted
     int park_keep = -1;                  ///< the slot whose conversation the request being admitted continues
     // the busy clock: seconds some request or batch slot ran (dispatch counts them)

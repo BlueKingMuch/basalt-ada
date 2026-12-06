@@ -154,7 +154,7 @@ int QfnEngine::init_prompt() {
             // cache slots: nothing of it is lent, streamed during the prompt or refilled after it.  Room = the
             // buffers + 1.5 GiB (the verify windows, the draft head, cuBLAS workspaces made after this).  Layer
             // splits only - one GPU keeps its loan.
-            if (pf_parts.size() > 1 || xcache.slots() >= g.n_layers * g.n_expert) {
+            if (pf_parts.size() > 1 || (kv_floor <= 0 && !o.vram_elastic && xcache.slots() >= g.n_layers * g.n_expert)) {
                 for (PfPart& p : pf_parts) {
                     const basalt::core::OnDevice on(p.dev);
                     size_t fb = 0, tb = 0;

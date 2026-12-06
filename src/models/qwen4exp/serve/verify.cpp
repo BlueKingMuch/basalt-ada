@@ -175,6 +175,7 @@ int QfnEngine::init_verify() {
     ver.set_route_tail_skip(o.route.tail_skip);
     ver.set_route_prior(o.route.prior);
     ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
+    ver.set_elastic_experts(xcache.segmented());
     ver.set_solo_max_t(solo_max_t);
     if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)

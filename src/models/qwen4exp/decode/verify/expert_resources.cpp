@@ -117,7 +117,7 @@ bool Verifier::dm_init(std::string& err) {
     const auto& lay = basalt::kernels::cpu::expert_layout();
     const char* why = nullptr;
     if (!lay.native) why = "the experts are not a native pack";
-    else if (all_resident_) why = "every expert is resident";
+    else if (all_resident_ && !elastic_experts_) why = "every expert is resident";
     else if (hits_.h_res == nullptr) why = "no host residency table";
     else if ((int64_t) std::min(max_t_, kVerifyDmMaxT) * ss_->k > kDmCap) why = "the window is too large";   // (a batch window of more rows than a segment runs the host-planned tail)
     for (int64_t l = 0; why == nullptr && l < g.n_layers; ++l) {

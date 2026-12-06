@@ -15,7 +15,10 @@ int main() {
     check(kv_has_batch_kernels("int8", 1024), "a resident-budget int8 runs shared windows");
     check(kv_has_batch_kernels("fp16", 0), "a resident fp16 runs shared windows");
     check(!kv_has_batch_kernels("fp16", 1024), "a streamed fp16 takes turns");
-    for (const char* kv : {"q4_0", "nvfp4", "k8v4", "k8v5"}) check(!kv_has_batch_kernels(kv, 0), "a format without segment attention takes turns");
+    for (const char* kv : {"q4_0", "nvfp4", "k8v4", "k8v5"}) {
+        check(kv_has_batch_kernels(kv, 0), "a resident compact format runs shared windows");
+        check(!kv_has_batch_kernels(kv, 1024), "a streamed compact format takes turns");
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

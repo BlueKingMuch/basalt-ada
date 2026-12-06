@@ -401,21 +401,47 @@ public:
     }
 
     bool park_idle_engine(std::string&) override {
-        const auto cand = idle_slots(-1, /*any=*/false);
-        if (cand.empty()) return false;
         const auto slots_now = [&]() -> int64_t {
             const auto cards = sessions_[0]->experts_by_card();
             return cards.empty() ? -1 : cards[0].slots;
         };
-        const int64_t before = slots_now();
-        for (const auto& it : cand) {
-            if (park_idle_slot(it.second)) {
-                const int64_t after = slots_now();
-                if (before >= 0 && after >= 0)
-                    basalt::log::info("basalt serve", "idle: the expert cache %lld -> %lld slots",
-                                      (long long) before, (long long) after);
-                kv_ceiling_note();
-                return true;
+        const auto cand = idle_slots(-1, /*any=*/false);
+        if (!cand.empty()) {
+            const int64_t before = slots_now();
+            for (const auto& it : cand) {
+                if (park_idle_slot(it.second)) {
+                    const int64_t after = slots_now();
+                    if (before >= 0 && after >= 0)
+                        basalt::log::info("basalt serve", "idle: the expert cache %lld -> %lld slots",
+                                          (long long) before, (long long) after);
+                    kv_ceiling_note();
+                    return true;
+                }
+            }
+        }
+        // Pool-backed elastic KV: if the expert cache is below full capacity while multiple
+        // conversations sit idle, proactively park finished secondary slots (keeping the newest main slot hot)
+        // once they have been idle >= 0.9 s so all 10,240 experts return to VRAM before the next turn arrives.
+        if (!sessions_.empty() && sessions_[0]->kv_room_wanted(0) > 0) {
+            const auto idle = pool_idle(-1, true);
+            if (idle.size() > 1) {
+                const auto now = Clock::now();
+                for (size_t i = 0; i + 1 < idle.size(); ++i) {
+                    const int id = idle[i].second;
+                    const auto idle_at = id >= 0 ? bs[(size_t) id].idle_at : solo_idle_at;
+                    if (idle_at.time_since_epoch().count() > 0 &&
+                        std::chrono::duration<double>(now - idle_at).count() < 0.9)
+                        continue;
+                    const int64_t before = slots_now();
+                    pool_park(id);
+                    sessions_[0]->kv_room_take();
+                    const int64_t after = slots_now();
+                    if (before >= 0 && after >= 0 && after != before)
+                        basalt::log::info("basalt serve", "idle: the expert cache %lld -> %lld slots",
+                                          (long long) before, (long long) after);
+                    kv_ceiling_note();
+                    return true;
+                }
             }
         }
         return false;
@@ -746,9 +772,19 @@ public:
         const auto idle = pool_idle(b, solo);
         if (idle.empty()) return false;
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
+        const auto now = Clock::now();
         int parked = 0;
         for (const auto& it : idle) {
-            if (s.kv_room_wanted(positions) == 0) break;
+            const uint64_t want_all = s.kv_room_wanted(positions);
+            if (want_all == 0) break;
+            const uint64_t want_cache = sessions_[0]->kv_room_wanted(0);
+            const bool only_cache_regrow = (want_all <= want_cache);
+            if (only_cache_regrow) {
+                const auto idle_at = it.second >= 0 ? bs[(size_t) it.second].idle_at : solo_idle_at;
+                if (idle_at.time_since_epoch().count() > 0 &&
+                    std::chrono::duration<double>(now - idle_at).count() < 0.9)
+                    continue;
+            }
             pool_park(it.second);
             ++parked;
         }
@@ -1660,6 +1696,7 @@ bool SessionRequest::yield_admission() {
     sb.partial_from0 = read_from == 0 || resumed_from0;
     sb.checks = runtime_.checks;
     sb.idle_busy = runtime_.busy_now();
+    sb.idle_at = Clock::now();
     yielded_at = at;
     yielded_slot = b;
     cancelled = true;

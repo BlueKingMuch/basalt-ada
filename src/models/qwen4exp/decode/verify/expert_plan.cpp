@@ -181,7 +181,7 @@ bool Verifier::dm_sync(std::string& err) {
 unsigned int* Verifier::landed_words() const { return dm_ != nullptr && dm_->landed_pin != nullptr ? dm_->landed : nullptr; }
 
 bool Verifier::landed_ok() const {
-    if (landed_words() == nullptr || !landed_glue_) return false;
+    if (ar_on() || landed_words() == nullptr || !landed_glue_) return false;
     for (int t = 1; t <= solo_max_t(); ++t)
         if ((ar_off_ ? exec_nr_[t] : exec_[t]) == nullptr) return false;
     if (device_ < 0 || device_ >= 64) return false;

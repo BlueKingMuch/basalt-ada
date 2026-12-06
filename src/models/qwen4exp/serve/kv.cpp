@@ -282,6 +282,25 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     const int64_t headroom = pool_headroom();
     // (signed: below the reserve and the headroom the shrink frees the shortfall as well as the grow)
     int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
+    if (add > room) {
+        bool freed_own = false;
+        for (PfPart& p : pf_parts) {
+            if (p.own != nullptr && p.lent.empty()) {
+                const basalt::core::OnDevice on(p.dev);
+                (void) cudaDeviceSynchronize();
+                (void) cudaFree(p.own);
+                p.own = nullptr;
+                p.own_bytes = 0;
+                p.own_now = false;
+                p.first_now = -1;
+                freed_own = true;
+            }
+        }
+        if (freed_own) {
+            basalt::core::gpu_mem_info(&free_b, &total_b);
+            room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - headroom;
+        }
+    }
     if (!shrink && add > room) { e.clear(); return false; }
     // new cells map beside the work in flight; only a cache that gives its tail waits for it (the exchanges write the tail)
     if (add > room && xcache.segmented() && !kv_drain(e)) return false;

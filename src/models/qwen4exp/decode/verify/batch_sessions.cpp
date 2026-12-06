@@ -67,13 +67,16 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         for (int64_t m = 0; m < l; ++m) qi += is_qsa_layer(*g_, m) ? 1 : 0;
         for (SessionState* x : slots) {
             const QsaState& st = x->qsa_states[qi];
-            if (st.kv_mode > 1 || st.kv_rot || st.kv_hybrid || st.kv_k8v5 || st.kv_q4) {
-                err = "verify: batch windows need INT8 K/V without rotation, resident or streamed (--kv int8)";
+            if (st.kv_mode > 1) {
+                err = "verify: batch windows do not support ring KV mode";
                 return false;
             }
-            // FP16 is supported by the batch chain only resident: the streamed resolve copies INT8 pools.
             if (!st.kv_int8 && st.kv_mode != 0) {
-                err = "verify: a batch window's FP16 K/V must be resident (drop --kv-resident)";
+                err = "verify: non-INT8 batch windows require resident K/V (drop --kv-resident)";
+                return false;
+            }
+            if (st.kv_rot && !st.kv_k8v5 && !st.kv_q4) {
+                err = "verify: rotated INT8 K/V has no segmented batch kernel";
                 return false;
             }
             if (st.kv_int8 && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
@@ -117,7 +120,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 const QsaState& st = slots[(size_t) i]->qsa_states[qi];
                 QsaSegSlot& e = hs[(size_t) i];
                 e.k_pool = st.k_pool; e.v_pool = st.v_pool; e.k_q = st.k_q; e.v_q = st.v_q;
-                e.k_scale = st.k_scale; e.v_scale = st.v_scale; e.page_table = st.page_table; e.host = st.host;
+                e.k_scale = st.k_scale; e.v_scale = st.v_scale;
+                e.k_q4 = st.k_q4; e.v_q4 = st.v_q4; e.k_q80 = st.k_q80; e.v_q51 = st.v_q51; e.kv_fp4 = st.kv_fp4;
+                e.page_table = st.page_table; e.host = st.host;
                 if (st.kv_mode == 1) e.map = st.map;   // a resident slot keeps the null map the resolve skips
                 e.tail = st.idx_tail; e.dead = st.idx_dead; e.pooled = st.idx_pooled;
                 e.tail_snap = tail_snap_b_ + ((size_t) i * nQ + qi) * TS;

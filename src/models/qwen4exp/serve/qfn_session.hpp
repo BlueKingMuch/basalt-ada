@@ -14,7 +14,13 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
-    int prefill_window_rows() const override { return 0; }
+    int prefill_window_rows() const override {
+        return (!e_.solo() && !e_.turns && e_.stages.empty())
+                   ? (int) std::min<int64_t>(4096, std::max<int64_t>(256, e_.o.prefill_chunk))
+                   : 0;
+    }
+    int prefill_alone_rows() const override { return 0; }
+    int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
     int round_rows(int slots) const override;

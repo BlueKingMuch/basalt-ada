@@ -18,6 +18,8 @@ public:
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
     /// The prompt is read: every lent slot gets its expert back and the memory of its own goes.
     bool finish(std::string& e);
+    /// Return any cache-slot loans held by an interleaved prompt chunk before decode windows run.
+    bool refill(std::string& e);
 
     struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
 
@@ -26,7 +28,6 @@ private:
     bool refill_wait(PfPart& p, std::string& e);
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);
-    bool refill(std::string& e);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);

@@ -37,14 +37,17 @@ void QfnSession::reset() {
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
 int QfnSession::round_rows(int slots) const {
     if (e_.ver.all_resident_on()) {
-        const int ar_cap = (int) basalt::core::exp_flag("qfn_ar_batch_rows", 16);
+        const int ar_cap = (int) basalt::core::exp_flag("qfn_ar_batch_rows", 20);
         return std::min(batch_rows(), std::max(slots, ar_cap));
     }
     return std::min(batch_rows(), std::max(slots, basalt::kernels::kVerifyDmMaxT));
 }
 
 bool QfnSession::measured_rounds() const {
-    return basalt::core::exp_flag("qfn_ar_measured", e_.ver.all_resident_on() ? 0 : 1) != 0;
+    const bool keep_spec = e_.ver.all_resident_on() ||
+                           (e_.ver.dm_active() && e_.xcache.full_slots() > 0 &&
+                            e_.xcache.slots() * 10 >= e_.xcache.full_slots() * 8);
+    return basalt::core::exp_flag("qfn_ar_measured", keep_spec ? 0 : 1) != 0;
 }
 
 int QfnSession::short_spec_cap(int cap) const {
@@ -202,10 +205,10 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                 rq.a = s.kept_ - 1;
                 if (rt.mtp.is_dflash2()) {
                     if (count >= 4) {
-                        rq.want_drafts = std::min(want, 4);
+                        rq.want_drafts = std::min(want, rt.ver.all_resident_on() ? 5 : 4);
                     } else if (count >= 2) {
                         rq.want_drafts =
-                            (s.cum_.th() < basalt::core::draft_cum_base() * 0.88f) ? want : std::min(want, rt.ver.all_resident_on() ? 5 : 4);
+                            (s.cum_.th() < basalt::core::draft_cum_base() * 0.88f) ? want : std::min(want, rt.ver.all_resident_on() ? 6 : 4);
                     } else {
                         rq.want_drafts = want;
                     }
@@ -292,7 +295,7 @@ int QfnSession::own_window(const float* chance, int n) const {
     int T = 1;
     float th = solo_now() ? e_.solo_cum_.th() : cum_.th();
     const bool is_df2 = cum_.df2 || e_.mtp.is_dflash2();
-    if (is_df2 && e_.ver.all_resident_on() && !e_.solo() && e_.slots_running_ > 1) th *= 0.82f;
+    if (is_df2 && e_.ver.all_resident_on() && !e_.solo() && e_.slots_running_ > 1) th *= 0.78f;
     while (T < e_.S_mtp && T - 1 < n &&
            (is_df2 ? basalt::core::draft_keep_df2(chance, T - 1, th)
                    : basalt::core::draft_keep(chance, T - 1, th)))

@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/kernels/kv_fp4.cuh"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/kernels/packed_byte.hpp"
@@ -62,11 +63,11 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         default: q4_flash::qsa_dec_attn(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, merge_after);
     }
 }
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full, float* attn_gated, void* xq) {
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full, float* attn_gated, void* xq) {
     switch (shape_index()) {
-        case kMoeShape: q4_moe::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq); break;
-        case kA3bShape: q4_moe::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq); break;
-        default: q4_flash::qsa_dec_attn_seg(q, t, int8, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq);
+        case kMoeShape: q4_moe::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq); break;
+        case kA3bShape: q4_moe::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq); break;
+        default: q4_flash::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq);
     }
 }
 

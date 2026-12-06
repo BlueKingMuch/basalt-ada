@@ -8,6 +8,8 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -442,6 +444,150 @@ int main(int argc, char** argv) {
                     "(%d layers) %6.1f -> %6.1f   (per-segment launches -> one segment launch)\n",
                     nseg, R, kv_s, kv_g, sc_s, sc_g, at_s, at_g, NL, cm_s, cm_g);
     }
+    // ---- compact KV parity: k8v5 (mode 7), k8v4 (mode 3), q4_0 (mode 5)
+    for (int cmode : {7, 3, 5}) {
+        const char* mname = cmode == 7 ? "k8v5" : cmode == 3 ? "k8v4" : "q4_0";
+        const bool rot_q = (cmode == 7 || cmode == 5);
+        const size_t q4_bytes = ROWS * (size_t) (HD / 32) * 18;
+        const size_t k80_bytes = ROWS * k::kv8_key_bytes(HD);
+        const size_t v51_bytes = ROWS * k::kv8_value_bytes(HD);
+        struct CSlot {
+            uint8_t *kq4 = nullptr, *vq4 = nullptr, *kq80 = nullptr, *vq51 = nullptr;
+            int8_t* kq = nullptr;
+            uint16_t* ks = nullptr;
+        };
+        std::vector<CSlot> ca(NSLOT), cb(NSLOT);
+        std::vector<k::QsaSegSlot> hseg(NSLOT);
+        for (int i = 0; i < NSLOT; ++i) {
+            ca[i].kq = dalloc<int8_t>(ROWS * HD); cb[i].kq = dalloc<int8_t>(ROWS * HD);
+            ca[i].ks = dalloc<uint16_t>(ROWS * HD / 64); cb[i].ks = dalloc<uint16_t>(ROWS * HD / 64);
+            ca[i].kq4 = dalloc<uint8_t>(q4_bytes); cb[i].kq4 = dalloc<uint8_t>(q4_bytes);
+            ca[i].vq4 = dalloc<uint8_t>(q4_bytes); cb[i].vq4 = dalloc<uint8_t>(q4_bytes);
+            ca[i].kq80 = dalloc<uint8_t>(k80_bytes); cb[i].kq80 = dalloc<uint8_t>(k80_bytes);
+            ca[i].vq51 = dalloc<uint8_t>(v51_bytes); cb[i].vq51 = dalloc<uint8_t>(v51_bytes);
+            // Seed resident page table (all pages valid, mode 0) and initial random blocks
+            std::vector<int32_t> tb(PAGES);
+            std::iota(tb.begin(), tb.end(), 0);
+            up(A[0][i].table, tb);
+            up(B[0][i].table, tb);
+            std::vector<float> fk(ROWS * HD), fv(ROWS * HD);
+            for (auto& v : fk) v = nd(rng) * 0.6f;
+            for (auto& v : fv) v = nd(rng) * 0.6f;
+            float *dk = dalloc<float>(ROWS * HD), *dv = dalloc<float>(ROWS * HD);
+            up(dk, fk); up(dv, fv);
+            if (cmode == 7) {
+                k::kv_append_k8v5(ca[i].kq80, ca[i].vq51, A[0][i].table, 0, MAX_CELLS, dk, dv, S_, cs);
+                cpy(cb[i].kq80, ca[i].kq80, k80_bytes);
+                cpy(cb[i].vq51, ca[i].vq51, v51_bytes);
+            } else if (cmode == 5) {
+                k::kv_append_q4(ca[i].kq4, ca[i].vq4, A[0][i].table, 0, MAX_CELLS, dk, dv, S_, cs);
+                cpy(cb[i].kq4, ca[i].kq4, q4_bytes);
+                cpy(cb[i].vq4, ca[i].vq4, q4_bytes);
+            } else {
+                cpy(ca[i].kq, A[0][i].kq, ROWS * HD); cpy(cb[i].kq, ca[i].kq, ROWS * HD);
+                cpy(ca[i].ks, A[0][i].ks, ROWS * HD / 64); cpy(cb[i].ks, ca[i].ks, ROWS * HD / 64);
+                k::kv_append_q4(ca[i].vq4, ca[i].vq4, A[0][i].table, 0, MAX_CELLS, dv, dv, S_, cs);
+                cpy(cb[i].vq4, ca[i].vq4, q4_bytes);
+            }
+            cudaFree(dk); cudaFree(dv);
+            k::QsaSegSlot sg = seg_slot(B[0][i]);
+            sg.k_pool = sg.v_pool = nullptr;
+            sg.k_q = sg.v_q = nullptr; sg.k_scale = sg.v_scale = nullptr;
+            sg.host = k::KvHostPools{};
+            if (cmode == 7) { sg.k_q80 = cb[i].kq80; sg.v_q51 = cb[i].vq51; }
+            else if (cmode == 5) { sg.k_q4 = cb[i].kq4; sg.v_q4 = cb[i].vq4; }
+            else { sg.k_q = cb[i].kq; sg.k_scale = cb[i].ks; sg.v_q4 = cb[i].vq4; }
+            hseg[i] = sg;
+        }
+        k::QsaSegSlot* d_cslots = dalloc<k::QsaSegSlot>(NSLOT);
+        up(d_cslots, hseg);
+        float* attn_ref = dalloc<float>((size_t) MAXROWS * NH * HD);
+        size_t ctot = 0, rtot = 0;
+        std::vector<int> pos0 = {0, 17, 512, 2047, 2051, 3333, 4096, 5100};
+        for (int wi = 0; wi < 16; ++wi) {
+            Window w;
+            w.S = 4;
+            std::vector<int> order(NSLOT);
+            std::iota(order.begin(), order.end(), 0);
+            std::shuffle(order.begin(), order.end(), rng);
+            int R = 0;
+            for (int j = 0; j < w.S; ++j) {
+                w.slot[j] = order[j];
+                w.first[j] = R;
+                w.len[j] = 1 + (int) (rng() % 4);
+                R += w.len[j];
+            }
+            w.R = R;
+            stage(w, pos0, false);
+            for (Out& o : O) { cpy(o.kcur, kcur0, (size_t) R * NKV * HD); cpy(o.qidx, qidx0, (size_t) R * IQ * ID); }
+            // Solo per-segment vs Segmented batch AND vs qsa_decode_attn_batch reference!
+            for (int j = 0; j < w.S; ++j) {
+                const int sl = w.slot[j], f = w.first[j], n = w.len[j];
+                k::QsaDecKvPost a = kv_args(O[0], true, f);
+                a.page_table = A[0][sl].table;
+                a.tail = A[0][sl].tail; a.dead = A[0][sl].dead; a.pooled = A[0][sl].pooled;
+                a.block_pos = A[0][sl].bpos; a.tail_snap = A[0][sl].snap;
+                if (cmode == 7) { a.k_q80 = ca[sl].kq80; a.v_q51 = ca[sl].vq51; }
+                else if (cmode == 5) { a.k_q4 = ca[sl].kq4; a.v_q4 = ca[sl].vq4; }
+                else { a.k_q = ca[sl].kq; a.k_scale = ca[sl].ks; a.v_q4 = ca[sl].vq4; }
+                k::qsa_dec_kv_post(a, n, S_, sc, cs);
+                k::QsaDecQPost qa = q_args(O[0], f);
+                qa.rot = rot_q;
+                k::qsa_dec_q_post(qa, n, S_, sc, cs);
+                k::qsa_block_scores(A[0][sl].pooled, A[0][sl].dead, O[0].qidx + (size_t) f * IQ * ID,
+                                    steps + f * k::kStepCount, n, MAXB, S_, O[0].scores + (size_t) f * MAXB, cs);
+                k::qsa_block_topk(O[0].scores + (size_t) f * MAXB, steps + f * k::kStepCount, n, MAXB, cap, S_,
+                                  O[0].ids + (size_t) f * cap, cs);
+                k::QsaAttnPools p{};
+                p.page_table = A[0][sl].table;
+                if (cmode == 7) { p.k_q80 = ca[sl].kq80; p.v_q51 = ca[sl].vq51; }
+                else if (cmode == 5) { p.k_q4 = ca[sl].kq4; p.v_q4 = ca[sl].vq4; }
+                else { p.k_q = ca[sl].kq; p.k_scale = ca[sl].ks; p.v_q4 = ca[sl].vq4; }
+                k::qsa_dec_attn(O[0].qcur + (size_t) f * NH * HD, p, O[0].ids + (size_t) f * cap,
+                                steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f,
+                                O[0].attn + (size_t) f * NH * HD, n, cs);
+                k::qsa_decode_attn_batch(O[0].qcur + (size_t) f * NH * HD, p, O[0].ids + (size_t) f * cap,
+                                         steps + f * k::kStepCount, cap, S_, O[0].scratch + sf * f,
+                                         attn_ref + (size_t) f * NH * HD, n, cs);
+            }
+            k::QsaSegTable ct{d_cslots, d_rows, d_segs, w.R, std::min(w.R, NSLOT)};
+            k::qsa_dec_kv_post_seg(kv_args(O[1], true, 0), ct, w.R, S_, sc, true, cs);
+            k::QsaDecQPost qseg = q_args(O[1], 0);
+            qseg.rot = rot_q;
+            k::qsa_dec_q_post(qseg, w.R, S_, sc, cs);
+            k::qsa_block_scores_seg(ct, O[1].qidx, steps, w.R, MAXB, S_, O[1].scores, cs);
+            k::qsa_block_topk(O[1].scores, steps, w.R, MAXB, cap, S_, O[1].ids, cs);
+            k::qsa_dec_attn_seg(O[1].qcur, ct, cmode, O[1].ids, steps, cap, S_, O[1].scratch, O[1].attn, w.R, cs);
+            ck(cudaStreamSynchronize(cs), "sync compact");
+            cmp("compact kcur", bad(O[0].kcur, O[1].kcur, (size_t) R * NKV * HD), ctot);
+            cmp("compact qcur", bad(O[0].qcur, O[1].qcur, (size_t) R * NH * HD), ctot);
+            cmp("compact attn (solo vs seg)", bad(O[0].attn, O[1].attn, (size_t) R * NH * HD), ctot);
+            // Also check max abs diff vs reference qsa_decode_attn_batch!
+            const auto ha = down(O[1].attn, (size_t) R * NH * HD);
+            const auto hr = down(attn_ref, (size_t) R * NH * HD);
+            for (size_t idx = 0; idx < ha.size(); ++idx) {
+                if (std::fabs(ha[idx] - hr[idx]) > 1e-5f) ++rtot;
+            }
+            for (int j = 0; j < w.S; ++j) pos0[w.slot[j]] = (pos0[w.slot[j]] + w.len[j]) % (MAX_CELLS - 32);
+        }
+        for (int i = 0; i < NSLOT; ++i) {
+            if (cmode == 7) {
+                cmp("k8v5 k_q80", bad(ca[i].kq80, cb[i].kq80, k80_bytes), ctot);
+                cmp("k8v5 v_q51", bad(ca[i].vq51, cb[i].vq51, v51_bytes), ctot);
+            } else if (cmode == 5) {
+                cmp("q4 k_q4", bad(ca[i].kq4, cb[i].kq4, q4_bytes), ctot);
+                cmp("q4 v_q4", bad(ca[i].vq4, cb[i].vq4, q4_bytes), ctot);
+            } else {
+                cmp("k8v4 k_q", bad(ca[i].kq, cb[i].kq, ROWS * HD), ctot);
+                cmp("k8v4 k_scale", bad(ca[i].ks, cb[i].ks, ROWS * HD / 64), ctot);
+                cmp("k8v4 v_q4", bad(ca[i].vq4, cb[i].vq4, q4_bytes), ctot);
+            }
+        }
+        if (ctot || rtot) ++g_fail;
+        std::printf("compact %-22s S 4, 16 windows: solo==seg %s, seg==ref(1e-5) %s\n", mname,
+                    ctot ? "FAIL" : "bitwise", rtot ? "FAIL" : "exact");
+    }
+
     std::printf("%s\n", g_fail ? "qsa_seg_parity: FAIL" : "qsa_seg_parity: OK (bitwise)");
     return g_fail ? 1 : 0;
 }

@@ -77,13 +77,22 @@ __device__ __forceinline__ void cp_async8(void* smem, const void* gmem) {
 }
 __device__ __forceinline__ void cp_async_wait_all() { asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::); }
 
-// Shared chunk rows hold the pool's fp16, int8 or packed Q4_0 data. Only int8 stages separate scales.
+// Shared chunk rows hold the pool's fp16, int8, hybrid K8V4, Q4_0/NVFP4 or K8V5 data.
 template <int KV_MODE> struct ChunkSmem {
     static constexpr int Q4_ROW = (HD / QK4_0) * sizeof(block_q4_0);
-    static constexpr int ROW = KV_MODE == 0 ? HD * 2 : (KV_MODE == 5 || KV_MODE == 6) ? Q4_ROW : HD;
-    static constexpr int NS = (KV_MODE == 5 || KV_MODE == 6) ? 1 : NSC;
-    alignas(16) unsigned char k[CHUNK][ROW];
-    alignas(16) unsigned char v[CHUNK][ROW];
+    static constexpr int K80_ROW = (HD / K8V5_BLOCK) * sizeof(block_q8_0_kv);
+    static constexpr int Q51_ROW = (HD / K8V5_BLOCK) * sizeof(block_q5_1_kv);
+    static constexpr int KROW = KV_MODE == 0 ? HD * 2
+                              : (KV_MODE == 5 || KV_MODE == 6) ? Q4_ROW
+                              : KV_MODE == 7 ? K80_ROW
+                              : HD;
+    static constexpr int VROW = KV_MODE == 0 ? HD * 2
+                              : (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) ? Q4_ROW
+                              : KV_MODE == 7 ? Q51_ROW
+                              : HD;
+    static constexpr int NS = (KV_MODE == 1 || KV_MODE == 3) ? NSC : 1;
+    alignas(16) unsigned char k[CHUNK][KROW];
+    alignas(16) unsigned char v[CHUNK][VROW];
     alignas(16) uint16_t ks[CHUNK][NS];
     alignas(16) uint16_t vs[CHUNK][NS];
     float sp[G][CHUNK];        // scores
@@ -142,6 +151,16 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int
                 out[j] = (float) (nibble - 8) * sc;
             }
         }
+    } else if constexpr (KV_MODE == 7) {
+        const block_q8_0_kv* blk = reinterpret_cast<const block_q8_0_kv*>(sm.k[c]) + (d0 / K8V5_BLOCK);
+        const float sc = __half2float(__ushort_as_half(blk->d));
+        const uint16_t* q2 = reinterpret_cast<const uint16_t*>(&blk->qs[d0 % K8V5_BLOCK]);
+#pragma unroll
+        for (int m = 0; m < 4; ++m) {
+            const uint16_t w = q2[m];
+            out[2 * m] = (float) (int8_t) (w & 0xffu) * sc;
+            out[2 * m + 1] = (float) (int8_t) (w >> 8) * sc;
+        }
     } else {
         const float sc = __half2float(__ushort_as_half(sm.ks[c][d0 / KV_Q8_GROUP]));
         const uint2 raw = *reinterpret_cast<const uint2*>(&sm.k[c][d0]);
@@ -154,8 +173,10 @@ __device__ __forceinline__ void k8_from(const ChunkSmem<KV_MODE>& sm, int c, int
 template <int KV_MODE, bool SEG>
 __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int kvh, int qi, ChunkSmem<KV_MODE>& sm) {
     const QsaAttnPools pools = SEG ? a.tab.slots[a.tab.rows[qi].slot].pools() : a.p;
-    constexpr int ROW = ChunkSmem<KV_MODE>::ROW;
-    constexpr int PER = ROW / 16;
+    constexpr int KROW = ChunkSmem<KV_MODE>::KROW;
+    constexpr int VROW = ChunkSmem<KV_MODE>::VROW;
+    constexpr int KPER = KROW / 16;
+    constexpr int VPER = VROW / 16;
     const float* q = a.q + (size_t) qi * (size_t) (a.n_kv_heads * G) * HD;
     const int32_t* ids = a.ids + (size_t) qi * (size_t) a.cap;
     const int32_t* step = a.steps + (size_t) qi * kStepCount;
@@ -191,19 +212,35 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     {
         const unsigned char* kb = KV_MODE == 0 ? (const unsigned char*) pools.k_pool
                                : (KV_MODE == 5 || KV_MODE == 6) ? (const unsigned char*) pools.k_q4
-                                                                : (const unsigned char*) pools.k_q;
+                               : KV_MODE == 7 ? (const unsigned char*) pools.k_q80
+                                              : (const unsigned char*) pools.k_q;
         const unsigned char* vb = KV_MODE == 0 ? (const unsigned char*) pools.v_pool
-                               : (KV_MODE == 5 || KV_MODE == 6) ? (const unsigned char*) pools.v_q4
-                                                                : (const unsigned char*) pools.v_q;
-        for (int i = t; i < CHUNK * PER; i += THREADS) {
-            const int c = i / PER, j = i % PER;
-            const long long r = sm.row[c];
-            if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
-                *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
-                continue;
+                               : (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) ? (const unsigned char*) pools.v_q4
+                               : KV_MODE == 7 ? (const unsigned char*) pools.v_q51
+                                              : (const unsigned char*) pools.v_q;
+        if constexpr (KPER == VPER) {
+            for (int i = t; i < CHUNK * KPER; i += THREADS) {
+                const int c = i / KPER, j = i % KPER;
+                const long long r = sm.row[c];
+                if (r < 0) {   // a masked or missing cell's values are zero, so the value loop needs no branch
+                    *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
+                    continue;
+                }
+                cp_async16(&sm.k[c][j * 16], kb + r * KROW + j * 16);
+                cp_async16(&sm.v[c][j * 16], vb + r * VROW + j * 16);
             }
-            cp_async16(&sm.k[c][j * 16], kb + r * ROW + j * 16);
-            cp_async16(&sm.v[c][j * 16], vb + r * ROW + j * 16);
+        } else {
+            for (int i = t; i < CHUNK * KPER; i += THREADS) {
+                const int c = i / KPER, j = i % KPER;
+                const long long r = sm.row[c];
+                if (r >= 0) cp_async16(&sm.k[c][j * 16], kb + r * KROW + j * 16);
+            }
+            for (int i = t; i < CHUNK * VPER; i += THREADS) {
+                const int c = i / VPER, j = i % VPER;
+                const long long r = sm.row[c];
+                if (r < 0) *reinterpret_cast<uint4*>(&sm.v[c][j * 16]) = make_uint4(0, 0, 0, 0);
+                else cp_async16(&sm.v[c][j * 16], vb + r * VROW + j * 16);
+            }
         }
         if constexpr (KV_MODE == 1) {
             if (t < 2 * CHUNK) {
@@ -215,6 +252,11 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
                 } else if (t >= CHUNK) {
                     *reinterpret_cast<uint2*>(&sm.vs[c][0]) = make_uint2(0, 0);
                 }
+            }
+        } else if constexpr (KV_MODE == 3) {
+            if (t < CHUNK) {
+                const long long r = sm.row[t];
+                if (r >= 0) cp_async8(&sm.ks[t][0], pools.k_scale + r * NSC);
             }
         }
     }
@@ -291,7 +333,8 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
     // A Q4_0 thread reads both nibbles of the same byte.
     if (t >= HD / 2) return;
     constexpr int Q4_BYTES = QK4_0 / 2;
-    const int d = (KV_MODE == 5 || KV_MODE == 6) ? (t / Q4_BYTES) * QK4_0 + t % Q4_BYTES : 2 * t;
+    constexpr bool BLOCK32_V = (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6 || KV_MODE == 7);
+    const int d = BLOCK32_V ? (t / Q4_BYTES) * QK4_0 + t % Q4_BYTES : 2 * t;
     float acc[G][2];
 #pragma unroll
     for (int i = 0; i < G; ++i) acc[i][0] = acc[i][1] = 0.0f;
@@ -301,7 +344,17 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
         if constexpr (KV_MODE == 0) {
             const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&sm.v[c][t * 4]));
             v0 = f.x; v1 = f.y;
-        } else if constexpr (KV_MODE == 5 || KV_MODE == 6) {
+        } else if constexpr (KV_MODE == 7) {
+            const block_q5_1_kv* blk = reinterpret_cast<const block_q5_1_kv*>(sm.v[c]) + (t / Q4_BYTES);
+            const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&blk->d));
+            const uint32_t qh = *reinterpret_cast<const uint32_t*>(blk->qh);
+            const int e = t % Q4_BYTES;
+            const uint8_t bits = blk->qs[e];
+            const int code0 = (int) (bits & 15u) | (int) (((qh >> e) & 1u) << 4);
+            const int code1 = (int) (bits >> 4) | (int) (((qh >> (e + 16)) & 1u) << 4);
+            v0 = fmaf(dm.x, (float) code0, dm.y);
+            v1 = fmaf(dm.x, (float) code1, dm.y);
+        } else if constexpr (KV_MODE == 3 || KV_MODE == 5 || KV_MODE == 6) {
             const auto* block = sm.v[c] + (t / Q4_BYTES) * sizeof(block_q4_0);
             const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(block);
             const uint8_t bits = block[sizeof(uint16_t) + t % Q4_BYTES];
@@ -341,7 +394,7 @@ __device__ __forceinline__ void attn_chunk_dev(const AttnArgs& a, int chunk, int
 #pragma unroll
     for (int i = 0; i < G; ++i) {
         float* out = &part_acc[((size_t) slot * G + i) * HD + d];
-        if constexpr (KV_MODE == 5 || KV_MODE == 6) {
+        if constexpr (BLOCK32_V) {
             out[0] = acc[i][0];
             out[Q4_BYTES] = acc[i][1];
         } else {
@@ -719,7 +772,7 @@ __global__ void __launch_bounds__(THREADS) draft_merge(AttnArgs a) {
 // the int8 rows' block is small enough for two per multiprocessor: a decode window's chunk blocks (3 queries x 2 KV heads x
 // 33 chunks) then all run at once
 template <int KV_MODE, bool SEG>
-__global__ void __launch_bounds__(THREADS, KV_MODE == 1 ? 2 : 1) attn_chunk_v2(AttnArgs a) {
+__global__ void __launch_bounds__(THREADS, (KV_MODE == 1 || KV_MODE == 3 || KV_MODE == 7) ? 2 : 1) attn_chunk_v2(AttnArgs a) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     pdl_launch_dependents();
     pdl_wait();
@@ -735,6 +788,10 @@ __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
 
 bool a16(const void* p) { return ((uintptr_t) p & 15) == 0; }
 int kv_mode_of(const QsaAttnPools& p) {
+    if (p.k_q80 != nullptr || p.v_q51 != nullptr)   // --kv k8v5: rotated Q8_0 K + Q5_1 V (mode 7)
+        return (p.k_q80 != nullptr && p.v_q51 != nullptr && a16(p.k_q80) && a16(p.v_q51)) ? 7 : -1;
+    if (p.k_q != nullptr && p.v_q4 != nullptr)      // --kv k8v4: unrotated INT8 K + rotated Q4_0 V (mode 3)
+        return (p.k_scale != nullptr && a16(p.k_q) && a16(p.v_q4) && ((uintptr_t) p.k_scale & 7) == 0) ? 3 : -1;
     if (p.k_q4 != nullptr || p.v_q4 != nullptr)   // --kv q4_0 / nvfp4: packed blocks, staged into the int8 rows (mode 5/6)
         return (p.k_q4 != nullptr && p.v_q4 != nullptr && a16(p.k_q4) && a16(p.v_q4) &&
                 ((uintptr_t) p.k_q4 & 7) == 0) ? (p.kv_fp4 ? 6 : 5) : -1;
@@ -795,7 +852,11 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (mode == 6) {   // NVFP4 stores rotated keys, so the unrotated draft path never uses it.
+    if (mode == 7) {
+        constexpr size_t bytes = sizeof(ChunkSmem<7>);
+        opt_in<7>(attn_chunk_v2<7, false>, bytes);
+        launch_pdl(attn_chunk_v2<7, false>, grid, dim3(THREADS), bytes, st, a);
+    } else if (mode == 6) {   // NVFP4 stores rotated keys, so the unrotated draft path never uses it.
         constexpr size_t bytes = sizeof(ChunkSmem<6>);
         opt_in<6>(attn_chunk_v2<6, false>, bytes);
         launch_pdl(attn_chunk_v2<6, false>, grid, dim3(THREADS), bytes, st, a);
@@ -803,6 +864,10 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         constexpr size_t bytes = sizeof(ChunkSmem<5>);
         opt_in<5>(attn_chunk_v2<5, false>, bytes);
         launch_pdl(attn_chunk_v2<5, false>, grid, dim3(THREADS), bytes, st, a);
+    } else if (mode == 3) {
+        constexpr size_t bytes = sizeof(ChunkSmem<3>);
+        opt_in<3>(attn_chunk_v2<3, false>, bytes);
+        launch_pdl(attn_chunk_v2<3, false>, grid, dim3(THREADS), bytes, st, a);
     } else if (mode == 1 && n_q == 1 && cap >= 8192) {   // the draft layer's wide window (verify's cap is a few thousand cells)
         a.chunk = 0;
         a.n_chunks = max_draft_chunks(cap);
@@ -841,7 +906,7 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
     }
 }
 
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full, float* attn_gated, void* xq) {
     if (n_q <= 0) return;
@@ -862,13 +927,29 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
-    if (int8) {
+    if (kv_mode == 7) {
+        constexpr size_t bytes = sizeof(ChunkSmem<7>);
+        opt_in<17>(attn_chunk_v2<7, true>, bytes);
+        launch_pdl(attn_chunk_v2<7, true>, grid, dim3(THREADS), bytes, st, a);
+    } else if (kv_mode == 6) {
+        constexpr size_t bytes = sizeof(ChunkSmem<6>);
+        opt_in<16>(attn_chunk_v2<6, true>, bytes);
+        launch_pdl(attn_chunk_v2<6, true>, grid, dim3(THREADS), bytes, st, a);
+    } else if (kv_mode == 5) {
+        constexpr size_t bytes = sizeof(ChunkSmem<5>);
+        opt_in<15>(attn_chunk_v2<5, true>, bytes);
+        launch_pdl(attn_chunk_v2<5, true>, grid, dim3(THREADS), bytes, st, a);
+    } else if (kv_mode == 3) {
+        constexpr size_t bytes = sizeof(ChunkSmem<3>);
+        opt_in<13>(attn_chunk_v2<3, true>, bytes);
+        launch_pdl(attn_chunk_v2<3, true>, grid, dim3(THREADS), bytes, st, a);
+    } else if (kv_mode == 1) {
         constexpr size_t bytes = sizeof(ChunkSmem<1>);
-        opt_in<2>(attn_chunk_v2<1, true>, bytes);
+        opt_in<11>(attn_chunk_v2<1, true>, bytes);
         launch_pdl(attn_chunk_v2<1, true>, grid, dim3(THREADS), bytes, st, a);
     } else {
         constexpr size_t bytes = sizeof(ChunkSmem<0>);
-        opt_in<3>(attn_chunk_v2<0, true>, bytes);
+        opt_in<10>(attn_chunk_v2<0, true>, bytes);
         launch_pdl(attn_chunk_v2<0, true>, grid, dim3(THREADS), bytes, st, a);
     }
     const size_t mbytes = (size_t) (2 * a.n_chunks + WARPS) * sizeof(float);

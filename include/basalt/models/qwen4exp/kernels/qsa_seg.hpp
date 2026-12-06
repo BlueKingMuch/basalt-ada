@@ -44,6 +44,8 @@ struct QsaSegSlot {
     uint16_t *k_pool = nullptr, *v_pool = nullptr;   ///< FP16 pools, or null
     int8_t *k_q = nullptr, *v_q = nullptr;            ///< INT8 codes
     uint16_t *k_scale = nullptr, *v_scale = nullptr;
+    uint8_t *k_q4 = nullptr, *v_q4 = nullptr;         ///< Q4_0 / NVFP4 / K8V4 V blocks
+    uint8_t *k_q80 = nullptr, *v_q51 = nullptr;       ///< K8V5 Q8_0 K + Q5_1 V blocks
     int32_t* page_table = nullptr;
     KvHostPools host;                                 ///< the host copy; all null when resident
     KvStreamMap map;                                  ///< a streamed slot's residency map; null `ctl` when resident
@@ -51,10 +53,12 @@ struct QsaSegSlot {
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0, mrope_off = 0;
+    bool kv_fp4 = false;
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;
         p.k_pool = k_pool; p.v_pool = v_pool; p.k_q = k_q; p.v_q = v_q; p.k_scale = k_scale; p.v_scale = v_scale;
+        p.k_q4 = k_q4; p.v_q4 = v_q4; p.k_q80 = k_q80; p.v_q51 = v_q51; p.kv_fp4 = kv_fp4;
         p.page_table = page_table;
         return p;
     }
@@ -66,7 +70,10 @@ struct QsaSegSlot {
 /// map keeps its own.
 __device__ __forceinline__ QsaSegSlot qsa_slot_global(QsaSegSlot s) {
     s.k_pool = global_ptr(s.k_pool); s.v_pool = global_ptr(s.v_pool); s.k_q = global_ptr(s.k_q); s.v_q = global_ptr(s.v_q);
-    s.k_scale = global_ptr(s.k_scale); s.v_scale = global_ptr(s.v_scale); s.page_table = global_ptr(s.page_table);
+    s.k_scale = global_ptr(s.k_scale); s.v_scale = global_ptr(s.v_scale);
+    s.k_q4 = global_ptr(s.k_q4); s.v_q4 = global_ptr(s.v_q4);
+    s.k_q80 = global_ptr(s.k_q80); s.v_q51 = global_ptr(s.v_q51);
+    s.page_table = global_ptr(s.page_table);
     s.tail = global_ptr(s.tail); s.dead = global_ptr(s.dead); s.pooled = global_ptr(s.pooled);
     s.tail_snap = global_ptr(s.tail_snap); s.block_pos = global_ptr(s.block_pos);
     KvHostPools& h = s.host;
@@ -115,8 +122,8 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream);
 
-/// qsa_dec_attn over rows of different sequences (INT8 pools when `int8`, else FP16). Same outputs and scratch.
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, bool int8, const int32_t* ids, const int32_t* steps,
+/// qsa_dec_attn over rows of different sequences (`kv_mode`: 0=FP16, 1=INT8, 3=K8V4, 5=Q4_0, 6=NVFP4, 7=K8V5).
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr);
 

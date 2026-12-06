@@ -8,7 +8,9 @@ namespace basalt::models::qwen4exp::cli {
 // K/V append. The other formats (rotated 4-bit, K8Vx) have no segment attention kernels: their slots take turns on the
 // verifier's solo windows.
 inline bool kv_has_batch_kernels(const std::string& kv, int kv_resident) {
-    return kv == "int8" || (kv == "fp16" && kv_resident == 0);
+    if (kv == "int8") return true;
+    if (kv_resident != 0) return false;
+    return kv == "fp16" || kv == "k8v5" || kv == "k8v4" || kv == "q4_0" || kv == "nvfp4";
 }
 
 }  // namespace basalt::models::qwen4exp::cli

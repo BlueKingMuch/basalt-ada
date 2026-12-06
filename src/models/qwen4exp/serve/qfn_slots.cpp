@@ -105,13 +105,22 @@ void QfnEngine::room_take() {
 
 uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
-    basalt::core::SessionState& u = slot_state(b);
-    if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) return 0;   // no grow is due (slot_kv_back)
-    const int64_t cells = o.batch > 0 ? slot_cells(u, positions) : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-    const int64_t add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
-    if (add <= 0) return 0;
+    int64_t add = 0;
+    if (positions > 0) {
+        basalt::core::SessionState& u = slot_state(b);
+        if (!(o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u))) {
+            const int64_t cells = o.batch > 0 ? slot_cells(u, positions)
+                                              : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+            add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
+        }
+    }
+    const int64_t missing_cache = (xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes())
+                                      ? (xcache.full_bytes() - xcache.mapped_bytes())
+                                      : 0;
+    const int64_t want = add + missing_cache;
+    if (want <= 0) return 0;
     const int64_t room = room_above_reserve();
-    return add > room ? (uint64_t) (add - room) : 0;
+    return want > room ? (uint64_t) (want - room) : 0;
 }
 
 int64_t QfnEngine::room_above_reserve() const {
@@ -298,7 +307,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
-    if (!df2_flush(e)) return 1;
+    if (!df2_flush(e) || !commit_settle(e) || !ver.wait_commit(e)) return 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));
     basalt::core::SessionState& slot = slot_state(b);
@@ -338,6 +347,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
             }
             mtp.set_prompt_len(last + 1);
             mtp.begin_request(ids, last + 1);
+        } else if (mtp.is_dflash2() && batch_spec && r.pos > 0) {
+            // Interleaved decode windows between prompt chunks may have switched main_store to another slot via solo_enter
+            if (!mtp.copy_store(b, mtp.main_store(), r.pos, e)) return 1;
+            mtp.set_prompt_len(last + 1);
         }
     }
     reading_.insert(b);
@@ -351,7 +364,19 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // a short part (the new message of a chat that continues from a checkpoint, the assistant header) goes through the verify
     // windows, S tokens at a time: the batched path has a high fixed cost per run however few tokens it has, and lends slots it must
     // refill after. A part with picture rows needs the batched path, and so does one read while other slots decode in batch windows.
-    if (self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
+    int64_t short_cap = o.short_read;
+    if (short_cap > 0 && r.n_tokens > short_cap && r.n_tokens <= 512 && pf_parts.size() == 1 && pf_parts[0].first >= 0 &&
+        pf_parts[0].own == nullptr) {
+        size_t free_b = 0, total_b = 0;
+        const uint64_t reserve = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
+        const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *pf_parts[0].ses, 256);
+        if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
+            (uint64_t) free_b < reserve + (128ull << 20) + need)
+            short_cap = 512;
+        else
+            (void) cudaGetLastError();
+    }
+    if (self != nullptr && r.n_tokens <= short_cap && read_windows_ok(r.pos, r.pos + r.n_tokens)) {
         const bool wok = read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e) &&
                          (!mtp_on || !batch_spec || !mtp.is_dflash2() ||
                           mtp.copy_store(mtp.main_store(), b, r.pos + r.n_tokens, e));
@@ -367,6 +392,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     if (own_table) vis_select(b);
     QfnRead rd(*this, &view, ids, last);
     bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+    if (ok) ok = rd.refill(e);
     if (ok && mtp_on && batch_spec && mtp.is_dflash2()) {
         ok = mtp.copy_store(mtp.main_store(), b, r.pos + r.n_tokens, e);
     }

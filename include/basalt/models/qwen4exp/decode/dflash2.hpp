@@ -80,6 +80,7 @@ public:
     bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
     /// The target's head (int8 rows, Q8_0 bit planes, Q6_K vhead, or GGUF blocks the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
+    uint64_t bind_bytes(const NativeHead* head, int64_t n_vocab) const;
     /// A request's prompt: its latest tokens the list lacks take context rows (with a draft vocabulary).
     void note_prompt(const int32_t* ids, int64_t n);
     /// Session ring bounds for new / restored / forked conversations.
@@ -103,6 +104,11 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
+    /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
+    /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
+    /// knows how many it keeps.
+    bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -193,12 +199,16 @@ private:
     };
     static constexpr int kStages = 4;
     Lane lane_[2];
+    int kv_layers(int T) const;
+    void kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const;
     cudaStream_t own_ = nullptr;   // lane 1's stream
+    cudaStream_t early_ = nullptr;   // commit_after's
+    cudaEvent_t early_done_ = nullptr;
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;
-    float *x_ = nullptr, *bh_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *ao_ = nullptr, *tmp_ = nullptr;
-    float *g_ = nullptr, *u_ = nullptr, *h_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
+    float *x_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qo_ = nullptr, *tmp_ = nullptr;
+    float *g_ = nullptr, *u_ = nullptr, *att_scr_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *lp_scr_ = nullptr;
     float* selh_ = nullptr;
     float* mask_x_ = nullptr;   // the mask token's embedding, rows 1 .. block - 1 of every solo draft's input
     bool mask_x_set_ = false;   // mask_x_ holds the bound embedding's rows (load and bind clear it)
@@ -209,6 +219,9 @@ private:
     void* topk_scr_ = nullptr;   // the int8 head's top-k scratch (head_topk.hpp; a pack with the head_i8 section)
     const int8_t* i8_codes_ = nullptr;
     const float* i8_scales_ = nullptr;
+    int8_t* own_i8_codes_ = nullptr;
+    float* own_i8_scales_ = nullptr;
+    bool compact_i8_ = false;
     // the draft vocabulary: position p of the head's list is token map_[p]: the base list, the context rows (a ring), -1 padding
     bool ctx_send(const int32_t* anchors, int n, cudaStream_t s, std::string& err);
     FileRange vocab_;
@@ -219,13 +232,14 @@ private:
     int32_t* h_stage_ = nullptr;        ///< pinned, the context rows' upload staging
     cudaEvent_t stage_done_ = nullptr;  ///< recorded after the staging's last copies
     bool stage_pending_ = false;        ///< stage_done_ is recorded and the staging is not yet released
-    int32_t *tok_ = nullptr, *pos3_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
+    int32_t *tok_ = nullptr, *picks_ = nullptr, *ids_ = nullptr;
     int64_t sel_rows_ = 0;
     float* conf_ = nullptr;
     int32_t *h_meta_ = nullptr, *h_ids_ = nullptr;   // pinned
     float* h_conf_ = nullptr;
     int64_t att_cells_ = 0;
     int rows_max_ = 0;          // the rows the draft scratch holds (block x batch slots)
+    int head_max_cols_ = 0;     // max candidate columns scored per head_logits pass
     bool batch_synced_ = true;
     models::qwen4exp::Df2CommitSlot* d_cslots_ = nullptr;
     models::qwen4exp::Df2CommitSlot* h_cslots_ = nullptr;   // pinned [kStages][layers * kBatchSlots]

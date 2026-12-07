@@ -1171,6 +1171,19 @@ template<> struct Split<39> {   // MXFP4
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
+// Streaming L2::evict_first 32-bit load for one-shot MoE expert weights on sm_80+ (keeps L2 clean for hot mHC/GDN/shared buffers).
+static __device__ __forceinline__ uint32_t ldg_ef_u32(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t pol;
+    uint32_t v;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    asm("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(v) : "l"(p), "l"(pol));
+    return v;
+#else
+    return __ldg((const uint32_t*) p);
+#endif
+}
+
 template<> struct Split<23> {   // IQ4_XS
     struct W { int2 v[4]; int ls; float dw; };
     template<bool STAGE_GRID = false>
@@ -1178,7 +1191,7 @@ template<> struct Split<23> {   // IQ4_XS
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16(get_int_b4(bq4->qs, iqs + j), kvalues_iq4nl);
+        for (int j = 0; j < 4; ++j) r.v[j] = get_int_from_table_16((int) ldg_ef_u32(bq4->qs + 4 * (iqs + j)), kvalues_iq4nl);
         r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = __half2float(bq4->d);
         return r;
@@ -1243,8 +1256,8 @@ template<> struct Split<12> {   // Q4_K
         W r;
         const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
         const int* q4 = (const int*) (bq4_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-        r.v[0] = q4[0];
-        r.v[1] = q4[4];
+        r.v[0] = (int) ldg_ef_u32(q4 + 0);
+        r.v[1] = (int) ldg_ef_u32(q4 + 4);
         k_scale_min(bq4_K->scales, bq8_offset, r.aux);
         r.dm = bq4_K->dm;
         return r;

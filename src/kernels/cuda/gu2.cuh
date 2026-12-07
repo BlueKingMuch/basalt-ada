@@ -14,7 +14,7 @@
 
 namespace gu2 {
 
-__device__ __forceinline__ uint32_t ldw(const uint8_t* p) { return __ldg((const unsigned int*) p); }
+__device__ __forceinline__ uint32_t ldw(const uint8_t* p) { return ldg_ef_u32(p); }
 
 // the 32-bit value at the 2-byte aligned p
 __device__ __forceinline__ uint32_t int_at(const uint8_t* p) {

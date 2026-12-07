@@ -2011,12 +2011,13 @@ __device__ __forceinline__ void wide_phase_down(const HcFusedArgs& a, const Wide
 #pragma unroll 1
         for (int t0 = 0; t0 < T; t0 += 4) {
             const int m = T - t0 < 4 ? T - t0 : 4;
-            for (int idx = tid; idx < m * CN_XB; idx += THREADS) {
+            for (int idx8 = tid; idx8 < m * CN_XB * 8; idx8 += THREADS) {
+                const int idx = idx8 >> 3, sub = idx8 & 7;
                 const int kt = idx / CN_XB, kb = idx - kt * CN_XB;
                 const HcQ81& src = W.xq[(size_t) (t0 + kt) * (D / 32) + w.hs * CN_XB + kb];
-                *reinterpret_cast<int4*>(qs + kt * CN_W + 32 * kb) = *reinterpret_cast<const int4*>(src.qs);
-                *reinterpret_cast<int4*>(qs + kt * CN_W + 32 * kb + 16) = *reinterpret_cast<const int4*>(src.qs + 16);
-                xd[kt * CN_XB + kb] = __low2float(src.ds);
+                reinterpret_cast<uint32_t*>(qs + kt * CN_W + 32 * kb)[sub] =
+                    reinterpret_cast<const uint32_t*>(src.qs)[sub];
+                if (sub == 0) xd[kt * CN_XB + kb] = __low2float(src.ds);
             }
             __syncthreads();
             if (4 * warp < w.nrows) {

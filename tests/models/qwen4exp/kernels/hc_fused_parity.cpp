@@ -577,6 +577,141 @@ int main(int argc, char** argv) {
             cudaFree(p);
     }
 
+    // int8-row projections (i8_down + i8_up + inline xq) across tile (1..8), wide_fused (9..32), and wide (33..40):
+    // verifies alignment and exact bitwise invariance across window sizes on both {2560, 320} and {2048, 256}.
+    {
+        struct I8Cfg {
+            int ne, lr;
+        };
+        std::vector<I8Cfg> cfgs;
+        if (!a3b) cfgs.push_back({2560, 320});
+        cfgs.push_back({2048, 256});
+        constexpr int T_MAX_I8 = 40;
+        const int i8_ts[] = {40, 33, 32, 17, 16, 9, 8, 7, 1};
+        int i8_bad = 0;
+        for (const I8Cfg& cfg : cfgs) {
+            const int ne = cfg.ne, lr = cfg.lr, dd = HC * ne;
+            std::mt19937 irng(137u + (unsigned) ne);
+            std::normal_distribution<float> ind(0.f, 1.f);
+            std::uniform_int_distribution<int> idist(-127, 127);
+            std::vector<float> hR((size_t) T_MAX_I8 * dd), hbo((size_t) T_MAX_I8 * ne), hinj((size_t) T_MAX_I8 * HC), hwn(dd);
+            for (float& x : hR) x = ind(irng);
+            for (float& x : hbo) x = 0.5f * ind(irng);
+            for (float& x : hinj) x = ind(irng);
+            for (float& x : hwn) x = 1.0f + 0.3f * ind(irng);
+            std::vector<uint16_t> hwi((size_t) HC * dd);
+            for (uint16_t& x : hwi) x = bf16(0.02f * ind(irng));
+            std::vector<int8_t> hdn((size_t) lr * dd + (size_t) lr * 4), hup((size_t) dd * lr + (size_t) dd * 4);
+            for (size_t i = 0; i < (size_t) lr * dd; ++i) hdn[i] = (int8_t) idist(irng);
+            for (size_t i = 0; i < (size_t) dd * lr; ++i) hup[i] = (int8_t) idist(irng);
+            std::vector<float> hdn_s(lr), hup_s(dd);
+            for (float& x : hdn_s) x = 0.004f * (0.5f + std::fabs(ind(irng)));
+            for (float& x : hup_s) x = 0.008f * (0.5f + std::fabs(ind(irng)));
+            std::memcpy(hdn.data() + (size_t) lr * dd, hdn_s.data(), (size_t) lr * 4);
+            std::memcpy(hup.data() + (size_t) dd * lr, hup_s.data(), (size_t) dd * 4);
+
+            float *dR0 = nullptr, *dR = nullptr, *dxn = nullptr, *dlo = nullptr, *drs = nullptr, *dio = nullptr, *dmix = nullptr;
+            float *dbo_i = nullptr, *dinj_i = nullptr, *dwn_i = nullptr;
+            uint16_t* dwi_i = nullptr;
+            int8_t *ddn = nullptr, *dup = nullptr;
+            void* dxq_i = nullptr;
+            const size_t xq_bytes = (size_t) T_MAX_I8 * (ne / 32) * 36;
+            cudaMalloc((void**) &dR0, (size_t) T_MAX_I8 * dd * 4);
+            cudaMalloc((void**) &dR, (size_t) T_MAX_I8 * dd * 4);
+            cudaMalloc((void**) &dxn, (size_t) T_MAX_I8 * dd * 4);
+            cudaMalloc((void**) &dlo, (size_t) T_MAX_I8 * lr * 4);
+            cudaMalloc((void**) &drs, (size_t) T_MAX_I8 * HC * 4);
+            cudaMalloc((void**) &dio, (size_t) T_MAX_I8 * HC * 4);
+            cudaMalloc((void**) &dmix, (size_t) T_MAX_I8 * ne * 4);
+            cudaMalloc((void**) &dbo_i, (size_t) T_MAX_I8 * ne * 4);
+            cudaMalloc((void**) &dinj_i, (size_t) T_MAX_I8 * HC * 4);
+            cudaMalloc((void**) &dwn_i, (size_t) dd * 4);
+            cudaMalloc((void**) &dwi_i, (size_t) HC * dd * 2);
+            cudaMalloc((void**) &ddn, hdn.size());
+            cudaMalloc((void**) &dup, hup.size());
+            cudaMalloc(&dxq_i, xq_bytes);
+            cudaMemcpy(dR0, hR.data(), (size_t) T_MAX_I8 * dd * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dbo_i, hbo.data(), (size_t) T_MAX_I8 * ne * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dinj_i, hinj.data(), (size_t) T_MAX_I8 * HC * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dwn_i, hwn.data(), (size_t) dd * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dwi_i, hwi.data(), (size_t) HC * dd * 2, cudaMemcpyHostToDevice);
+            cudaMemcpy(ddn, hdn.data(), hdn.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dup, hup.data(), hup.size(), cudaMemcpyHostToDevice);
+            K::hc8_prepare(dwi_i, HC, dd);
+
+            auto run_i8 = [&](int T, std::vector<uint8_t>& out_buf) {
+                cudaMemcpyAsync(dR, dR0, (size_t) T_MAX_I8 * dd * 4, cudaMemcpyDeviceToDevice, s);
+                cudaMemsetAsync(dlo, 0xff, (size_t) T_MAX_I8 * lr * 4, s);
+                cudaMemsetAsync(drs, 0xff, (size_t) T_MAX_I8 * HC * 4, s);
+                cudaMemsetAsync(dio, 0xff, (size_t) T_MAX_I8 * HC * 4, s);
+                cudaMemsetAsync(dmix, 0xff, (size_t) T_MAX_I8 * ne * 4, s);
+                cudaMemsetAsync(dxq_i, 0xff, xq_bytes, s);
+                K::HcFusedArgs a;
+                a.T = T;
+                a.n_embd = ne;
+                a.R = dR;
+                a.R_out = dR;
+                a.apply = true;
+                a.bo_prev = dbo_i;
+                a.inj_prev = dinj_i;
+                a.w_norm = dwn_i;
+                a.w_down = reinterpret_cast<const uint16_t*>(ddn);
+                a.w_up = reinterpret_cast<const uint16_t*>(dup);
+                a.w_inject = dwi_i;
+                a.lo = dlo;
+                a.rs = drs;
+                a.inject_out = dio;
+                a.mixed = dmix;
+                a.xn = dxn;
+                a.xq = dxq_i;
+                a.i8_down = ddn;
+                a.i8_up = dup;
+                K::hc_fused_read(a, s);
+                if (cudaStreamSynchronize(s) != cudaSuccess) {
+                    std::printf("hc_fused_parity i8 n_embd=%d T=%d failed: %s\n", ne, T, cudaGetErrorString(cudaGetLastError()));
+                    ++i8_bad;
+                    return;
+                }
+                const size_t t_xq = (size_t) T * (ne / 32) * 36;
+                out_buf.resize((size_t) T * (dd + lr + HC + HC + ne) * 4 + t_xq);
+                uint8_t* p = out_buf.data();
+                cudaMemcpy(p, dR, (size_t) T * dd * 4, cudaMemcpyDeviceToHost); p += (size_t) T * dd * 4;
+                cudaMemcpy(p, dlo, (size_t) T * lr * 4, cudaMemcpyDeviceToHost); p += (size_t) T * lr * 4;
+                cudaMemcpy(p, drs, (size_t) T * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) T * HC * 4;
+                cudaMemcpy(p, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) T * HC * 4;
+                cudaMemcpy(p, dmix, (size_t) T * ne * 4, cudaMemcpyDeviceToHost); p += (size_t) T * ne * 4;
+                cudaMemcpy(p, dxq_i, t_xq, cudaMemcpyDeviceToHost);
+            };
+            std::vector<uint8_t> ref_buf;
+            run_i8(T_MAX_I8, ref_buf);
+            const size_t ref_per[6] = {(size_t) dd * 4, (size_t) lr * 4, (size_t) HC * 4, (size_t) HC * 4,
+                                       (size_t) ne * 4, (size_t) (ne / 32) * 36};
+            for (int idx_t = 1; idx_t < (int) (sizeof(i8_ts) / sizeof(i8_ts[0])); ++idx_t) {
+                const int T = i8_ts[idx_t];
+                std::vector<uint8_t> cur;
+                run_i8(T, cur);
+                if (cur.empty() || ref_buf.empty()) continue;
+                size_t oc = 0, or_ = 0;
+                int diff = 0;
+                for (int pt = 0; pt < 6; ++pt) {
+                    const size_t len = (size_t) T * ref_per[pt];
+                    if (std::memcmp(cur.data() + oc, ref_buf.data() + or_, len) != 0) ++diff;
+                    oc += len;
+                    or_ += (size_t) T_MAX_I8 * ref_per[pt];
+                }
+                if (diff) {
+                    std::printf("hc_fused_parity: i8 n_embd=%d T=%d differs from T=%d in %d part(s)\n", ne, T, T_MAX_I8, diff);
+                    ++i8_bad;
+                }
+            }
+            for (void* p : {(void*) dR0, (void*) dR, (void*) dxn, (void*) dlo, (void*) drs, (void*) dio, (void*) dmix,
+                            (void*) dbo_i, (void*) dinj_i, (void*) dwn_i, (void*) dwi_i, (void*) ddn, (void*) dup, dxq_i})
+                cudaFree(p);
+        }
+        std::printf("hc_fused_parity: %d int8-row mismatch(es) across T=1..40 (must be 0)\n", i8_bad);
+        failures += i8_bad ? 1 : 0;
+    }
+
     // --stress N: N reads of random window widths and token orders, 16 at a time with no host wait between them
     // (consecutive reads overlap through PDL); every output must equal the first read of the same (T, order)
     if (stress > 0) {

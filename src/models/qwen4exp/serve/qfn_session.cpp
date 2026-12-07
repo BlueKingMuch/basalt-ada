@@ -112,7 +112,7 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
     if (solo_win_) return e_.solo_window(b_, r);
     if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
-    if (r.pos == 0 && !e_.commit_settle(err)) return {Status::Error, err};
+    if (!e_.commit_settle(err)) return {Status::Error, err};
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.win_out, e_.win_out + r.n_tokens, r.row_tokens);

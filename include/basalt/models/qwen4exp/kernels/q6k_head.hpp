@@ -58,4 +58,9 @@ bool q6k_vhead_supported(int n_in, int n_out, int ncols);
 void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                void* scratch, void* stream, const int* col_from = nullptr);
 
+/// Unpacks listed rows (`token_ids[r]` in `0..n_vocab-1`) from a `Q6_K` head into row-scaled int8 format (`dst_codes`
+/// `[n_rows][n_in]` and `dst_scales` `[n_rows]` with per-row `amax / 127.0f`); invalid/negative ids zero the row.
+void q6k_unpack_i8_rows(const void* q6k_weights, const int32_t* token_ids, int n_rows, int n_vocab, int n_in,
+                        int8_t* dst_codes, float* dst_scales, void* stream);
+
 }  // namespace basalt::kernels

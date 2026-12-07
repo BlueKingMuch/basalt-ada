@@ -850,6 +850,86 @@ void vhead_bpr(const void* proxy, const void* weights, const void* x_q8_1, float
                (const Q6KBlock*) weights, (const Q81Block*) x_q8_1, y, n_out, ncols, (const VScratch*) vs, col_from);
 }
 
+__device__ __forceinline__ void q6k_half_vals(const uint8_t* __restrict__ ql, const uint8_t* __restrict__ qh,
+                                              const int8_t* __restrict__ sc, float d, int l, float (&v)[4]) {
+    const int is = l >> 4;
+    const uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+    const int q1 = (int) ((ql0 & 0x0F) | (((qhv >> 0) & 3) << 4)) - 32;
+    const int q2 = (int) ((ql1 & 0x0F) | (((qhv >> 2) & 3) << 4)) - 32;
+    const int q3 = (int) ((ql0 >> 4) | (((qhv >> 4) & 3) << 4)) - 32;
+    const int q4 = (int) ((ql1 >> 4) | (((qhv >> 6) & 3) << 4)) - 32;
+    v[0] = d * (float) sc[is + 0] * (float) q1;
+    v[1] = d * (float) sc[is + 2] * (float) q2;
+    v[2] = d * (float) sc[is + 4] * (float) q3;
+    v[3] = d * (float) sc[is + 6] * (float) q4;
+}
+
+__device__ __forceinline__ int8_t q6k_quant_i8(float x, float inv) {
+    int q = __float2int_rn(x * inv);
+    if (q > 127) q = 127;
+    else if (q < -127) q = -127;
+    return (int8_t) q;
+}
+
+template <int BPR>
+__global__ void q6k_unpack_i8_rows_kernel(const Q6KBlock* __restrict__ weights, const int32_t* __restrict__ token_ids,
+                                          int n_rows, int n_vocab, int8_t* __restrict__ dst_codes,
+                                          float* __restrict__ dst_scales) {
+    const int row = (int) blockIdx.x * WPB + (int) (threadIdx.x >> 5);
+    if (row >= n_rows) return;
+    const int l = (int) (threadIdx.x & 31);
+    const int32_t tok = token_ids[row];
+    int8_t* __restrict__ out = dst_codes + (size_t) row * (BPR * QK);
+    if (tok < 0 || tok >= n_vocab) {
+        if (l == 0) dst_scales[row] = 0.0f;
+        for (int b = 0; b < BPR; ++b) {
+            out[b * QK + l + 0] = 0;
+            out[b * QK + l + 32] = 0;
+            out[b * QK + l + 64] = 0;
+            out[b * QK + l + 96] = 0;
+            out[b * QK + l + 128] = 0;
+            out[b * QK + l + 160] = 0;
+            out[b * QK + l + 192] = 0;
+            out[b * QK + l + 224] = 0;
+        }
+        return;
+    }
+    const Q6KBlock* row_blocks = weights + (size_t) tok * BPR;
+    float amax = 0.0f;
+    for (int b = 0; b < BPR; ++b) {
+        const Q6KBlock* blk = row_blocks + b;
+        const float d = __half2float(blk->d);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float v[4];
+            q6k_half_vals(blk->ql + h * 64, blk->qh + h * 32, blk->scales + h * 8, d, l, v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(v[i]));
+        }
+    }
+#pragma unroll
+    for (int offset = WARP / 2; offset > 0; offset >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, WARP));
+    }
+    const float scale = amax > 0.0f ? amax / 127.0f : 0.0f;
+    const float inv = scale > 0.0f ? 1.0f / scale : 0.0f;
+    if (l == 0) dst_scales[row] = scale;
+    for (int b = 0; b < BPR; ++b) {
+        const Q6KBlock* blk = row_blocks + b;
+        const float d = __half2float(blk->d);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float v[4];
+            q6k_half_vals(blk->ql + h * 64, blk->qh + h * 32, blk->scales + h * 8, d, l, v);
+            const int base = b * QK + h * 128 + l;
+            out[base + 0] = q6k_quant_i8(v[0], inv);
+            out[base + 32] = q6k_quant_i8(v[1], inv);
+            out[base + 64] = q6k_quant_i8(v[2], inv);
+            out[base + 96] = q6k_quant_i8(v[3], inv);
+        }
+    }
+}
+
 }  // namespace
 
 bool q6k_head_supported(int n_in, int ncols) {
@@ -1022,6 +1102,31 @@ void q6k_vhead(const void* proxy, const void* weights, const void* x_q8_1, float
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "q6k_vhead: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+
+void q6k_unpack_i8_rows(const void* q6k_weights, const int32_t* token_ids, int n_rows, int n_vocab, int n_in,
+                        int8_t* dst_codes, float* dst_scales, void* stream) {
+    if (n_rows <= 0) return;
+    if (!q6k_weights || !token_ids || !dst_codes || !dst_scales || !valid_q6k_nin(n_in) || n_vocab <= 0) {
+        basalt::log::error("basalt", "q6k_unpack_i8_rows: invalid args (n_rows %d, n_vocab %d, n_in %d)", n_rows, n_vocab,
+                           n_in);
+        std::exit(1);
+    }
+    const auto s = (cudaStream_t) stream;
+    const dim3 grid((unsigned) ((n_rows + WPB - 1) / WPB));
+    const dim3 block(WPB * WARP);
+    if (n_in == 2048) {
+        q6k_unpack_i8_rows_kernel<8><<<grid, block, 0, s>>>((const Q6KBlock*) q6k_weights, token_ids, n_rows, n_vocab,
+                                                            dst_codes, dst_scales);
+    } else {
+        q6k_unpack_i8_rows_kernel<10><<<grid, block, 0, s>>>((const Q6KBlock*) q6k_weights, token_ids, n_rows, n_vocab,
+                                                             dst_codes, dst_scales);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "q6k_unpack_i8_rows: %s", cudaGetErrorString(e));
         std::exit(1);
     }
 }

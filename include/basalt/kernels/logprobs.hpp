@@ -35,4 +35,21 @@ inline size_t row_logprobs_scratch_floats(int n_rows, int n_vocab) {
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
                   void* stream);
 
+constexpr int kRawTopkMax = 16;
+constexpr int kRawTopkChunk = 2048;
+
+inline bool row_topk_raw_supported(int n_vocab, int top) {
+    if (n_vocab <= 0 || top <= 0 || top > kRawTopkMax) return false;
+    const int n_chunks = (n_vocab + kRawTopkChunk - 1) / kRawTopkChunk;
+    return n_chunks * top <= 2048;
+}
+
+inline size_t row_topk_raw_scratch_bytes(int n_rows, int n_vocab) {
+    const int n_chunks = (n_vocab + kRawTopkChunk - 1) / kRawTopkChunk;
+    return (size_t) n_rows * (size_t) n_chunks * kRawTopkMax * sizeof(uint64_t);
+}
+
+void row_topk_raw(const float* logits, int n_rows, int n_vocab, int top, float* out, int stride, int col0,
+                  int block, int per, void* scratch, void* stream);
+
 }  // namespace basalt::kernels

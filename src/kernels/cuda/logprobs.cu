@@ -1,9 +1,12 @@
 // src/kernels/cuda/logprobs.cu - a pick's log probability and its row's likeliest tokens (see the header).
 #include "basalt/kernels/logprobs.hpp"
+#include "basalt/kernels/pdl.hpp"
 
+#include <cub/block/block_merge_sort.cuh>
 #include <cuda_runtime.h>
 
 #include <cmath>
+#include <cstdint>
 
 namespace basalt::kernels {
 namespace {
@@ -175,6 +178,110 @@ __global__ void __launch_bounds__(kThreads) merge_kernel(const float* __restrict
     merge_stage(logits, n_vocab, picks, top, out, scratch, (int) blockIdx.x, (int) threadIdx.x);
 }
 
+// ---- raw top-k logits (no logsumexp; ties prefer lower token id; key 0 is below every non-NaN score/id)
+
+struct RawGreater {
+    __device__ __forceinline__ bool operator()(uint64_t l, uint64_t r) const { return l > r; }
+};
+__device__ __forceinline__ uint32_t raw_score_bits(float v) {
+    if (v == 0.0f) v = 0.0f;
+    const uint32_t b = __float_as_uint(v);
+    return (b & 0x80000000u) != 0 ? ~b : (b ^ 0x80000000u);
+}
+__device__ __forceinline__ uint64_t raw_order_key(float v, int32_t id) {
+    if (isnan(v)) return 0ull;
+    return ((uint64_t) raw_score_bits(v) << 32) | (uint32_t) (0xffffffffu - (uint32_t) id);
+}
+__device__ __forceinline__ float raw_score_of(uint64_t key) {
+    const uint32_t o = (uint32_t) (key >> 32);
+    return __uint_as_float((o & 0x80000000u) != 0 ? (o ^ 0x80000000u) : ~o);
+}
+__device__ __forceinline__ int32_t raw_id_of(uint64_t key) {
+    return key == 0 ? -1 : (int32_t) (0xffffffffu - (uint32_t) key);
+}
+
+using RawBlockSort = cub::BlockMergeSort<uint64_t, 256, 8>;
+
+__global__ void __launch_bounds__(256, 2) topk_logits_chunk_kernel(const float* __restrict__ logits, int n_vocab,
+                                                                   int top, uint64_t* __restrict__ partial,
+                                                                   int n_chunks) {
+    __shared__ typename RawBlockSort::TempStorage sort_storage;
+    pdl_wait();
+    const int chunk = (int) blockIdx.x;
+    const int row = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int i0 = chunk * kRawTopkChunk;
+    const float* src = logits + (size_t) row * (size_t) n_vocab;
+    uint64_t keys[8];
+    if (i0 + kRawTopkChunk <= n_vocab && (((uintptr_t) (src + i0)) & 15u) == 0) {
+        const float4* src4 = reinterpret_cast<const float4*>(src + i0);
+        const float4 v0 = __ldcg(src4 + tid);
+        const float4 v1 = __ldcg(src4 + 256 + tid);
+        const int base0 = i0 + tid * 4;
+        const int base1 = i0 + 1024 + tid * 4;
+        keys[0] = raw_order_key(v0.x, base0 + 0);
+        keys[1] = raw_order_key(v0.y, base0 + 1);
+        keys[2] = raw_order_key(v0.z, base0 + 2);
+        keys[3] = raw_order_key(v0.w, base0 + 3);
+        keys[4] = raw_order_key(v1.x, base1 + 0);
+        keys[5] = raw_order_key(v1.y, base1 + 1);
+        keys[6] = raw_order_key(v1.z, base1 + 2);
+        keys[7] = raw_order_key(v1.w, base1 + 3);
+    } else {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int id = i0 + tid + j * 256;
+            keys[j] = id < n_vocab ? raw_order_key(__ldcg(src + id), id) : 0ull;
+        }
+    }
+    RawBlockSort(sort_storage).Sort(keys, RawGreater{});
+    uint64_t* dst = partial + ((size_t) row * (size_t) n_chunks + (size_t) chunk) * kRawTopkMax;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int rank = tid * 8 + j;
+        if (rank < top) dst[rank] = keys[j];
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) topk_logits_merge_kernel(const uint64_t* __restrict__ partial, int n_chunks,
+                                                                   int top, float* __restrict__ out, int stride,
+                                                                   int col0, int block, int per) {
+    __shared__ typename RawBlockSort::TempStorage sort_storage;
+    pdl_wait();
+    const int row = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const uint64_t* src = partial + (size_t) row * (size_t) n_chunks * kRawTopkMax;
+    const int total = n_chunks * top;
+    uint64_t keys[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int p = tid + j * 256;
+        if (p < total) {
+            const int c = p / top, r = p - c * top;
+            keys[j] = src[(size_t) c * kRawTopkMax + r];
+        } else {
+            keys[j] = 0ull;
+        }
+    }
+    RawBlockSort(sort_storage).Sort(keys, RawGreater{});
+    const int g = col0 + row;
+    const int dst_row = (g / per) * block + (block - per) + (g % per);
+    float* o = out + (size_t) dst_row * (size_t) stride;
+    if (tid == 0) {
+        o[0] = 0.0f;
+        o[1] = 0.0f;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int rank = tid * 8 + j;
+        if (rank < top) {
+            o[2 + 2 * rank] = __int_as_float(raw_id_of(keys[j]));
+            o[3 + 2 * rank] = raw_score_of(keys[j]);
+        }
+    }
+    pdl_launch_dependents();
+}
+
 }  // namespace
 
 void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* picks, int top, float* out, float* scratch,
@@ -185,6 +292,20 @@ void row_logprobs(const float* logits, int n_rows, int n_vocab, const int32_t* p
     chunk_kernel<<<dim3((unsigned) row_logprobs_chunks(n_vocab), (unsigned) n_rows), kThreads, 0, st>>>(logits, n_vocab, top,
                                                                                                         scratch);
     merge_kernel<<<n_rows, kThreads, 0, st>>>(logits, n_vocab, picks, top, out, scratch);
+}
+
+void row_topk_raw(const float* logits, int n_rows, int n_vocab, int top, float* out, int stride, int col0,
+                  int block, int per, void* scratch, void* stream) {
+    if (n_rows <= 0 || !row_topk_raw_supported(n_vocab, top) || per < 1 || block < per || !logits || !out || !scratch ||
+        !stream)
+        return;
+    const int n_chunks = (n_vocab + kRawTopkChunk - 1) / kRawTopkChunk;
+    const cudaStream_t st = (cudaStream_t) stream;
+    uint64_t* partial = static_cast<uint64_t*>(scratch);
+    launch_pdl(topk_logits_chunk_kernel, dim3((unsigned) n_chunks, (unsigned) n_rows), dim3(256), 0, st, logits,
+               n_vocab, top, partial, n_chunks);
+    launch_pdl(topk_logits_merge_kernel, dim3((unsigned) n_rows), dim3(256), 0, st, (const uint64_t*) partial,
+               n_chunks, top, out, stride, col0, block, per);
 }
 
 }  // namespace basalt::kernels

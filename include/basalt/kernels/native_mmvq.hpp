@@ -49,6 +49,10 @@ long native_mmvq_mma_launches();
 void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols,
                           void* stream);
 
+// Quantizes `ncols` candidate columns from slot-strided float rows: output column `c` (0 <= c < ncols) reads input
+// row `(c / per) * block + (block - per) + (c % per)` of `x` (`n_in` floats/row), bitwise matching native_quantize_q8_1.
+void native_quantize_q8_1_slots(const float* x, void* x_q8_1, int n_in, int block, int per, int ncols, void* stream);
+
 void native_swiglu_quantize_q8_1(const float* gate, const float* up, void* x_q8_1,
                                  int n_in, int ncols, void* stream);
 

@@ -163,6 +163,25 @@ __global__ void native_quantize_q8_1_kernel(const float* __restrict__ x,
 }
 
 __launch_bounds__(QUANT_THREADS, 1)
+__global__ void native_quantize_q8_1_slots_kernel(const float* __restrict__ x, Q81Block* __restrict__ y,
+                                                  int n_in, int block, int per, std::size_t n_total) {
+    pdl_launch_dependents();
+    pdl_wait();
+    const std::size_t i = std::size_t(blockIdx.x) * QUANT_THREADS + std::size_t(threadIdx.x);
+    if (i >= n_total) return;   // n_in is a multiple of 32: only whole warps return.
+    const int col = int(i / std::size_t(n_in));
+    const int elem = int(i % std::size_t(n_in));
+    const int src_row = (col / per) * block + (block - per) + (col % per);
+    const float xi = x[std::size_t(src_row) * std::size_t(n_in) + std::size_t(elem)];
+    const float amax = warp_max(fabsf(xi));
+    const float sum = warp_sum(xi);
+    const float d = q8_1_finite(amax / 127.0f);
+    const int8_t q = q8_1_quant(xi, d, amax);
+    y[i / Q8K].qs[i % Q8K] = q;
+    if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
+}
+
+__launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_swiglu_quantize_q8_1_kernel(const float* __restrict__ gate,
                                                    const float* __restrict__ up,
                                                    Q81Block* __restrict__ y, std::size_t n_in) {
@@ -2622,6 +2641,21 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     const unsigned blocks = unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS);
     launch_pdl(native_quantize_q8_1_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream), x,
                static_cast<Q81Block*>(x_q8_1), n_total);
+    launch_check();
+}
+
+void native_quantize_q8_1_slots(const float* x, void* x_q8_1, int n_in, int block, int per, int ncols, void* stream) {
+    validate_quant_shape(n_in, ncols);
+    if (per < 1 || block < per) {
+        throw std::invalid_argument("native_quantize_q8_1_slots requires 1 <= per <= block");
+    }
+    validate_pointer(x);
+    validate_pointer(x_q8_1);
+    validate_stream(stream);
+    const std::size_t n_total = std::size_t(n_in) * std::size_t(ncols);
+    const unsigned blocks = unsigned((n_total + QUANT_THREADS - 1) / QUANT_THREADS);
+    launch_pdl(native_quantize_q8_1_slots_kernel, dim3(blocks), dim3(QUANT_THREADS), 0, static_cast<cudaStream_t>(stream),
+               x, static_cast<Q81Block*>(x_q8_1), n_in, block, per, n_total);
     launch_check();
 }
 

@@ -141,12 +141,96 @@ int run_width(int n_vocab) {
     return 0;
 }
 
+int run_raw_topk(int n_vocab) {
+    constexpr int kSlots = 4, kBlock = 8, kPer = 7;
+    constexpr int R = kSlots * kPer;
+    constexpr int top = kRawTopkMax;
+    std::vector<float> h((size_t) R * n_vocab);
+    for (int r = 0; r < R; ++r) {
+        float* row = h.data() + (size_t) r * n_vocab;
+        for (int i = 0; i < n_vocab; ++i) row[i] = normal(r % 2 ? 2.0f : 5.0f);
+        if (r == 1 || r == 19) row[next_u64() % (uint64_t) n_vocab] = 40.0f;                              // peaked
+        if (r == 2 || r == 22) for (int k = 0; k < 40; ++k) row[next_u64() % (uint64_t) n_vocab] = 30.0f; // ties
+        if (r == 3) row[17] = -INFINITY;                                                                  // masked logit
+    }
+    float* d_logits = nullptr;
+    float* d_out = nullptr;
+    void* d_scratch = nullptr;
+    cudaStream_t st = nullptr;
+    CU(cudaStreamCreate(&st));
+    CU(cudaMalloc((void**) &d_logits, h.size() * sizeof(float)));
+    CU(cudaMalloc((void**) &d_out, (size_t) kSlots * kBlock * kLogprobStride * sizeof(float)));
+    CU(cudaMalloc(&d_scratch, row_topk_raw_scratch_bytes(R, n_vocab)));
+    CU(cudaMemcpy(d_logits, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CU(cudaMemset(d_out, 0, (size_t) kSlots * kBlock * kLogprobStride * sizeof(float)));
+    CHECK(row_topk_raw_supported(n_vocab, top));
+
+    auto verify_out = [&](const std::vector<float>& out) {
+        for (int r = 0; r < R; ++r) {
+            const int dst = (r / kPer) * kBlock + (kBlock - kPer) + (r % kPer);
+            const float* o = out.data() + (size_t) dst * kLogprobStride;
+            const float* row = h.data() + (size_t) r * n_vocab;
+            const Ref ref = reference(row, n_vocab, 0, top);
+            CHECK(o[0] == 0.0f && o[1] == 0.0f);
+            for (int k = 0; k < top; ++k) {
+                int32_t id = 0;
+                std::memcpy(&id, &o[2 + 2 * k], sizeof id);
+                CHECK(id == ref.ids[(size_t) k]);
+                if (id >= 0 && id < n_vocab) CHECK(std::memcmp(&o[3 + 2 * k], &row[id], sizeof(float)) == 0);
+            }
+        }
+    };
+
+    std::vector<float> out((size_t) kSlots * kBlock * kLogprobStride);
+    row_topk_raw(d_logits, R, n_vocab, top, d_out, kLogprobStride, 0, kBlock, kPer, d_scratch, st);
+    CU(cudaStreamSynchronize(st));
+    CU(cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    verify_out(out);
+
+    // 2-pass strided chunked test (col0 = 0, 16 rows then col0 = 16, 12 rows)
+    CU(cudaMemset(d_out, 0, (size_t) kSlots * kBlock * kLogprobStride * sizeof(float)));
+    row_topk_raw(d_logits, 16, n_vocab, top, d_out, kLogprobStride, 0, kBlock, kPer, d_scratch, st);
+    row_topk_raw(d_logits + (size_t) 16 * n_vocab, 12, n_vocab, top, d_out, kLogprobStride, 16, kBlock, kPer, d_scratch, st);
+    CU(cudaStreamSynchronize(st));
+    CU(cudaMemcpy(out.data(), d_out, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    verify_out(out);
+
+    std::printf("row_topk_raw n_vocab=%d: ids exact, raw float scores bit-identical\n", n_vocab);
+    for (int rows : {7, 28}) {
+        cudaEvent_t e0, e1;
+        CU(cudaEventCreate(&e0));
+        CU(cudaEventCreate(&e1));
+        for (int i = 0; i < 5; ++i)
+            row_topk_raw(d_logits, rows, n_vocab, top, d_out, kLogprobStride, 0, kBlock, kPer, d_scratch, st);
+        constexpr int N = 200;
+        CU(cudaEventRecord(e0, st));
+        for (int i = 0; i < N; ++i)
+            row_topk_raw(d_logits, rows, n_vocab, top, d_out, kLogprobStride, 0, kBlock, kPer, d_scratch, st);
+        CU(cudaEventRecord(e1, st));
+        CU(cudaEventSynchronize(e1));
+        float ms = 0;
+        CU(cudaEventElapsedTime(&ms, e0, e1));
+        const double us = ms * 1000.0 / N;
+        const double bytes = (double) rows * n_vocab * sizeof(float);
+        std::printf("  raw rows %2d top %2d: %7.1f us/call, %6.1f GB/s over %.1f MB read\n", rows, top, us,
+                    bytes / us / 1e3, bytes / 1e6);
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    cudaStreamDestroy(st);
+    cudaFree(d_logits);
+    cudaFree(d_out);
+    cudaFree(d_scratch);
+    return 0;
+}
+
 }  // namespace
 
 int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) { std::printf("logprobs_parity: no GPU, skipped\n"); return 0; }
-    if (run_width(151936) || run_width(129280)) return 1;
+    if (run_width(151936) || run_width(129280) || run_width(248320)) return 1;
+    if (run_raw_topk(151936) || run_raw_topk(129280) || run_raw_topk(248320)) return 1;
     if (g_fail) { std::printf("%d failures\n", g_fail); return 1; }
     std::printf("logprobs_parity: ok\n");
     return 0;

@@ -22,13 +22,16 @@ size_t scratch_bytes(int64_t rows, int max_columns);
 /// layout: [0], [1] zero, [2 + 2j] the j-th row (int bits), [3 + 2j] its score, the best first, the lower row on a tie.
 /// `row_ids` (device, `rows` entries; null: every row of the head, `rows` of them): the rows the call scores, position p
 /// scoring head row row_ids[p] (a negative entry scores nothing) and naming it by that row. A list whose length is a
-/// multiple of 128 takes the few-column producers.
+/// multiple of 128 takes the few-column producers. When `compact_codes` is true, `codes` and `row_scales` are packed
+/// compactly by position (`codes[p * kHidden]`, `row_scales[p]`) while `row_ids[p]` still supplies the emitted token id.
 void run(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
-         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
+         const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream,
+         bool compact_codes = false);
 
 /// Compact two-pass top-K for small column counts (`<= 24`): striding producer CTAs save `[columns, grid_x, kTop]`
 /// partial keys, merged by one final CTA per column without intermediate reduce kernels.
 void head_topk_compact(const uint16_t* x, int columns, int block, int per, const int8_t* codes, const float* row_scales,
-                       const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream);
+                       const int32_t* row_ids, int64_t rows, float* out, int stride, void* scratch, void* stream,
+                       bool compact_codes = false);
 
 }  // namespace basalt::kernels::head_topk

@@ -244,7 +244,7 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
     basalt::core::SessionState& u = slot_state(b);
-    if (!ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
+    if (!commit_settle(e) || !ver.wait_commit(e) || cudaDeviceSynchronize() != cudaSuccess) {
         if (e.empty()) e = std::string("saving cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }

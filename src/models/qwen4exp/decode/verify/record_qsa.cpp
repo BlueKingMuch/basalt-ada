@@ -77,7 +77,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     };
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
     const QsaSegTable seg_tab{v_.batch_rec_ ? v_.d_qslots_[(size_t) qi] : nullptr, v_.d_qrows_, v_.d_qsegs_, (int) n, (int) n};
-    static const bool dec_bf16 = basalt::core::exp_flag("qsa_dec_bf16", 1) != 0;
+    // Keep FP32 block scoring in decode by default so T>=5 speculative windows select the exact same top-k QSA blocks
+    // as T=1..4 (BF16 rounding flips top-512 block ties and downstream MoE top-10 routing); opt-in via --exp qsa_dec_bf16=1.
+    static const bool dec_bf16 = basalt::core::exp_flag("qsa_dec_bf16", 0) != 0;
     auto run_scores = [&](cudaStream_t stream) {
         if (v_.batch_rec_) {
             if (!(n >= 24 && dec_bf16 &&

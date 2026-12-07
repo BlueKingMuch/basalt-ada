@@ -58,7 +58,7 @@ bool Verifier::finisher_on() const {
 }
 
 bool Verifier::lazy_on() const {
-    return finisher_on() && !prof_on_ && !elastic_experts_ && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr;
+    return finisher_on() && !prof_on_ && !ar_on() && !elastic_experts_ && dm_ != nullptr && gs_nk0_ == 0 && lz_s_ != nullptr;
 }
 
 // the stage's GDN layers after its first, the lazy ones

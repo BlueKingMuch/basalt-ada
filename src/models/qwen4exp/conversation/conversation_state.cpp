@@ -281,7 +281,7 @@ bool conversation_state_copy(const SessionState& from, SessionState& to, const s
             !d2d(st.idx_dead, sf.idx_dead, zf.dead) ||
             !d2d(st.idx_block_pos, sf.idx_block_pos, zf.block_pos))
             return false;
-        if (!ids.empty() && zf.dead && !d2d(st.idx_pooled + row * g.idx_key_dim, sf.idx_dead, zf.dead))
+        if (!ids.empty() && zf.dead && !d2d(st.idx_pooled + row * (size_t) st.idx_pooled_stride, sf.idx_dead, zf.dead))
             return false;
     }
     const size_t tokens = ids.size();

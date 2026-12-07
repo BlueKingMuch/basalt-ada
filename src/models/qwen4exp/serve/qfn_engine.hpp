@@ -522,6 +522,8 @@ private:
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
+    std::string solo_early_err_;
     bool solo_own_ = false;
     basalt::core::DraftCumAdapt solo_cum_{draft_table()};
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
@@ -570,6 +572,7 @@ private:
     std::set<int> reading_{};          ///< the slots whose prompt read is open
     bool regrow_due_ = false;          ///< the cells gave room back that the expert cache has not mapped again
     Clock::time_point last_window_end_{};
+    Clock::time_point round_rb0_{};
     double bt_gap{}, bt_up{};
     struct DispSnap { double wait = 0, pool = 0, host = 0, plan = 0, actq = 0, jobs = 0, run = 0; int64_t misses = 0, entries = 0, hits = 0, pcie = 0, peer = 0; } bt_ds{};   ///< the dispatch counters at the last window report
     int slots_running_ = 1;            ///< the slots of the last round

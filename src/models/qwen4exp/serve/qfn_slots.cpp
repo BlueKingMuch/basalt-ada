@@ -303,6 +303,8 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    last_window_end_ = Clock::time_point{};
+    round_rb0_ = Clock::time_point{};
     if (!commit_settle(e) || !ver.wait_commit(e)) return 1;
     if (const cudaError_t pending = cudaGetLastError(); pending != cudaSuccess)
         basalt::log::warn("basalt serve", "a CUDA error was pending before slot %d's read: %s", b, cudaGetErrorString(pending));

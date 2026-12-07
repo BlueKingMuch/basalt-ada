@@ -927,7 +927,14 @@ bool Runtime::batch_round() {
             }
         }
     }
-    if (act.empty()) return true;
+    if (act.empty()) {
+        if (round_active && !bs.empty()) {
+            round_active = false;
+            (void) slot_session(0).round_begin(0);
+        }
+        return true;
+    }
+    round_active = true;
     lone_round = act.size() == 1;
     const auto all_act_pipe_ok = [&] {
         return std::all_of(act.begin(), act.end(), [&](int b) { return slot_session(b).split_pipeline_capable(); });

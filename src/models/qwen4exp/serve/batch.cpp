@@ -24,7 +24,14 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         release_kept_own();
     }
     const Clock::time_point rb0 = Clock::now();
-    if (last_window_end_ != Clock::time_point{}) bt_gap += std::chrono::duration<double, std::milli>(rb0 - last_window_end_).count();
+    if (running <= 0) {
+        slots_running_ = 0;
+        kv_keep_routed = false;
+        last_window_end_ = Clock::time_point{};
+        round_rb0_ = Clock::time_point{};
+        return true;
+    }
+    round_rb0_ = rb0;
     if (bt_windows >= 256) {   // the engine's share of a round and the window's, over the last 256 windows
         const double w = (double) bt_windows;
         basalt::log::info("basalt batch", "%lld windows, %.2f rows each: window %.2f ms (commit %.2f, draft %.2f), between windows %.2f ms, "
@@ -154,6 +161,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
+    const Clock::time_point gap_to = round_rb0_ != Clock::time_point{} ? round_rb0_ : Clock::now();
+    if (last_window_end_ != Clock::time_point{} && gap_to > last_window_end_)
+        bt_gap += std::chrono::duration<double, std::milli>(gap_to - last_window_end_).count();
+    round_rb0_ = Clock::time_point{};
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;

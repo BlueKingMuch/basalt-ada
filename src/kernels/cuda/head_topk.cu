@@ -316,6 +316,7 @@ __global__ __launch_bounds__(kMergeThreads, 2) void final_merge_kernel(const uin
     pdl_wait();
     const int column = (int) blockIdx.x;
     uint64_t keys[kMergeItems];
+    pdl_wait();
 #pragma unroll
     for (int item = 0; item < kMergeItems; ++item) {
         const int rank = (int) threadIdx.x * kMergeItems + item;
@@ -429,7 +430,8 @@ __global__ __launch_bounds__(kSlicedWarps * 32, 2) void topk_sliced_kernel(const
             }
         };
         float accumulators[kTokenMmas][4] = {};
-        stage_codes(0);
+        stage_codes(0);   // the codes and row ids are the head's (constant): staged before the producer's rows land (PDL)
+        if (row_tile == 0) pdl_wait();
         stage_activation(0);
         cp_commit();
         cp_wait_all();

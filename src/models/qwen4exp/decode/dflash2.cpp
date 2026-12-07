@@ -339,7 +339,7 @@ void* Dflash2Drafter::dev(size_t bytes, bool& ok) {
 uint64_t Dflash2Drafter::plan_bytes(const Dflash2Config& c, const ModelGeometry& g, int sessions, uint64_t section_bytes,
                                     uint64_t head_bytes) {
     const uint64_t cap = (uint64_t) c.window + 64;
-    const uint64_t rings = (uint64_t) sessions * c.layers * 2 * cap * c.n_kv * c.head_dim * 2;
+    const uint64_t rings = (uint64_t) c.layers * 2 * cap * c.n_kv * c.head_dim * 2;   // session 0's; the others' come on use
     const uint64_t taps = (uint64_t) kTapRows * c.targets.size() * g.n_embd * (4 + 2);
     // the draft scratch for a block per batch slot
     const int64_t rows = (int64_t) c.block * std::min(std::max(sessions, 1), kBatchSlots);
@@ -570,13 +570,9 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     host.shrink_to_fit();
     // the rings: a window and a block past it, so a block's own cells never cover a position the window still reads
     cap_ = c_.window + 64;
-    rings_.assign((size_t) sessions, std::vector<Ring>((size_t) c_.layers));
-    min_pos_.assign((size_t) sessions, 0);
-    for (auto& rs : rings_)
-        for (Ring& r : rs) {
-            r.k = (uint16_t*) dev((size_t) cap_ * KV * 2, ok);
-            r.v = (uint16_t*) dev((size_t) cap_ * KV * 2, ok);
-        }
+    rings_.assign((size_t) std::max(sessions, 1), std::vector<Ring>((size_t) c_.layers));
+    min_pos_.assign((size_t) std::max(sessions, 1), 0);
+    if (!rings_for(0, err)) return false;
     const int B = c_.block, R = kTapRows;
     for (Lane& ln : lane_) {
         ln.taps = (float*) dev((size_t) R * NT * N * 4, ok);
@@ -877,6 +873,8 @@ bool Dflash2Drafter::copy_session(int from, int to, std::string& err) {
         err = "dflash2: copy_session id out of range";
         return false;
     }
+    if (!has_rings(from)) { err = "dflash2: copy_session source has no rings"; return false; }
+    if (!has_rings(to) && !rings_for(to, err)) return false;
     const size_t bytes = (size_t) cap_ * (size_t) c_.n_kv * (size_t) c_.head_dim * 2;
     for (int l = 0; l < c_.layers; ++l) {
         const Ring& src = rings_[(size_t) from][(size_t) l];
@@ -980,12 +978,47 @@ void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s)
     gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, s);
 }
 
+uint64_t Dflash2Drafter::ring_set_bytes() const {
+    return (uint64_t) c_.layers * 2 * (uint64_t) cap_ * (uint64_t) c_.n_kv * (uint64_t) c_.head_dim * 2;
+}
+
+bool Dflash2Drafter::rings_for(int sess, std::string& err) {
+    if (sess < 0 || (size_t) sess >= rings_.size()) {
+        err = "dflash2: rings for a session the drafter does not hold";
+        return false;
+    }
+    if (has_rings(sess)) return true;
+    // one allocation a set: a ring's bytes alone would each round up to the driver's page
+    const uint64_t one = (uint64_t) cap_ * (uint64_t) c_.n_kv * (uint64_t) c_.head_dim * 2, bytes = ring_set_bytes();
+    void* p = nullptr;
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        err = std::string("dflash2: a session's rings: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (cudaMemset(p, 0, bytes) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        err = std::string("dflash2: zeroing a session's rings: ") + cudaGetErrorString(cudaGetLastError());
+        cudaFree(p);
+        return false;
+    }
+    allocs_.push_back(p);
+    uint8_t* base = (uint8_t*) p;
+    std::vector<Ring>& rs = rings_[(size_t) sess];
+    for (size_t l = 0; l < rs.size(); ++l) {
+        rs[l].k = (uint16_t*) (base + (2 * l) * one);
+        rs[l].v = (uint16_t*) (base + (2 * l + 1) * one);
+    }
+    if (sess > 0)
+        basalt::log::info("basalt dflash2", "session %d's ring set: %.1f MiB on the device", sess, (double) bytes / 1048576.0);
+    return true;
+}
+
 bool Dflash2Drafter::commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err) {
     if (n <= 0) return true;
     if (lane < 0 || lane > 1 || sess < 0 || (size_t) sess >= rings_.size() || row0 < 0 || row0 + n > kTapRows) {
         err = "dflash2: a commit outside the drafter's rows";
         return false;
     }
+    if (!has_rings(sess)) { err = "dflash2: a commit for a session without its rings"; return false; }
     if (pos == 0) min_pos_[(size_t) sess] = 0;
     else if (pos < min_pos_[(size_t) sess]) min_pos_[(size_t) sess] = std::max<int64_t>(0, pos);
     Lane& ln = lane_[lane];
@@ -1046,6 +1079,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
             err = "dflash2: a commit outside the drafter's rows";
             return false;
         }
+        if (!has_rings(sess[i])) { err = "dflash2: a commit for a session without its rings"; return false; }
         if (n[i] > 0) {
             if (pos[i] == 0) min_pos_[(size_t) sess[i]] = 0;
             else if (pos[i] < min_pos_[(size_t) sess[i]]) min_pos_[(size_t) sess[i]] = std::max<int64_t>(0, pos[i]);
@@ -1098,7 +1132,7 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         cudaMemcpyAsync(d_cslots_, hc, (size_t) c_.layers * n_act * sizeof(models::qwen4exp::Df2CommitSlot),
                         cudaMemcpyHostToDevice, s);
     }
-    const int per = 1;
+    const int per = kv_layers(T);
     for (int l = 0; l < c_.layers; ++l) {
         const Layer& D = L_[(size_t) l];
         const int l0 = l - l % per;
@@ -1320,6 +1354,7 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
         err = "dflash2: a draft for a session the drafter does not hold";
         return false;
     }
+    if (!has_rings(sess)) { err = "dflash2: a draft for a session without its rings"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
     const int B = c_.block, D1 = B - 1;
     h_meta_[0] = anchor;
@@ -1356,7 +1391,10 @@ bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const i
         return false;
     }
     for (int i = 0; i < count; ++i)
-        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size()) { err = "dflash2: a draft for a session the drafter does not hold"; return false; }
+        if (sess[i] < 0 || (size_t) sess[i] >= rings_.size() || !has_rings(sess[i])) {
+            err = "dflash2: a draft for a session without its rings";
+            return false;
+        }
     const auto t0 = std::chrono::steady_clock::now();
     if (map_ != nullptr && !ctx_send(anchor, count, s, err)) return false;   // every pass's anchors in one upload
     const int pass = pass_slots();

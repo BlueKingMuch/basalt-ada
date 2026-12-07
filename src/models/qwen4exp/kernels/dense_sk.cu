@@ -369,7 +369,15 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
     // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
-    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && n0 % 64 == 0 && n1 % 64 == 0 && (rows > 2048 || ncols > 32)) {
+    const bool by32 = n0 % 32 == 0 && n1 % 32 == 0;
+    // On sm_89 (AD103), T=6..8 verify windows (spec=8) previously missed dense_sk_mma_kernel because kMmaWideFrom == 8,
+    // leaving 100% of dense_i8 verify projections on SIMT __dp4a with 40-45% MIO-throttle stalls.
+    // A bit-exact BN=8 tensor-core tile (BM=32, WN=1, ST=4) saturates 80 SMs for rows >= 2048 (-5.7% sm__cycles, 88.2% DRAM BW).
+    if (ncols >= 6 && ncols <= 8 && ((uintptr_t) x & 15) == 0 && by32 && rows >= 2048) {
+        launch_mma<CH, 32, 8, 2, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
+    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && by32 && (rows >= 2048 || ncols > 32)) {
         if (rows >= 4096 && by128) {
             if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
             else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
@@ -377,8 +385,10 @@ void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, flo
             launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         } else if (rows >= 2048 && by128) {
             launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        } else {
+        } else if (n0 % 64 == 0 && n1 % 64 == 0) {
             launch_mma<CH, 64, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        } else {
+            launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         }
         return;
     }

@@ -284,8 +284,8 @@ def splice_dense_i8(a) -> None:
         if t is None or [int(d) for d in t["shape"]] != [rec["in"], rec["out"]]:
             die(f"{src}: {name} is {t and t['shape']} in the pack, [{rec['in']}, {rec['out']}] in {a.checkpoint}")
     gone = set(di8.replaced)
-    if bad := sorted(n for n in gone if tens[n]["type"] not in ("Q6_K", "Q8_0")):
-        die(f"{src}: {bad[0]} is {tens[bad[0]]['type']} in the pack, Q6_K or Q8_0 in {a.checkpoint}")
+    if bad := sorted(n for n in gone if tens[n]["type"] not in ("Q5_K", "Q6_K", "Q8_0")):
+        die(f"{src}: {bad[0]} is {tens[bad[0]]['type']} in the pack, Q5_K, Q6_K or Q8_0 in {a.checkpoint}")
     g_off, g_size = base.section("gguf")
     if any(t["offset"] + t["bytes"] > g_size for t in tens.values()):
         die(f"{src}: meta.tensors runs past the gguf section")

@@ -159,6 +159,8 @@ public:
     bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
               bool int8, std::string& err);
     bool on() const { return w_ != nullptr || df2_ != nullptr; }
+    Dflash2Hook* dflash2() { return df2_.get(); }
+    const Dflash2Hook* dflash2() const { return df2_.get(); }
     bool dumping() const { return dump_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
     int slot_of_visit(int visit) const;

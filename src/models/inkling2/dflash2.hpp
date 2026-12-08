@@ -131,6 +131,16 @@ public:
     void note(int64_t pos0, int rows);
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
+    void clamp_hi(int64_t target_pos) {
+        if (w_ && target_pos >= lo_ && target_pos < hi_) hi_ = target_pos;
+    }
+    bool draft_cond_from_accept(int n, int64_t cur_pos, int64_t max_next_pos,
+                                const basalt::kernels::GpuAcceptOut& acc,
+                                const uint32_t* host_yield_d, void* stream, std::string& err);
+    int take_cond(void* stream, int32_t* ids, float* conf, int max_n, bool& ran_out);
+    void drain_cond(void* stream);
+    int32_t last_pub_anchor() const { return pub_anchor_; }
+    int64_t last_pub_pos() const { return pub_pos_; }
 
     static constexpr size_t kRunHeadBytes = 2 * sizeof(int64_t);
     size_t running_bytes() const;
@@ -177,6 +187,17 @@ private:
     cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
     cudaGraphExec_t g_head_[kDf2Block] = {};
     bool graphs_ = true;
+    struct CondGraph {
+        int n = 0;
+        const int32_t* d_next_anchor = nullptr;
+        const int64_t* d_next_pos = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
+    std::vector<CondGraph> cond_graphs_;
+    bool cond_active_ = false;
+    int cond_max_draft_ = 0;
+    int32_t pub_anchor_ = -1;
+    int64_t pub_pos_ = -1;
     basalt::kernels::MappedDraftPub* m_pub_h_ = nullptr;
     basalt::kernels::MappedDraftPub* m_pub_d_ = nullptr;
     uint32_t pub_epoch_ = 0;

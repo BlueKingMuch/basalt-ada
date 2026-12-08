@@ -526,6 +526,10 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
 // ---- the session's hook -----------------------------------------------------------------------------------------------
 
 Dflash2Hook::~Dflash2Hook() {
+    for (CondGraph& cg : cond_graphs_) {
+        if (cg.exec) cudaGraphExecDestroy(cg.exec);
+    }
+    cond_graphs_.clear();
     bk::free_mapped_host(m_pub_h_);
     m_pub_h_ = m_pub_d_ = nullptr;
     for (cudaGraphExec_t g : g_stage_)
@@ -928,24 +932,29 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
     const bool use_pub = pub_used_;
     pub_used_ = false;
     if (use_pub && m_pub_h_ != nullptr) {
-        const uint32_t want = pub_epoch_;
-        volatile uint32_t* const ep = &m_pub_h_->done_epoch;
-        uint32_t spins = 0;
-        const auto wt0 = std::chrono::steady_clock::now();
-        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
-            basalt::platform::cpu_relax();
-            if ((++spins & 1023u) == 0) {
-                if (sync_st != nullptr) {
-                    const cudaError_t q = cudaStreamQuery((cudaStream_t) sync_st);
-                    if (q != cudaErrorNotReady && q != cudaSuccess) break;
-                }
-                if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
-            }
-        }
-        const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
-        if ((__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want || san) && sync_st != nullptr) {
+        static const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        if (san && sync_st != nullptr) {
             if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
                 return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+        } else {
+            const uint32_t want = pub_epoch_;
+            volatile uint32_t* const ep = &m_pub_h_->done_epoch;
+            uint32_t spins = 0;
+            const auto wt0 = std::chrono::steady_clock::now();
+            while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+                basalt::platform::cpu_relax();
+                if ((++spins & 1023u) == 0) {
+                    if (sync_st != nullptr) {
+                        const cudaError_t q = cudaStreamQuery((cudaStream_t) sync_st);
+                        if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                    }
+                    if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+                }
+            }
+            if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want && sync_st != nullptr) {
+                if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
+                    return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+            }
         }
         std::atomic_thread_fence(std::memory_order_acquire);
         const int lim = std::min(pend, max_n);
@@ -966,6 +975,164 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
         ++n;
     }
     return {};
+}
+
+bool Dflash2Hook::draft_cond_from_accept(int n, int64_t cur_pos, int64_t max_next_pos,
+                                         const bk::GpuAcceptOut& acc, const uint32_t* host_yield_d,
+                                         void* stream, std::string& err) {
+    (void) host_yield_d;
+    cond_active_ = false;
+    cond_max_draft_ = 0;
+    pending_ = 0;
+    pub_used_ = false;
+    draft_stream_ = nullptr;
+    batch_owner_ = nullptr;
+    batch_slot_ = -1;
+    n = std::min(n, kDf2Drafts);
+    if (!w_ || m_pub_d_ == nullptr || stream == nullptr || n < 1 || n > bk::kPipeMaxT ||
+        cur_pos < 0 || max_next_pos - 1 >= hi_ || max_next_pos + kDf2Block > backed_cells() ||
+        acc.d_next_anchor == nullptr || acc.d_next_pos == nullptr) {
+        return false;
+    }
+    const Dflash2Geometry& d = w_->geo;
+    if (lo_ > 0 && cur_pos + 1 - lo_ < (int64_t) d.window - 1) return false;
+    if (lo_ > 0 && max_next_pos - 1 < lo_) return false;
+    const auto& s = w_->shared_scr_;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    cudaGraphExec_t exec = nullptr;
+    for (const CondGraph& g : cond_graphs_) {
+        if (g.n == n && g.d_next_anchor == acc.d_next_anchor && g.d_next_pos == acc.d_next_pos) {
+            exec = g.exec;
+            break;
+        }
+    }
+    if (exec == nullptr) {
+        cudaStream_t cap_st = nullptr;
+        cudaGraph_t graph = nullptr;
+        bool ok = cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking) == cudaSuccess &&
+                  cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        if (ok) {
+            try {
+                bk::gpu_prepare_dflash2_meta(acc.d_next_anchor, acc.d_next_pos, kDf2Block, meta_d_, false, cap_st);
+                for (int k = 0; k <= d.n_layers; ++k) {
+                    if (k > 0) {
+                        const Cache& c = cache_[(size_t) k - 1];
+                        bk::GqaWindowSeg seg{};
+                        seg.k_cache = c.k;
+                        seg.v_cache = c.v;
+                        seg.pos0 = 0;
+                        seg.T = kDf2Block;
+                        seg.hi = kDf2Block;
+                        seg.window = d.window;
+                        seg.cap = c.cap;
+                        seg.causal = false;
+                        seg.block = false;
+                        seg.min_pos = 0;
+                        seg.pos_dev = meta_d_ + 1;
+                        bk::gqa_window_attn_segs(s.qr, kDf2Heads, kDf2KvHeads, kDf2HeadDim, &seg, 1, s.att_scr,
+                                                 s.att_cells, s.attn, cap_st, true);
+                    }
+                    stage(k, n, cap_st);
+                }
+            } catch (const std::exception& ex) {
+                err = std::string("inkling2: dflash2 overlap capture: ") + ex.what();
+                ok = false;
+            }
+            if (cudaStreamEndCapture(cap_st, &graph) != cudaSuccess || graph == nullptr) ok = false;
+        }
+        if (ok) ok = cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+        if (graph) cudaGraphDestroy(graph);
+        if (ok && exec != nullptr) {
+            ok = cudaGraphUpload(exec, cap_st) == cudaSuccess && cudaStreamSynchronize(cap_st) == cudaSuccess;
+        }
+        if (cap_st) cudaStreamDestroy(cap_st);
+        if (!ok || exec == nullptr) {
+            if (exec) cudaGraphExecDestroy(exec);
+            (void) cudaGetLastError();
+            return false;
+        }
+        cond_graphs_.push_back({n, acc.d_next_anchor, acc.d_next_pos, exec});
+    }
+    if (cudaGraphLaunch(exec, st) != cudaSuccess) {
+        err = std::string("inkling2: dflash2 overlap launch: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    bk::GpuDraftPubArgs pa{};
+    pa.n_segs = 1;
+    if (++pub_epoch_ == 0) ++pub_epoch_;
+    pa.epoch = pub_epoch_;
+    pa.d_tokens[0] = ids_d_;
+    pa.d_conf[0] = conf_d_;
+    pa.n_draft[0] = n;
+    pa.d_anchor = acc.d_next_anchor;
+    pa.d_pos = acc.d_next_pos;
+    pa.d_ran = nullptr;
+    bk::gpu_publish_draft_tokens(pa, m_pub_d_, st);
+    (void) cudaStreamQuery(st);
+    pub_used_ = true;
+    cond_active_ = true;
+    cond_max_draft_ = n;
+    draft_stream_ = stream;
+    return true;
+}
+
+int Dflash2Hook::take_cond(void* stream, int32_t* ids, float* conf, int max_n, bool& ran_out) {
+    ran_out = false;
+    cond_active_ = false;
+    pending_ = 0;
+    const int cap_n = std::min(cond_max_draft_, max_n);
+    cond_max_draft_ = 0;
+    void* sync_st = draft_stream_ ? draft_stream_ : stream;
+    draft_stream_ = nullptr;
+    const bool use_pub = pub_used_;
+    pub_used_ = false;
+    if (!w_ || !use_pub || m_pub_h_ == nullptr) return 0;
+    static const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+    if (san && sync_st != nullptr) {
+        (void) cudaStreamSynchronize(static_cast<cudaStream_t>(sync_st));
+    } else {
+        const uint32_t want = pub_epoch_;
+        volatile uint32_t* const ep = &m_pub_h_->done_epoch;
+        uint32_t spins = 0;
+        const auto wt0 = std::chrono::steady_clock::now();
+        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+            basalt::platform::cpu_relax();
+            if ((++spins & 1023u) == 0) {
+                if (sync_st != nullptr) {
+                    const cudaError_t q = cudaStreamQuery(static_cast<cudaStream_t>(sync_st));
+                    if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                }
+                if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+            }
+        }
+        if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want && sync_st != nullptr) {
+            (void) cudaStreamSynchronize(static_cast<cudaStream_t>(sync_st));
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_acquire);
+    pub_anchor_ = m_pub_h_->anchor[0];
+    pub_pos_ = m_pub_h_->pos[0];
+    const int avail = std::min({(int) m_pub_h_->n_draft[0], cap_n, max_n});
+    if (avail <= 0) return 0;
+    ran_out = true;
+    int got = 0;
+    for (int i = 0; i < avail && m_pub_h_->tokens[i] >= 0 && m_pub_h_->tokens[i] < w_->n_vocab; ++i) {
+        ids[i] = m_pub_h_->tokens[i];
+        conf[i] = m_pub_h_->conf[i];
+        ++got;
+    }
+    return got;
+}
+
+void Dflash2Hook::drain_cond(void* stream) {
+    if (!cond_active_ && !pub_used_) return;
+    cond_active_ = false;
+    cond_max_draft_ = 0;
+    void* sync_st = draft_stream_ ? draft_stream_ : stream;
+    draft_stream_ = nullptr;
+    const bool use_pub = pub_used_;
+    pub_used_ = false;
+    if (use_pub && sync_st != nullptr) (void) cudaStreamSynchronize(static_cast<cudaStream_t>(sync_st));
 }
 
 void Dflash2Hook::count_cells() {

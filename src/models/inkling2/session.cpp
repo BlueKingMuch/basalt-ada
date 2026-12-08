@@ -38,6 +38,7 @@
 #include "basalt/program/expert_spill.hpp"
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/cpu_experts.hpp"
+#include "models/inkling2/dflash2.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/expert_map.hpp"
 #include "models/inkling2/fill_drain.hpp"
@@ -315,6 +316,7 @@ class Session final : public model::BatchSession, private Scratch {
 public:
     explicit Session(InklingModel& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
+        drain_auto_draft();
         if (sh_) std::erase(sh_->heat_sessions, this);
         if (stream_) cudaStreamSynchronize(stream_);
         if (lane_[1].stream) cudaStreamSynchronize(lane_[1].stream);
@@ -597,6 +599,7 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        drain_auto_draft();
         if (r.n_tokens < 1) return {model::Status::Error, "inkling2: an empty window"};
         if (stale_ && r.pos > 0) return stale();
         if (m_.wedged()) return wedged();
@@ -622,8 +625,7 @@ public:
         if (r.pos == 0) stale_ = true;
         capture_ms_ = 0.0;
         const bool fast_solo = r.fast_path && !r.logits && m_.cards() == 1 && !cpu_ && !lane_[0].fl_pending &&
-                               r.n_tokens <= bk::kPipeMaxT && m_res_h_ != nullptr &&
-                               (!r.sampling || !r.sampling->draw_drafts);
+                               r.n_tokens <= bk::kPipeMaxT && m_res_h_ != nullptr && !uses_drawn_drafts(r.sampling);
         bool fast_done = false;
         for (int t0 = 0; t0 < r.n_tokens; t0 += kWindowRows) {
             const int n = std::min(kWindowRows, r.n_tokens - t0);
@@ -681,6 +683,25 @@ public:
             if (s.win_rows_ > 0) s.fold_rows(std::clamp(kept[i] - s.win_off_, 0, s.win_rows_));
             for (const BatchSeg& b : batch_segs_)   // a batch's: on this session, its leader
                 if (b.s == &s) fold_rows(std::clamp(kept[i], 0, b.rows), nullptr, b.row0);
+            if (s.gpu_pen_updated_) {
+                s.gpu_pen_updated_ = false;
+                if (s.pen_ring_.ready() && s.m_res_h_ != nullptr && kept[i] >= 0) {
+                    const int32_t fkeep = s.m_res_h_->commit_keep[0];
+                    if (fkeep > kept[i]) {
+                        const core::OnDevice on_main(m_.device());
+                        if (cudaStreamSynchronize(s.stream_) != cudaSuccess)
+                            return {model::Status::Error, "inkling2: penalty rollback sync failed"};
+                        int64_t cur_len = 0;
+                        if (basalt::core::device_copy(&cur_len, s.pen_ring_.d_len, sizeof(int64_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+                            return {model::Status::Error, "inkling2: penalty rollback length copy failed"};
+                        const int64_t target_len = std::max<int64_t>(0, cur_len - (int64_t) (fkeep - kept[i]));
+                        bool exact_ok = false;
+                        std::string perr;
+                        if (!bk::gpu_penalty_ring_rollback(s.pen_ring_, target_len, s.stream_, exact_ok, perr))
+                            return {model::Status::Error, "inkling2: " + perr};
+                    }
+                }
+            }
             if (s.gpu_pen_pending_) {
                 s.gpu_pen_pending_ = false;
                 if (kept[i] > 0 && kept[i] <= bk::kPipeMaxT && s.gpu_pen_tok_ != nullptr && s.pen_ring_.ready()) {
@@ -754,6 +775,7 @@ protected:
     bool batch_ready() const override { return !m_.wedged(); }
     bool batch_key_per_seg() const override { return false; }
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
+        drain_auto_draft();
         if (stale_) {
             err = stale().message;
             return false;
@@ -761,6 +783,7 @@ protected:
         return ensure_positions(r.pos + r.n_tokens, err);
     }
     bool batch_stage(const model::BatchView& v, model::GraphLru<core::CapturedGraph>::Key& key, std::string& err) override {
+        drain_auto_draft();
         batch_fast_ = false;
         if (!admit(err)) return false;
         Admitted held{*this};   // passed to the driver (batch_end) once the stage succeeds
@@ -849,13 +872,17 @@ protected:
         }
         return true;
     }
+    bool uses_drawn_drafts(const bk::SamplerParams* sp) const {
+        if (sp == nullptr || sp->greedy || sp->temperature <= 0.0f || !sp->draw_drafts) return false;
+        return bk::sampler_list_len(sp->top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
+    }
     bool fast_batch_ok(const model::BatchView& v) const {
         if (m_.cards() > 1 || cpu_ || lane_[0].fl_pending || m_res_h_ == nullptr) return false;
         if (v.n < 1 || v.n > bk::kPipeMaxSegs) return false;
         for (int i = 0; i < v.n; ++i) {
             const model::DecodeRequest& r = v.reqs[i];
             if (!r.fast_path || r.logits != nullptr || v.head[i] != r.n_tokens || r.n_tokens > bk::kPipeMaxT) return false;
-            if (r.sampling && r.sampling->draw_drafts) return false;
+            if (uses_drawn_drafts(r.sampling)) return false;
         }
         return true;
     }
@@ -924,6 +951,7 @@ public:
     int prefill_beside_rows() const override { return m_.peer_device() < 0 ? window_read() + 1 : INT_MAX; }
     bool prefill_yieldable() const override { return sh_->prompt && m_.cards() == 1 && m_.peer_device() < 0; }
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        drain_auto_draft();
         std::optional<core::OnDevice> on;
         if (r.beside) on.emplace(m_.device());
         std::unique_lock<std::recursive_mutex> place(m_.placement_mu());
@@ -1037,6 +1065,7 @@ public:
         m_.encoder().release();
     }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
+        drain_auto_draft();
         if (stale_ && pos > 0) return stale();
         if (m_.wedged()) return wedged();
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "inkling2: the picture runs past the context"};
@@ -1107,6 +1136,7 @@ public:
     // SLEEP / WAKE: the card's copies of the RAM experts go back to RAM (decode reads them there) and return at the wake; the
     // driver moves the rest. A model that kept every expert on the card has nothing to lend: ok, no slots, SLEEP goes on.
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
+        drain_auto_draft();
         if (m_.wedged()) return wedged();
         if (!m_.copies()) return {};
         const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
@@ -1122,6 +1152,7 @@ public:
     // VRAM: the copies resize to leave `mib` free (< 0: the start's --vram-reserve-mib). A card that holds every expert has
     // no copies to resize: refused unless it already leaves that much.
     model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override {
+        drain_auto_draft();
         if (m_.wedged()) return wedged();
         const std::lock_guard<std::recursive_mutex> place(m_.placement_mu());
         if (cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -1141,15 +1172,19 @@ public:
     }
 
     model::Result set_history(const int32_t* tokens, int64_t n) override {
+        drain_auto_draft();
         gpu_pen_pending_ = false;
+        gpu_pen_updated_ = false;
         hist_.assign(tokens, tokens + n);
         return {};
     }
     bool gpu_penalty_ring_capable() const override { return m_.cards() == 1; }
     model::Result sync_penalty_ring(const int32_t* tokens, int64_t n) override {
+        drain_auto_draft();
         if (m_.cards() > 1) return {model::Status::NotImplemented, "inkling2: multi-card GPU penalty ring disabled"};
         const core::OnDevice on_main(m_.device());
         gpu_pen_pending_ = false;
+        gpu_pen_updated_ = false;
         if (pen_ev_recorded_ && pen_ev_ != nullptr && pen_ev_stream_ != stream_)
             cudaStreamWaitEvent(stream_, pen_ev_, 0);
         pen_ev_recorded_ = false;
@@ -1158,16 +1193,33 @@ public:
         return {};
     }
     model::Result rollback_penalty_ring(int64_t target_len, bool& exact_ok) override {
+        drain_auto_draft();
         exact_ok = false;
         if (!pen_ring_.ready()) return {};
         const core::OnDevice on_main(m_.device());
         gpu_pen_pending_ = false;
+        gpu_pen_updated_ = false;
         if (pen_ev_recorded_ && pen_ev_ != nullptr && pen_ev_stream_ != stream_)
             cudaStreamWaitEvent(stream_, pen_ev_, 0);
         pen_ev_recorded_ = false;
         std::string err;
         if (!bk::gpu_penalty_ring_rollback(pen_ring_, target_len, stream_, exact_ok, err))
             return {model::Status::Error, "inkling2: " + err};
+        return {};
+    }
+    bool overlap_window_capable() const override {
+        return dspark_.dflash2() != nullptr && m_.cards() == 1 && !cpu_ && !lane_[0].fl_pending &&
+               accept_out_.d_alloc != nullptr && m_res_d_ != nullptr;
+    }
+    void set_host_yield_flag(const uint32_t* dev_flag, const uint32_t* host_flag) override {
+        (void) host_flag;
+        host_yield_d_ = dev_flag;
+    }
+    model::Result rollback_speculative_window(int64_t target_pos, int64_t target_ids_len) override {
+        (void) target_ids_len;
+        drain_auto_draft();
+        if (target_pos >= 0 && (int64_t) hist_.size() > target_pos) hist_.resize((size_t) target_pos);
+        if (Dflash2Hook* df2 = dspark_.dflash2()) df2->clamp_hi(target_pos);
         return {};
     }
 
@@ -1179,6 +1231,20 @@ public:
     bool copy_drafts() const override { return max_window() > 1; }   // prompt lookup: any window's rows verify alike
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (m_.wedged()) return wedged();
+        const bool use_auto = auto_draft_pending_;
+        auto_draft_pending_ = false;
+        const int cap_n = std::min(n, kDf2Drafts);
+        const bool ok_sampling = !has_sampling_ || !uses_drawn_drafts(&sampling_);
+        if (use_auto && dspark_.dflash2() != nullptr && cap_n == auto_draft_n_ && ok_sampling) {
+            cond_consume_pending_ = true;
+            cond_expect_anchor_ = anchor;
+            cond_expect_pos_ = pos;
+            cond_expect_n_ = n;
+            auto_draft_n_ = 0;
+            return {};
+        }
+        auto_draft_n_ = 0;
+        if (Dflash2Hook* df2 = dspark_.dflash2()) df2->drain_cond(stream_);
         DsDrawMeta dm{};
         const bool narrow = has_sampling_ &&
                             bk::sampler_list_len(sampling_.top_k, g_.n_vocab) <= bk::kSamplerNarrowMax;
@@ -1220,6 +1286,20 @@ public:
     }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override {
         if (m_.wedged()) return wedged();
+        if (cond_consume_pending_) {
+            cond_consume_pending_ = false;
+            if (Dflash2Hook* df2 = dspark_.dflash2()) {
+                bool ran = false;
+                const int got = df2->take_cond(stream_, ids, conf, std::min(max_n, cond_expect_n_), ran);
+                if (ran && df2->last_pub_anchor() == cond_expect_anchor_ && df2->last_pub_pos() == cond_expect_pos_) {
+                    n = got;
+                    return {};
+                }
+            }
+            if (model::Result r = dspark_.draft_begin(cond_expect_anchor_, cond_expect_pos_, cond_expect_n_, stream_, nullptr); !r.ok())
+                return r;
+            return dspark_.draft_end(ids, conf, max_n, n, need, stream_);
+        }
         return dspark_.draft_end(ids, conf, max_n, n, need, stream_);
     }
 
@@ -1579,6 +1659,7 @@ public:
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
+        drain_auto_draft();
         if (save && stale_) return stale();
         if (save && (int64_t) hist_.size() - pos > kWindowRows)
             return {model::Status::Error, "inkling2: the rings have moved on more than " + std::to_string(kWindowRows) + " positions past the checkpoint"};
@@ -1611,6 +1692,7 @@ public:
     }
 
     model::Result running_restored(int64_t pos, const uint8_t* head) override {
+        drain_auto_draft();
         if (!dspark_.running_restored(pos, head))
             return {model::Status::Error, "inkling2: restoring the drafter's state failed"};
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
@@ -1634,6 +1716,7 @@ public:
     // A full-attention visit's cache is cell-major ([cell][head][dim]; i8v4's keys block-major, kernels.hpp): its first
     // `positions` cells are one run, i8v4's the whole blocks that hold them (its pages: a parked cell's bytes stay whole).
     model::Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        drain_auto_draft();
         if (stale_) return stale();
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > backed_) return {model::Status::Error, "inkling2: positions past the backed caches"};
@@ -1668,6 +1751,7 @@ public:
     }
 
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        drain_auto_draft();
         if (m_.wedged()) return wedged();
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "inkling2: positions past the context"};
         if (std::string e; !ensure_positions(positions, e)) return grow_failed(e);
@@ -2599,6 +2683,13 @@ private:
         return true;
     }
 
+    void drain_auto_draft() {
+        auto_draft_pending_ = false;
+        cond_consume_pending_ = false;
+        auto_draft_n_ = 0;
+        if (Dflash2Hook* df2 = dspark_.dflash2()) df2->drain_cond(stream_);
+    }
+
     bool pick_fast(const model::DecodeRequest& r, int rows, std::string& err) {
         if (!draw_setup(r, 0, rows, err, stream_, tok_d_, 0)) return false;
         bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sampling_, pick_, stream_);
@@ -2613,24 +2704,62 @@ private:
         if (++res_epoch_ == 0) ++res_epoch_;
         aa.epoch = res_epoch_;
         bk::gpu_accept_window(tok_d_, pick_, aa, accept_out_, m_res_d_, stream_);
-        (void) cudaStreamQuery(stream_);
-        const uint32_t want = res_epoch_;
-        volatile uint32_t* const ep = &m_res_h_->done_epoch;
-        uint32_t spins = 0;
-        const auto wt0 = std::chrono::steady_clock::now();
-        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
-            basalt::platform::cpu_relax();
-            if ((++spins & 1023u) == 0) {
-                const cudaError_t q = cudaStreamQuery(stream_);
-                if (q != cudaErrorNotReady && q != cudaSuccess) break;
-                if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+        const bool auto_draft = r.auto_draft && overlap_window_capable() && r.n_tokens <= bk::kPipeMaxT &&
+                                r.auto_draft_n > 0 && !uses_drawn_drafts(r.sampling);
+        if (auto_draft) {
+            if (gpu_pen_pending_ && pen_ring_.ready()) {
+                bk::GpuPenaltyBatchArgs up{};
+                up.n_segs = 1;
+                up.row0[0] = 0;
+                up.seg_len[0] = rows;
+                up.pen_n[0] = 0;
+                up.d_ring[0] = pen_ring_.d_ring;
+                up.d_len[0] = pen_ring_.d_len;
+                up.d_undo_tok[0] = pen_ring_.d_undo_tok;
+                up.d_undo_old_len[0] = pen_ring_.d_undo_old_len;
+                up.d_undo_count[0] = pen_ring_.d_undo_count;
+                up.d_undo_head[0] = pen_ring_.d_undo_head;
+                bk::gpu_penalty_ring_update(up, tok_d_, accept_out_.d_commit_keep, stream_);
+                gpu_pen_pending_ = false;
+                gpu_pen_updated_ = true;
+                pen_ev_recorded_ = false;
+            }
+            if (Dflash2Hook* df2 = dspark_.dflash2()) {
+                std::string cerr;
+                if (df2->draft_cond_from_accept(r.auto_draft_n, r.pos, r.pos + rows, accept_out_, host_yield_d_, stream_, cerr)) {
+                    auto_draft_pending_ = true;
+                    auto_draft_n_ = std::min(r.auto_draft_n, kDf2Drafts);
+                } else if (!cerr.empty()) {
+                    err = cerr;
+                    return false;
+                }
             }
         }
-        const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
-        if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want || san) {
+        (void) cudaStreamQuery(stream_);
+        static const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        if (san) {
             if (core::window_sync::host_sync(stream_) != cudaSuccess) {
                 err = "the pick failed";
                 return false;
+            }
+        } else {
+            const uint32_t want = res_epoch_;
+            volatile uint32_t* const ep = &m_res_h_->done_epoch;
+            uint32_t spins = 0;
+            const auto wt0 = std::chrono::steady_clock::now();
+            while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+                basalt::platform::cpu_relax();
+                if ((++spins & 1023u) == 0) {
+                    const cudaError_t q = cudaStreamQuery(stream_);
+                    if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                    if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+                }
+            }
+            if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+                if (core::window_sync::host_sync(stream_) != cudaSuccess) {
+                    err = "the pick failed";
+                    return false;
+                }
             }
         }
         std::atomic_thread_fence(std::memory_order_acquire);
@@ -2849,9 +2978,17 @@ private:
     cudaStream_t pen_ev_stream_ = nullptr;
     bool pen_ev_recorded_ = false;
     bool gpu_pen_pending_ = false;
+    bool gpu_pen_updated_ = false;
     int gpu_pen_row0_ = 0;
     const int32_t* gpu_pen_tok_ = nullptr;
     cudaStream_t gpu_pen_stream_ = nullptr;
+    const uint32_t* host_yield_d_ = nullptr;
+    bool auto_draft_pending_ = false;
+    int auto_draft_n_ = 0;
+    bool cond_consume_pending_ = false;
+    int32_t cond_expect_anchor_ = -1;
+    int64_t cond_expect_pos_ = -1;
+    int cond_expect_n_ = 0;
     bk::GpuAcceptOut accept_out_;
     bk::MappedWindowResult* m_res_h_ = nullptr;
     bk::MappedWindowResult* m_res_d_ = nullptr;

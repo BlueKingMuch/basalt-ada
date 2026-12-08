@@ -280,6 +280,61 @@ int main(int argc, char** argv) {
         expect(sliced, "row slices");
         cudaFree(dX); cudaFree(Y0); cudaFree(Y1); cudaFree(Y2);
     }
+    for (int64_t K_fp8 : {int64_t{2560}, int64_t{6144}, int64_t{10240}}) {
+        constexpr int64_t T_fp8 = 128, N_fp8 = 1024;
+        const size_t nb = (size_t) (K_fp8 / 32), wbytes = (size_t) N_fp8 * nb * 34;
+        std::vector<uint8_t> hW(wbytes);
+        for (size_t r = 0; r < (size_t) N_fp8; ++r) {
+            for (size_t b = 0; b < nb; ++b) {
+                uint8_t* blk = hW.data() + (r * nb + b) * 34;
+                const uint16_t hd = 0x2c00;   // 1/16 in fp16
+                std::memcpy(blk, &hd, 2);
+                for (int j = 0; j < 32; ++j) blk[2 + j] = (uint8_t) (int8_t) ((int) (rng() % 63) - 31);
+            }
+        }
+        auto to_f16 = [](float x) -> uint16_t {
+            uint32_t b;
+            std::memcpy(&b, &x, 4);
+            const uint32_t s = (b >> 16) & 0x8000u;
+            const int e = (int) ((b >> 23) & 0xffu) - 127 + 15;
+            if (e <= 0) return (uint16_t) s;
+            if (e >= 31) return (uint16_t) (s | 0x7c00u);
+            return (uint16_t) (s | ((uint32_t) e << 10) | ((b >> 13) & 0x3ffu));
+        };
+        std::vector<uint16_t> X((size_t) T_fp8 * (size_t) K_fp8);
+        for (uint16_t& u : X) u = to_f16(nd(rng));
+        uint8_t* dW = nullptr;
+        uint16_t* dX = nullptr;
+        float* dY = nullptr;
+        cudaMalloc((void**) &dW, wbytes);
+        cudaMalloc((void**) &dX, X.size() * 2);
+        cudaMalloc((void**) &dY, (size_t) T_fp8 * (size_t) N_fp8 * 4);
+        cudaMemcpy(dW, hW.data(), wbytes, cudaMemcpyHostToDevice);
+        cudaMemcpy(dX, X.data(), X.size() * 2, cudaMemcpyHostToDevice);
+        big.native(dX, 8, dW, dY, T_fp8, N_fp8, K_fp8);
+        cudaStreamSynchronize(st);
+        const std::vector<float> y = get(dY, (size_t) T_fp8 * (size_t) N_fp8);
+        Err ef;
+        std::uniform_int_distribution<int64_t> pt(0, T_fp8 - 1), pn(0, N_fp8 - 1);
+        for (int k = 0; k < 128; ++k) {
+            const int64_t t = pt(rng), n = pn(rng);
+            double ref = 0;
+            const uint8_t* wrow = hW.data() + (size_t) n * nb * 34;
+            for (size_t b = 0; b < nb; ++b) {
+                uint16_t hd;
+                std::memcpy(&hd, wrow + b * 34, 2);
+                const double dw = (double) f16f(hd);
+                for (int j = 0; j < 32; ++j)
+                    ref += (double) f16f(X[(size_t) t * (size_t) K_fp8 + b * 32 + (size_t) j]) *
+                           (double) (int8_t) wrow[b * 34 + 2 + j] * dw;
+            }
+            ef.add(y[(size_t) t * (size_t) N_fp8 + (size_t) n], (float) ref);
+        }
+        std::printf("native Q8_0 K=%5lld T=%lld: max abs %.3e (rel %.3e)\n", (long long) K_fp8, (long long) T_fp8,
+                    ef.abs, ef.rel());
+        expect(ef.rel() < 5e-2, "native Q8_0 prefill product against double");
+        cudaFree(dW); cudaFree(dX); cudaFree(dY);
+    }
 
     // ---------------------------------------------------------------- 3. times
     if (bench) {

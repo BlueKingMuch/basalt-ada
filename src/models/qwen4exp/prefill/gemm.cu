@@ -114,13 +114,18 @@ __global__ void __launch_bounds__(256) quant_act_fast_kernel(const uint16_t* __r
     float amax = 0.0f;
     if (t < T) {
         const uint16_t* row = X + t * K_FIXED + tid * PER;
-        if constexpr (PER == 4) {
-            const uint2 u = *reinterpret_cast<const uint2*>(row);
-            const uint16_t h[4] = {(uint16_t) u.x, (uint16_t) (u.x >> 16), (uint16_t) u.y, (uint16_t) (u.y >> 16)};
+        if constexpr (PER % 16 != 0) {
+            const uint2* r2 = reinterpret_cast<const uint2*>(row);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                vals[j] = bits_to_f32(h[j], IS_BF16);
-                amax = fmaxf(amax, fabsf(vals[j]));
+            for (int c = 0; c < PER / 4; ++c) {
+                const uint2 u = r2[c];
+                const uint16_t h[4] = {(uint16_t) u.x, (uint16_t) (u.x >> 16), (uint16_t) u.y, (uint16_t) (u.y >> 16)};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float f = bits_to_f32(h[j], IS_BF16);
+                    vals[c * 4 + j] = f;
+                    amax = fmaxf(amax, fabsf(f));
+                }
             }
         } else {
             const uint4* r4 = reinterpret_cast<const uint4*>(row);
@@ -148,10 +153,15 @@ __global__ void __launch_bounds__(256) quant_act_fast_kernel(const uint16_t* __r
         const float inv = amax > 0.0f ? (448.0f / amax) : 0.0f;
         if (tid == 0) sx[t] = scale;
         uint8_t* dst = X8 + t * K_FIXED + tid * PER;
-        if constexpr (PER == 4) {
-            const uint16_t p0 = f32x2_to_e4m3x2(vals[0] * inv, vals[1] * inv);
-            const uint16_t p1 = f32x2_to_e4m3x2(vals[2] * inv, vals[3] * inv);
-            *reinterpret_cast<uint32_t*>(dst) = (uint32_t) p0 | ((uint32_t) p1 << 16);
+        if constexpr (PER % 16 != 0) {
+            uint32_t* d1 = reinterpret_cast<uint32_t*>(dst);
+#pragma unroll
+            for (int c = 0; c < PER / 4; ++c) {
+                const int b = c * 4;
+                const uint16_t p0 = f32x2_to_e4m3x2(vals[b + 0] * inv, vals[b + 1] * inv);
+                const uint16_t p1 = f32x2_to_e4m3x2(vals[b + 2] * inv, vals[b + 3] * inv);
+                d1[c] = (uint32_t) p0 | ((uint32_t) p1 << 16);
+            }
         } else {
             uint4* d4 = reinterpret_cast<uint4*>(dst);
 #pragma unroll
@@ -670,7 +680,7 @@ __global__ void __launch_bounds__(128) thin_kernel(const uint16_t* __restrict__ 
             }
     }
 }
-constexpr int64_t kThinMaxN = 256;
+constexpr int64_t kThinMaxN = 320;
 // the thin kernel's operands: K a whole number of steps, 16-byte aligned rows
 bool thin_fits(const uint16_t* X, const uint16_t* W, int64_t N, int64_t K, float beta) {
     return N <= kThinMaxN && K % TH_BK == 0 && ((uintptr_t) X & 15) == 0 && ((uintptr_t) W & 15) == 0 &&
@@ -1023,14 +1033,20 @@ bool Gemm::prepare_act_fp8(const uint16_t* X, int64_t T, int64_t K, bool is_bf16
     if (is_bf16) {
         if (K == 512) quant_act_fast_kernel<true, 512><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else if (K == 2048) quant_act_fast_kernel<true, 2048><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
+        else if (K == 2560) quant_act_fast_kernel<true, 2560><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else if (K == 4096) quant_act_fast_kernel<true, 4096><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
+        else if (K == 6144) quant_act_fast_kernel<true, 6144><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else if (K == 8192) quant_act_fast_kernel<true, 8192><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
+        else if (K == 10240) quant_act_fast_kernel<true, 10240><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else quant_act_gen_kernel<true><<<grid, 256, 0, st>>>(X, T, K, x8_dst, sx_dst);
     } else {
         if (K == 512) quant_act_fast_kernel<false, 512><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else if (K == 2048) quant_act_fast_kernel<false, 2048><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
+        else if (K == 2560) quant_act_fast_kernel<false, 2560><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else if (K == 4096) quant_act_fast_kernel<false, 4096><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
+        else if (K == 6144) quant_act_fast_kernel<false, 6144><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else if (K == 8192) quant_act_fast_kernel<false, 8192><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
+        else if (K == 10240) quant_act_fast_kernel<false, 10240><<<grid, 256, 0, st>>>(X, T, x8_dst, sx_dst);
         else quant_act_gen_kernel<false><<<grid, 256, 0, st>>>(X, T, K, x8_dst, sx_dst);
     }
     return cudaGetLastError() == cudaSuccess;

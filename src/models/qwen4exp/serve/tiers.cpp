@@ -258,6 +258,7 @@ void QfnEngine::rank_swaps(std::vector<Swap>& swaps, bool across) {
 void QfnEngine::rank_once(std::vector<Swap>& swaps, size_t room) {
     struct Ent { float u; int32_t rank, layer, e; };
     std::vector<Ent> cand, vict;
+    const int32_t prof_cap = (int32_t) xcache.slots();
     std::vector<uint8_t> taken(host_res.size(), 0);
     for (const Swap& s : swaps) taken[(size_t) s.lout * g.n_expert + s.out] = 1;
     for (int64_t l = 0; l < g.n_layers; ++l) {
@@ -266,7 +267,8 @@ void QfnEngine::rank_once(std::vector<Swap>& swaps, size_t room) {
         for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
             const size_t i = (size_t) (l * g.n_expert + e);
             if (r[e] >= 0) {
-                if (!taken[i] && u[e] < 1.5f - once_bar) vict.push_back({u[e], prof_rank[i], (int32_t) l, e});
+                const float vs = u[e] + (i < prof_rank.size() && prof_rank[i] < prof_cap ? 0.5f : 0.0f);
+                if (!taken[i] && vs < 1.5f - once_bar) vict.push_back({vs, prof_rank[i], (int32_t) l, e});
             } else if (u[e] >= once_bar && u[e] < 1.5f && !(peer.valid() && peer.has(l, e))) {
                 cand.push_back({u[e], prof_rank[i], (int32_t) l, e});
             }
@@ -391,27 +393,28 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
     else rank_swaps(swaps, xq_across);
     const size_t n_ranked = swaps.size();
     const auto& lay = basalt::kernels::cpu::expert_layout();
-    const int n_act_slots = slots_running_;
     size_t base = (size_t) std::max(0, o.adapt_swaps);
     size_t cap = xq_saturated ? base * (size_t) kSatBoost : base;
-    if (!o.adapt_swaps_set && main_link_gbps > 0.0 && main_link_gbps < 22.0 && !multi_gpu && base > 0 && n_act_slots >= 2) {
+    const bool narrow_link = !o.adapt_swaps_set && main_link_gbps > 0.0 && main_link_gbps < 22.0 && !multi_gpu && base > 0;
+    if (narrow_link) {
         double avg_mb = 0.0;
         for (int64_t l = 0; l < g.n_layers; ++l) avg_mb += (double) lay.blob_bytes(l);
         avg_mb /= std::max<double>((double) g.n_layers, 1.0) * 1e6;
-        // Multi-slot batch shares PCIe with staged share: keep steady-state rounds within ~3 ms (~16 swaps on 13.1 GB/s)
-        // to avoid GPU-reach stalls, while still scaling up when heavy misses saturate the tier.
+        // Narrow PCIe shares the link with staged misses and xq_advance waits after one verify window (~6-10 ms):
+        // size steady-state rounds to ~5.5 ms (~31 swaps on 13.1 GB/s) and cap saturated topic-switch bursts to 1.5x
+        // steady (~46 swaps) so H2D copies hide inside the verify window without starving topic adaptation.
         const size_t steady = (size_t) std::clamp(
-            (int) std::lround(main_link_gbps * 3.0 / std::max(avg_mb, 0.5)), 8, o.adapt_swaps);
-        base = n_ranked >= (size_t) o.adapt_swaps ? (size_t) o.adapt_swaps : steady;
-        xq_saturated = n_ranked >= base * (size_t) kSatRatio;
-        cap = xq_saturated ? std::min<size_t>((size_t) o.adapt_swaps * 2, base * 2) : base;
+            (int) std::lround(main_link_gbps * 5.5 / std::max(avg_mb, 0.5)), 8, o.adapt_swaps);
+        base = steady;
+        xq_saturated = n_ranked >= steady * (size_t) kSatRatio;
+        cap = xq_saturated ? std::min<size_t>((size_t) o.adapt_swaps, steady + steady / 2) : steady;
     } else {
         xq_saturated = n_ranked >= base * (size_t) kSatRatio;
         cap = xq_saturated ? base * (size_t) kSatBoost : base;
     }
     if (swaps.size() > cap) swaps.resize(cap);
-    // a round with base share to spare spends it on experts routed about once lately
-    if (xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
+    // a round with base share to spare spends it on experts routed about once lately (wide links only)
+    if (!narrow_link && xq_across && swaps.size() < base) rank_once(swaps, std::min(base - swaps.size(), kOnceSwaps));
     xq.clear();
     size_t n_noplace = 0;
     std::set<size_t> taken;   // the round's victims

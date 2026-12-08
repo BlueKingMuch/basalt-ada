@@ -1,11 +1,13 @@
 #include "models/qwen4exp/prefill/stream_copy.hpp"
 
+#include <cstddef>
 #include <cstdio>
 #include <string>
 #include <string_view>
 
 using basalt::prefill::detail::PinnedCopyDecision;
 using basalt::prefill::detail::StreamEntry;
+using basalt::prefill::detail::subtract_route_base;
 
 namespace {
 
@@ -83,5 +85,15 @@ int main() {
     check("missing route snapshot", bypass, complete, cold, false, true, false, "");
     check("staged copy bypasses route probing", bypass, complete, staged, true, true, false, "");
     check("peer copy bypasses route probing", bypass, complete, peer, true, true, false, "");
+
+    uint32_t accum[3] = {5, 9, 2};
+    const uint32_t base[3] = {5, 4, 2};
+    subtract_route_base(accum, base, 3);
+    if (accum[0] == 0 && accum[1] == 5 && accum[2] == 0) {
+        std::printf("PASS multi-chunk baseline subtraction\n");
+    } else {
+        std::printf("FAIL multi-chunk baseline subtraction: got {%u, %u, %u}\n", accum[0], accum[1], accum[2]);
+        ++failures;
+    }
     return failures != 0;
 }

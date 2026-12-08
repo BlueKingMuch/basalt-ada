@@ -34,11 +34,12 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
-    if (stream_all && first_stage && single_chunk && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
-        const size_t bytes = (size_t) g.n_layers * g.n_expert * sizeof(uint32_t);
+    if (stream_all && first_stage && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
+        const size_t elems = (size_t) g.n_layers * g.n_expert;
+        const size_t bytes = elems * sizeof(uint32_t);
         route_snapshot.stream = cs;
         uint32_t* counts = nullptr;
-        if (cudaMallocHost((void**) &counts, bytes) == cudaSuccess) {
+        if (cudaMallocHost((void**) &counts, 2 * bytes) == cudaSuccess) {
             route_snapshot.ready.resize((size_t) g.n_layers, nullptr);
             bool ready = true;
             for (cudaEvent_t& event : route_snapshot.ready) {
@@ -47,9 +48,15 @@ bool Prefill::Run::Chunk::start_stream() {
                     break;
                 }
             }
-            // A missing hint leaves the original streaming path available.
-            if (ready) route_snapshot.counts = counts;
-            else cudaFreeHost(counts);
+            if (ready && cudaMemcpyAsync(counts + elems, m.hist, bytes, cudaMemcpyDeviceToHost, cs) == cudaSuccess) {
+                route_snapshot.counts = counts;
+                route_snapshot.base = counts + elems;
+                route_snapshot.base_queued = true;
+                route_snapshot.ready_diffed.assign((size_t) g.n_layers, 0);
+            } else {
+                cudaStreamSynchronize(cs);
+                cudaFreeHost(counts);
+            }
         }
     }
     if (stream_all) {
@@ -108,7 +115,13 @@ bool Prefill::Run::Chunk::start_stream() {
                     [&] { return route_snapshot.recorded.load(std::memory_order_acquire); },
                     [&](int32_t layer) -> const uint32_t* {
                         if (cudaEventQuery(route_snapshot.ready[(size_t) layer]) != cudaSuccess) return nullptr;
-                        return route_snapshot.counts + (size_t) layer * g.n_expert;
+                        uint32_t* row = route_snapshot.counts + (size_t) layer * g.n_expert;
+                        if (route_snapshot.base && !route_snapshot.ready_diffed[(size_t) layer]) {
+                            subtract_route_base(row, route_snapshot.base + (size_t) layer * g.n_expert,
+                                                (size_t) g.n_expert);
+                            route_snapshot.ready_diffed[(size_t) layer] = 1;
+                        }
+                        return row;
                     });
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);

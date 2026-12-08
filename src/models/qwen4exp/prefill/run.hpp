@@ -215,12 +215,15 @@ struct Prefill::Run::Chunk {
     double iss_ms = 0;
     int64_t iss_streamed = 0, iss_dma = 0;
     struct RouteSnapshot {
-        uint32_t* counts = nullptr;   // pinned host copy, one immutable row per layer
+        uint32_t* counts = nullptr;   // pinned host copy, one immutable row per layer (+ optional baseline half)
+        uint32_t* base = nullptr;
         cudaStream_t stream = nullptr;
+        bool base_queued = false;
+        std::vector<uint8_t> ready_diffed;
         std::vector<cudaEvent_t> ready;
         std::atomic<int64_t> recorded{-1};
         ~RouteSnapshot() {
-            if (recorded.load() >= 0) cudaStreamSynchronize(stream);
+            if (recorded.load() >= 0 || base_queued) cudaStreamSynchronize(stream);
             for (cudaEvent_t event : ready) if (event) cudaEventDestroy(event);
             if (counts) cudaFreeHost(counts);
         }

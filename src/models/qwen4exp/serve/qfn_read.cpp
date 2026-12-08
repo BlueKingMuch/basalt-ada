@@ -100,7 +100,7 @@ uint64_t QfnEngine::read_room_wanted(int64_t tokens, bool window_eligible, uint6
     const bool thin_ring = slots_running_ > 0 || (xcache.full_slots() > 0 && xcache.slots() == xcache.full_slots());
     basalt::prefill::Prefill::set_ring_depth(thin_ring ? kRingDecoding : kFullRing);
     struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
-    const int64_t cap = slots_running_ > 0 ? std::min<int64_t>(read_cap(), 2048) : read_cap();
+    const int64_t cap = slots_running_ > 0 ? std::min<int64_t>(read_cap(), 1024) : read_cap();
     const int64_t want = serve_loans::one_card_chunks(tokens, cap, true, o.prefill_auto_fit).first;
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
     if (need == 0 || p.own_bytes >= need) return 0;
@@ -149,6 +149,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
+    if (rt_.read_others_) cap = std::min<int64_t>(cap, 1024);
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait

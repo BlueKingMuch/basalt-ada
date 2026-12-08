@@ -17,7 +17,7 @@ public:
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
     int prefill_window_rows() const override {
         return (!e_.solo() && !e_.turns && e_.stages.empty())
-                   ? (int) std::min<int64_t>(e_.slots_running_ > 0 ? 2048 : 4096,
+                   ? (int) std::min<int64_t>(e_.slots_running_ > 0 ? 1024 : 4096,
                                              std::max<int64_t>(256, e_.o.prefill_chunk))
                    : 0;
     }

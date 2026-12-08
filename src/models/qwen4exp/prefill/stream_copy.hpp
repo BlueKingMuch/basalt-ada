@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 namespace basalt::prefill::detail {
@@ -10,6 +11,12 @@ struct StreamEntry {
     int job;
     const uint8_t* pdev;
 };
+
+inline void subtract_route_base(uint32_t* counts, const uint32_t* base, std::size_t n) {
+    if (!counts || !base) return;
+    for (std::size_t i = 0; i < n; ++i)
+        counts[i] = counts[i] >= base[i] ? counts[i] - base[i] : 0u;
+}
 
 class PinnedCopyDecision {
 public:

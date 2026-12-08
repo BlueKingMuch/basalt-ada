@@ -1138,10 +1138,8 @@ inline void iq4xs_half_load(const uint8_t* qptr, int16_t sc_s, __m256i abs_vals,
     const __m256i g = _mm256_shuffle_epi8(abs_vals, idx);
     const __m256i sgn = _mm256_shuffle_epi8(sgn_vals, idx);
     const __m256i sc = _mm256_set1_epi16(sc_s);
-    acci[0] = iq_acc(acci[0], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[0][i].qs + yoff)), sgn)), sc);
-    if constexpr (NT > 1) acci[1] = iq_acc(acci[1], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[1][i].qs + yoff)), sgn)), sc);
-    if constexpr (NT > 2) acci[2] = iq_acc(acci[2], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[2][i].qs + yoff)), sgn)), sc);
-    if constexpr (NT > 3) acci[3] = iq_acc(acci[3], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[3][i].qs + yoff)), sgn)), sc);
+    for (int t = 0; t < NT; ++t)
+        acci[t] = iq_acc(acci[t], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[t][i].qs + yoff)), sgn)), sc);
 }
 
 inline void iq4xs_unpack_scales(const uint8_t* blk, __m128i m4_128, __m128i sh_mul, __m128i sc_bias, int16_t* scl) {
@@ -1336,20 +1334,6 @@ inline void iq4xs_dot_pass(const uint8_t* w, size_t row_bytes, int nb, const blo
 }
 
 template <int NT, bool Exact = false>
-void iq4xs_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
-                   float* const* ff, int r0, int r1, float sg = 1.f, float su = 1.f, bool scaled = false, float limit = 0.f) {
-    const block_q8_K* y[NT];
-    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
-    const int nb = n / QK_K;
-    constexpr int R = NT <= 2 ? 2 : 1;
-    int r = r0;
-    for (; r + R <= r1; r += R) iq4xs_gu_pass<R, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
-    if constexpr (R > 1) {
-        for (; r < r1; ++r) iq4xs_gu_pass<1, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
-    }
-}
-
-template <int NT, bool Exact = false>
 void iq4xs_dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out,
                     int r0, int r1) {
     const block_q8_K* y[NT];
@@ -1360,6 +1344,34 @@ void iq4xs_dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     for (; r + R <= r1; r += R) iq4xs_dot_pass<R, NT, Exact>(w, row_bytes, nb, y, out, r);
     if constexpr (R > 1) {
         for (; r < r1; ++r) iq4xs_dot_pass<1, NT, Exact>(w, row_bytes, nb, y, out, r);
+    }
+}
+
+template <int NT, bool Exact = false>
+void iq4xs_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act,
+                   float* const* ff, int r0, int r1, float sg = 1.f, float su = 1.f, bool scaled = false, float limit = 0.f) {
+    if constexpr (NT <= 4) {
+        const block_q8_K* y[NT];
+        for (int t = 0; t < NT; ++t) y[t] = (const block_q8_K*) act[t];
+        const int nb = n / QK_K;
+        constexpr int R = NT <= 2 ? 2 : 1;
+        int r = r0;
+        for (; r + R <= r1; r += R) iq4xs_gu_pass<R, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
+        if constexpr (R > 1) {
+            for (; r < r1; ++r) iq4xs_gu_pass<1, NT, Exact>(blob, gu_row, up_off, nb, y, ff, r, sg, su, scaled, limit);
+        }
+    } else {
+        constexpr int kTile = 16;
+        float ub[NT][kTile];
+        float* up[NT];
+        for (int t = 0; t < NT; ++t) up[t] = ub[t];
+        for (int a = r0; a < r1; a += kTile) {
+            const int b = a + kTile < r1 ? a + kTile : r1;
+            iq4xs_dot_rows<NT, Exact>(blob, gu_row, n, act, ff, a, b);
+            iq4xs_dot_rows<NT, Exact>(blob + up_off + (size_t) a * gu_row, gu_row, n, act, up, 0, b - a);
+            for (int t = 0; t < NT; ++t)
+                for (int r = a; r < b; ++r) ff[t][r] = gu_value<Exact>(ff[t][r], ub[t][r - a], sg, su, scaled, limit);
+        }
     }
 }
 
@@ -1428,10 +1440,8 @@ inline void iq3xxs_half_load(const uint32_t* grid, const uint8_t* q, __m256i fsb
     const __m256i sb = _mm256_shuffle_epi8(fsb_half, shuf);
     const __m256i sgn = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);
     const __m256i sc = _mm256_set1_epi16((short) sc_s);
-    acci[0] = iq_acc(acci[0], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[0][i].qs + yoff)), sgn)), sc);
-    if constexpr (NT > 1) acci[1] = iq_acc(acci[1], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[1][i].qs + yoff)), sgn)), sc);
-    if constexpr (NT > 2) acci[2] = iq_acc(acci[2], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[2][i].qs + yoff)), sgn)), sc);
-    if constexpr (NT > 3) acci[3] = iq_acc(acci[3], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[3][i].qs + yoff)), sgn)), sc);
+    for (int t = 0; t < NT; ++t)
+        acci[t] = iq_acc(acci[t], _mm256_maddubs_epi16(g, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (y[t][i].qs + yoff)), sgn)), sc);
 }
 
 template <int R, int NT, bool Exact = false>
@@ -1716,9 +1726,9 @@ void iq3xxs_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, co
 template <int TY, int NT, int M>
 void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, float* const* ff,
              int r0, int r1) {
-    if constexpr (TY == 23 && NT <= 4) {
+    if constexpr (TY == 23 && NT <= 8) {
         iq4xs_gu_rows<NT>(blob, gu_row, up_off, n, act, ff, r0, r1);
-    } else if constexpr (TY == 18 && M == 0 && NT <= 4) {
+    } else if constexpr (TY == 18 && M == 0 && NT <= 8) {
         iq3xxs_gu_rows<NT>(blob, gu_row, up_off, n, act, ff, r0, r1);
     } else {
         const block_q8_K* y[NT];
@@ -1739,9 +1749,9 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const voi
 
 template <int TY, int NT, int M, bool Exact = false>
 void dot_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
-    if constexpr (TY == 23 && NT <= 4) {
+    if constexpr (TY == 23 && NT <= 8) {
         iq4xs_dot_rows<NT, Exact>(w, row_bytes, n, act, out, r0, r1);
-    } else if constexpr (TY == 18 && M == 0 && NT <= 4) {
+    } else if constexpr (TY == 18 && M == 0 && NT <= 8) {
         iq3xxs_dot_rows<NT, Exact>(w, row_bytes, n, act, out, r0, r1);
     } else {
         const block_q8_K* y[NT];
@@ -1782,21 +1792,29 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
 template <int TY>
 void gu_rows_exact_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n, float sg, float su, bool scaled,
                       float limit, const void* const* act, float* const* ff, int r0, int r1) {
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
         if constexpr (TY == 23) {
             switch (k) {
                 case 1: iq4xs_gu_rows<1, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
                 case 2: iq4xs_gu_rows<2, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
                 case 3: iq4xs_gu_rows<3, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
-                default: iq4xs_gu_rows<4, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 4: iq4xs_gu_rows<4, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 5: iq4xs_gu_rows<5, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 6: iq4xs_gu_rows<6, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 7: iq4xs_gu_rows<7, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                default: iq4xs_gu_rows<8, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
             }
         } else {
             switch (k) {
                 case 1: iq3xxs_gu_rows<1, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
                 case 2: iq3xxs_gu_rows<2, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
                 case 3: iq3xxs_gu_rows<3, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
-                default: iq3xxs_gu_rows<4, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 4: iq3xxs_gu_rows<4, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 5: iq3xxs_gu_rows<5, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 6: iq3xxs_gu_rows<6, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                case 7: iq3xxs_gu_rows<7, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
+                default: iq3xxs_gu_rows<8, true>(blob, gu_row, up_off, n, act + t0, ff + t0, r0, r1, sg, su, scaled, limit); break;
             }
         }
     }
@@ -1807,11 +1825,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
                  int r1) {
     if (nt <= 0 || r0 >= r1) return;
     // Gathered M == 1 rows keep two int32 accumulators per token (acc[NT][2]), so keep them <= 4 tokens;
-    // single-accumulator formats (including IQ2_XS at NT >= 3) keep up to 6 tokens in registers without spilling.
+    // tiled 256-bit formats (IQ4_XS, IQ3_XXS) take up to 8 tokens per row tile, other single-accumulator formats up to 6.
     constexpr bool kCap4 = (M == 1);
+    constexpr bool kCap8 = (TY == 23) || (TY == 18 && M == 0);
     for (int t0 = 0; t0 < nt;) {
         const int rem = nt - t0;
-        const int k = kCap4 ? (rem < 4 ? rem : 4) : (rem >= 7 ? 4 : rem);
+        const int k = kCap4 ? (rem < 4 ? rem : 4) : kCap8 ? (rem < 8 ? rem : 8) : (rem >= 7 ? 4 : rem);
         switch (k) {
             case 1: dot_rows<TY, 1, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
             case 2: dot_rows<TY, 2, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1); break;
@@ -1822,6 +1841,12 @@ void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* 
                 break;
             case 6:
                 if constexpr (!kCap4) dot_rows<TY, 6, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
+            case 7:
+                if constexpr (kCap8) dot_rows<TY, 7, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
+                break;
+            case 8:
+                if constexpr (kCap8) dot_rows<TY, 8, M, Exact>(w, row_bytes, n, act + t0, out + t0, r0, r1);
                 break;
             default: break;
         }
@@ -1864,30 +1889,53 @@ inline void iq4nl_pass(const uint8_t* row0, size_t row_bytes, int nb, const bloc
     for (int ib = 0; ib < nb; ++ib) {
         for (const uint8_t* lim = row0 + (size_t) (ib + 1) * R * sizeof(block_iq4_nl) + prefetch_ahead; pf < lim; pf += 64)
             _mm_prefetch((const char*) pf, _MM_HINT_T0);
-        __m256i q8[NT];
-        __m256 dyv[NT];
-        for (int t = 0; t < NT; ++t) {
-            q8[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
-            dyv[t] = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
-        }
-        for (int i = 0; i < R; ++i) {
-            const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+        if constexpr (R == 1 && NT > 4) {
+            const uint8_t* blk = row0 + (size_t) ib * sizeof(block_iq4_nl);
             const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
             const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
-            // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
             const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
 #if BASALT_IQ_VNNI
             for (int t = 0; t < NT; ++t) {
-                const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
-                acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                const __m256i q8_t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8_t);
+                const __m256 dyv_t = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+                acc[0][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv_t), _mm256_cvtepi32_ps(p), acc[0][t]);
             }
 #else
-            const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
+            const __m256i aq = _mm256_sign_epi8(q4, q4);
             for (int t = 0; t < NT; ++t) {
-                const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8[t], q4));
-                acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                const __m256i q8_t = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8_t, q4));
+                const __m256 dyv_t = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+                acc[0][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv_t), _mm256_cvtepi32_ps(p), acc[0][t]);
             }
 #endif
+        } else {
+            __m256i q8[NT];
+            __m256 dyv[NT];
+            for (int t = 0; t < NT; ++t) {
+                q8[t] = _mm256_loadu_si256((const __m256i*) y[t][ib].qs);
+                dyv[t] = _mm256_broadcast_ss(dy + t * iq4nl_max_blocks + ib);
+            }
+            for (int i = 0; i < R; ++i) {
+                const uint8_t* blk = row0 + (size_t) i * row_bytes + (size_t) ib * sizeof(block_iq4_nl);
+                const __m256i bits = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) (blk + 2)));
+                const __m256i q4 = _mm256_shuffle_epi8(values, _mm256_and_si256(_mm256_srlv_epi32(bits, nibble), m4b));
+                // lane 0 of the conversion is d; the other lanes hold nibble bytes and are not used
+                const __m256 dx = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_loadl_epi64((const __m128i*) blk)));
+#if BASALT_IQ_VNNI
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = _mm256_dpbusd_avx_epi32(seed[t * iq4nl_max_blocks + ib], q4, q8[t]);
+                    acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                }
+#else
+                const __m256i aq = _mm256_sign_epi8(q4, q4);   // |w|: the unsigned operand of maddubs
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i p = iq_dot4(aq, _mm256_sign_epi8(q8[t], q4));
+                    acc[i][t] = _mm256_fmadd_ps(_mm256_mul_ps(dx, dyv[t]), _mm256_cvtepi32_ps(p), acc[i][t]);
+                }
+#endif
+            }
         }
     }
     for (int i = 0; i < R; ++i)
@@ -2000,15 +2048,19 @@ void BASALT_IQ_EXPORT(iq4nl256_down_rows)(const uint8_t* w, size_t row_bytes, in
                            iq4nl_max_blocks * QK4_NL, QK4_NL);
         std::exit(1);
     }
-    for (int t0 = 0; t0 < nt; t0 += 4) {
-        const int k = nt - t0 < 4 ? nt - t0 : 4;
-        const block_q8_0* y[4];
+    for (int t0 = 0; t0 < nt; t0 += 8) {
+        const int k = nt - t0 < 8 ? nt - t0 : 8;
+        const block_q8_0* y[8];
         for (int t = 0; t < k; ++t) y[t] = (const block_q8_0*) hq[t0 + t];
         switch (k) {
             case 1: iq4nl_rows<4, 1>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 2: iq4nl_rows<2, 2>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 3: iq4nl_rows<2, 3>(w, row_bytes, n, y, out + t0, r0, r1); break;
             case 4: iq4nl_rows<1, 4>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 5: iq4nl_rows<1, 5>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 6: iq4nl_rows<1, 6>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 7: iq4nl_rows<1, 7>(w, row_bytes, n, y, out + t0, r0, r1); break;
+            case 8: iq4nl_rows<1, 8>(w, row_bytes, n, y, out + t0, r0, r1); break;
             default: break;
         }
     }

@@ -1154,7 +1154,7 @@ int main(int argc, char** argv) {
     std::printf("iq_avx2_test: %d base/vnni and gathered-row comparisons, %d failures\n", compared, bad);
 
     if (bench) {   // 200 gate/up rows (the pool's task) per call, the arena far larger than the caches
-        for (int type : {22, 18, 21}) {
+        for (int type : {22, 18, 21, 23}) {
             cpu::NativeFmt f;
             std::string err;
             cpu::native_fmt(type, 20, H, FF, f, err);
@@ -1164,14 +1164,14 @@ int main(int argc, char** argv) {
             std::vector<float> x(H);
             for (auto& v : x) v = nd(rng);
             cpu::native_quant_act(f, x.data(), act.data());
-            for (int nt : {1, 2, 4}) {
+            for (int nt : {1, 2, 4, 6, 8}) {
                 const void* ap[MAXT];
                 for (int t = 0; t < nt; ++t) ap[t] = act.data();
                 std::vector<std::vector<float>> ff(nt, std::vector<float>(FF));
                 float* fp[MAXT];
                 for (int t = 0; t < nt; ++t) fp[t] = ff[(size_t) t].data();
                 for (int v = 0; v < (vnni ? 2 : 1); ++v)
-                    for (int m = 0; m <= 1; ++m) {
+                    for (int m = 0; m <= (type == 23 ? 0 : 1); ++m) {
                         auto fn = v ? cpu::iq256_gu_rows_mode_vnni : cpu::iq256_gu_rows_mode_base;
                         const int reps = 400;
                         const double t0 = now_ms();
@@ -1198,7 +1198,7 @@ int main(int argc, char** argv) {
         for (auto& v : h) v = nd(rng);
         cpu::native_quant_h(f, h.data(), hq.data());
         cpu::act_quant_q8_1_avx2(h.data(), FF, a);
-        for (int nt : {1, 2, 4}) {
+        for (int nt : {1, 2, 4, 6, 8}) {
             const void* hp[MAXT];
             const cpu::ActQ* ap[MAXT];
             for (int t = 0; t < nt; ++t) { hp[t] = hq.data(); ap[t] = &a; }

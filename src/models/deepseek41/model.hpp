@@ -11,6 +11,7 @@
 #include "basalt/model/split_hooks.hpp"
 #include "basalt/ngram/ple_reader.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
+#include "basalt/platform/mapped_file.hpp"
 #include "basalt/vision/mmproj.hpp"
 #include "models/deepseek41/pack.hpp"
 #include "models/deepseek41/prompt_host.hpp"
@@ -19,6 +20,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -211,6 +213,16 @@ private:
     int embd_fd_ = -1;
     int experts_fd_ = -1;
     std::unique_ptr<EngramReader> engram_;
+    static constexpr size_t kEmbdCacheSlots = 512;
+    int embd_type_ = -1;
+    uint64_t embd_n_ = 0;
+    uint64_t embd_vocab_ = 0;
+    uint64_t embd_row_bytes_ = 0;
+    uint64_t embd_offset_ = 0;
+    platform::MappedFile embd_map_;
+    mutable std::mutex embd_cache_mu_;
+    mutable std::vector<int32_t> embd_cache_tok_;
+    mutable std::vector<float> embd_cache_vals_;
 };
 
 }  // namespace basalt::models::deepseek41

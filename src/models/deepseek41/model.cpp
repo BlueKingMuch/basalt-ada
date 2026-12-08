@@ -118,6 +118,7 @@ DsModel::~DsModel() {
         core::OnDevice here(t.device);
         cudaFree(t.ptr);
     }
+    embd_map_.reset();
     if (embd_fd_ >= 0) platform::close_fd(embd_fd_);
     if (experts_fd_ >= 0) platform::close_fd(experts_fd_);
 }
@@ -159,6 +160,23 @@ bool DsModel::load(core::LoadPlan& plan, bool ple_ram, std::string& err) {
     }
     basalt::log::info("basalt deepseek41", "%zu dense tensors, %.2f GiB on the GPU", dev_.size(),
                  (double) total / (1024.0 * 1024.0 * 1024.0));
+
+    // mmap token_embd.weight for zero-syscall dequantized row reads + 512-entry direct-mapped cache
+    if (const TensorRef* te = pack_.find("token_embd.weight");
+        te && (te->type == 14 || te->type == 13 || te->type == 8) && te->shape.size() == 2) {
+        embd_type_ = te->type;
+        embd_n_ = te->shape[0];
+        embd_vocab_ = te->shape[1];
+        embd_offset_ = te->offset;
+        const uint64_t q5_block = 176;
+        embd_row_bytes_ = te->type == 8 ? embd_n_ / 32 * 34 : embd_n_ / 256 * (te->type == 13 ? q5_block : 210);
+        std::string merr;
+        if (auto mf = platform::MappedFile::open_ro(path_, &merr, {te->offset, te->bytes, /*shared=*/true})) {
+            embd_map_ = std::move(*mf);
+        }
+        embd_cache_tok_.assign(kEmbdCacheSlots, -1);
+        embd_cache_vals_.resize(kEmbdCacheSlots * (size_t) embd_n_);
+    }
 
     if (pack_.engram.present) {
         engram_ = std::make_unique<EngramReader>();
@@ -393,36 +411,64 @@ const DevTensor* DsModel::tensor(const std::string& name) const {
 }
 
 bool DsModel::embedding_row(int32_t token, float* out, std::string& err) const {
-    const TensorRef* t = pack_.find("token_embd.weight");
-    if (!t || (t->type != 14 && t->type != 13 && t->type != 8) || t->shape.size() != 2) {
-        err = "token_embd.weight is missing or not Q5_K, Q6_K or Q8_0";
+    if (embd_type_ < 0) {
+        const TensorRef* t = pack_.find("token_embd.weight");
+        if (!t || (t->type != 14 && t->type != 13 && t->type != 8) || t->shape.size() != 2) {
+            err = "token_embd.weight is missing or not Q5_K, Q6_K or Q8_0";
+            return false;
+        }
+        err = "token_embd.weight metadata uninitialized";
         return false;
     }
-    const uint64_t n_embd = t->shape[0];
-    if (token < 0 || (uint64_t) token >= t->shape[1]) {
+    const uint64_t n_embd = embd_n_;
+    if (token < 0 || (uint64_t) token >= embd_vocab_) {
         err = "token id out of range";
         return false;
     }
-    const bool q8 = t->type == 8;
-    const uint64_t q5_block = 176;
-    const uint64_t row_bytes = q8 ? n_embd / 32 * 34 : n_embd / 256 * (t->type == 13 ? q5_block : 210);
-    std::vector<uint8_t> row(row_bytes);
-    if (!platform::pread_all(embd_fd_, row.data(), row_bytes, t->offset + (uint64_t) token * row_bytes)) {
-        err = "cannot read the embedding row";
-        return false;
+    const size_t slot = (size_t) (uint32_t) token & (kEmbdCacheSlots - 1);
+    {
+        std::lock_guard<std::mutex> lk(embd_cache_mu_);
+        if (embd_cache_tok_.size() == kEmbdCacheSlots && embd_cache_tok_[slot] == token) {
+            std::memcpy(out, embd_cache_vals_.data() + slot * (size_t) n_embd, (size_t) n_embd * sizeof(float));
+            return true;
+        }
     }
-    if (q8) {
-        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(row.data() + b * 34, out + b * 32);
-    } else if (t->type == 13) {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(row.data() + b * q5_block, out + b * 256);
+    const uint8_t* raw_ptr = nullptr;
+    thread_local std::vector<uint8_t> tls_row;
+    if (embd_map_) {
+        raw_ptr = embd_map_.data() + (uint64_t) token * embd_row_bytes_;
     } else {
-        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(row.data() + b * 210, out + b * 256);
+        if (tls_row.size() < embd_row_bytes_) tls_row.resize(embd_row_bytes_);
+        if (!platform::pread_all(embd_fd_, tls_row.data(), embd_row_bytes_, embd_offset_ + (uint64_t) token * embd_row_bytes_)) {
+            err = "cannot read the embedding row";
+            return false;
+        }
+        raw_ptr = tls_row.data();
+    }
+    if (embd_type_ == 8) {
+        for (uint64_t b = 0; b < n_embd / 32; ++b) dequantize_q8_0(raw_ptr + b * 34, out + b * 32);
+    } else if (embd_type_ == 13) {
+        constexpr uint64_t q5_block = 176;
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q5_K(raw_ptr + b * q5_block, out + b * 256);
+    } else {
+        for (uint64_t b = 0; b < n_embd / 256; ++b) dequantize_q6_K(raw_ptr + b * 210, out + b * 256);
+    }
+    {
+        std::lock_guard<std::mutex> lk(embd_cache_mu_);
+        if (embd_cache_tok_.size() == kEmbdCacheSlots) {
+            embd_cache_tok_[slot] = token;
+            std::memcpy(embd_cache_vals_.data() + slot * (size_t) n_embd, out, (size_t) n_embd * sizeof(float));
+        }
     }
     return true;
 }
 
 void DsModel::warm_token_table() const {
-    if (const TensorRef* t = pack_.find("token_embd.weight")) platform::advise_willneed(embd_fd_, t->offset, t->bytes);
+    if (embd_map_) {
+        embd_map_.prefetch(0, embd_map_.size());
+    } else if (const TensorRef* t = pack_.find("token_embd.weight")) {
+        platform::advise_willneed(embd_fd_, t->offset, t->bytes);
+    }
 }
 
 bool DsModel::open_mmproj(vision::Mmproj& mp, std::string& err) const {

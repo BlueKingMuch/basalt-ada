@@ -14,6 +14,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
@@ -33,12 +34,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "basalt/artifact/dequant.hpp"
@@ -78,7 +82,7 @@ struct WindowRows {
     float *x = nullptr, *x2 = nullptr, *cur = nullptr, *normed = nullptr, *attn_out = nullptr, *moe_out = nullptr,
           *sh_out = nullptr, *ffn_sum = nullptr, *coef_a = nullptr, *coef_f[2] = {nullptr, nullptr}, *hc_ws = nullptr,
           *rlogits = nullptr, *rw = nullptr, *blogits = nullptr, *lp_buf = nullptr;
-    int32_t *ids = nullptr, *am_dev = nullptr;
+    int32_t *ids = nullptr, *am_dev = nullptr, *batch_win_tok = nullptr, *batch_picks = nullptr;
     void *am_ws = nullptr, *q8 = nullptr;
     std::vector<float*> ekv;
     std::vector<void*> eq8;
@@ -135,12 +139,18 @@ public:
         if (h_next_) cudaFreeHost(h_next_);
         if (h_emb4_) cudaFreeHost(h_emb4_);
         if (h_drawn_) cudaFreeHost(h_drawn_);
+        if (m_res_h_) { kernels::free_mapped_host(m_res_h_); m_res_h_ = nullptr; m_res_d_ = nullptr; }
     }
 
     // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
     // card whose layer it replays, and a buffer to the device it was allocated on.
     void free_card(int c) {
         set_card(c);
+        if (c == head_) {
+            if (pen_ring_.ready()) pen_ring_.free();
+            if (pen_ev_) { cudaEventDestroy(pen_ev_); pen_ev_ = nullptr; }
+            accept_out_.free();
+        }
         for (void* p : allocs_) cudaFree(p);
         allocs_.clear();
         for (cudaGraphExec_t e : head_g_)
@@ -210,6 +220,16 @@ public:
                           cudaHostAllocPortable) != cudaSuccess) {
             err = "out of pinned host memory for the session";
             return false;
+        }
+        {
+            std::string merr;
+            void *rh = nullptr, *rd = nullptr;
+            if (!kernels::alloc_mapped_host(sizeof(kernels::MappedWindowResult), &rh, &rd, merr)) {
+                err = merr.empty() ? "out of mapped memory for window result" : merr;
+                return false;
+            }
+            m_res_h_ = static_cast<kernels::MappedWindowResult*>(rh);
+            m_res_d_ = static_cast<kernels::MappedWindowResult*>(rd);
         }
         // One pass per card: the first builds card 0's state in the members, set_card keeps it while the second
         // builds card 1's, and the session is back on card 0 when they are done.
@@ -295,7 +315,9 @@ public:
             if (card == head_) {   // the head and its draws stand on the card that runs the last layer
                 ok = ok && w->buf(w->blogits, (size_t) g_.n_vocab * B) &&
                      w->buf(w->lp_buf, kernels::row_logprobs_scratch_floats(W, (int) g_.n_vocab) + (size_t) W * (kernels::kLogprobStride + 1)) &&
-                     w->buf(w->am_dev, (size_t) W);
+                     w->buf(w->am_dev, (size_t) W) &&
+                     w->buf(w->batch_win_tok, (size_t) B) &&
+                     w->buf(w->batch_picks, (size_t) B);
                 uint8_t* ws = nullptr;
                 ok = ok && w->buf(ws, argmax_workspace_bytes()) && cudaMemset(ws, 0, argmax_workspace_bytes()) == cudaSuccess;
                 w->am_ws = ws;
@@ -340,6 +362,13 @@ public:
             lp_buf_ = wr.lp_buf;
             am_dev_ = wr.am_dev;
             am_ws_ = wr.am_ws;
+            batch_win_tok_ = wr.batch_win_tok;
+            batch_picks_ = wr.batch_picks;
+            if (!buf(d_win_tok_, (size_t) std::max(W, kernels::kPipeMaxT)) || !accept_out_.alloc(err) ||
+                cudaEventCreateWithFlags(&pen_ev_, cudaEventDisableTiming) != cudaSuccess) {
+                if (err.empty()) err = "out of device memory for window fast-accept";
+                return false;
+            }
         }
         for (size_t k = 0; ok && k < en.layers.size(); ++k) {
             float* d = nullptr;
@@ -517,7 +546,17 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override {
         LossyWindow lossy(*this);
         in_prompt_ = false;
+        fast_accept_req_ = false;
+        gpu_pen_active_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
+        const bool fast_ok = !split_ && dump_dir_.empty() && r.fast_path && r.row_tokens != nullptr &&
+                             r.n_tokens > 1 && r.n_tokens <= kernels::kPipeMaxT && r.logits == nullptr && m_res_d_ != nullptr;
+        if (fast_ok) {
+            fast_accept_req_ = true;
+            fast_eos_count_ = std::min(r.n_eos, kernels::kPipeMaxEos);
+            for (int k = 0; k < fast_eos_count_; ++k) fast_eos_ids_[k] = r.eos_ids != nullptr ? r.eos_ids[k] : -1;
+            fast_rem_tokens_ = r.rem_tokens;
+        }
         if (r.row_tokens) {
             if (r.n_tokens > kMaxWindow) return {model::Status::Error, "deepseek41: the decode window is too long"};
             std::string err;
@@ -532,6 +571,7 @@ public:
             if (!step(r.tokens + last, 1, r.pos + last, true, r.next_token, r.logits, err))
                 return {model::Status::Error, err};
         }
+        fast_accept_req_ = false;
         for (int c = 0; c < nc_; ++c)
             if (const auto& t = m_.shared_tier(c).tier) {
                 core::OnDevice here(cs_[(size_t) c].dev);
@@ -830,6 +870,61 @@ public:
         last_drawn_.drawn = false;
         has_sampling_ = false;
         if (drafter_) drafter_->reset(dwin_);
+        return {};
+    }
+
+    bool gpu_penalty_ring_capable() const override { return !split_ && dump_dir_.empty(); }
+    model::Result sync_penalty_ring(const int32_t* tokens, int64_t n) override {
+        if (!gpu_penalty_ring_capable()) return {model::Status::NotImplemented, "deepseek41: GPU penalty ring unavailable"};
+        ToCard hc(*this, head_);
+        std::string err;
+        if (!pen_ring_.seed(tokens, n, stream_, err)) return {model::Status::Error, "deepseek41: " + err};
+        gpu_pen_active_ = false;
+        return {};
+    }
+    model::Result rollback_penalty_ring(int64_t target_len, bool& exact_ok) override {
+        exact_ok = false;
+        if (!pen_ring_.ready()) return {};
+        ToCard hc(*this, head_);
+        std::string err;
+        if (!kernels::gpu_penalty_ring_rollback(pen_ring_, target_len, stream_, exact_ok, err))
+            return {model::Status::Error, "deepseek41: " + err};
+        gpu_pen_active_ = false;
+        return {};
+    }
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
+        for (int i = 0; i < n; ++i) {
+            Session* s = dynamic_cast<Session*>(sessions[i]);
+            if (s == nullptr) continue;
+            const bool active = s->gpu_pen_active_;
+            s->gpu_pen_active_ = false;
+            if (!active || kept[i] <= 0 || kept[i] > kernels::kPipeMaxT || !s->pen_ring_.ready() || s->d_win_tok_ == nullptr)
+                continue;
+            ToCard hc(*s, s->head_);
+            const cudaStream_t pst = s->gpu_pen_stream_ ? s->gpu_pen_stream_ : s->stream_;
+            if (s->pen_ev_recorded_ && s->pen_ev_ != nullptr && s->pen_ev_stream_ != pst)
+                cudaStreamWaitEvent(pst, s->pen_ev_, 0);
+            kernels::GpuPenaltyBatchArgs up{};
+            up.n_segs = 1;
+            up.max_pen_h = 0;
+            up.row0[0] = 0;
+            up.seg_len[0] = kept[i];
+            up.pen_n[0] = 0;
+            up.d_ring[0] = s->pen_ring_.d_ring;
+            up.d_len[0] = s->pen_ring_.d_len;
+            up.d_undo_tok[0] = s->pen_ring_.d_undo_tok;
+            up.d_undo_old_len[0] = s->pen_ring_.d_undo_old_len;
+            up.d_undo_count[0] = s->pen_ring_.d_undo_count;
+            up.d_undo_head[0] = s->pen_ring_.d_undo_head;
+            kernels::gpu_penalty_ring_update(up, s->d_win_tok_, nullptr, pst);
+            if (s->pen_ev_ != nullptr) {
+                cudaEventRecord(s->pen_ev_, pst);
+                s->pen_ev_stream_ = pst;
+                s->pen_ev_recorded_ = true;
+            }
+            if (cudaGetLastError() != cudaSuccess)
+                return {model::Status::Error, "deepseek41: GPU penalty ring update failed"};
+        }
         return {};
     }
 
@@ -1232,11 +1327,47 @@ protected:
         cudaMemcpyAsync(logits_, src, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
         if (r.logits) cudaMemcpyAsync(r.logits, logits_, (size_t) (r.n_tokens > 1 ? h : 1) * V * 4, cudaMemcpyDeviceToHost, v.stream);
     }
+    static bool batch_fast_eligible(const model::BatchView& v) {
+        if (v.n < 1 || v.n > kernels::kPipeMaxSegs) return false;
+        for (int k = 0; k < v.n; ++k) {
+            const Session* s = static_cast<const Session*>(v.ss[k]);
+            const model::DecodeRequest& rq = v.reqs[k];
+            if (s->split_ || !s->dump_dir_.empty() || !rq.fast_path || rq.row_tokens == nullptr || rq.logits != nullptr ||
+                v.head[k] < 1 || v.head[k] > kernels::kPipeMaxT || rq.n_tokens != v.head[k] || s->sampling_.n_drawn > 0)
+                return false;
+        }
+        return static_cast<const Session*>(v.ss[0])->m_res_d_ != nullptr;
+    }
+
+    static bool poll_mapped_epoch(const volatile uint32_t* done_p, uint32_t epoch, cudaStream_t st) {
+        static const bool san_on = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        if (!san_on && done_p != nullptr) {
+            const auto wt0 = std::chrono::steady_clock::now();
+            uint32_t spins = 0;
+            while (__atomic_load_n(done_p, __ATOMIC_ACQUIRE) != epoch) {
+                if ((++spins & 0xFFFFFu) == 0u) {
+                    if (cudaStreamQuery(st) != cudaErrorNotReady ||
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count() > 2.0)
+                        break;
+                    std::this_thread::yield();
+                }
+            }
+            if (__atomic_load_n(done_p, __ATOMIC_ACQUIRE) == epoch) {
+                std::atomic_thread_fence(std::memory_order_acquire);
+                return true;
+            }
+        }
+        return core::window_sync::host_sync(st) == cudaSuccess;
+    }
+
     // its draws, as step() draws a window's (every row) or one token's
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         ToCard hc(*this, head_);   // the sampler reads the head card's logits
         const int h = v.head[i];
         void* st = v.stream;
+        gpu_pen_stream_ = (cudaStream_t) st;
+        if (history_len_ > 0 && gpu_pen_active_ && pen_ev_recorded_ && pen_ev_ != nullptr && pen_ev_stream_ != (cudaStream_t) st)
+            cudaStreamWaitEvent((cudaStream_t) st, pen_ev_, 0);
         if (h > 1) {
             if (draw_kernel_) {
                 if (sampling_.n_drawn > 0 &&
@@ -1260,11 +1391,58 @@ protected:
         } else {
             argmax_index(logits_, g_.n_vocab, am_dev_, am_ws_, st);
         }
+        const Session* lead = static_cast<const Session*>(v.ss[0]);
+        if (batch_fast_eligible(v)) {
+            if (cudaMemcpyAsync(lead->batch_picks_ + v.w.segs[(size_t) i].row0, am_dev_, (size_t) h * sizeof(int32_t),
+                                cudaMemcpyDeviceToDevice, (cudaStream_t) st) != cudaSuccess) {
+                err = "the picks' device copy failed";
+                return nullptr;
+            }
+            return h_next_;
+        }
         if (cudaMemcpyAsync(h_next_, am_dev_, (size_t) h * sizeof(int32_t), cudaMemcpyDeviceToHost, (cudaStream_t) st) != cudaSuccess) {
             err = "the picks' copy failed";
             return nullptr;
         }
         return h_next_;
+    }
+
+    bool batch_wait(const model::BatchView& v, cudaStream_t st, cudaError_t& synced) override {
+        if (!batch_fast_eligible(v)) return false;
+        Session* lead = static_cast<Session*>(v.ss[0]);
+        ToCard hc(*lead, lead->head_);
+        if (cudaMemcpyAsync(lead->batch_win_tok_, v.w.tokens.data(), (size_t) v.w.rows * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            synced = cudaErrorMemoryAllocation;
+            return true;
+        }
+        kernels::GpuAcceptArgs aa{};
+        aa.n_segs = v.n;
+        if (++lead->res_epoch_ == 0) ++lead->res_epoch_;
+        aa.epoch = lead->res_epoch_;
+        const int ne = std::min(v.reqs[0].n_eos, kernels::kPipeMaxEos);
+        aa.n_eos = ne;
+        for (int k = 0; k < ne; ++k) aa.eos_ids[k] = v.reqs[0].eos_ids != nullptr ? v.reqs[0].eos_ids[k] : -1;
+        for (int i = 0; i < v.n; ++i) {
+            const auto& sg = v.w.segs[(size_t) i];
+            aa.row0[i] = sg.row0;
+            aa.len[i] = v.head[i];
+            aa.pos0[i] = v.reqs[i].pos;
+            aa.rem_tokens[i] = std::max<int64_t>(1, v.reqs[i].rem_tokens);
+        }
+        kernels::gpu_accept_window(lead->batch_win_tok_, lead->batch_picks_, aa, lead->accept_out_, lead->m_res_d_, st);
+        (void) cudaStreamQuery(st);
+        if (!poll_mapped_epoch(&lead->m_res_h_->done_epoch, lead->res_epoch_, st)) {
+            synced = cudaErrorLaunchFailure;
+            return true;
+        }
+        for (int i = 0; i < v.n; ++i) {
+            Session* s = static_cast<Session*>(v.ss[i]);
+            const int32_t* src = lead->m_res_h_->outv + (size_t) i * kernels::kPipeMaxT;
+            std::copy_n(src, v.head[i], s->h_next_);
+        }
+        synced = cudaSuccess;
+        return true;
     }
     // The batch leaves its leader on the head card, where its last layers ran: end every batch back on the first,
     // where the engine is served.
@@ -1610,8 +1788,12 @@ private:
         sampling_.q_p = nullptr;
         sampling_.q_n = 0;
         sampling_.logit_bias = bias_on_ ? d_bias_ : nullptr;
-        const int src_len = r.history != nullptr && r.history_len > 0 ? r.history_len : 0;
+        const bool want_ring = r.use_gpu_penalty_ring && r.history_len > 0 && r.history_len <= kernels::kPenaltyRingCap &&
+                               (r.row_tokens != nullptr || r.n_tokens == 1) && r.n_tokens <= kernels::kPipeMaxT &&
+                               gpu_penalty_ring_capable() && pen_ring_.ready() && d_win_tok_ != nullptr;
+        const int src_len = (r.history != nullptr || want_ring) && r.history_len > 0 ? r.history_len : 0;
         history_len_ = std::min(src_len, kHistoryCap);
+        gpu_pen_active_ = false;
         draw_kernel_ = !sampling_.greedy || bias_on_ || history_len_ > 0;
         ToCard hc(*this, head_);   // the sampler, its wide workspace and the penalties stand with the head card
         const bool narrow = kernels::sampler_list_len(sampling_.top_k, g_.n_vocab) <= kernels::kSamplerNarrowMax;
@@ -1674,16 +1856,77 @@ private:
                 allocs_.push_back(v);
                 d_hist_ = (int32_t*) v;
             }
-            const int32_t* src = r.history + (size_t) first_row * (size_t) src_len + (size_t) (src_len - history_len_);
-            const size_t row_bytes = (size_t) history_len_ * sizeof(int32_t);
-            const cudaError_t ce =
-                src_len == history_len_
-                    ? cudaMemcpyAsync(d_hist_, src, (size_t) n_rows * row_bytes, cudaMemcpyHostToDevice, stream_)
-                    : cudaMemcpy2DAsync(d_hist_, row_bytes, src, (size_t) src_len * sizeof(int32_t), row_bytes,
-                                        (size_t) n_rows, cudaMemcpyHostToDevice, stream_);
-            if (ce != cudaSuccess) {
-                err = "the penalty history upload failed";
-                return false;
+            if (want_ring) {
+                if (pen_ev_recorded_ && pen_ev_ != nullptr && pen_ev_stream_ != stream_)
+                    cudaStreamWaitEvent(stream_, pen_ev_, 0);
+                const int n_tok = r.row_tokens ? r.n_tokens : 1;
+                const int32_t* tsrc = r.tokens + first_row;
+                if (cudaMemcpyAsync(d_win_tok_, tsrc, (size_t) n_tok * sizeof(int32_t), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+                    err = "deepseek41: window tokens upload for penalty ring failed";
+                    return false;
+                }
+                kernels::GpuPenaltyBatchArgs pa{};
+                pa.n_segs = 1;
+                pa.max_pen_h = history_len_;
+                pa.row0[0] = 0;
+                pa.seg_len[0] = n_rows;
+                pa.pen_n[0] = history_len_;
+                pa.d_ring[0] = pen_ring_.d_ring;
+                pa.d_len[0] = pen_ring_.d_len;
+                pa.d_undo_tok[0] = pen_ring_.d_undo_tok;
+                pa.d_undo_old_len[0] = pen_ring_.d_undo_old_len;
+                pa.d_undo_count[0] = pen_ring_.d_undo_count;
+                pa.d_undo_head[0] = pen_ring_.d_undo_head;
+                kernels::gpu_penalty_ring_materialize(pa, n_rows, d_win_tok_, d_hist_, stream_);
+                if (cudaGetLastError() != cudaSuccess) {
+                    err = "deepseek41: penalty ring materialize failed";
+                    return false;
+                }
+                if (pen_ev_ != nullptr) {
+                    cudaEventRecord(pen_ev_, stream_);
+                    pen_ev_stream_ = stream_;
+                    pen_ev_recorded_ = true;
+                }
+                gpu_pen_stream_ = stream_;
+                gpu_pen_active_ = true;
+            } else {
+                const int32_t* hsrc = r.history;
+                std::vector<int32_t> fallback_hist;
+                if (hsrc == nullptr) {
+                    int64_t rlen = 0;
+                    if (pen_ring_.ready() &&
+                        basalt::core::device_copy(&rlen, pen_ring_.d_len, sizeof(int64_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                        const int64_t cap = kernels::kPenaltyRingCap;
+                        const int64_t keep_n = std::min<int64_t>(rlen, cap);
+                        std::vector<int32_t> rh((size_t) cap);
+                        if (keep_n == 0 ||
+                            basalt::core::device_copy(rh.data(), pen_ring_.d_ring, (size_t) cap * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                            std::vector<int32_t> linear;
+                            linear.reserve((size_t) keep_n);
+                            const int64_t start = rlen - keep_n;
+                            for (int64_t p = start; p < rlen; ++p)
+                                linear.push_back(rh[(size_t) (p % cap)]);
+                            fallback_hist.resize((size_t) r.n_tokens * (size_t) history_len_);
+                            kernels::penalty_rows(linear.data(), keep_n, r.tokens, r.n_tokens, history_len_, fallback_hist.data());
+                            hsrc = fallback_hist.data();
+                        }
+                    }
+                    if (hsrc == nullptr) {
+                        err = "deepseek41: missing penalty history buffer";
+                        return false;
+                    }
+                }
+                const int32_t* src = hsrc + (size_t) first_row * (size_t) src_len + (size_t) (src_len - history_len_);
+                const size_t row_bytes = (size_t) history_len_ * sizeof(int32_t);
+                const cudaError_t ce =
+                    src_len == history_len_
+                        ? cudaMemcpyAsync(d_hist_, src, (size_t) n_rows * row_bytes, cudaMemcpyHostToDevice, stream_)
+                        : cudaMemcpy2DAsync(d_hist_, row_bytes, src, (size_t) src_len * sizeof(int32_t), row_bytes,
+                                            (size_t) n_rows, cudaMemcpyHostToDevice, stream_);
+                if (ce != cudaSuccess) {
+                    err = "the penalty history upload failed";
+                    return false;
+                }
             }
         }
         return true;
@@ -2430,6 +2673,28 @@ private:
             } else {
                 argmax_rows(logits_, T, g_.n_vocab, am_dev_, am_ws_, st);
             }
+            if (fast_accept_req_ && sampling_.n_drawn == 0 && !logits_out && m_res_d_ != nullptr && d_win_tok_ != nullptr &&
+                next != nullptr && T <= kernels::kPipeMaxT) {
+                if (!gpu_pen_active_) {
+                    DS_CUDA(cudaMemcpyAsync(d_win_tok_, tokens, (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice, stream_));
+                }
+                kernels::GpuAcceptArgs aa{};
+                aa.n_segs = 1;
+                if (++res_epoch_ == 0) ++res_epoch_;
+                aa.epoch = res_epoch_;
+                aa.n_eos = fast_eos_count_;
+                for (int k = 0; k < fast_eos_count_; ++k) aa.eos_ids[k] = fast_eos_ids_[k];
+                aa.row0[0] = 0;
+                aa.len[0] = T;
+                aa.pos0[0] = pos;
+                aa.rem_tokens[0] = fast_rem_tokens_;
+                kernels::gpu_accept_window(d_win_tok_, am_dev_, aa, accept_out_, m_res_d_, stream_);
+                (void) cudaStreamQuery(stream_);
+                if (!poll_mapped_epoch(&m_res_h_->done_epoch, res_epoch_, stream_))
+                    return fail("deepseek41: fast accept poll failed");
+                std::copy_n(m_res_h_->outv, T, next);
+                return true;
+            }
             DS_CUDA(cudaMemcpyAsync(h_next_, am_dev_, (size_t) T * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_));
             if (logits_out) DS_CUDA(cudaMemcpyAsync(logits_out, logits_, (size_t) T * g_.n_vocab * sizeof(float), cudaMemcpyDeviceToHost, stream_));
             DS_CUDA(core::window_sync::host_sync(stream_));
@@ -2730,6 +2995,19 @@ private:
     int32_t row0_prev_[8] = {};
     int32_t* ids_ = nullptr;
     int32_t *am_dev_ = nullptr, *h_next_ = nullptr;
+    int32_t *d_win_tok_ = nullptr, *batch_win_tok_ = nullptr, *batch_picks_ = nullptr;
+    kernels::GpuPenaltyRing pen_ring_{};
+    kernels::GpuAcceptOut accept_out_{};
+    kernels::MappedWindowResult *m_res_h_ = nullptr, *m_res_d_ = nullptr;
+    uint32_t res_epoch_ = 0;
+    bool gpu_pen_active_ = false;
+    cudaEvent_t pen_ev_ = nullptr;
+    cudaStream_t pen_ev_stream_ = nullptr, gpu_pen_stream_ = nullptr;
+    bool pen_ev_recorded_ = false;
+    bool fast_accept_req_ = false;
+    int fast_eos_count_ = 0;
+    int32_t fast_eos_ids_[kernels::kPipeMaxEos] = {};
+    int64_t fast_rem_tokens_ = 0;
     void* am_ws_ = nullptr;
     float* h_emb4_ = nullptr;   // a window's embeddings in the four streams, pinned
     bool fused_ = false;

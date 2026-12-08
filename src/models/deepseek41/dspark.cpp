@@ -15,6 +15,7 @@
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/deepseek41/attn.hpp"
@@ -27,7 +28,10 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
+#include <thread>
 #include <cstring>
 #include <stdexcept>
 
@@ -164,6 +168,10 @@ struct DsparkDrafter::Impl {
     DsparkDrawMeta* h_draw_meta = nullptr;
     int32_t* h_q_ids = nullptr;  // [kT][kDsparkQMax]
     float* h_q_p = nullptr;      // [kT][kDsparkQMax]
+    kernels::MappedDraftPub* m_pub_h = nullptr;
+    kernels::MappedDraftPub* m_pub_d = nullptr;
+    uint32_t pub_epoch = 0;
+    bool pub_active = false;
 
     // per window: which position each ring slot holds; the window the stages' rings hold, and the windows handed out
     std::vector<std::vector<int64_t>> ring_pos;
@@ -198,6 +206,7 @@ struct DsparkDrafter::Impl {
         if (h_draw_meta) cudaFreeHost(h_draw_meta);
         if (h_q_ids) cudaFreeHost(h_q_ids);
         if (h_q_p) cudaFreeHost(h_q_p);
+        if (m_pub_h) kernels::free_mapped_host(m_pub_h);
         if (ev0) cudaEventDestroy(ev0);
         if (ev_body) cudaEventDestroy(ev_body);
         if (ev1) cudaEventDestroy(ev1);
@@ -504,6 +513,14 @@ struct DsparkDrafter::Impl {
             cudaHostAlloc((void**) &h_q_p, (size_t) kT * kDsparkQMax * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
             err = "dspark: cannot allocate pinned staging";
             return false;
+        }
+        {
+            std::string perr;
+            void *ph = nullptr, *pd = nullptr;
+            if (kernels::alloc_mapped_host(sizeof(kernels::MappedDraftPub), &ph, &pd, perr)) {
+                m_pub_h = static_cast<kernels::MappedDraftPub*>(ph);
+                m_pub_d = static_cast<kernels::MappedDraftPub*>(pd);
+            }
         }
         int least = 0, greatest = 0;
         cudaDeviceGetStreamPriorityRange(&least, &greatest);
@@ -872,6 +889,7 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
             }
         }
         if (timing_enabled()) {
+            d.pub_active = false;
             cudaEventRecord(d.ev0, d.st);
             if (!d.launch(d.g_body[n_out], [&] { d.run_body(n_out); }, err)) return false;
             cudaEventRecord(d.ev_body, d.st);
@@ -881,6 +899,22 @@ bool DsparkDrafter::draft_begin(int w, int32_t anchor, int64_t pos, int n_out, s
         } else {
             cudaGraphExec_t& draft_g = stochastic ? d.g_draft_draw[n_out] : d.g_draft[n_out];
             if (!d.launch(draft_g, [&] { d.run_body(n_out); d.run_head(n_out, stochastic); }, err)) return false;
+            if (!stochastic && d.m_pub_d != nullptr && n_out <= kernels::kPipeMaxT) {
+                kernels::GpuDraftPubArgs pa{};
+                pa.n_segs = 1;
+                if (++d.pub_epoch == 0) ++d.pub_epoch;
+                pa.epoch = d.pub_epoch;
+                pa.n_draft[0] = n_out;
+                pa.static_anchor[0] = anchor;
+                pa.static_pos[0] = pos;
+                pa.d_tokens[0] = d.dtok + 1;
+                pa.d_conf[0] = d.dconf;
+                kernels::gpu_publish_draft_tokens(pa, d.m_pub_d, d.st);
+                (void) cudaStreamQuery(d.st);
+                d.pub_active = true;
+            } else {
+                d.pub_active = false;
+            }
         }
         d.block_live = true;
         d.block_drawn = stochastic;
@@ -902,11 +936,31 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
         return false;
     }
     d.block_live = false;
-    const cudaError_t e = cudaStreamSynchronize(d.st);
-    if (e != cudaSuccess) {
-        err = std::string("dspark draft: ") + cudaGetErrorString(e);
-        return false;
+    static const bool san_on = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+    bool waited_mapped = false;
+    if (d.pub_active && !san_on && d.m_pub_h != nullptr) {
+        volatile uint32_t* const done_p = &d.m_pub_h->done_epoch;
+        const auto wt0 = std::chrono::steady_clock::now();
+        uint32_t spins = 0;
+        while (__atomic_load_n(done_p, __ATOMIC_ACQUIRE) != d.pub_epoch) {
+            if ((++spins & 0xFFFFFu) == 0u) {
+                if (cudaStreamQuery(d.st) != cudaErrorNotReady ||
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - wt0).count() > 2.0)
+                    break;
+                std::this_thread::yield();
+            }
+        }
+        waited_mapped = __atomic_load_n(done_p, __ATOMIC_ACQUIRE) == d.pub_epoch;
+        if (waited_mapped) std::atomic_thread_fence(std::memory_order_acquire);
     }
+    if (!waited_mapped) {
+        const cudaError_t e = cudaStreamSynchronize(d.st);
+        if (e != cudaSuccess) {
+            err = std::string("dspark draft: ") + cudaGetErrorString(e);
+            return false;
+        }
+    }
+    d.pub_active = false;
     if (timing_enabled()) {
         float body = 0, all = 0;
         cudaEventElapsedTime(&body, d.ev0, d.ev_body);
@@ -920,8 +974,8 @@ bool DsparkDrafter::draft_end(DsparkDraft& out, std::string& err) {
     out.pos = d.block_pos;
     out.anchor = d.block_anchor;
     for (int i = 0; i < d.n_out; ++i) {
-        out.token[i] = d.h_out[i];
-        out.conf[i] = d.h_conf[i];
+        out.token[i] = waited_mapped ? d.m_pub_h->tokens[i] : d.h_out[i];
+        out.conf[i] = waited_mapped ? d.m_pub_h->conf[i] : d.h_conf[i];
         if (d.block_drawn) {
             std::memcpy(out.q_ids[i], d.h_q_ids + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(int32_t));
             std::memcpy(out.q_p[i], d.h_q_p + (size_t) i * kDsparkQMax, (size_t) kDsparkQMax * sizeof(float));

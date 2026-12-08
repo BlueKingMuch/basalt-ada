@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -142,6 +143,30 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         if (rt.logit_hash)
             for (int e = 0; e < kept[i]; ++e)
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
+    }
+    {
+        basalt::kernels::GpuPenaltyBatchArgs up{};
+        int up_n = 0;
+        const int32_t* d_tok = rt.ver.device_tokens();
+        const cudaStream_t pst = rt.ver.tail_stream();
+        const basalt::core::OnDevice on_h(rt.pen_ring_device());
+        auto flush_up = [&] {
+            if (up_n > 0) {
+                up.n_segs = up_n;
+                basalt::kernels::gpu_penalty_ring_update(up, d_tok, nullptr, pst);
+                up_n = 0;
+            }
+        };
+        for (int i = 0; i < n; ++i) {
+            QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            if (!s.gpu_pen_) continue;
+            s.gpu_pen_ = false;
+            if (kept[i] > 0 && kept[i] <= basalt::kernels::kPipeMaxT && d_tok != nullptr) {
+                rt.fill_pen_seg(up, up_n++, s.b_, s.r0_, kept[i], 0);
+                if (up_n == basalt::kernels::kPipeMaxSegs) flush_up();
+            }
+        }
+        flush_up();
     }
     std::string err;
     if (rt.df_on && !rt.batch_early_) {   // the block drafter's context takes every window's kept rows, all slots in one pass
@@ -430,6 +455,109 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};
+}
+
+Result QfnSession::sync_penalty_ring(const int32_t* tokens, int64_t n) {
+    std::string err;
+    if (!e_.slot_sync_pen_ring(b_, tokens, n, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::rollback_penalty_ring(int64_t target_len, bool& exact_ok) {
+    std::string err;
+    if (!e_.slot_rollback_pen_ring(b_, target_len, exact_ok, err)) return {Status::Error, err};
+    return {};
+}
+
+QfnEngine::SlotPenRing& QfnEngine::pen_ring_at(int b) {
+    const int n_slots = bslot_ss.empty() ? 1 : std::max(1, (int) bslot_ss[0].size());
+    const int need = std::max(n_slots, b >= 0 ? b + 1 : 1);
+    if ((int) pen_rings.size() < need) pen_rings.resize((size_t) need);
+    const int idx = (b >= 0 && b < (int) pen_rings.size()) ? b : 0;
+    pen_rings[(size_t) idx].dev = pen_ring_device();
+    return pen_rings[(size_t) idx];
+}
+
+bool QfnEngine::slot_sync_pen_ring(int b, const int32_t* toks, int64_t n, std::string& e) {
+    if (!pen_ring_capable()) {
+        e = "GPU penalty ring unavailable";
+        return false;
+    }
+    SlotPenRing& sp = pen_ring_at(b);
+    const basalt::core::OnDevice on_h(sp.dev);
+    return sp.ring.seed(toks, n, pen_ring_stream(), e);
+}
+
+bool QfnEngine::slot_rollback_pen_ring(int b, int64_t target_len, bool& exact_ok, std::string& e) {
+    exact_ok = false;
+    SlotPenRing& sp = pen_ring_at(b);
+    if (!sp.ring.ready()) return true;
+    const basalt::core::OnDevice on_h(sp.dev);
+    return basalt::kernels::gpu_penalty_ring_rollback(sp.ring, target_len, pen_ring_stream(), exact_ok, e);
+}
+
+void QfnEngine::fill_pen_seg(basalt::kernels::GpuPenaltyBatchArgs& pa, int seg, int b, int r0, int T, int hn) {
+    const SlotPenRing& sp = pen_ring_at(b);
+    pa.row0[seg] = r0;
+    pa.seg_len[seg] = T;
+    pa.pen_n[seg] = hn;
+    pa.d_ring[seg] = sp.ring.d_ring;
+    pa.d_len[seg] = sp.ring.d_len;
+    pa.d_undo_tok[seg] = sp.ring.d_undo_tok;
+    pa.d_undo_old_len[seg] = sp.ring.d_undo_old_len;
+    pa.d_undo_count[seg] = sp.ring.d_undo_count;
+    pa.d_undo_head[seg] = sp.ring.d_undo_head;
+}
+
+bool QfnEngine::reconstruct_pen_rows(int b, const int32_t* win_tok, int T, int hn, int pen_stride, int32_t* dst,
+                                     std::string& e) {
+    SlotPenRing& sp = pen_ring_at(b);
+    if (!sp.ring.ready()) {
+        e = "GPU penalty ring not ready";
+        return false;
+    }
+    const basalt::core::OnDevice on_h(sp.dev);
+    if (cudaStreamSynchronize(pen_ring_stream()) != cudaSuccess) {
+        e = "GPU penalty ring sync failed";
+        return false;
+    }
+    int64_t len = 0;
+    if (basalt::core::device_copy(&len, sp.ring.d_len, sizeof(int64_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        e = "GPU penalty ring len copy failed";
+        return false;
+    }
+    const int cap = basalt::kernels::kPenaltyRingCap;
+    const int take = (int) std::min<int64_t>(len, cap);
+    std::vector<int32_t> ring_h((size_t) cap, -1);
+    if (take > 0 &&
+        basalt::core::device_copy(ring_h.data(), sp.ring.d_ring, (size_t) cap * sizeof(int32_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        e = "GPU penalty ring buffer copy failed";
+        return false;
+    }
+    std::vector<int32_t> linear((size_t) take);
+    const int64_t start = len - take;
+    for (int j = 0; j < take; ++j) linear[(size_t) j] = ring_h[(size_t) ((start + j) & (cap - 1))];
+    std::vector<int32_t> tmp((size_t) T * (size_t) hn);
+    basalt::kernels::penalty_rows(linear.data(), (int64_t) take, win_tok, T, hn, tmp.data());
+    for (int j = 0; j < T; ++j) {
+        int32_t* row = dst + (size_t) j * (size_t) pen_stride;
+        std::fill(row, row + (pen_stride - hn), -1);
+        std::copy(tmp.data() + (size_t) j * hn, tmp.data() + (size_t) (j + 1) * hn, row + (pen_stride - hn));
+    }
+    return true;
+}
+
+void QfnEngine::fill_accept_args(basalt::kernels::GpuAcceptArgs& aa, const basalt::model::DecodeRequest* reqs,
+                                 const int* row0, int n) {
+    aa.n_segs = n;
+    aa.n_eos = std::min(reqs[0].n_eos, basalt::kernels::kPipeMaxEos);
+    for (int e = 0; e < aa.n_eos; ++e) aa.eos_ids[e] = (int32_t) reqs[0].eos_ids[e];
+    for (int i = 0; i < n; ++i) {
+        aa.row0[i] = row0[i];
+        aa.len[i] = reqs[i].n_tokens;
+        aa.pos0[i] = reqs[i].pos;
+        aa.rem_tokens[i] = std::max<int64_t>(1, reqs[i].rem_tokens);
+    }
 }
 
 // ---- the prompt

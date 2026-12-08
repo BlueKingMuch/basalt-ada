@@ -67,6 +67,9 @@ public:
     basalt::model::Result restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) override;
     int64_t disk_row_cells() const override { return basalt::kernels::qsa_real_shapes().idx_block; }
     basalt::model::Result set_history(const int32_t* tokens, int64_t n) override;
+    bool gpu_penalty_ring_capable() const override { return e_.pen_ring_capable(); }
+    basalt::model::Result sync_penalty_ring(const int32_t* tokens, int64_t n) override;
+    basalt::model::Result rollback_penalty_ring(int64_t target_len, bool& exact_ok) override;
 
     // pictures
     bool reads_patches() const override;
@@ -123,6 +126,7 @@ private:
     bool solo_now() const { return e_.solo() || solo_win_; }
     bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
+    bool gpu_pen_ = false;   ///< the last batch window used GPU penalty ring for this slot
 };
 
 }  // namespace basalt::models::qwen4exp::serve

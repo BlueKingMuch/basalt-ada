@@ -137,29 +137,77 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         s.rows_ = r.n_tokens;
         s.pos0_ = r.pos;
         s.own_ = r.drawn_drafts;
+        s.gpu_pen_ = false;
         std::copy(r.tokens, r.tokens + r.n_tokens, tok + R);
         R += r.n_tokens;
-        if (r.history != nullptr) pen_h = std::max(pen_h, r.history_len);
+        if (r.history != nullptr || (r.use_gpu_penalty_ring && r.history_len > 0))
+            pen_h = std::max(pen_h, r.history_len);
     }
-    // the penalty histories, one row of pen_h per window row: a segment's rows as its window gave them, -1 in front (the
-    // sampler reads only a row's last penalty_last_n); a window without penalties hands the sampler no buffer
+    // the penalty histories, one row of pen_h per window row: zero-copy GPU ring when all penalized segments use GPU ring,
+    // else tail-aligned host staging (-1 in front).
+    ver.clear_gpu_penalty();
+    ver.clear_fast_accept();
     if (pen_h > 0) {
-        for (int i = 0; i < n; ++i) {
+        bool all_gpu_pen = (n <= basalt::kernels::kPipeMaxSegs) && pen_ring_capable() &&
+                           ((size_t) R * (size_t) pen_h <= kHistSlots);
+        for (int i = 0; i < n && all_gpu_pen; ++i) {
             const basalt::model::DecodeRequest& r = reqs[i];
-            const int hl = r.history != nullptr ? r.history_len : 0;
-            for (int j = 0; j < r.n_tokens; ++j) {
-                int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
-                std::fill(row, row + (pen_h - hl), -1);
-                if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
-            }
+            if (r.history_len <= 0) continue;
+            if (!r.use_gpu_penalty_ring || r.n_tokens > basalt::kernels::kPipeMaxT || !pen_ring_at(ss[i]->b_).ring.ready())
+                all_gpu_pen = false;
         }
-        const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
-            e = "batch: the penalty histories could not be staged";
-            return false;
+        if (all_gpu_pen) {
+            basalt::kernels::GpuPenaltyBatchArgs pa{};
+            pa.n_segs = n;
+            pa.max_pen_h = pen_h;
+            for (int i = 0; i < n; ++i) {
+                const basalt::model::DecodeRequest& r = reqs[i];
+                if (r.use_gpu_penalty_ring && r.history_len > 0) {
+                    fill_pen_seg(pa, i, ss[i]->b_, ss[i]->r0_, r.n_tokens, r.history_len);
+                    ss[i]->gpu_pen_ = true;
+                } else {
+                    pa.row0[i] = ss[i]->r0_;
+                    pa.seg_len[i] = r.n_tokens;
+                    pa.pen_n[i] = 0;
+                }
+            }
+            ver.set_gpu_penalty(pa, d_hist);
+        } else {
+            for (int i = 0; i < n; ++i) {
+                const basalt::model::DecodeRequest& r = reqs[i];
+                const int hl = (r.history != nullptr || (r.use_gpu_penalty_ring && r.history_len > 0)) ? r.history_len : 0;
+                if (r.history == nullptr && r.use_gpu_penalty_ring && hl > 0) {
+                    if (!reconstruct_pen_rows(ss[i]->b_, r.tokens, r.n_tokens, hl, pen_h,
+                                              hist_stage.data() + (size_t) ss[i]->r0_ * (size_t) pen_h, e))
+                        return false;
+                    ss[i]->gpu_pen_ = true;
+                } else {
+                    for (int j = 0; j < r.n_tokens; ++j) {
+                        int32_t* row = hist_stage.data() + (size_t) (ss[i]->r0_ + j) * (size_t) pen_h;
+                        std::fill(row, row + (pen_h - hl), -1);
+                        if (hl > 0) std::copy(r.history + (size_t) j * hl, r.history + (size_t) (j + 1) * hl, row + (pen_h - hl));
+                    }
+                }
+            }
+            const basalt::core::OnDevice on_h(hist_dev);
+            if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) R * (size_t) pen_h * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
+                e = "batch: the penalty histories could not be staged";
+                return false;
+            }
         }
     }
     ver.set_batch_history(pen_h > 0 ? d_hist : nullptr, pen_h);
+    bool all_fast = n >= 1 && n <= basalt::kernels::kPipeMaxSegs;
+    for (int i = 0; i < n && all_fast; ++i) {
+        if (!reqs[i].fast_path || reqs[i].n_tokens > basalt::kernels::kPipeMaxT) all_fast = false;
+    }
+    if (all_fast) {
+        int r0s[basalt::kernels::kPipeMaxSegs] = {};
+        for (int i = 0; i < n; ++i) r0s[i] = ss[i]->r0_;
+        basalt::kernels::GpuAcceptArgs aa{};
+        fill_accept_args(aa, reqs, r0s, n);
+        ver.set_fast_accept(aa);
+    }
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
@@ -180,7 +228,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     const Clock::time_point w0 = Clock::now();
     const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
     ver.set_taps_hook(nullptr);
+    ver.clear_fast_accept();
+    ver.clear_gpu_penalty();
     if (!ok || drive.d.failed) {
+        for (int i = 0; i < n; ++i) ss[i]->gpu_pen_ = false;
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }

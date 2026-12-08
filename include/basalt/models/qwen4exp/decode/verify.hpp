@@ -29,6 +29,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_seg.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
@@ -231,6 +232,33 @@ public:
         hist_d_ = history;
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
+    }
+    /// GPU penalty-history ring descriptor for zero-CPU materialize on `cs_` ahead of head sampling.
+    void set_gpu_penalty(const basalt::kernels::GpuPenaltyBatchArgs& args, int32_t* d_hist) {
+        gpu_pen_on_ = args.n_segs > 0 && args.max_pen_h > 0 && d_hist != nullptr;
+        gpu_pen_args_ = args;
+        gpu_pen_hist_ = d_hist;
+        if (next_) next_->set_gpu_penalty(args, d_hist);
+    }
+    void clear_gpu_penalty() {
+        gpu_pen_on_ = false;
+        gpu_pen_hist_ = nullptr;
+        if (next_) next_->clear_gpu_penalty();
+    }
+    /// Fast-path GPU acceptance + mapped-pinned result publication descriptor (cleared after each window).
+    void set_fast_accept(const basalt::kernels::GpuAcceptArgs& args) {
+        fast_accept_set_ = true;
+        fast_accept_args_ = args;
+        if (next_) next_->set_fast_accept(args);
+    }
+    void clear_fast_accept() {
+        fast_accept_set_ = false;
+        if (next_) next_->clear_fast_accept();
+    }
+    const int32_t* device_tokens() const { return next_ ? next_->device_tokens() : tok_; }
+    cudaStream_t tail_stream() const { return next_ ? next_->tail_stream() : cs_; }
+    const basalt::kernels::MappedWindowResult* mapped_window_result() const {
+        return next_ ? next_->mapped_window_result() : m_res_h_;
     }
     /// Off: `run` skips the request's head sampling and `out` is the recorded greedy pick.  For windows whose picks are
     /// discarded - a prompt read through windows commits every token - so they cost no sampler launch or sync and
@@ -518,6 +546,8 @@ private:
         int T = 0;
         int64_t pos0 = 0;
         bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
+        bool fast_accept = false;
+        uint32_t accept_epoch = 0;
         std::vector<uint32_t> ple_rows;
         int64_t k = 0;                      ///< the next ring to serve
         bool waiting = false;               ///< the wait for ring k has started
@@ -879,6 +909,15 @@ private:
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
     bool df2_tap_on_ = false;
     float* df2_tap_ = nullptr;
+    basalt::kernels::GpuAcceptOut accept_out_;
+    basalt::kernels::MappedWindowResult* m_res_h_ = nullptr;
+    basalt::kernels::MappedWindowResult* m_res_d_ = nullptr;
+    uint32_t res_epoch_ = 0;
+    bool fast_accept_set_ = false;
+    basalt::kernels::GpuAcceptArgs fast_accept_args_{};
+    bool gpu_pen_on_ = false;
+    int32_t* gpu_pen_hist_ = nullptr;
+    basalt::kernels::GpuPenaltyBatchArgs gpu_pen_args_{};
     uint64_t batch_captures_ = 0;
 };
 

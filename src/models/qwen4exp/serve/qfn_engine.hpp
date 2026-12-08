@@ -45,6 +45,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/kernels/ngram.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
@@ -241,6 +242,42 @@ private:
     int32_t* d_hist{};
     std::vector<int32_t> hist_stage{};
     int hist_dev{};
+    struct SlotPenRing {
+        int dev = 0;
+        basalt::kernels::GpuPenaltyRing ring{};
+        SlotPenRing() = default;
+        SlotPenRing(SlotPenRing&& o) noexcept : dev(o.dev), ring(o.ring) { o.ring = {}; }
+        SlotPenRing& operator=(SlotPenRing&& o) noexcept {
+            if (this != &o) {
+                reset();
+                dev = o.dev;
+                ring = o.ring;
+                o.ring = {};
+            }
+            return *this;
+        }
+        SlotPenRing(const SlotPenRing&) = delete;
+        SlotPenRing& operator=(const SlotPenRing&) = delete;
+        void reset() {
+            if (ring.ready()) {
+                const basalt::core::OnDevice on(dev);
+                (void) cudaDeviceSynchronize();
+                ring.free();
+            }
+        }
+        ~SlotPenRing() { reset(); }
+    };
+    std::vector<SlotPenRing> pen_rings{};
+    bool pen_ring_capable() const { return d_hist != nullptr && n_stages == 1 && !pipe_on; }
+    int pen_ring_device() const { return last_st ? last_st->dev : (hist_dev >= 0 ? hist_dev : 0); }
+    cudaStream_t pen_ring_stream() { return stage_ver(std::max(0, n_stages - 1)).stream(); }
+    SlotPenRing& pen_ring_at(int b);
+    bool slot_sync_pen_ring(int b, const int32_t* toks, int64_t n, std::string& e);
+    bool slot_rollback_pen_ring(int b, int64_t target_len, bool& exact_ok, std::string& e);
+    void fill_pen_seg(basalt::kernels::GpuPenaltyBatchArgs& pa, int seg, int b, int r0, int T, int hn);
+    bool reconstruct_pen_rows(int b, const int32_t* win_tok, int T, int hn, int pen_stride, int32_t* dst, std::string& e);
+    static void fill_accept_args(basalt::kernels::GpuAcceptArgs& aa, const basalt::model::DecodeRequest* reqs,
+                                 const int* row0, int n);
     basalt::core::Verifier ver{};
     basalt::core::VerifyHits vh{};
     // --diag-fixed-experts: the windows' residency tables, no expert in VRAM (the host's, and one per card), so the CPU
@@ -531,6 +568,8 @@ private:
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
+    bool solo_gpu_pen_ = false;
+    int solo_gpu_pen_slot_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;

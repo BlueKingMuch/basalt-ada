@@ -104,6 +104,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
 // The window's staging and launch, and the flags that need no host service.
 bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string& err, cudaEvent_t after) {
     using namespace basalt::kernels;
+    const bool fast_accept_req = fast_accept_set_;
+    fast_accept_set_ = false;
+    const bool gpu_pen_on = gpu_pen_on_;
+    gpu_pen_on_ = false;
+    int32_t* const pen_hist_snap = gpu_pen_hist_;
+    const basalt::kernels::GpuPenaltyBatchArgs pen_args_snap = gpu_pen_args_;
+    gpu_pen_hist_ = nullptr;
     if (!commit_flush(err)) return false;
     if (early_) { err = "verify: commit_early committed a window the session never kept"; return false; }
     const OnDevice on_device(device_);
@@ -131,6 +138,12 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
+    const int32_t* const tok_snap = tok_;
+    if (fast_accept_req && T > kPipeMaxT) {
+        err = "verify: fast accept window exceeds kPipeMaxT";
+        return false;
+    }
+    const bool use_fast_accept = fast_accept_req && ar_on() && le_ >= g.n_layers && !prof_on_ && !ple_check;
     const bool eager_ar = ar_on() && (!do_ple || ss.ple.table->mode() == basalt::kernels::PleIo::Mmap ||
                                       std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr);
     if (do_ple) {
@@ -212,9 +225,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             (void) peer_released();
             return false;
         }
+        if (gpu_pen_on && pen_hist_snap != nullptr)
+            gpu_penalty_ring_materialize(pen_args_snap, T, tok_snap, pen_hist_snap, cs_);
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
+    fl_.fast_accept = use_fast_accept;
+    fl_.accept_epoch = 0;
     (void) cudaStreamQuery(cs_);
     if (auto f = take_post_launch()) f();
     gm.mark(15);
@@ -239,6 +256,13 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                 ms_host += ms_since(tp);
             }
             ar_handoff();
+        }
+        if (use_fast_accept) {
+            if (++res_epoch_ == 0) ++res_epoch_;
+            fast_accept_args_.epoch = res_epoch_;
+            fl_.accept_epoch = res_epoch_;
+            gpu_accept_window(tok_, m_out_, fast_accept_args_, accept_out_, m_res_d_, cs_);
+            (void) cudaStreamQuery(cs_);
         }
         if (taps_hook_) {
             const std::function<void()> f = std::move(taps_hook_);
@@ -425,11 +449,28 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     const int64_t pos0 = fl_.pos0;
     const bool sampled = fl_.sampled, biased = fl_.biased, early_sample = fl_.early_sample, probe = fl_.probe;
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
-    // a window the GPU never finishes (a spin kernel that never sees its flag) holds the host here; the stall watchdog
-    // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
-    // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
-    // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
-    const cudaError_t se = cudaStreamSynchronize(cs_);
+    // On fast_path + all-resident (ar_on), poll the mapped-pinned GPU acceptance epoch instead of blocking in
+    // cudaStreamSynchronize(cs_), eliminating Barrier A host-sync latency while preserving full error/timeout fallbacks.
+    cudaError_t se = cudaSuccess;
+    if (fl_.fast_accept && m_res_h_ != nullptr && fl_.accept_epoch != 0) {
+        const uint32_t want = fl_.accept_epoch;
+        volatile uint32_t* const ep = &m_res_h_->done_epoch;
+        uint32_t spins = 0;
+        const Clock::time_point wt0 = Clock::now();
+        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+            basalt::platform::cpu_relax();
+            if ((++spins & 1023u) == 0) {
+                const cudaError_t q = cudaStreamQuery(cs_);
+                if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                if (Clock::now() - wt0 > std::chrono::seconds(20)) break;
+            }
+        }
+        const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want || san) se = cudaStreamSynchronize(cs_);
+        std::atomic_thread_fence(std::memory_order_acquire);
+    } else {
+        se = cudaStreamSynchronize(cs_);
+    }
     gm.mark(-1);
     const bool dm_ok = ar_on() || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
@@ -491,7 +532,11 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         }
     }
     gm.mark(2);
-    for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    if (fl_.fast_accept && m_res_h_ != nullptr && fl_.accept_epoch != 0) {
+        for (int t = 0; t < T; ++t) out[t] = m_res_h_->outv[t];
+    } else {
+        for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
+    }
     gm.mark(3);
     ++windows;
     progress_at("decode");

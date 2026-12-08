@@ -102,17 +102,40 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
         (!ver.reserve_wide_sampler(e) || (pipe_on && !ver_b.reserve_wide_sampler(e))))
         return {Status::Error, e};
-    // the penalty histories: one row of hist_n per window row, -1 in front
-    const int hn = r.history != nullptr ? r.history_len : 0;
+    // the penalty histories: zero-copy GPU ring when fast-path + <= kPenaltyRingCap, else host rows
+    const int hn = (r.history != nullptr || (r.use_gpu_penalty_ring && r.history_len > 0)) ? r.history_len : 0;
+    solo_gpu_pen_ = false;
+    ver.clear_gpu_penalty();
+    ver.clear_fast_accept();
     if (hn > 0) {
-        const int rows = r.n_tokens;
-        for (int j = 0; j < rows; ++j) {
-            int32_t* row = hist_stage.data() + (size_t) j * (size_t) hn;
-            std::copy(r.history + (size_t) j * hn, r.history + (size_t) (j + 1) * hn, row);
+        const int pen_slot = bslot_ss.empty() ? 0 : b;
+        if (r.use_gpu_penalty_ring && r.n_tokens <= basalt::kernels::kPipeMaxT && pen_ring_capable() &&
+            (size_t) r.n_tokens * (size_t) hn <= kHistSlots && pen_ring_at(pen_slot).ring.ready()) {
+            basalt::kernels::GpuPenaltyBatchArgs pa{};
+            pa.n_segs = 1;
+            pa.max_pen_h = hn;
+            fill_pen_seg(pa, 0, pen_slot, 0, r.n_tokens, hn);
+            ver.set_gpu_penalty(pa, d_hist);
+            solo_gpu_pen_ = true;
+            solo_gpu_pen_slot_ = pen_slot;
+        } else {
+            const int32_t* hsrc = r.history;
+            std::vector<int32_t> fallback_hist;
+            if (hsrc == nullptr) {
+                fallback_hist.assign((size_t) r.n_tokens * (size_t) hn, -1);
+                if (!reconstruct_pen_rows(pen_slot, r.tokens, r.n_tokens, hn, hn, fallback_hist.data(), e))
+                    return {Status::Error, e};
+                hsrc = fallback_hist.data();
+            }
+            const int rows = r.n_tokens;
+            for (int j = 0; j < rows; ++j) {
+                int32_t* row = hist_stage.data() + (size_t) j * (size_t) hn;
+                std::copy(hsrc + (size_t) j * hn, hsrc + (size_t) (j + 1) * hn, row);
+            }
+            const basalt::core::OnDevice on_h(hist_dev);
+            if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
+                return {Status::Error, "the penalty histories could not be staged"};
         }
-        const basalt::core::OnDevice on_h(hist_dev);
-        if (basalt::core::device_copy(d_hist, hist_stage.data(), (size_t) rows * (size_t) hn * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess)
-            return {Status::Error, "the penalty histories could not be staged"};
     }
     ver.set_history(hn > 0 ? d_hist : nullptr, hn);
     if (turns && bias_any_ && bias_bound_ != b) {   // the slots share the verifier: its bias is the window's slot's
@@ -142,9 +165,18 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
         });
     }
+    if (r.fast_path && r.n_tokens <= basalt::kernels::kPipeMaxT) {
+        basalt::kernels::GpuAcceptArgs aa{};
+        const int row0 = 0;
+        fill_accept_args(aa, &r, &row0, 1);
+        ver.set_fast_accept(aa);
+    }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_taps_hook(nullptr);
+    ver.clear_fast_accept();
+    ver.clear_gpu_penalty();
     if (!ran || drive.d.failed) {
+        solo_gpu_pen_ = false;
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return {Status::Error, e};
     }
@@ -163,6 +195,17 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
     solo_kept_ = keep;
+    if (solo_gpu_pen_) {
+        solo_gpu_pen_ = false;
+        if (keep > 0 && keep <= basalt::kernels::kPipeMaxT) {
+            const basalt::core::OnDevice on_h(pen_ring_device());
+            basalt::kernels::GpuPenaltyBatchArgs up{};
+            up.n_segs = 1;
+            up.max_pen_h = 0;
+            fill_pen_seg(up, 0, solo_gpu_pen_slot_, 0, keep, 0);
+            basalt::kernels::gpu_penalty_ring_update(up, ver.device_tokens(), nullptr, ver.tail_stream());
+        }
+    }
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
     if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
     if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence

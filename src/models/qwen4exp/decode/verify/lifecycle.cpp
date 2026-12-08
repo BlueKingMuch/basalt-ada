@@ -106,6 +106,12 @@ Verifier::~Verifier() {
     if (skip_) cudaFree(skip_);
     if (slot_off_d_) cudaFree(slot_off_d_);
     if (arena_) cudaFree(arena_);
+    accept_out_.free();
+    if (m_res_h_) {
+        basalt::kernels::free_mapped_host(m_res_h_);
+        m_res_h_ = nullptr;
+        m_res_d_ = nullptr;
+    }
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_seq_, h_flag_, h_ymiss_, h_pend_,
                      h_flagA_, h_plan_, h_flagB_, h_q_, h_qp_, h_top_, h_head_from_, h_plan_err_, h_pprev_};
     for (void* h : hosts)
@@ -206,6 +212,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(64, (void**) &h_pprev_, (void**) &m_pprev_) &&
               mapped(T * K * N * 4, (void**) &h_ymiss_, (void**) &m_ymiss_);
     if (!ok) { err = "verify: mapped staging allocation failed"; return false; }
+    if (!accept_out_.alloc(err)) return false;
+    {
+        void* rh = nullptr;
+        void* rd = nullptr;
+        if (!basalt::kernels::alloc_mapped_host(sizeof(basalt::kernels::MappedWindowResult), &rh, &rd, err)) return false;
+        m_res_h_ = static_cast<basalt::kernels::MappedWindowResult*>(rh);
+        m_res_d_ = static_cast<basalt::kernels::MappedWindowResult*>(rd);
+    }
     // the GPU plan: counts(4) | start(cap+1) | dst(cap) | tok(cap) | pad | ptr(cap u64) | ptr2(cap u64) | start2(cap+1)
     {
         const int64_t cap = (int64_t) (T * K);

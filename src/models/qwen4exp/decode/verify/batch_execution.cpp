@@ -182,6 +182,18 @@ bool Verifier::dm_stage_places(std::string& err) {
 bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int32_t* tokens, const int64_t* pos,
                              PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
+    const bool fast_accept_req = fast_accept_set_;
+    const bool gpu_pen_on = gpu_pen_on_;
+    int32_t* const pen_hist = gpu_pen_hist_;
+    const GpuPenaltyBatchArgs pen_args = gpu_pen_args_;
+    struct FastReset {
+        Verifier& v;
+        ~FastReset() {
+            v.fast_accept_set_ = false;
+            v.gpu_pen_on_ = false;
+            v.gpu_pen_hist_ = nullptr;
+        }
+    } fast_reset{*this};
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     if (gs_live_ && !gs_move(false, err)) return false;
@@ -309,7 +321,45 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     // the sampling is queued behind the window's graph before the host waits for it: the picks' launches overlap the graph's
     // tail instead of following its wait (the stream orders them; a window that fails is discarded whole, its picks with it)
     const bool tail_sample = le_ >= g.n_layers;
+    if (tail_sample && gpu_pen_on && pen_hist != nullptr)
+        gpu_penalty_ring_materialize(pen_args, R, tok_, pen_hist, cs_);
     if (tail_sample && !sample_rows(R, err, false)) return false;
+    const bool use_fast_accept = tail_sample && fast_accept_req && ar_on() && !prof_on_ && m_res_h_ != nullptr &&
+                                 S <= kPipeMaxSegs;
+    if (use_fast_accept) {
+        if (++res_epoch_ == 0) ++res_epoch_;
+        fast_accept_args_.epoch = res_epoch_;
+        gpu_accept_window(tok_, m_out_, fast_accept_args_, accept_out_, m_res_d_, cs_);
+        (void) cudaStreamQuery(cs_);
+        const uint32_t want = res_epoch_;
+        volatile uint32_t* const ep = &m_res_h_->done_epoch;
+        uint32_t spins = 0;
+        const Clock::time_point wt0 = Clock::now();
+        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+            basalt::platform::cpu_relax();
+            if ((++spins & 1023u) == 0) {
+                const cudaError_t q = cudaStreamQuery(cs_);
+                if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                if (Clock::now() - wt0 > std::chrono::seconds(20)) break;
+            }
+        }
+        const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        const cudaError_t se = (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want || san) ? cudaStreamSynchronize(cs_) : cudaSuccess;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const bool dm_ok = !dm || dm_end(err);
+        if (!window_intact(err) || !dm_ok) return false;
+        if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
+        if (!ar_plan_intact(err)) return false;
+        ++windows;
+        for (int sg = 0; sg < S; ++sg) {
+            const int r0 = fast_accept_args_.row0[sg];
+            const int ln = fast_accept_args_.len[sg];
+            for (int j = 0; j < ln; ++j) out[r0 + j] = m_res_h_->outv[sg * kPipeMaxT + j];
+        }
+        progress_at("decode");
+        progress_beat();
+        return true;
+    }
     progress_at("verify batch: waiting for the GPU to finish the window", R);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     const bool dm_ok = !dm || dm_end(err);

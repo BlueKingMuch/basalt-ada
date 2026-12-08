@@ -13,6 +13,7 @@
 // blocks are one block's four column groups (rec_groups_kernel), with the same sums.
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
 #include "basalt/kernels/global_ptr.cuh"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
@@ -142,8 +143,8 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)
         v = fmaf(__uint_as_float(z.w << 16), xb.z, v); v = fmaf(__uint_as_float(z.w & 0xffff0000u), xb.w, v);
     }
     for (int o = 16; o > 0; o >>= 1) {
-        u += __shfl_xor_sync(0xffffffffu, u, o);
-        v += __shfl_xor_sync(0xffffffffu, v, o);
+        u += ptx_shfl_xor_sync(0xffffffffu, u, o);
+        v += ptx_shfl_xor_sync(0xffffffffu, v, o);
     }
     beta = 1.0f / (1.0f + __expf(-v));
     const float g = u + dt;
@@ -181,8 +182,8 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
     float amax = fabsf(yv), sum = yv;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o, 32));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o, 32);
+        amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, o, 32));
+        sum += ptx_shfl_xor_sync(0xffffffffu, sum, o, 32);
     }
     const float d = q8_1_finite(div_approx_ftz(amax, 127.0f));
     Q81* blk = reinterpret_cast<Q81*>(a.yq) + (size_t) t * (value_dim / 32) + head * (S / 32) + rank;
@@ -193,7 +194,7 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
 // sum of squares over the warp's 32 values, the recurrence's butterfly
 __device__ __forceinline__ float sq32(float v) {
     float q = v * v;
-    for (int o = 16; o > 0; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    for (int o = 16; o > 0; o >>= 1) q += ptx_shfl_xor_sync(0xffffffffu, q, o);
     return q;
 }
 
@@ -366,8 +367,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
                         : conv_silu_smem(hk, wk, sm.kn, tid, t);
         float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
         for (int o = 16; o > 0; o >>= 1) {
-            sq += __shfl_xor_sync(0xffffffffu, sq, o);
-            sk += __shfl_xor_sync(0xffffffffu, sk, o);
+            sq += ptx_shfl_xor_sync(0xffffffffu, sq, o);
+            sk += ptx_shfl_xor_sync(0xffffffffu, sk, o);
         }
         if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         if (rg == 1) {
@@ -422,7 +423,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 #pragma unroll
             for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            for (int o = 16; o > 0; o >>= 1) acc += ptx_shfl_xor_sync(0xffffffffu, acc, o);
             return acc;
         };
         for (int t = 0; t < T; ++t) {
@@ -531,7 +532,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 #pragma unroll
             for (int t0 = 0; t0 < MAXT; t0 += 8) {
                 const int t = t0 + lane / 4, r = lane % 4;
-                const float v = __shfl_sync(0xffffffffu, wsum_t, t & 31);
+                const float v = ptx_shfl_sync(0xffffffffu, wsum_t, t & 31);
                 if (t < T) groups[r].wsum[t][rank] = v;
             }
         }
@@ -544,7 +545,7 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 #pragma unroll
             for (int t0 = 0; t0 < MAXT; t0 += 8) {   // eight tokens a pass: lane 4 i + r sends token t0 + i to rank r
                 const int t = t0 + lane / 4, r = lane % 4;
-                const float v = __shfl_sync(0xffffffffu, wsum_t, t & 31);
+                const float v = ptx_shfl_sync(0xffffffffu, wsum_t, t & 31);
                 if (t < T) *cluster->map_shared_rank(&sm.wsum[t][rank], r) = v;
             }
         }
@@ -748,8 +749,8 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
             yk[t] = conv(hk, wk, &sm.x[1][0][tid], t);
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
             for (int o = 16; o > 0; o >>= 1) {
-                sq += __shfl_xor_sync(0xffffffffu, sq, o);
-                sk += __shfl_xor_sync(0xffffffffu, sk, o);
+                sq += ptx_shfl_xor_sync(0xffffffffu, sq, o);
+                sk += ptx_shfl_xor_sync(0xffffffffu, sk, o);
             }
             if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
         }
@@ -833,7 +834,7 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
 #pragma unroll
             for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+            for (int o = 16; o > 0; o >>= 1) acc += ptx_shfl_xor_sync(0xffffffffu, acc, o);
             return acc;
         };
         for (int t = 0; t < T; ++t) {

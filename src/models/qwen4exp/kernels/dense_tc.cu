@@ -15,6 +15,7 @@
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -195,9 +196,9 @@ __device__ __forceinline__ void half_sb_terms(float (&acc)[4], const uint8_t* co
             mma_k32(d, lo[0], lo[1], hi[0], hi[1], x.b0[i], x.b1[i]);
             // the code sums of columns 2t and 2t + 1 (column g's from lanes 4g..4g + 3)
             int is = __dp4a(0x01010101, (int) x.b0[i], __dp4a(0x01010101, (int) x.b1[i], 0));
-            is += __shfl_xor_sync(0xffffffffu, is, 1);
-            is += __shfl_xor_sync(0xffffffffu, is, 2);
-            const int isum[2] = {__shfl_sync(0xffffffffu, is, 8 * t), __shfl_sync(0xffffffffu, is, 8 * t + 4)};
+            is += ptx_shfl_xor_sync(0xffffffffu, is, 1);
+            is += ptx_shfl_xor_sync(0xffffffffu, is, 2);
+            const int isum[2] = {ptx_shfl_sync(0xffffffffu, is, 8 * t), ptx_shfl_sync(0xffffffffu, is, 8 * t + 4)};
 #pragma unroll
             for (int q = 0; q < 4; ++q)
                 acc[q] += x.d8[i][q & 1] * (f1[q >> 1] * (float) d[q] - f2[q >> 1] * (float) isum[q & 1]);

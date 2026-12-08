@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             yq[t] = conv_silu_seg(hq, wq, xq, t, j_seg);
             yk[t] = conv_silu_seg(hk, wk, xk, t, j_seg);
             float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
-            for (int o = 16; o > 0; o >>= 1) { sq += __shfl_xor_sync(0xffffffffu, sq, o); sk += __shfl_xor_sync(0xffffffffu, sk, o); }
+            for (int o = 16; o > 0; o >>= 1) { sq += ptx_shfl_xor_sync(0xffffffffu, sq, o); sk += ptx_shfl_xor_sync(0xffffffffu, sk, o); }
             if (lane == 0) { RS_.part[rank][0][t][rg] = sq; RS_.part[rank][1][t][rg] = sk; }
             if (rg == 1) {
                 yv[t] = conv_silu_seg(hv, wv, xv, t, j_seg);

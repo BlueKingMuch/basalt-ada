@@ -4,6 +4,7 @@
 #pragma once
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 
@@ -21,7 +22,7 @@ __device__ __forceinline__ unsigned long long dm_clock() {
 
 // DM_WAIT_STATS: one layer's times (S[0] doorbell, S[1] CUDA0's work done, S[2] the peer landed, S[3] every
 // tier landed, S[4] the CPU pool landed) into the counters; one thread, after every time is stored
-__device__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
+__device__ __forceinline__ void dm_stat_record(unsigned long long* S, const DmPlan* plan, int layer) {
     const int np = plan->counts[2], nc = plan->counts[3];
     const unsigned long long tr = S[0], tc = S[1];
     const unsigned long long tp = np > 0 ? S[2] : tr, tl = (np > 0 || nc > 0) ? S[3] : tc;
@@ -121,10 +122,10 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
         int fi = f[0] + f[1] + f[2] + f[3], ci = c[0] + c[1] + c[2] + c[3];
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int fu = __shfl_up_sync(0xffffffffu, fi, d), cu = __shfl_up_sync(0xffffffffu, ci, d);
+            const int fu = ptx_shfl_up_sync(0xffffffffu, fi, d), cu = ptx_shfl_up_sync(0xffffffffu, ci, d);
             if (tid >= d) { fi += fu; ci += cu; }
         }
-        const int ng = __shfl_sync(0xffffffffu, fi, 31), ne = __shfl_sync(0xffffffffu, ci, 31);
+        const int ng = ptx_shfl_sync(0xffffffffu, fi, 31), ne = ptx_shfl_sync(0xffffffffu, ci, 31);
         int gi = fi - (f[0] + f[1] + f[2] + f[3]), es = ci - (c[0] + c[1] + c[2] + c[3]);
 #pragma unroll
         for (int q = 0; q < 4; ++q) {
@@ -152,7 +153,7 @@ __device__ __forceinline__ void dm_group_keys(const int32_t* s_key, int n, int t
 // entry of theirs (m: the layer's distinct CPU misses).  Every thread of the block calls it; q is kDmCap words of
 // block scratch.  The ring's kinds and the staged copy (dm_stage_kernel) make the same split from the same ids and
 // residency.
-__device__ void dm_stage_split(const DmRouteArgs& a, const int32_t* s_ids, int32_t* s_kind, int n, int tid, int32_t* q) {
+__device__ __forceinline__ void dm_stage_split(const DmRouteArgs& a, const int32_t* s_ids, int32_t* s_kind, int n, int tid, int32_t* q) {
     if (a.stage_src == nullptr) return;
     const bool in = tid < n;
     const int32_t e = in ? s_ids[tid] : -1;
@@ -204,7 +205,7 @@ __device__ __forceinline__ int dm_tier_rows(const DmRouteArgs& a, const int32_t*
 __device__ __forceinline__ int dm_tier(const DmRouteArgs& a, int32_t e) { return dm_tier_rows(a, a.res0, a.res1, e); }
 
 // The further peers' ring headers: each holds its own entries as kind 2 and every other GPU's as 0.
-__device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const int32_t* kind, int n, int tid,
+__device__ __forceinline__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const int32_t* kind, int n, int tid,
                                  const int32_t* nx, int n_vram, int n_cpu) {
     for (int q = 0; q < a.n_x; ++q) {
         DmRing* r = a.xring_m[q];
@@ -223,14 +224,14 @@ __device__ void dm_xring_headers(const DmRouteArgs& a, const int32_t* ids, const
     }
 }
 
-__device__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
+__device__ __forceinline__ void dm_xring_doorbells(const DmRouteArgs& a, const int32_t* nx) {
     for (int q = 0; q < a.n_x; ++q)
         *(volatile uint32_t*) a.xseq_m[q] = a.ring | (uint32_t) a.n_tok << 16 | (nx[q] > 0 ? 1u << 28 : 0u) |
                                             (a.rows ? 1u << 29 : 0u);
 }
 
 // both tiers' words polled together, each one's landing time kept (S[2] the peer, S[4] the CPU pool, S[3] both)
-__device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
+__device__ __forceinline__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_done, const volatile uint32_t* host_flag,
                               uint32_t ring, unsigned long long* S) {
     bool pd = plan->counts[2] == 0, cd = plan->counts[3] == 0;
     while (!pd || !cd) {
@@ -247,7 +248,7 @@ __device__ void dm_poll_tiers(const DmPlan* plan, const volatile uint32_t* peer_
 // residency rows res0 / res1 (dm_tier_rows), the counts into r_cnt (zeroed: CPU, peer, VRAM, then each further
 // peer's), then the ring's header and every entry's kind (mapped, the further peers' rings, and the plan's with
 // a.kinds).  Ends without a barrier after the header's stores.
-__device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const int32_t* res1, int tid,
+__device__ __forceinline__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const int32_t* res1, int tid,
                              const int32_t* r_ids, int32_t* r_kind, int32_t* r_pf, int32_t* r_cnt) {
     const int n = a.n_tok * a.k;
     if (tid < n) {
@@ -304,7 +305,7 @@ __device__ void dm_ring_head(const DmRouteArgs& a, const int32_t* res0, const in
 
 // DEC_GLUE & 2: dm_route_kernel's mode 2 (with kinds) in one block, the mapped q8_1 rows copied from `xq` (the
 // same q8_1_store bits); called after the block's pdl_wait
-__device__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
+__device__ __forceinline__ void dm_glue_ring(const DmRouteArgs& a, const void* xq, int tid) {
     __shared__ int32_t r_ids[kDmCap], r_kind[kDmCap], r_pf[kDmCap], r_cnt[3 + kDmMaxX];
     const int n = a.n_tok * a.k;
     if (tid < 3 + kDmMaxX) r_cnt[tid] = 0;
@@ -360,7 +361,7 @@ __device__ __forceinline__ void dm_landed_wait(const DmGlueArgs& a, unsigned nee
 // input rows to mapped memory while the router runs; once the router items have written xq, its q8_1 rows while the
 // top-10 runs; once the ids are out, the kinds and the header, then one fence and every doorbell.  It reads nothing the
 // read writes before those counts, so it needs no pdl_wait; with `reset` it zeroes them for the layer's next window.
-__device__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, int32_t* s_res, bool reset) {
+__device__ __forceinline__ void dm_glue_ring_pub(const DmRouteArgs& a, const void* xq, int tid, int32_t* s_res, bool reset) {
     __shared__ int32_t r_ids[kDmCap], r_kind[kDmCap], r_pf[kDmCap], r_cnt[3 + kDmMaxX];
     const int n = a.n_tok * a.k;
     int32_t* const res0 = s_res;
@@ -474,7 +475,7 @@ __global__ void __launch_bounds__(256, 2) dm_glue_gu_kernel(DmGlueArgs a, Native
     if (warp < 4) {   // entries are at most kDmCap
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, cinc, d);
+            const int v = ptx_shfl_up_sync(0xffffffffu, cinc, d);
             if (lane >= d) cinc += v;
         }
         fb = __ballot_sync(0xffffffffu, is_first);
@@ -705,7 +706,7 @@ __global__ void __launch_bounds__(256, 4) dm_glue_gu1_kernel(DmGlueArgs a, Nativ
     if (warp < 4) {
 #pragma unroll
         for (int d = 1; d < 32; d <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, cinc, d);
+            const int v = ptx_shfl_up_sync(0xffffffffu, cinc, d);
             if (lane >= d) cinc += v;
         }
         fb = __ballot_sync(0xffffffffu, is_first);
@@ -1024,7 +1025,7 @@ __device__ __forceinline__ bool dm_wait_ge(const DmWatch& w, const DmShared* sm,
 // on a block waiting until done[g] holds all of its gate/up items.  A block never waits during its gate/up items, so
 // with a co-resident grid every wait ends.  The rows are native_expert_grouped's, bit for bit.
 template<int TG, int TD, bool Q2 = false, int TU = TG>
-__device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
+__device__ __forceinline__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L, float* gate,
                            float* up, float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                            const DmWatch* watch = nullptr) {
     const int tid = threadIdx.x;
@@ -1115,7 +1116,7 @@ __device__ void dm_experts(DmShared& sm, const block_q8_1* __restrict__ xq, cons
 #define DM_MIX(X) X(22, 16, 42)
 
 template<bool Q2 = false>
-__device__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
+__device__ __forceinline__ void dm_experts_any(DmShared& sm, const block_q8_1* xq, const NativeExpertLayout& L, float* gate, float* up,
                                float* out, unsigned int* done, int b, int nb, bool gu2 = false,
                                const DmWatch* watch = nullptr) {
     if (L.up_type != L.gu_type) {
@@ -1282,8 +1283,8 @@ __device__ __noinline__ void dm_warm(DmPeerArgs a, DmShared& sm, const block_q8_
                     if (v[i] > best) { best = v[i]; ex = lane + i * 32; }
 #pragma unroll
                 for (int m = 16; m; m >>= 1) {
-                    const float ob = __shfl_xor_sync(0xffffffffu, best, m);
-                    const int oe = __shfl_xor_sync(0xffffffffu, ex, m);
+                    const float ob = ptx_shfl_xor_sync(0xffffffffu, best, m);
+                    const int oe = ptx_shfl_xor_sync(0xffffffffu, ex, m);
                     if (ob > best || (ob == best && oe < ex)) { best = ob; ex = oe; }
                 }
 #pragma unroll
@@ -1472,7 +1473,7 @@ __device__ __forceinline__ void dm_bar_wait(unsigned long long* bar, uint32_t pa
 // (gate/up items of 8 rows, then down items of 32 rows); `base` counts the block's earlier items on these barriers
 // (their phases).  Returns the items it took.
 template<int TG, int TD>
-__device__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+__device__ __forceinline__ int dm_experts_tma(DmTmaShared& sm, int ng, const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
                               float* gate, float* up, float* out, unsigned int* done, int b, int nb, int base) {
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int nga = (int) (2 * L.n_ff / kTmaGuRows), ndn = (int) (L.n_embd / kTmaDownRows);

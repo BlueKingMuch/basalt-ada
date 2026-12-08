@@ -10,6 +10,7 @@
 #include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
 #include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cooperative_groups.h>
@@ -84,8 +85,8 @@ __device__ __forceinline__ void hc_q8_1_store(float xi, HcQ81* __restrict__ y, i
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, o));
+        sum += ptx_shfl_xor_sync(0xffffffffu, sum, o);
     }
     const float d = q8_1_finite(amax / 127.0f);
     y[ib].qs[lane] = q8_1_quant(xi, d, amax);
@@ -102,7 +103,7 @@ __device__ __forceinline__ int8_t hc_q8_code(float xi, float inv) {
 __device__ __forceinline__ void hc_q8_1_store_i8(float xi, HcQ81* __restrict__ y, int ib, int lane) {
     float amax = fabsf(xi);
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, o));
     const float d = q8_1_finite(amax / 127.0f);
     y[ib].qs[lane] = hc_q8_code(xi, hc_q8_inv(d));
     if (lane == 0) y[ib].ds = q8_1_ds(d, 0.0f);   // (the sum: no reader)
@@ -118,8 +119,8 @@ __device__ __forceinline__ void hc_q8_1_store_native(float xi, HcQ81* __restrict
     float amax = fabsf(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, o));
+        sum += ptx_shfl_xor_sync(0xffffffffu, sum, o);
     }
     const float d = q8_1_finite(div_approx_ftz(amax, 127.0f));
     int8_t q = 0;
@@ -147,7 +148,7 @@ __device__ unsigned g_hc_q8cnt[NSLOT][N / 32];
 // The up slice's mixed columns are written: count them per q8_1 block, and the slice that completes a block writes its
 // q8_1 rows (on the stored values: the same bits as native_quantize_q8_1).
 template <int T>
-__device__ void hc_up_q8(const HcFusedArgs& a, int c0, int nc, int tid, unsigned* __restrict__ cnt) {
+__device__ __forceinline__ void hc_up_q8(const HcFusedArgs& a, int c0, int nc, int tid, unsigned* __restrict__ cnt) {
     __shared__ int s_done[4];
     const int j0 = c0 / 32, nj = (c0 + nc - 1) / 32 - j0 + 1;   // nc <= 32 * 3 + 1
     __threadfence();
@@ -386,60 +387,64 @@ __device__ __forceinline__ float rcp_ftz(float a) {
 __device__ __forceinline__ float expf_fast(float x) { return ex2_ftz(mul_ftz(x, 1.4426950216293335f)); }
 __device__ __forceinline__ float warp_sum_ftz(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = add_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
+    for (int o = 16; o > 0; o >>= 1) v = add_ftz(v, ptx_shfl_xor_sync(0xffffffffu, v, o, 32));
     return v;
 }
 __device__ __forceinline__ float warp_max_ftz(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v = max_ftz(v, __shfl_xor_sync(0xffffffffu, v, o, 32));
+    for (int o = 16; o > 0; o >>= 1) v = max_ftz(v, ptx_shfl_xor_sync(0xffffffffu, v, o, 32));
     return v;
 }
 
 // fused_gr.cu's operations
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += ptx_shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
 // The 32-lane xor tree of `warp_sum`, for 16 values at once: four halving steps (offsets 16, 8, 4, 2) each send half
 // of the values to the partner lane and add the other half, then one butterfly step (offset 1).  Every value is summed
 // over exactly the pairs, in exactly the tree, of warp_sum (and a + b == b + a), so each total has warp_sum's bits;
 // lanes 2m and 2m + 1 end with value m.
-__device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
+template <int O, int N_HALF>
+__device__ __forceinline__ void warp_sum16_step(float (&v)[16], int lane) {
+    const bool h = (lane & O) != 0;
 #pragma unroll
-    for (int o = 16, n = 8; o >= 2; o >>= 1, n >>= 1) {
-        const bool h = (lane & o) != 0;
-#pragma unroll
-        for (int j = 0; j < n; ++j) {
-            const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
-            v[j] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-        }
+    for (int j = 0; j < N_HALF; ++j) {
+        const float keep = h ? v[j + N_HALF] : v[j], send = h ? v[j] : v[j + N_HALF];
+        v[j] = keep + ptx_shfl_xor_sync(0xffffffffu, send, O);
     }
-    return v[0] + __shfl_xor_sync(0xffffffffu, v[0], 1);
+}
+__device__ __forceinline__ float warp_sum16(float (&v)[16], int lane) {
+    warp_sum16_step<16, 8>(v, lane);
+    warp_sum16_step<8, 4>(v, lane);
+    warp_sum16_step<4, 2>(v, lane);
+    warp_sum16_step<2, 1>(v, lane);
+    return v[0] + ptx_shfl_xor_sync(0xffffffffu, v[0], 1);
 }
 
 __device__ __forceinline__ float warp_sum8(float v0, float v1, float v2, float v3, float v4, float v5, float v6,
                                            float v7, int lane) {
     const bool h16 = (lane & 16) != 0;
-    v0 = (h16 ? 0.0f : v0) + __shfl_xor_sync(0xffffffffu, h16 ? v0 : 0.0f, 16);
-    v1 = (h16 ? 0.0f : v1) + __shfl_xor_sync(0xffffffffu, h16 ? v1 : 0.0f, 16);
-    v2 = (h16 ? 0.0f : v2) + __shfl_xor_sync(0xffffffffu, h16 ? v2 : 0.0f, 16);
-    v3 = (h16 ? 0.0f : v3) + __shfl_xor_sync(0xffffffffu, h16 ? v3 : 0.0f, 16);
-    v4 = (h16 ? 0.0f : v4) + __shfl_xor_sync(0xffffffffu, h16 ? v4 : 0.0f, 16);
-    v5 = (h16 ? 0.0f : v5) + __shfl_xor_sync(0xffffffffu, h16 ? v5 : 0.0f, 16);
-    v6 = (h16 ? 0.0f : v6) + __shfl_xor_sync(0xffffffffu, h16 ? v6 : 0.0f, 16);
-    v7 = (h16 ? 0.0f : v7) + __shfl_xor_sync(0xffffffffu, h16 ? v7 : 0.0f, 16);
+    v0 = (h16 ? 0.0f : v0) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v0 : 0.0f, 16);
+    v1 = (h16 ? 0.0f : v1) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v1 : 0.0f, 16);
+    v2 = (h16 ? 0.0f : v2) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v2 : 0.0f, 16);
+    v3 = (h16 ? 0.0f : v3) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v3 : 0.0f, 16);
+    v4 = (h16 ? 0.0f : v4) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v4 : 0.0f, 16);
+    v5 = (h16 ? 0.0f : v5) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v5 : 0.0f, 16);
+    v6 = (h16 ? 0.0f : v6) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v6 : 0.0f, 16);
+    v7 = (h16 ? 0.0f : v7) + ptx_shfl_xor_sync(0xffffffffu, h16 ? v7 : 0.0f, 16);
     const bool h8 = (lane & 8) != 0;
-    v0 = (h8 ? v4 : v0) + __shfl_xor_sync(0xffffffffu, h8 ? v0 : v4, 8);
-    v1 = (h8 ? v5 : v1) + __shfl_xor_sync(0xffffffffu, h8 ? v1 : v5, 8);
-    v2 = (h8 ? v6 : v2) + __shfl_xor_sync(0xffffffffu, h8 ? v2 : v6, 8);
-    v3 = (h8 ? v7 : v3) + __shfl_xor_sync(0xffffffffu, h8 ? v3 : v7, 8);
+    v0 = (h8 ? v4 : v0) + ptx_shfl_xor_sync(0xffffffffu, h8 ? v0 : v4, 8);
+    v1 = (h8 ? v5 : v1) + ptx_shfl_xor_sync(0xffffffffu, h8 ? v1 : v5, 8);
+    v2 = (h8 ? v6 : v2) + ptx_shfl_xor_sync(0xffffffffu, h8 ? v2 : v6, 8);
+    v3 = (h8 ? v7 : v3) + ptx_shfl_xor_sync(0xffffffffu, h8 ? v3 : v7, 8);
     const bool h4 = (lane & 4) != 0;
-    v0 = (h4 ? v2 : v0) + __shfl_xor_sync(0xffffffffu, h4 ? v0 : v2, 4);
-    v1 = (h4 ? v3 : v1) + __shfl_xor_sync(0xffffffffu, h4 ? v1 : v3, 4);
+    v0 = (h4 ? v2 : v0) + ptx_shfl_xor_sync(0xffffffffu, h4 ? v0 : v2, 4);
+    v1 = (h4 ? v3 : v1) + ptx_shfl_xor_sync(0xffffffffu, h4 ? v1 : v3, 4);
     const bool h2 = (lane & 2) != 0;
-    v0 = (h2 ? v1 : v0) + __shfl_xor_sync(0xffffffffu, h2 ? v0 : v1, 2);
-    return v0 + __shfl_xor_sync(0xffffffffu, v0, 1);
+    v0 = (h2 ? v1 : v0) + ptx_shfl_xor_sync(0xffffffffu, h2 ? v0 : v1, 2);
+    return v0 + ptx_shfl_xor_sync(0xffffffffu, v0, 1);
 }
 
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -530,7 +535,7 @@ __device__ __forceinline__ CnRows cn_rows(const HcFusedArgs& a, int d) {
 // bars[w], its scales at CN_SWT per warp; warps past the rows arrive alone.  False: no rows (no w_inject), the barriers
 // untouched.
 // dw (non-null, the int8-row form's w_down rows): the rows' scales into dw[0..nrows), read before the dependency wait
-__device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
+__device__ __forceinline__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint64_t* bars, const CUtensorMap* tm,
                          float* dw = nullptr) {
     const CnRows w = cn_rows(a, d);
     if (w.q == nullptr) return false;
@@ -555,7 +560,7 @@ __device__ bool cn_issue(const HcFusedArgs& a, int d, int tid, char* smem, uint6
 #else
 // Compute capability 8.9: the same rows and scales at the same places by cp.async, the warp's lanes sharing the copies
 // (cn_dot / cn_dot_i8 waits on them); nothing when the item has no rows or the warp is past them.
-__device__ void cn_issue_cp(const HcFusedArgs& a, int d, int tid, char* smem, float* dw = nullptr) {
+__device__ __forceinline__ void cn_issue_cp(const HcFusedArgs& a, int d, int tid, char* smem, float* dw = nullptr) {
     const CnRows w = cn_rows(a, d);
     if (w.q == nullptr) return;
     if (dw != nullptr && a.i8_down != nullptr && w.row0 < LR && tid < w.nrows)
@@ -594,7 +599,7 @@ struct CnXq {
     int qstride = 0;
 };
 template <int T, int QM = 0>
-__device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss, CnXq xq = {},
+__device__ __forceinline__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* part, float* cns, bool ss, CnXq xq = {},
                      unsigned long long* cns64 = nullptr, unsigned tag = 0) {
     constexpr int NV = CN_W / 4 / THREADS + 1;   // float4 per thread and token: tid, then THREADS + tid when in range
     const int c = hs >> 1, lane = tid & 31, warp = tid >> 5;
@@ -636,9 +641,9 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
             if constexpr (QM != 0) {   // block e4 / 8: lanes 8 m .. 8 m + 7 (whole blocks a warp: CN_W / 4 a multiple of 8)
                 if (THREADS * j < CN_W / 4) {   // a warp-uniform test: the warps past the half-stream's float4 skip it
                     float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                    amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, 1));
+                    amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, 2));
+                    amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, 4));
                     const float d = q8_1_finite(amax / 127.0f), inv = hc_q8_inv(d);
                     const uint32_t q = (uint32_t) (uint8_t) hc_q8_code(xv.x, inv) | (uint32_t) (uint8_t) hc_q8_code(xv.y, inv) << 8 |
                                        (uint32_t) (uint8_t) hc_q8_code(xv.z, inv) << 16 | (uint32_t) (uint8_t) hc_q8_code(xv.w, inv) << 24;
@@ -672,7 +677,7 @@ __device__ void cn_x(const HcFusedArgs& a, int hs, int tid, char* smem, float* p
 // Warp w: rows 4 w .. 4 w + 3 against every token, lane L taking chunks L + 32 q, q ascending (one scale per chunk's dot
 // product); the sums of all (row, token) pairs reduced 16 at a time.
 template <int T>
-__device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp,
+__device__ __forceinline__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph, float* cnp,
                        unsigned long long* cnp64 = nullptr, unsigned tag = 0) {
     const int warp = tid >> 5, lane = tid & 31;
     if (4 * warp >= w.nrows) return;
@@ -728,7 +733,7 @@ __device__ void cn_dot(const CnRows& w, int tid, const char* smem, uint64_t* bar
 // of row 4 w + r for tokens h, h + 2, ..: each block's exact integer dot, then acc = fmaf(d_x, dot, acc); the
 // chains end as ((c0 + c1) + (c2 + c3)) times the row's scale (native_mmvq's int8-row chain).
 template <int T>
-__device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph,
+__device__ __forceinline__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const char* smem, uint64_t* bars, unsigned ph,
                           unsigned long long* cnp, unsigned tag, const float* s_dw) {
     constexpr int TH = (T + 1) / 2;
     const int warp = tid >> 5, lane = tid & 31, c = lane & 3, r = (lane >> 2) & 3, h = lane >> 4;
@@ -765,8 +770,8 @@ __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const 
     }
 #pragma unroll
     for (int i = 0; i < TH; ++i) {
-        const float s01 = __fadd_rn(acc[i], __shfl_xor_sync(0xffffffffu, acc[i], 1));   // c0 + c1 at c = 0, c2 + c3 at c = 2
-        const float tot = __fadd_rn(s01, __shfl_xor_sync(0xffffffffu, s01, 2));
+        const float s01 = __fadd_rn(acc[i], ptx_shfl_xor_sync(0xffffffffu, acc[i], 1));   // c0 + c1 at c = 0, c2 + c3 at c = 2
+        const float tot = __fadd_rn(s01, ptx_shfl_xor_sync(0xffffffffu, s01, 2));
         const int k = 2 * i + h;
         if (c == 0 && k < T) st_tagged(cnp + ((size_t) k * CN_HS + w.hs) * CN_ROWS + row, __fmul_rn(tot, dw), tag);
     }
@@ -774,7 +779,7 @@ __device__ void cn_dot_i8(const HcFusedArgs& a, const CnRows& w, int tid, const 
 // An up item's lo (into lo_s, row stride ls) and rs (into rs_s) from the down items' tagged sums, each read until it
 // carries the read's tag; `out`: also the read's lo, rs and inject outputs.
 template <int T, bool DBG>
-__device__ void cn_lo(const HcFusedArgs& a, const unsigned long long* cnp, const unsigned long long* cns, unsigned tag,
+__device__ __forceinline__ void cn_lo(const HcFusedArgs& a, const unsigned long long* cnp, const unsigned long long* cns, unsigned tag,
                       int tid, float* lo_s, int ls, float* rs_s, bool out, unsigned long long* dbg, int b) {
     constexpr int NI = (T * LR + THREADS - 1) / THREADS;
     const unsigned long long none = (unsigned long long) tag << 32;   // a slot past the rows: already settled
@@ -884,7 +889,7 @@ static_assert(128 + UPSC_B + HC * UPCM_SL * 4 + (UPCM_SL * UPGB8 > UPCM ? UPCM_S
 #if HC_BULK
 // Thread 0: the slice's 8-bit rows (32 slots per stream from column c0; slots past the slice hold other columns or
 // zeros) and their scales in up_smem's chunk layout, completing on bar.
-__device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar, bool i8) {
+__device__ __forceinline__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMap* tm, uint64_t* bar, bool i8) {
     mbar_expect_tx(bar, UPCM + (i8 ? 0 : HC * UPCM_SL * SU8 * 2));
     tma_4d(smem, &tm[0], 0, sl.c0, 0, 0, bar);
     if (!i8) tma_3d(sc, &tm[1], 0, sl.c0, 0, bar);
@@ -892,7 +897,7 @@ __device__ void hc_up_tma(UpSlice sl, char* smem, uint16_t* sc, const CUtensorMa
 #else
 // Compute capability 8.9, every thread: the same slice by cp.async (zeros for the slots past the matrix's last column,
 // as the tensor copy fills them).
-__device__ void hc_up_copy(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
+__device__ __forceinline__ void hc_up_copy(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, uint16_t* sc) {
     constexpr int KC = LR / 16;    // 16-byte k-chunks of a row
     constexpr int SC8 = SU8 / 8;   // 16-byte chunks of a row's scales
     constexpr int NQ = HC * UPCM_SL * KC, NS = HC * UPCM_SL * SC8;
@@ -917,7 +922,7 @@ __device__ void hc_up_copy(const HcFusedArgs& a, UpSlice sl, int tid, char* smem
 
 // Before the down items are done: R' for the slice and R' * w_norm.
 template <int T>
-__device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
+__device__ __forceinline__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc;
     const UpSmem u = up_smem(smem, nc, T);
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
@@ -932,7 +937,7 @@ __device__ void hc_up_pre(const HcFusedArgs& a, UpSlice sl, int tid, char* smem)
 
 // R' of the slice to the read's R.
 template <int T>
-__device__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
+__device__ __forceinline__ void hc_up_rout(const HcFusedArgs& a, UpSlice sl, int tid, char* smem) {
     const int nc = sl.nc, c0 = sl.c0;
     const UpSmem u = up_smem(smem, nc, T);
     for (int idx = tid; idx < T * HC * nc; idx += THREADS) {
@@ -961,7 +966,7 @@ __device__ __forceinline__ void split_f16(float a, float b, uint32_t& hi, uint32
 // The up rows on tensor cores: lo and rs come from the down items' sums (cn_lo; `out`: this item writes the read's lo,
 // rs and inject), the slice from up_smem's chunk layout with warp w on slots 16 w .. 16 w + 15.
 template <int T, bool DBG>
-__device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
+__device__ __forceinline__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char* smem, unsigned long long* dbg, int b,
                                 const unsigned long long* cnp, const unsigned long long* cns, unsigned tag, bool out,
                                 uint64_t* wbar, unsigned wph, const float* s_udw) {
     static_assert(T <= 8, "one mma column per token");
@@ -1093,17 +1098,21 @@ __device__ void hc_up_main_mma8(const HcFusedArgs& a, UpSlice sl, int tid, char*
 #endif
 
 // warp_sum16 with the flush-to-zero adds of a fast-math build (mmvf_warp_sum)
-__device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
+template <int O, int N_HALF>
+__device__ __forceinline__ void warp_sum16_step_ftz(float (&v)[16], int lane) {
+    const bool h = (lane & O) != 0;
 #pragma unroll
-    for (int o = 16, n = 8; o >= 2; o >>= 1, n >>= 1) {
-        const bool h = (lane & o) != 0;
-#pragma unroll
-        for (int j = 0; j < n; ++j) {
-            const float keep = h ? v[j + n] : v[j], send = h ? v[j] : v[j + n];
-            v[j] = add_ftz(keep, __shfl_xor_sync(0xffffffffu, send, o));
-        }
+    for (int j = 0; j < N_HALF; ++j) {
+        const float keep = h ? v[j + N_HALF] : v[j], send = h ? v[j] : v[j + N_HALF];
+        v[j] = add_ftz(keep, ptx_shfl_xor_sync(0xffffffffu, send, O));
     }
-    return add_ftz(v[0], __shfl_xor_sync(0xffffffffu, v[0], 1));
+}
+__device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
+    warp_sum16_step_ftz<16, 8>(v, lane);
+    warp_sum16_step_ftz<8, 4>(v, lane);
+    warp_sum16_step_ftz<4, 2>(v, lane);
+    warp_sum16_step_ftz<2, 1>(v, lane);
+    return add_ftz(v[0], ptx_shfl_xor_sync(0xffffffffu, v[0], 1));
 }
 
 // Router rows [e0, e1) (at most RT_MAX_ROWS, their weights at wsm): bf16_f32_mmvf_multi_kernel<256, *>'s per-row
@@ -1111,7 +1120,7 @@ __device__ __forceinline__ float warp_sum16_ftz(float (&v)[16], int lane) {
 // and 24 zeros - for every row and token at once; the xor trees run 16 values at a time (warp_sum16_ftz).
 // `sh`: one row more at wsm, the shared expert's gate input, whose dot gives gate_sh (shared_expert_multi's sigmoid).
 template <int T, int RMAX = RT_MAX_ROWS>
-__device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
+__device__ __forceinline__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0, int e1, int tid,
                                float* partials /* [RMAX * T][WARPS] */, unsigned long long* lg64, unsigned tag,
                                bool sh) {
     const int lane = tid & 31, warp = tid >> 5, ne = e1 - e0, nr = ne + (sh ? 1 : 0);
@@ -1192,7 +1201,7 @@ __device__ void hc_router_rows(const HcFusedArgs& a, const uint16_t* wsm, int e0
 // at least theta ranked by counting.  `cand` is shared memory for 2 * 512 + 2 * 10 words.
 // `tg` non-null: the logits come as tagged data (settled on `tag`) instead of plain floats from `logits`.
 template <bool DBG>
-__device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
+__device__ __forceinline__ void hc_top10(const float* logits, int32_t* ids, float* weights, int lane, uint32_t* cand,
                          unsigned long long* dbg, int b, const unsigned long long* tg, unsigned tag) {
     constexpr int REG = NE / 32;
     float values[REG];
@@ -1236,14 +1245,14 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     int rank = 0;
 #pragma unroll
     for (int m = 0; m < 32; ++m) {
-        const float ov = __shfl_sync(0xffffffffu, bv, m);
-        const int oe = __shfl_sync(0xffffffffu, be, m);
+        const float ov = ptx_shfl_sync(0xffffffffu, bv, m);
+        const int oe = ptx_shfl_sync(0xffffffffu, be, m);
         rank += before(ov, oe, bv, be) ? 1 : 0;
     }
     const unsigned at9 = __ballot_sync(0xffffffffu, rank == KT - 1);
     const int src = __ffs(at9) - 1;
-    const float tv = __shfl_sync(0xffffffffu, bv, src);
-    const int te = __shfl_sync(0xffffffffu, be, src);
+    const float tv = ptx_shfl_sync(0xffffffffu, bv, src);
+    const int te = ptx_shfl_sync(0xffffffffu, be, src);
     // the candidates (not before theta is false), compacted into shared memory as (value bits, expert)
     unsigned mine = 0;
 #pragma unroll
@@ -1253,10 +1262,10 @@ __device__ void hc_top10(const float* logits, int32_t* ids, float* weights, int 
     int off = cnt;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, off, o);
+        const int y = ptx_shfl_up_sync(0xffffffffu, off, o);
         if (lane >= o) off += y;
     }
-    const int total = __shfl_sync(0xffffffffu, off, 31);
+    const int total = ptx_shfl_sync(0xffffffffu, off, 31);
     off -= cnt;
 #pragma unroll
     for (int i = 0; i < REG; ++i)
@@ -1310,7 +1319,7 @@ __device__ __noinline__ void hc_top10_item(const float* logits, int32_t* ids, fl
 // and the top-10 item reads the tagged logits as they land.
 struct Items {
     int nu, up, rt, t10, end;
-    __device__ Items(int nb, int nu_, bool router) {
+    __device__ __forceinline__ Items(int nb, int nu_, bool router) {
         nu = nu_ > 0 ? nu_ : (nb - CN_ND > CN_MIN_NU ? nb - CN_ND : CN_MIN_NU);   // CTAs claim several items when the grid is smaller
         up = CN_ND;
         rt = up + nu;
@@ -1820,7 +1829,7 @@ __global__ void __launch_bounds__(256) hc_wide_upmix_kernel(const __grid_constan
         for (int r = 0; r < 4; ++r)
 #pragma unroll
             for (int cc = 0; cc < 4; ++cc) {
-                const float x = __shfl_sync(0xffffffffu, v[r], (4 * q + cc) * 4 + t4);
+                const float x = ptx_shfl_sync(0xffffffffu, v[r], (4 * q + cc) * 4 + t4);
                 if (c == r) lg[cc] = x;
             }
         const int tl = 8 * nt + 2 * t4 + (c & 1), k = n0 + tl, dl = 4 * warp + 2 * (c >> 1) + q, d = d0 + dl;
@@ -1866,7 +1875,7 @@ int g_wide_sync_slot = 0;
 
 struct WideItems {
     int btx, ntx, nx, nd, nlo, nu, dn, lo, up, end;
-    __device__ __host__ explicit WideItems(int T) {
+    __device__ __host__ __forceinline__ explicit WideItems(int T) {
         btx = T <= 16 ? 2 : 4;
         ntx = (T + btx - 1) / btx;
         nx = CN_HS * ntx;
@@ -1932,9 +1941,9 @@ __device__ __forceinline__ void wide_phase_x(const HcFusedArgs& a, const WideArg
             }
             if (a.i8_down != nullptr && THREADS * j < CN_W / 4) {
                 float amax = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
-                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+                amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, 1));
+                amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, 2));
+                amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, 4));
                 const float d = q8_1_finite(amax / 127.0f), inv = hc_q8_inv(d);
                 const uint32_t q = (uint32_t) (uint8_t) hc_q8_code(xv.x, inv) |
                                    (uint32_t) (uint8_t) hc_q8_code(xv.y, inv) << 8 |
@@ -2041,8 +2050,8 @@ __device__ __forceinline__ void wide_phase_down(const HcFusedArgs& a, const Wide
                 }
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    const float s01 = __fadd_rn(acc[i], __shfl_xor_sync(0xffffffffu, acc[i], 1));
-                    const float tot = __fadd_rn(s01, __shfl_xor_sync(0xffffffffu, s01, 2));
+                    const float s01 = __fadd_rn(acc[i], ptx_shfl_xor_sync(0xffffffffu, acc[i], 1));
+                    const float tot = __fadd_rn(s01, ptx_shfl_xor_sync(0xffffffffu, s01, 2));
                     const int kt = 2 * i + h;
                     if (c == 0 && kt < m) W.cnp[((size_t) (t0 + kt) * CN_HS + w.hs) * CN_ROWS + row] = __fmul_rn(tot, dw);
                 }

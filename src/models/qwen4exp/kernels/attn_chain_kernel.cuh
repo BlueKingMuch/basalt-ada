@@ -196,7 +196,7 @@ __device__ __forceinline__ float ab_one_g(const DecRecArgs& a, int head, bool is
         v = fmaf(__uint_as_float(w.z << 16), xb[q].x, v); v = fmaf(__uint_as_float(w.z & 0xffff0000u), xb[q].y, v);
         v = fmaf(__uint_as_float(w.w << 16), xb[q].z, v); v = fmaf(__uint_as_float(w.w & 0xffff0000u), xb[q].w, v);
     }
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += ptx_shfl_xor_sync(0xffffffffu, v, o);
     if (is_beta) return 1.0f / (1.0f + __expf(-v));
     const float u = v + a.dt[head];
     const float sp = u > 20.0f ? u : log1pf(__expf(u));

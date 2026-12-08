@@ -9,6 +9,7 @@
 // Every token's values come from the same operations in the same order whatever the token count.
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -64,23 +65,27 @@ __device__ __forceinline__ float pend_w(const Hc8Gr& p, int t, int c) {
 // A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
 // log2 P)).  Each total is the same tree as the full butterfly (pairs at lane distance 16, 8, 4, 2, 1, and a + b is b + a),
 // so the bits do not depend on P.
+template <int P, int M, int O>
+__device__ __forceinline__ void warp_reduce_scatter_step(float (&v)[P], int lane) {
+    if constexpr (M > 1) {
+        const bool upper = (lane & O) != 0;
+#pragma unroll
+        for (int i = 0; i < M / 2; ++i) {
+            const float send = upper ? v[i] : v[i + M / 2];
+            const float keep = upper ? v[i + M / 2] : v[i];
+            v[i] = keep + ptx_shfl_xor_sync(0xffffffffu, send, O);
+        }
+        warp_reduce_scatter_step<P, M / 2, O / 2>(v, lane);
+    }
+}
+
 template <int P>
 __device__ __forceinline__ float warp_reduce_scatter(float (&v)[P], int lane) {
     static_assert(P >= 1 && P <= 32 && (P & (P - 1)) == 0, "a power of two up to 32");
-    int o = 16;
-#pragma unroll
-    for (int m = P; m > 1; m >>= 1, o >>= 1) {
-        const bool upper = (lane & o) != 0;
-#pragma unroll
-        for (int i = 0; i < m / 2; ++i) {
-            const float send = upper ? v[i] : v[i + m / 2];
-            const float keep = upper ? v[i + m / 2] : v[i];
-            v[i] = keep + __shfl_xor_sync(0xffffffffu, send, o);
-        }
-    }
+    warp_reduce_scatter_step<P, P, 16>(v, lane);
     float x = v[0];
 #pragma unroll
-    for (; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
+    for (int o = 16 / P; o > 0; o >>= 1) x += ptx_shfl_xor_sync(0xffffffffu, x, o);
     return x;
 }
 __host__ __device__ constexpr int pow2_at_least(int x) { return x <= 1 ? 1 : 2 * pow2_at_least((x + 1) / 2); }
@@ -92,7 +97,7 @@ __host__ __device__ constexpr int log2_of(int p) { return p <= 1 ? 0 : 1 + log2_
 // activations once, and nothing goes through global memory or atomics.  A thread takes 4-column slices, consecutive
 // threads consecutive slices (every load coalesced).  Cluster 0 writes rs.
 template <int TT>
-__device__ void hc8_down(const Hc8Gr& p, int c, int grp) {
+__device__ __forceinline__ void hc8_down(const Hc8Gr& p, int c, int grp) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     namespace cg = cooperative_groups;
     constexpr int NW = DOWN_THREADS / 32;
@@ -260,11 +265,7 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc8_down_plain_kernel(Hc8Gr p) {
     }
     const int t0 = p.t_base + (int) blockIdx.z * TT;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    float tot[DOWN_ROWS][TT];
-#pragma unroll
-    for (int r = 0; r < DOWN_ROWS; ++r)
-#pragma unroll
-        for (int t = 0; t < TT; ++t) tot[r][t] = 0.0f;
+    float my_tot = 0.0f;
     for (int cc = 0; cc < p.hc; ++cc) {
         float acc[DOWN_ROWS][TT], wt[TT];
 #pragma unroll
@@ -311,7 +312,7 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc8_down_plain_kernel(Hc8Gr p) {
             const int r = threadIdx.x / TT, t = threadIdx.x % TT;
             float rp = 0.0f;
             for (int w = 0; w < NW; ++w) rp += red[w][r][t];
-            tot[r][t] = fmaf(p.rs[t0 + t][cc], rp, tot[r][t]);
+            my_tot = fmaf(p.rs[t0 + t][cc], rp, my_tot);
         }
         __syncthreads();
     }
@@ -319,10 +320,10 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc8_down_plain_kernel(Hc8Gr p) {
         const int r = threadIdx.x / TT, t = threadIdx.x % TT, k = grp * DOWN_ROWS + r;
         if (k < nrows) {
             if (k < p.lr) {
-                const float x = tot[r][t] / (float) p.hc;
+                const float x = my_tot / (float) p.hc;
                 p.lo[t0 + t][k] = x / (1.0f + expf(-x));
             } else {
-                p.inj_out[t0 + t][k - p.lr] = tot[r][t];
+                p.inj_out[t0 + t][k - p.lr] = my_tot;
             }
         }
     }
@@ -336,7 +337,7 @@ __device__ __forceinline__ uint32_t pick4(const uint4& w, int j) {
     return j == 0 ? w.x : j == 1 ? w.y : j == 2 ? w.z : w.w;
 }
 template <int TT>
-__device__ void hc8_up(const Hc8Gr& p, int blk) {
+__device__ __forceinline__ void hc8_up(const Hc8Gr& p, int blk) {
     constexpr int MAXCH = MAX_HC * MAX_LR / 16 / 32;   // chunks per lane at most
     constexpr int P = pow2_at_least(MAX_HC * TT);
     __shared__ __align__(16) float slo[TT * MAX_LR];
@@ -415,7 +416,7 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
     const float tot = warp_reduce_scatter<P>(part, lane);   // value lane >> SH
     float g[MAX_HC];
 #pragma unroll
-    for (int c = 0; c < MAX_HC; ++c) g[c] = __shfl_sync(0xffffffffu, tot, ((c * TT + min(lane, TT - 1)) << SH) & 31);
+    for (int c = 0; c < MAX_HC; ++c) g[c] = ptx_shfl_sync(0xffffffffu, tot, ((c * TT + min(lane, TT - 1)) << SH) & 31);
     if (lane < TT) {
         const int t = lane;
         float m = 0.0f;

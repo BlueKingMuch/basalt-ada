@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -130,6 +131,8 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     }
     fl_.ple_rows.resize((size_t) kVerifyMaxT * PLE_N_HEADS);
     uint32_t* const ple_rows = fl_.ple_rows.data();
+    const bool eager_ar = ar_on() && (!do_ple || ss.ple.table->mode() == basalt::kernels::PleIo::Mmap ||
+                                      std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr);
     if (do_ple) {
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
         for (int t = 0; t < T; ++t) {
@@ -137,7 +140,15 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
-        ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+        if (!eager_ar) ss.ple.table->prefetch_batch(ple_rows, (size_t) T);
+    }
+    if (eager_ar) {
+        if (do_ple) {
+            const Clock::time_point tp = Clock::now();
+            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
+            ms_host += ms_since(tp);
+        }
+        ar_handoff();
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     gm.mark(12);
@@ -205,11 +216,6 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
     }
     (void) cudaStreamQuery(cs_);
-    if (taps_hook_) {
-        const std::function<void()> f = std::move(taps_hook_);
-        taps_hook_ = nullptr;
-        f();
-    }
     if (auto f = take_post_launch()) f();
     gm.mark(15);
     fl_.T = T;
@@ -222,16 +228,23 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     fl_.early_sample = early_sample;
     fl_.probe = probe;
     if (ar_on()) {
-        if (do_ple) {
-            const Clock::time_point tp = Clock::now();
-            if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
-                release_gpu_waits(5000);
-                (void) peer_released();
-                return false;
+        if (!eager_ar) {
+            if (do_ple) {
+                const Clock::time_point tp = Clock::now();
+                if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) {
+                    release_gpu_waits(5000);
+                    (void) peer_released();
+                    return false;
+                }
+                ms_host += ms_since(tp);
             }
-            ms_host += ms_since(tp);
+            ar_handoff();
         }
-        ar_handoff();
+        if (taps_hook_) {
+            const std::function<void()> f = std::move(taps_hook_);
+            taps_hook_ = nullptr;
+            f();
+        }
     } else {
     // the side branch of layer 1's PLE projections (and a stage starting at layer 1) waits for the rows alone
     const bool ple_early = (ple_side_ || lb_ == 1) && do_ple;
@@ -370,6 +383,11 @@ int Verifier::serve_poll(PoolMultiFn pool, void* user, std::string& err) {
         ++fl_.k;
     }
     if (dm_ != nullptr && dm_->warm != nullptr) warm_pool_->idle_stop();
+    if (taps_hook_) {
+        const std::function<void()> f = std::move(taps_hook_);
+        taps_hook_ = nullptr;
+        f();
+    }
     return 1;
 }
 

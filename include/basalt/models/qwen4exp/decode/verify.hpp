@@ -434,9 +434,9 @@ public:
         if (df_taps_ev_ == nullptr) (void) cudaEventCreateWithFlags(&df_taps_ev_, cudaEventDisableTiming);
         if (next_) next_->set_dflash2_taps(taps, ld, df_layers_, df_tap_mean_);
     }
-    /// A solo window's graph records this once its layers (so its taps) are done (a one-card chain of one stage), else
+    /// A solo or batch window's graph records this once its layers (so its taps) are done (a one-card chain of one stage), else
     /// null: the block drafter's commit of the window's rows may start there, beside the window's head.
-    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr && dm_ == nullptr ? df_taps_ev_ : nullptr; }
+    cudaEvent_t df_taps_event() const { return lb_ == 0 && next_ == nullptr ? df_taps_ev_ : nullptr; }
     /// `f` runs on the calling thread of the next solo `run`, right after its graph is launched (once).
     void set_taps_hook(std::function<void()> f) { taps_hook_ = std::move(f); }
     static uint64_t pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le);

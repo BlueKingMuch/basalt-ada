@@ -570,6 +570,23 @@ private:
     int64_t solo_pos_ = 0;
     bool solo_gpu_pen_ = false;
     int solo_gpu_pen_slot_ = 0;
+    bool solo_auto_draft_pending_ = false;
+    const uint32_t* host_yield_d_ = nullptr;
+    bool overlap_window_capable() const {
+        return df_on && ver.is_all_resident() && ver.df_taps_event() != nullptr && !pipe_on && (solo() || !solo_off_);
+    }
+    void set_host_yield_flag(const uint32_t* dev_flag, const uint32_t* host_flag) {
+        (void) host_flag;
+        host_yield_d_ = dev_flag;
+    }
+    void drain_auto_draft() {
+        if (df_on && solo_auto_draft_pending_) {
+            dflash2.drain_cond(ver.stream());
+            solo_auto_draft_pending_ = false;
+        }
+    }
+    basalt::model::Result rollback_speculative_window(int b, int64_t target_pos, int64_t target_ids_len);
+    bool slot_rollback_pen_ring_delta(int b, int32_t delta, bool& exact_ok, std::string& e);
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
     int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;

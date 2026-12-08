@@ -219,8 +219,13 @@ void Verifier::stage_commit(int n_keep) {
 bool Verifier::commit_defer(int n_keep, std::string& err) {
     if (!commit_flush(err) || !commit(n_keep, err, 2)) return false;
     commit_deferred_ = n_keep;
-    // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them
-    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) { err = "verify: commit event failed"; return false; }
+    // the commit follows the window, not the drafts queued behind it on cs_: its graph runs beside them.
+    if (pre_recorded_commit_go_) {
+        pre_recorded_commit_go_ = false;
+    } else if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) {
+        err = "verify: commit event failed";
+        return false;
+    }
     go_recorded_ = true;
     return true;
 }

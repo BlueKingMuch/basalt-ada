@@ -427,12 +427,14 @@ int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 
 Result QfnSession::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {
+    e_.drain_auto_draft();
     std::string err;
     if (!e_.slot_running_state(b_, pos, save, s, err)) return {Status::Error, err};
     return {};
 }
 
 Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
+    e_.drain_auto_draft();
     std::string err;
     if (!e_.slot_running_restored(b_, pos, head, err)) return {Status::Error, err};
     return {};
@@ -441,12 +443,14 @@ Result QfnSession::running_restored(int64_t pos, const uint8_t* head) {
 size_t QfnSession::cells_bytes(int64_t positions) const { return e_.slot_cells_bytes(b_, positions); }
 
 Result QfnSession::save_cells(std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    e_.drain_auto_draft();
     std::string err;
     if (!e_.slot_save_cells(b_, kv, positions, err)) return {Status::Error, err};
     return {};
 }
 
 Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>& kv, int64_t positions) {
+    e_.drain_auto_draft();
     std::string err;
     if (!e_.slot_restore_cells(b_, kv, positions, err)) return {Status::Error, err};
     return {};
@@ -467,6 +471,10 @@ Result QfnSession::rollback_penalty_ring(int64_t target_len, bool& exact_ok) {
     std::string err;
     if (!e_.slot_rollback_pen_ring(b_, target_len, exact_ok, err)) return {Status::Error, err};
     return {};
+}
+
+Result QfnSession::rollback_speculative_window(int64_t target_pos, int64_t target_ids_len) {
+    return e_.rollback_speculative_window(b_, target_pos, target_ids_len);
 }
 
 QfnEngine::SlotPenRing& QfnEngine::pen_ring_at(int b) {
@@ -493,6 +501,28 @@ bool QfnEngine::slot_rollback_pen_ring(int b, int64_t target_len, bool& exact_ok
     SlotPenRing& sp = pen_ring_at(b);
     if (!sp.ring.ready()) return true;
     const basalt::core::OnDevice on_h(sp.dev);
+    return basalt::kernels::gpu_penalty_ring_rollback(sp.ring, target_len, pen_ring_stream(), exact_ok, e);
+}
+
+bool QfnEngine::slot_rollback_pen_ring_delta(int b, int32_t delta, bool& exact_ok, std::string& e) {
+    exact_ok = false;
+    if (delta <= 0) {
+        exact_ok = true;
+        return true;
+    }
+    SlotPenRing& sp = pen_ring_at(b);
+    if (!sp.ring.ready()) return true;
+    const basalt::core::OnDevice on_h(sp.dev);
+    if (cudaStreamSynchronize(pen_ring_stream()) != cudaSuccess) {
+        e = "GPU penalty ring sync failed";
+        return false;
+    }
+    int64_t cur_len = 0;
+    if (basalt::core::device_copy(&cur_len, sp.ring.d_len, sizeof(int64_t), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        e = "GPU penalty ring len copy failed";
+        return false;
+    }
+    const int64_t target_len = std::max<int64_t>(0, cur_len - (int64_t) delta);
     return basalt::kernels::gpu_penalty_ring_rollback(sp.ring, target_len, pen_ring_stream(), exact_ok, e);
 }
 
@@ -565,6 +595,7 @@ void QfnEngine::fill_accept_args(basalt::kernels::GpuAcceptArgs& aa, const basal
 // Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
 // lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
+    e_.drain_auto_draft();
     std::string err;
     if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed

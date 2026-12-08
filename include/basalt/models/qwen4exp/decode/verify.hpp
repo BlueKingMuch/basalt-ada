@@ -255,6 +255,18 @@ public:
         fast_accept_set_ = false;
         if (next_) next_->clear_fast_accept();
     }
+    void set_post_accept_hook(std::function<bool(std::string&)> hook) {
+        post_accept_hook_ = std::move(hook);
+        if (next_) next_->set_post_accept_hook(post_accept_hook_);
+    }
+    const basalt::kernels::GpuAcceptOut& accept_out() const {
+        return next_ ? next_->accept_out() : accept_out_;
+    }
+    bool gpu_pen_updated() const { return next_ ? next_->gpu_pen_updated() : fl_.gpu_pen_updated; }
+    int32_t last_fast_commit_keep() const {
+        if (next_) return next_->last_fast_commit_keep();
+        return (fl_.fast_accept && m_res_h_ != nullptr && fl_.accept_epoch != 0) ? m_res_h_->commit_keep[0] : 0;
+    }
     const int32_t* device_tokens() const { return next_ ? next_->device_tokens() : tok_; }
     cudaStream_t tail_stream() const { return next_ ? next_->tail_stream() : cs_; }
     const basalt::kernels::MappedWindowResult* mapped_window_result() const {
@@ -493,6 +505,7 @@ public:
     int64_t windows = 0;
     /// --profile: GPU stage times of the windows since the last call (ms per window), as one line; empty when off.
     std::string profile_report();
+    bool is_all_resident() const { return ar_on(); }
 
 private:
     struct WindowRecorder;
@@ -547,6 +560,7 @@ private:
         int64_t pos0 = 0;
         bool do_ple = false, ple_early = false, sampled = false, biased = false, early_sample = false, probe = false;
         bool fast_accept = false;
+        bool gpu_pen_updated = false;
         uint32_t accept_epoch = 0;
         std::vector<uint32_t> ple_rows;
         int64_t k = 0;                      ///< the next ring to serve
@@ -918,6 +932,8 @@ private:
     bool gpu_pen_on_ = false;
     int32_t* gpu_pen_hist_ = nullptr;
     basalt::kernels::GpuPenaltyBatchArgs gpu_pen_args_{};
+    bool pre_recorded_commit_go_ = false;
+    std::function<bool(std::string&)> post_accept_hook_;
     uint64_t batch_captures_ = 0;
 };
 

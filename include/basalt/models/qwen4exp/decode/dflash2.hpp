@@ -100,6 +100,7 @@ public:
     bool copy_session(int from, int to, std::string& err);
 
     bool on() const { return w_ != nullptr; }
+    bool has_draft_vocab() const { return map_ != nullptr; }
     const Dflash2Config& config() const { return c_; }
     int drafts() const { return c_.block - 1; }
 
@@ -130,6 +131,15 @@ public:
                        std::string& err);
     /// A block from `anchor` at `pos` for session `sess`: its drafts land in pinned memory, read by `take` once `s` has run.
     bool draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s, std::string& err);
+    /// Stage 2 conditional Verify->Draft launch on `s`: consumes `acc.d_next_anchor`/`d_next_pos`/`d_any_stop` and
+    /// `host_yield_d` via `cudaGraphCondTypeIf`, skipping the DFlash2 body when stopping/yielding.
+    bool draft_cond_from_accept(int sess, const kernels::GpuAcceptOut& acc, const uint32_t* host_yield_d,
+                                cudaStream_t s, std::string& err);
+    int take_cond(cudaStream_t s, int32_t* ids, float* conf, int max_n, bool& ran_out);
+    void drain_cond(cudaStream_t s);
+    void note_anchor(int32_t anchor);
+    int32_t last_pub_anchor() const { return pub_anchor_; }
+    int64_t last_pub_pos() const { return pub_pos_; }
     /// The last draft's tokens and chances (block - 1 of them, at most max_n); syncs `s`.
     int take(cudaStream_t s, int32_t* ids, float* conf, int max_n);
     /// Blocks for `count` sessions (count <= kBatchSlots), in passes of pass_slots() sessions: session sess[i]'s block
@@ -184,8 +194,19 @@ private:
         cudaGraphExec_t exec = nullptr;
         uint64_t stamp = 0;
     };
+    struct CondGraph {
+        int sess = -1;
+        int flags = 0;
+        int64_t min_pos = 0;
+        const int32_t* d_next_anchor = nullptr;
+        const int64_t* d_next_pos = nullptr;
+        const uint32_t* d_any_stop = nullptr;
+        const uint32_t* host_yield_d = nullptr;
+        cudaGraphExec_t exec = nullptr;
+    };
     void destroy_graphs();
     void invalidate_graphs(int sess);
+    bool flush_ctx_pending(cudaStream_t s, std::string& err);
     template <class RecordFn>
     bool run_captured_graph(int count, int flags, const int* sess, const int64_t* min_p, cudaStream_t s,
                             const RecordFn& record, std::string& err);
@@ -224,6 +245,11 @@ private:
     uint32_t pub_epoch_ = 0;
     bool pub_active_ = false;
     bool pub_result_ = false;
+    bool cond_active_ = false;
+    int32_t pub_anchor_ = 0;
+    int64_t pub_pos_ = -1;
+    uint32_t* d_cond_ran_ = nullptr;
+    std::vector<CondGraph> cond_graphs_;
     void wait_mapped_pub(cudaStream_t s);
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);

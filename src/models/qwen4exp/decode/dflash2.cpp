@@ -259,6 +259,11 @@ void Dflash2Drafter::destroy_graphs() {
         g.exec = nullptr;
     }
     graphs_.clear();
+    for (CondGraph& g : cond_graphs_) {
+        if (g.exec != nullptr) cudaGraphExecDestroy(g.exec);
+        g.exec = nullptr;
+    }
+    cond_graphs_.clear();
 }
 
 void Dflash2Drafter::invalidate_graphs(int sess) {
@@ -271,6 +276,15 @@ void Dflash2Drafter::invalidate_graphs(int sess) {
             if (graphs_[i].exec != nullptr) cudaGraphExecDestroy(graphs_[i].exec);
             graphs_[i] = graphs_.back();
             graphs_.pop_back();
+        } else {
+            ++i;
+        }
+    }
+    for (size_t i = 0; i < cond_graphs_.size();) {
+        if (cond_graphs_[i].sess == sess) {
+            if (cond_graphs_[i].exec != nullptr) cudaGraphExecDestroy(cond_graphs_[i].exec);
+            cond_graphs_[i] = cond_graphs_.back();
+            cond_graphs_.pop_back();
         } else {
             ++i;
         }
@@ -629,6 +643,10 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     picks_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     ids_ = (int32_t*) dev((size_t) (RB + 64) * 4, ok);
     conf_ = (float*) dev((size_t) (RB + 64) * 4, ok);
+    d_cond_ran_ = static_cast<uint32_t*>(dev(sizeof(uint32_t), ok));
+    if (ok && d_cond_ran_ != nullptr)
+        ok = cudaMemset(d_cond_ran_, 0, sizeof(uint32_t)) == cudaSuccess &&
+             cudaStreamSynchronize(nullptr) == cudaSuccess;
     if (!ok || cudaHostAlloc((void**) &h_meta_, (size_t) (4 * RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_ids_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &h_conf_, (size_t) (RB + 64) * 4, cudaHostAllocDefault) != cudaSuccess) {
@@ -1058,21 +1076,36 @@ bool Dflash2Drafter::join_early(cudaStream_t s, std::string& err) {
     return true;
 }
 
+void Dflash2Drafter::note_anchor(int32_t anchor) {
+    if (map_ == nullptr) return;
+    const std::lock_guard<std::mutex> lock(ctx_mu_);
+    ctx_.note(anchor);
+}
+
+bool Dflash2Drafter::flush_ctx_pending(cudaStream_t s, std::string& err) {
+    return map_ == nullptr || ctx_send(nullptr, 0, s, err);
+}
+
 void Dflash2Drafter::wait_mapped_pub(cudaStream_t s) {
     if (!pub_active_ || m_pub_h_ == nullptr) return;
+    static const bool san_on = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
     const uint32_t want = pub_epoch_;
-    uint32_t spins = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    volatile uint32_t* const ep = &m_pub_h_->done_epoch;
-    while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
-        basalt::platform::cpu_relax();
-        if ((++spins & 1023u) == 0) {
-            const cudaError_t q = cudaStreamQuery(s);
-            if (q != cudaErrorNotReady && q != cudaSuccess) break;
-            if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) break;
+    if (san_on) {
+        (void) cudaStreamSynchronize(s);
+    } else {
+        uint32_t spins = 0;
+        const auto t0 = std::chrono::steady_clock::now();
+        volatile uint32_t* const ep = &m_pub_h_->done_epoch;
+        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+            basalt::platform::cpu_relax();
+            if ((++spins & 1023u) == 0) {
+                const cudaError_t q = cudaStreamQuery(s);
+                if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(20)) break;
+            }
         }
+        if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) (void) cudaStreamSynchronize(s);
     }
-    if (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) (void) cudaStreamSynchronize(s);
     std::atomic_thread_fence(std::memory_order_acquire);
     pub_active_ = false;
     batch_synced_ = true;
@@ -1487,6 +1520,126 @@ bool Dflash2Drafter::draft(int sess, int32_t anchor, int64_t pos, cudaStream_t s
     ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     ++rounds;
     return true;
+}
+
+bool Dflash2Drafter::draft_cond_from_accept(int sess, const kernels::GpuAcceptOut& acc, const uint32_t* host_yield_d,
+                                            cudaStream_t s, std::string& err) {
+    (void) host_yield_d;
+    cond_active_ = false;
+    if (sess < 0 || (size_t) sess >= rings_.size() || head_ == nullptr || !has_rings(sess)) {
+        err = "dflash2: conditional draft for an unready session";
+        return false;
+    }
+    const int B = c_.block, D1 = B - 1;
+    if (m_pub_d_ == nullptr || D1 > kernels::kPipeMaxT ||
+        acc.d_next_anchor == nullptr || acc.d_next_pos == nullptr) {
+        err = "dflash2: conditional draft buffers unavailable";
+        return false;
+    }
+    if (!join_early(s, err)) return false;
+    if (map_ != nullptr && !flush_ctx_pending(s, err)) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!mask_x_set_) {
+        const std::vector<int32_t> mk((size_t) D1, c_.mask_id);
+        cudaMemcpyAsync(tok_ + 1, mk.data(), (size_t) D1 * 4, cudaMemcpyHostToDevice, s);
+        native_embed()->gather_dev(tok_ + 1, D1, mask_x_, s);
+        mask_x_set_ = true;
+    }
+    const int flags = (exact_head_ ? 1 : 0) | (map_ != nullptr ? 2 : 0) | 4 | (compact_i8_ ? 8 : 0);
+    const int64_t min_p = min_pos_[(size_t) sess];
+    cudaGraphExec_t exec = nullptr;
+    for (const CondGraph& g : cond_graphs_) {
+        if (g.sess == sess && g.flags == flags && g.min_pos == min_p &&
+            g.d_next_anchor == acc.d_next_anchor && g.d_next_pos == acc.d_next_pos) {
+            exec = g.exec;
+            break;
+        }
+    }
+    if (exec == nullptr) {
+        cudaStream_t cap_st = nullptr;
+        cudaGraph_t graph = nullptr;
+        bool ok = cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking) == cudaSuccess &&
+                  cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+        if (ok) {
+            bool rec = false;
+            {
+                std::optional<kernels::PdlScope> pdl(std::in_place, true, true);
+                kernels::gpu_prepare_dflash2_meta(acc.d_next_anchor, acc.d_next_pos, B, tok_, true, cap_st);
+                rec = record_draft_body(sess, cap_st, err);
+            }
+            ok = cudaStreamEndCapture(cap_st, &graph) == cudaSuccess && rec && graph != nullptr;
+        }
+        if (ok) ok = cudaGraphInstantiate(&exec, graph, 0) == cudaSuccess;
+        if (graph) cudaGraphDestroy(graph);
+        if (ok && exec != nullptr) {
+            ok = cudaGraphUpload(exec, cap_st) == cudaSuccess && cudaStreamSynchronize(cap_st) == cudaSuccess;
+        }
+        if (cap_st) cudaStreamDestroy(cap_st);
+        if (!ok || exec == nullptr) {
+            if (exec) cudaGraphExecDestroy(exec);
+            (void) cudaGetLastError();
+            if (err.empty()) err = "dflash2: overlap draft graph capture failed";
+            return false;
+        }
+        CondGraph cg;
+        cg.sess = sess;
+        cg.flags = flags;
+        cg.min_pos = min_p;
+        cg.d_next_anchor = acc.d_next_anchor;
+        cg.d_next_pos = acc.d_next_pos;
+        cg.d_any_stop = nullptr;
+        cg.host_yield_d = nullptr;
+        cg.exec = exec;
+        cond_graphs_.push_back(cg);
+    }
+    if (cudaGraphLaunch(exec, s) != cudaSuccess) {
+        err = std::string("dflash2: overlap draft graph launch failed: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (++pub_epoch_ == 0) ++pub_epoch_;
+    kernels::GpuDraftPubArgs pa{};
+    pa.n_segs = 1;
+    pa.epoch = pub_epoch_;
+    pa.n_draft[0] = D1;
+    pa.d_anchor = acc.d_next_anchor;
+    pa.d_pos = acc.d_next_pos;
+    pa.d_tokens[0] = ids_;
+    pa.d_conf[0] = conf_;
+    pa.d_ran = nullptr;
+    kernels::gpu_publish_draft_tokens(pa, m_pub_d_, s);
+    (void) cudaStreamQuery(s);
+    pub_active_ = true;
+    pub_result_ = true;
+    cond_active_ = true;
+    if (cudaGetLastError() != cudaSuccess) {
+        err = "dflash2: conditional draft enqueue failed on device";
+        return false;
+    }
+    ms_draft += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    ++rounds;
+    return true;
+}
+
+int Dflash2Drafter::take_cond(cudaStream_t s, int32_t* ids, float* conf, int max_n, bool& ran_out) {
+    ran_out = false;
+    cond_active_ = false;
+    if (!pub_result_ || m_pub_h_ == nullptr) return 0;
+    if (pub_active_) wait_mapped_pub(s);
+    pub_anchor_ = m_pub_h_->anchor[0];
+    pub_pos_ = m_pub_h_->pos[0];
+    const int avail = m_pub_h_->n_draft[0];
+    if (avail <= 0) return 0;
+    ran_out = true;
+    const int n = std::min(avail, max_n);
+    std::copy(m_pub_h_->tokens, m_pub_h_->tokens + n, ids);
+    std::copy(m_pub_h_->conf, m_pub_h_->conf + n, conf);
+    return n;
+}
+
+void Dflash2Drafter::drain_cond(cudaStream_t s) {
+    if (!cond_active_) return;
+    cond_active_ = false;
+    if (pub_active_) wait_mapped_pub(s);
 }
 
 bool Dflash2Drafter::draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s,

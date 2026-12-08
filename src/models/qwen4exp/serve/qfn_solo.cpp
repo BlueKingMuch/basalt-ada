@@ -60,6 +60,7 @@ void QfnEngine::warm_solo_graphs() {
 void QfnEngine::solo_leave(std::string& e) {
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};
+    drain_auto_draft();
     (void) df2_flush(e);
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
@@ -85,6 +86,8 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
+    drain_auto_draft();
+    ver.set_post_accept_hook(nullptr);
     if (!df2_flush(e)) return {Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
@@ -171,10 +174,21 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         fill_accept_args(aa, &r, &row0, 1);
         ver.set_fast_accept(aa);
     }
+    const bool auto_draft = r.auto_draft && r.fast_path && !r.logits && overlap_window_capable() &&
+                            r.n_tokens <= basalt::kernels::kPipeMaxT;
+    if (auto_draft) {
+        const int df_sess = solo_b_ >= 0 ? solo_b_ : 0;
+        const uint32_t* hy = host_yield_d_;
+        ver.set_post_accept_hook([this, df_sess, hy](std::string& he) {
+            return dflash2.draft_cond_from_accept(df_sess, ver.accept_out(), hy, ver.stream(), he);
+        });
+    }
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    ver.set_post_accept_hook(nullptr);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();
     ver.clear_gpu_penalty();
+    solo_auto_draft_pending_ = ran && auto_draft;
     if (!ran || drive.d.failed) {
         solo_gpu_pen_ = false;
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
@@ -197,7 +211,14 @@ Result QfnEngine::solo_kept(int keep) {
     solo_kept_ = keep;
     if (solo_gpu_pen_) {
         solo_gpu_pen_ = false;
-        if (keep > 0 && keep <= basalt::kernels::kPipeMaxT) {
+        if (ver.gpu_pen_updated()) {
+            const int32_t fkeep = ver.last_fast_commit_keep();
+            if (keep >= 0 && fkeep > keep) {
+                bool exact_ok = false;
+                if (!slot_rollback_pen_ring_delta(solo_gpu_pen_slot_, fkeep - keep, exact_ok, e))
+                    return {Status::Error, e};
+            }
+        } else if (keep > 0 && keep <= basalt::kernels::kPipeMaxT) {
             const basalt::core::OnDevice on_h(pen_ring_device());
             basalt::kernels::GpuPenaltyBatchArgs up{};
             up.n_segs = 1;
@@ -283,12 +304,41 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
+    if (solo_auto_draft_pending_) {
+        solo_auto_draft_pending_ = false;
+        const bool flushed = ver.commit_flush(ce);
+        if (solo_hook_ != nullptr) (*solo_hook_)();
+        if (!flushed) {
+            dflash2.drain_cond(s);
+            return {Status::Error, ce};
+        }
+        bool ran = false;
+        const int got = dflash2.take_cond(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, ran);
+        if (dflash2.has_draft_vocab()) dflash2.note_anchor(anchor);
+        if (ran && dflash2.last_pub_anchor() == anchor && dflash2.last_pub_pos() == pos) {
+            solo_n_ = got;
+            return {};
+        }
+        if (!dflash2.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
+        solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+        return {};
+    }
     if (!dflash2.draft(sess, anchor, pos, s, e))
         return {Status::Error, e};
     const bool flushed = ver.commit_flush(ce);
     if (solo_hook_ != nullptr) (*solo_hook_)();
     if (!flushed) return {Status::Error, ce};
     solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
+    return {};
+}
+
+Result QfnEngine::rollback_speculative_window(int b, int64_t target_pos, int64_t target_ids_len) {
+    (void) b;
+    (void) target_pos;
+    (void) target_ids_len;
+    drain_auto_draft();
+    std::string e;
+    if (!ver.wait_commit(e)) return {Status::Error, e};
     return {};
 }
 

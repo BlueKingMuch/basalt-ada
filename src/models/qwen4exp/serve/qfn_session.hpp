@@ -70,6 +70,11 @@ public:
     bool gpu_penalty_ring_capable() const override { return e_.pen_ring_capable(); }
     basalt::model::Result sync_penalty_ring(const int32_t* tokens, int64_t n) override;
     basalt::model::Result rollback_penalty_ring(int64_t target_len, bool& exact_ok) override;
+    bool overlap_window_capable() const override { return e_.overlap_window_capable(); }
+    void set_host_yield_flag(const uint32_t* dev_flag, const uint32_t* host_flag) override {
+        e_.set_host_yield_flag(dev_flag, host_flag);
+    }
+    basalt::model::Result rollback_speculative_window(int64_t target_pos, int64_t target_ids_len) override;
 
     // pictures
     bool reads_patches() const override;

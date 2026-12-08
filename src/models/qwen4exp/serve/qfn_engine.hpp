@@ -393,10 +393,12 @@ private:
     int win_rows{};
     int win_segs{};
     bool commit_open{};
+    bool batch_early_ = false;
+    std::string batch_early_err_;
     std::vector<uint8_t> kv_wait{};
     bool slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e);
     bool commit_settle(std::string& e);
-    bool df2_flush(std::string& e) { (void) e; return true; }
+    bool df2_flush(std::string& e) { return !df_on || dflash2.join_early(ver.stream(), e); }
     /// After a batch window: the rate the staged copies reached beside the pool (the GPU's own stamps and the host planner's copy counts),
     /// a running mean that sets the bus share of both planners.
     void measure_link();

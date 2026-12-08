@@ -22,6 +22,7 @@
 #pragma once
 
 #include "basalt/kernels/q8_mma.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 
 #include "basalt/core/model_file.hpp"
 #include "basalt/kernels/window_gemm.hpp"
@@ -114,11 +115,14 @@ public:
     /// Context: tap rows [row0, row0 + n) of `lane` are positions pos .. pos + n - 1 of session `sess`.  Lane 1 runs on the
     /// drafter's own stream and returns once it has run.
     bool commit(int lane, int sess, int row0, int n, int64_t pos, cudaStream_t s, std::string& err);
-    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps), and work
-    /// queued on `s` from now on waits for it.  The window's rejected rows land at positions the next draft's block
-    /// writes before it reads them (pos + kept onwards, fewer than a block), so a window's rows commit before the host
-    /// knows how many it keeps.
+    /// commit(0, sess, 0, n, ...) on the drafter's early stream once `after` has fired (a solo window's taps); joined before
+    /// the next draft or commit via `join_early`.
     bool commit_after(cudaEvent_t after, int sess, int n, int64_t pos, cudaStream_t s, std::string& err);
+    /// Batch equivalent of `commit_after`: commits all segments' tap rows on `early_` behind `after`.
+    bool commit_window_after(cudaEvent_t after, const int* sess, const int* row0, const int* n, const int64_t* pos,
+                             int count, std::string& err);
+    /// Joins any pending early commit onto `s` (or synchronizes `early_done_` if `s == nullptr`).
+    bool join_early(cudaStream_t s, std::string& err);
     /// A batch window's context on lane 0 at once: slot i's tap rows [row0[i], row0[i] + n[i]) are positions pos[i] ..
     /// of session sess[i].  One pass of the projections over the window's rows (each row's result is its own, so the
     /// same as `commit` slot by slot), then each slot's rows into its rings.
@@ -165,7 +169,7 @@ private:
                       Json& root, std::string& err);
     /// One pass of draft_batch: its sessions are slots out0 .. out0 + count - 1 of the call.
     bool draft_pass(const int* sess, const int32_t* anchor, const int64_t* pos, int count, int out0, cudaStream_t s,
-                    std::string& err);
+                    std::string& err, bool skip_d2h = false);
     bool record_layers(int count, const int* sess, const int64_t* min_p, const int32_t* pos3, cudaStream_t s);
     bool record_draft_body(int sess, cudaStream_t s, std::string& err);
     bool record_pass_body(const int* sess, int count, cudaStream_t s, std::string& err);
@@ -214,6 +218,13 @@ private:
     cudaStream_t own_ = nullptr;   // lane 1's stream
     cudaStream_t early_ = nullptr;   // commit_after's
     cudaEvent_t early_done_ = nullptr;
+    bool early_pending_ = false;
+    basalt::kernels::MappedDraftPub* m_pub_h_ = nullptr;
+    basalt::kernels::MappedDraftPub* m_pub_d_ = nullptr;
+    uint32_t pub_epoch_ = 0;
+    bool pub_active_ = false;
+    bool pub_result_ = false;
+    void wait_mapped_pub(cudaStream_t s);
     void* act_ = nullptr;
     void head_logits(const void* x_q8_1, int rows, cudaStream_t s);
     float *xn_ = nullptr, *kb_ = nullptr, *vb_ = nullptr;

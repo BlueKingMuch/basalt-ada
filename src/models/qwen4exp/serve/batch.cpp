@@ -167,11 +167,24 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     if (last_window_end_ != Clock::time_point{} && gap_to > last_window_end_)
         bt_gap += std::chrono::duration<double, std::milli>(gap_to - last_window_end_).count();
     round_rb0_ = Clock::time_point{};
+    batch_early_ = false;
+    batch_early_err_.clear();
+    if (df_on && ver.df_taps_event() != nullptr) {
+        ver.set_taps_hook([this, &slots, &lens, &pos, n] {
+            int r0[MR] = {};
+            for (int i = 0, acc = 0; i < n; ++i) { r0[i] = acc; acc += lens[i]; }
+            batch_early_ = dflash2.commit_window_after(ver.df_taps_event(), slots, r0, lens, pos, n, batch_early_err_);
+            if (!batch_early_ && batch_early_err_.empty()) batch_early_err_ = "dflash2: the early batch commit failed";
+        });
+    }
     const Clock::time_point w0 = Clock::now();
-    if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
+    const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
+    ver.set_taps_hook(nullptr);
+    if (!ok || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
+    if (!batch_early_err_.empty()) { e = batch_early_err_; return false; }
     win_rows = R;
     win_segs = n;
     measure_link();

@@ -60,6 +60,7 @@ void QfnEngine::warm_solo_graphs() {
 void QfnEngine::solo_leave(std::string& e) {
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};
+    (void) df2_flush(e);
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
         return;
@@ -84,6 +85,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
     if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
+    if (!df2_flush(e)) return {Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
     if (bslot_ss.empty()) {   // a start without slots has no round to run these

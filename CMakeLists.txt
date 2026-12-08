@@ -912,6 +912,7 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/exl3_kernels.cu
                         src/kernels/cuda/head_topk.cu
                         src/kernels/cuda/q8_mma.cu
+                        src/kernels/cuda/window_pipe.cu
                         src/ngram/ple_reader.cpp)
 # the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu)
@@ -919,6 +920,13 @@ set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_A
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)
+if(BUILD_TESTING)
+  add_executable(window_pipe_test tests/window_pipe_test.cu)
+  target_include_directories(window_pipe_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories})
+  target_link_libraries(window_pipe_test PRIVATE kernels ${_gpu_runtime_target})
+  basalt_gpu_test(NAME window_pipe_test COMMAND window_pipe_test)
+  set_tests_properties(window_pipe_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
 if(BASALT_MODEL_QWEN4EXP)
 # the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
 if(BUILD_TESTING)

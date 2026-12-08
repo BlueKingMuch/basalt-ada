@@ -142,6 +142,17 @@ struct DecodeRequest {
     /// Optional: if non-null and the session verified a draft tree, written with the accepted draft count (0..n_tokens-1),
     /// and row_tokens[0..*tree_accepted] holds the accepted tokens followed by the bonus token.
     int* tree_accepted = nullptr;
+    /// True when the session should materialize & update its GPU penalty-history ring directly instead of using
+    /// host `history` rows (enabled only on the fast path when `gpu_penalty_ring_capable()`).
+    bool use_gpu_penalty_ring = false;
+    /// Stage 1 zero-sync fast path: no grammar guard, no logprobs, no PPL, no suffix/tree drafts.
+    bool fast_path = false;
+    /// True when the session may immediately chain its next drafter window on GPU right after verify without host sync.
+    bool auto_draft = false;
+    int auto_draft_n = 0;
+    const int64_t* eos_ids = nullptr;
+    int n_eos = 0;
+    int64_t rem_tokens = 0;
 };
 
 struct PrefillRequest {
@@ -355,6 +366,21 @@ public:
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
+    /// Whether this session supports GPU-side circular penalty-history materialization, update, and rollback.
+    virtual bool gpu_penalty_ring_capable() const { return false; }
+    /// Seeds the device penalty ring with `tokens[0..n)` (empty/truncated beyond the ring capacity).
+    virtual Result sync_penalty_ring(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
+    /// Rolls back the device penalty ring to `target_len` using its bounded undo log (`exact_ok` false if reseed needed).
+    virtual Result rollback_penalty_ring(int64_t target_len, bool& exact_ok) { (void) target_len; exact_ok = false; return {}; }
+    /// Whether this session supports Stage 2 pure-VRAM 2-window-ahead overlap (`cudaGraphCondTypeIf` + rollback).
+    virtual bool overlap_window_capable() const { return false; }
+    /// Registers cooperative mapped host yield flag (device & host aliases) for clean Stage 2 exits on new requests.
+    virtual void set_host_yield_flag(const uint32_t* dev_flag, const uint32_t* host_flag) { (void) dev_flag; (void) host_flag; }
+    /// Rolls back speculative N+1 state (positions & recurrent state) to `target_pos` / `target_ids_len` on delayed stop.
+    virtual Result rollback_speculative_window(int64_t target_pos, int64_t target_ids_len) {
+        (void) target_pos; (void) target_ids_len;
+        return {Status::NotImplemented, "no speculative overlap rollback"};
+    }
     /// A PROBE verb of the model's own (`PROBE adapt ...`, or a `PROBE set` key the engine does not know: `line` is the whole
     /// command), between requests. The model writes its own `PROBE end ...` reply line; a failure's message is the ERR.
     virtual Result probe_command(const std::string& line) { (void) line; return {Status::NotImplemented, "PROBE: expected PROBE rates or PROBE set"}; }

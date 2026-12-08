@@ -36,6 +36,7 @@
 #include "basalt/program/expert_spill.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/log.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/memory.hpp"
@@ -58,6 +59,9 @@
 #include <deque>
 #include <memory>
 #include <set>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <utility>
 #include <string>
 #include <thread>
@@ -226,6 +230,10 @@ public:
         platform::free_aligned(cpu_act_);
         cpu_act_ = nullptr;
         for (void* p : bufs_) cudaFree(p);
+        pen_ring_.free();
+        accept_out_.free();
+        if (m_res_h_) bk::free_mapped_host(m_res_h_);
+        if (pen_ev_) cudaEventDestroy(pen_ev_);
         if (d_hist_) cudaFree(d_hist_);   // the sampler's buffers: card 1's while split (the head card is current at use)
         if (split_ && cs_[1].d_hist) cudaFree(cs_[1].d_hist);
         for (void* p : pinned_) cudaFreeHost(p);
@@ -298,6 +306,21 @@ public:
         if (card == head) {
             pick_ = (int32_t*) alloc(4 * 32, ok);
             pick_h_ = (int32_t*) pin(kMaxWindow);
+            if (!split_) {
+                d_win_tok_ = (int32_t*) alloc((size_t) kMaxWindow * sizeof(int32_t), ok);
+                d_batch_win_tok_ = (int32_t*) alloc((size_t) kBatchRows * sizeof(int32_t), ok);
+                d_batch_picks_ = (int32_t*) alloc((size_t) kBatchRows * sizeof(int32_t), ok);
+                if (!accept_out_.alloc(err)) ok = false;
+                std::string m_ign;
+                if (!bk::alloc_mapped_host(sizeof(bk::MappedWindowResult), reinterpret_cast<void**>(&m_res_h_),
+                                           reinterpret_cast<void**>(&m_res_d_), m_ign)) {
+                    m_res_h_ = nullptr;
+                    m_res_d_ = nullptr;
+                } else {
+                    m_res_h_->done_epoch = 0;
+                }
+                if (cudaEventCreateWithFlags(&pen_ev_, cudaEventDisableTiming) != cudaSuccess) ok = false;
+            }
         }
         stride_ = m_.expert_stride();
         for (Stage& b : stage_)
@@ -927,6 +950,10 @@ public:
         lossy_ = tier_ && tier_->route_lossy() ? tier_.get() : nullptr;
         if (split_)   // card 1's layers use its own tier's routing: staged while it is not the active card
             cs_[1].lossy = cs_[1].tier && cs_[1].tier->route_lossy() ? cs_[1].tier.get() : nullptr;
+        const bool fast_solo = r.fast_path && !split_ && !r.logits && r.n_tokens <= kMaxWindow &&
+                               r.n_tokens <= bk::kPipeMaxT && m_res_h_ != nullptr && m_res_d_ != nullptr &&
+                               d_win_tok_ != nullptr;
+        bool fast_done = false;
         set_card(m_.head_card());   // the drafter runs there
         dfly_.begin_window(r.pos);   // DFLY HOOK
         for (int t0 = 0; t0 < r.n_tokens; t0 += kMaxWindow) {
@@ -941,13 +968,33 @@ public:
             if (!ran) return {model::Status::Error, "hy4flash: " + err};   // run_rows leaves the session on the head card
             dfly_.run(-1);   // DFLY HOOK
             if (!want) continue;
-            if (!pick(r, t0, head, err)) return {model::Status::Error, "hy4flash: " + err};
+            if (fast_solo && t0 == 0 && last && head == n) {
+                cudaMemcpyAsync(d_win_tok_, r.tokens, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+                if (!draw(r, 0, n, stream_, err, d_win_tok_, 0)) return {model::Status::Error, "hy4flash: " + err};
+                if (++res_epoch_ == 0) ++res_epoch_;
+                bk::GpuAcceptArgs aa{};
+                aa.n_segs = 1;
+                aa.epoch = res_epoch_;
+                aa.n_eos = std::clamp(r.n_eos, 0, bk::kPipeMaxEos);
+                for (int e = 0; e < aa.n_eos; ++e) aa.eos_ids[e] = r.eos_ids[e];
+                aa.row0[0] = 0;
+                aa.len[0] = n;
+                aa.pos0[0] = r.pos;
+                aa.rem_tokens[0] = std::max<int64_t>(1, r.rem_tokens);
+                bk::gpu_accept_window(d_win_tok_, pick_, aa, accept_out_, m_res_d_, stream_);
+                if (!poll_mapped_epoch(&m_res_h_->done_epoch, res_epoch_, stream_, true))
+                    return {model::Status::Error, "hy4flash: the window failed"};
+                picks_.assign(m_res_h_->outv, m_res_h_->outv + n);
+                fast_done = true;
+            } else {
+                if (!pick(r, t0, head, err)) return {model::Status::Error, "hy4flash: " + err};
+            }
             if (r.row_tokens)
                 for (int i = 0; i < n; ++i) r.row_tokens[t0 + i] = picks_[(size_t) i];
             if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
             if (last && r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (head - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_);
         }
-        if (core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
+        if (!fast_done && core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "hy4flash: the window failed"};
         if (split_ && card_ != 0) cudaStreamSynchronize(cs_[0].stream);   // card 0's tail (idle by now) before the next call
         turn_count(r.n_tokens);
         return {};
@@ -1109,6 +1156,42 @@ protected:
         const model::DecodeRequest& r = v.reqs[i];
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const Session* lead = static_cast<const Session*>(v.ss[0]);
+        if (i == 0) {
+            Session* lead_mut = const_cast<Session*>(lead);
+            lead_mut->batch_fast_ = false;
+            lead_mut->batch_fast_ready_ = false;
+            if (!lead->split_ && v.n <= bk::kPipeMaxSegs && lead->d_batch_win_tok_ != nullptr) {
+                bool any_pen = false;
+                bool fast_ok = (lead->m_res_h_ != nullptr && lead->m_res_d_ != nullptr && lead->d_batch_picks_ != nullptr);
+                int last_h = -1;
+                for (int k = 0; k < v.n; ++k) {
+                    const model::DecodeRequest& rk = v.reqs[k];
+                    const int hk = v.head[k];
+                    if (hk > 0) last_h = k;
+                    if (rk.use_gpu_penalty_ring && rk.history_len > 0) any_pen = true;
+                    if (hk <= 0 || !rk.fast_path || rk.logits != nullptr || hk != rk.n_tokens ||
+                        rk.n_tokens > bk::kPipeMaxT || static_cast<const Session*>(v.ss[k])->split_) {
+                        fast_ok = false;
+                    }
+                }
+                if ((fast_ok || any_pen) && v.w.rows > 0 && v.w.rows <= kBatchRows) {
+                    cudaMemcpyAsync(lead_mut->d_batch_win_tok_, v.w.tokens.data(),
+                                    (size_t) v.w.rows * sizeof(int32_t), cudaMemcpyHostToDevice, v.stream);
+                }
+                if (fast_ok && last_h >= 0) {
+                    lead_mut->batch_fast_ready_ = true;
+                    lead_mut->batch_fast_last_ = last_h;
+                    lead_mut->batch_aa_ = bk::GpuAcceptArgs{};
+                    lead_mut->batch_aa_.n_segs = v.n;
+                    if (++lead_mut->res_epoch_ == 0) ++lead_mut->res_epoch_;
+                    lead_mut->batch_aa_.epoch = lead_mut->res_epoch_;
+                    lead_mut->batch_aa_.n_eos = std::clamp(v.reqs[0].n_eos, 0, bk::kPipeMaxEos);
+                    for (int e = 0; e < lead_mut->batch_aa_.n_eos; ++e)
+                        lead_mut->batch_aa_.eos_ids[e] = v.reqs[0].eos_ids[e];
+                }
+            }
+        }
+        gpu_pen_pending_ = false;
         const int h = v.head[i];
         const size_t V = (size_t) g_.n_vocab;
         if (!lead->pipe_counted_) turn_count(r.n_tokens);
@@ -1127,15 +1210,48 @@ protected:
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
         const core::OnDevice on(m_.card_device(m_.head_card()));
         ToCard hc(*this, m_.head_card());   // pick_ and the sampler's history live with the head card's logits
-        if (!draw(v.reqs[i], 0, v.head[i], v.stream, err)) return nullptr;
+        Session* lead = const_cast<Session*>(static_cast<const Session*>(v.ss[0]));
+        const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
+        const bool pass_tok = !lead->split_ && v.w.rows > 0 && v.w.rows <= kBatchRows && lead->d_batch_win_tok_ != nullptr;
+        if (!draw(v.reqs[i], 0, v.head[i], v.stream, err, pass_tok ? lead->d_batch_win_tok_ : nullptr, pass_tok ? sg.row0 : 0))
+            return nullptr;
+        if (lead->batch_fast_ready_ && i < bk::kPipeMaxSegs) {
+            cudaMemcpyAsync(lead->d_batch_picks_ + sg.row0, pick_, (size_t) v.head[i] * sizeof(int32_t),
+                            cudaMemcpyDeviceToDevice, v.stream);
+            const model::DecodeRequest& rq = v.reqs[i];
+            lead->batch_aa_.row0[i] = sg.row0;
+            lead->batch_aa_.len[i] = v.head[i];
+            lead->batch_aa_.pos0[i] = rq.pos;
+            lead->batch_aa_.rem_tokens[i] = std::max<int64_t>(1, rq.rem_tokens);
+            if (i == lead->batch_fast_last_) {
+                bk::gpu_accept_window(lead->d_batch_win_tok_, lead->d_batch_picks_, lead->batch_aa_,
+                                      lead->accept_out_, lead->m_res_d_, v.stream);
+                lead->batch_fast_ = true;
+                lead->batch_fast_epoch_ = lead->batch_aa_.epoch;
+            }
+            return &lead->m_res_h_->outv[(size_t) i * bk::kPipeMaxT];
+        }
         cudaMemcpyAsync(pick_h_, pick_, (size_t) v.head[i] * 4, cudaMemcpyDeviceToHost, v.stream);
         return pick_h_;
+    }
+    bool batch_wait(const model::BatchView&, cudaStream_t st, cudaError_t& synced) override {
+        if (!batch_fast_ || m_res_h_ == nullptr) {
+            synced = cudaStreamSynchronize(st);
+            return true;
+        }
+        const uint32_t want = batch_fast_epoch_;
+        batch_fast_ = false;
+        batch_fast_ready_ = false;
+        synced = poll_mapped_epoch(&m_res_h_->done_epoch, want, st, false) ? cudaSuccess : cudaGetLastError();
+        return true;
     }
     // run_rows leaves the leader on the head card, while a take/draw's ToCard restores the CUDA device to card 0.
     // End every batch (successful or early) with card_ and the current device back on card 0: the engine is served
     // from there and the next call on this session must not start with a stale card_/device pair.
     bool batch_end(std::optional<cudaError_t> synced) override {
         pipe_counted_ = false;
+        batch_fast_ = false;
+        batch_fast_ready_ = false;
         bsegs_.clear();
         if (wide_bufs_) {   // back on the session's own window buffers, on each card
             wide_bufs_ = false;
@@ -1161,6 +1277,7 @@ public:
         if (!ensure_slot_active(err)) return {model::Status::Error, "hy4flash: " + err};
         lossy_ = nullptr;                       // prompts route as the model does: a decode window's lossy flags end with it
         if (split_) cs_[1].lossy = nullptr;     // ... on both cards, or card 1's layers would keep routing lossy
+        gpu_pen_pending_ = false;
         dfly_.invalidate();   // DFLY HOOK
         if (!big_.rows) {   // a prompt starts
             turn_report();
@@ -1634,6 +1751,7 @@ public:
         rope_.rewind(pos);
         rope_on_ = rope_.has_image();
         rope_uploaded_ = rope_on_ ? std::min(rope_uploaded_, pos) : 0;
+        gpu_pen_pending_ = false;
         dfly_.invalidate();   // DFLY HOOK
         return {};
     }
@@ -1711,7 +1829,67 @@ public:
         rope_.clear();
         rope_on_ = false;
         rope_uploaded_ = 0;
+        gpu_pen_pending_ = false;
         dfly_.invalidate();   // DFLY HOOK
+        return {};
+    }
+
+    bool gpu_penalty_ring_capable() const override { return !split_ && !rope_on_ && m_.diag_dump().empty(); }
+
+    model::Result sync_penalty_ring(const int32_t* tokens, int64_t n) override {
+        if (!gpu_penalty_ring_capable()) return {};
+        const core::OnDevice on(m_.device());
+        std::string err;
+        if (!pen_ring_.ready() && !pen_ring_.alloc(err)) return {model::Status::Error, "hy4flash: " + err};
+        if (!pen_ring_.seed(tokens, n, stream_, err)) return {model::Status::Error, "hy4flash: " + err};
+        gpu_pen_pending_ = false;
+        if (pen_ev_ != nullptr && cudaEventRecord(pen_ev_, stream_) == cudaSuccess) {
+            pen_ev_stream_ = stream_;
+            pen_ev_recorded_ = true;
+        }
+        return {};
+    }
+
+    model::Result rollback_penalty_ring(int64_t target_len, bool& exact_ok) override {
+        exact_ok = false;
+        if (split_ || !pen_ring_.ready()) return {};
+        const core::OnDevice on(m_.device());
+        std::string err;
+        if (!bk::gpu_penalty_ring_rollback(pen_ring_, target_len, stream_, exact_ok, err))
+            return {model::Status::Error, "hy4flash: " + err};
+        gpu_pen_pending_ = false;
+        if (exact_ok && pen_ev_ != nullptr && cudaEventRecord(pen_ev_, stream_) == cudaSuccess) {
+            pen_ev_stream_ = stream_;
+            pen_ev_recorded_ = true;
+        }
+        return {};
+    }
+
+    model::Result decode_kept(model::ModelSession* const* sessions, const int* kept, int n) override {
+        for (int i = 0; i < n; ++i) {
+            Session& s = *static_cast<Session*>(sessions[i]);
+            if (!s.gpu_pen_pending_) continue;
+            s.gpu_pen_pending_ = false;
+            if (kept[i] <= 0 || kept[i] > bk::kPipeMaxT || s.gpu_pen_tok_ == nullptr || !s.pen_ring_.ready()) continue;
+            const core::OnDevice on(m_.device());
+            bk::GpuPenaltyBatchArgs up{};
+            up.n_segs = 1;
+            up.row0[0] = s.gpu_pen_row0_;
+            up.seg_len[0] = kept[i];
+            up.pen_n[0] = 0;
+            up.d_ring[0] = s.pen_ring_.d_ring;
+            up.d_len[0] = s.pen_ring_.d_len;
+            up.d_undo_tok[0] = s.pen_ring_.d_undo_tok;
+            up.d_undo_old_len[0] = s.pen_ring_.d_undo_old_len;
+            up.d_undo_count[0] = s.pen_ring_.d_undo_count;
+            up.d_undo_head[0] = s.pen_ring_.d_undo_head;
+            const cudaStream_t pst = s.gpu_pen_stream_ ? s.gpu_pen_stream_ : stream_;
+            bk::gpu_penalty_ring_update(up, s.gpu_pen_tok_, nullptr, pst);
+            if (s.pen_ev_ != nullptr && cudaEventRecord(s.pen_ev_, pst) == cudaSuccess) {
+                s.pen_ev_stream_ = pst;
+                s.pen_ev_recorded_ = true;
+            }
+        }
         return {};
     }
 
@@ -4983,6 +5161,35 @@ private:
         return true;
     }
 
+    static bool poll_mapped_epoch(const volatile uint32_t* done_p, uint32_t want, cudaStream_t st, bool own_timer) {
+        static const bool san_on = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        auto wait_fallback = [&] {
+            return (own_timer ? core::window_sync::host_sync(st) : cudaStreamSynchronize(st)) == cudaSuccess;
+        };
+        if (san_on || done_p == nullptr) return wait_fallback();
+        if (__atomic_load_n(done_p, __ATOMIC_ACQUIRE) == want) return true;
+        (void) cudaStreamQuery(st);
+        {
+            std::optional<core::window_sync::HostSpin> spin;
+            if (own_timer) spin.emplace();
+            uint32_t spins = 0;
+            const auto wt0 = std::chrono::steady_clock::now();
+            while (__atomic_load_n(done_p, __ATOMIC_ACQUIRE) != want) {
+                basalt::platform::cpu_relax();
+                if ((++spins & 1023u) == 0) {
+                    const cudaError_t q = cudaStreamQuery(st);
+                    if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                    if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+                }
+            }
+        }
+        if (__atomic_load_n(done_p, __ATOMIC_ACQUIRE) == want) {
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        }
+        return wait_fallback();
+    }
+
     // The picks of the last `rows` rows of logits_ (row t of the window is draw counter + t0 + t).
     bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
         if (!draw(r, t0, rows, stream_, err)) return false;
@@ -4994,16 +5201,24 @@ private:
         return true;
     }
     // The draws of those rows into pick_, queued on `st`.
-    bool draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err) {
+    bool draw(const model::DecodeRequest& r, int t0, int rows, cudaStream_t st, std::string& err,
+              const int32_t* win_tok_dev = nullptr, int win_row0 = 0) {
         bk::SamplerParams sp;
         if (r.sampling) sp = *r.sampling;
         else sp.greedy = true;
         if (!r.sampling) sp.temperature = 0.f;
         sp.counter += (uint64_t) t0;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
-        history_len_ = r.history != nullptr ? r.history_len : 0;
+        const bool use_gpu_pen = !split_ && !rope_on_ && m_.diag_dump().empty() &&
+                                 r.use_gpu_penalty_ring && r.history_len > 0 &&
+                                 r.history_len <= bk::kPenaltyRingCap && rows <= bk::kPipeMaxT &&
+                                 pen_ring_.ready();
+        history_len_ = (r.history != nullptr || use_gpu_pen || (r.use_gpu_penalty_ring && r.history_len > 0))
+                           ? r.history_len
+                           : 0;
+        gpu_pen_pending_ = false;
         if (history_len_ > 0) {   // the penalties' history of each row of the window
-            const size_t n = (size_t) kMaxWindow * history_len_;
+            const size_t n = (size_t) std::max(kMaxWindow, rows) * history_len_;
             if (d_hist_len_ < n) {
                 if (d_hist_) {
                     core::window_sync::host_sync(st);   // inside the window: freeing the history ends its queued draws
@@ -5020,7 +5235,47 @@ private:
                 d_hist_ = next;
                 d_hist_len_ = n;
             }
-            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * (size_t) history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            if (use_gpu_pen) {
+                if (pen_ev_recorded_ && pen_ev_ != nullptr && pen_ev_stream_ != st) {
+                    cudaStreamWaitEvent(st, pen_ev_, 0);
+                    pen_ev_recorded_ = false;
+                }
+                const int32_t* tok_src = win_tok_dev != nullptr ? win_tok_dev + win_row0 : nullptr;
+                int r0 = 0;
+                if (tok_src == nullptr) {
+                    if (d_win_tok_ == nullptr) {
+                        err = "out of device memory for the window tokens";
+                        return false;
+                    }
+                    cudaMemcpyAsync(d_win_tok_, r.tokens + t0, (size_t) rows * sizeof(int32_t), cudaMemcpyHostToDevice, st);
+                    tok_src = d_win_tok_;
+                }
+                bk::GpuPenaltyBatchArgs pa{};
+                pa.n_segs = 1;
+                pa.max_pen_h = history_len_;
+                pa.row0[0] = r0;
+                pa.seg_len[0] = rows;
+                pa.pen_n[0] = history_len_;
+                pa.d_ring[0] = pen_ring_.d_ring;
+                pa.d_len[0] = pen_ring_.d_len;
+                pa.d_undo_tok[0] = pen_ring_.d_undo_tok;
+                pa.d_undo_old_len[0] = pen_ring_.d_undo_old_len;
+                pa.d_undo_count[0] = pen_ring_.d_undo_count;
+                pa.d_undo_head[0] = pen_ring_.d_undo_head;
+                bk::gpu_penalty_ring_materialize(pa, rows, tok_src, d_hist_, st);
+                gpu_pen_pending_ = true;
+                gpu_pen_row0_ = r0;
+                gpu_pen_tok_ = tok_src;
+                gpu_pen_stream_ = st;
+            } else if (r.history != nullptr) {
+                cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * (size_t) history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            } else {
+                const int64_t prefix_n = std::max<int64_t>(0, std::min<int64_t>(r.pos + t0, (int64_t) hist_.size()));
+                std::vector<int32_t> fallback((size_t) rows * (size_t) history_len_, -1);
+                bk::penalty_rows(hist_.data(), prefix_n, r.tokens + t0, rows, history_len_, fallback.data());
+                cudaMemcpyAsync(d_hist_, fallback.data(), (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+                core::window_sync::host_sync(st);
+            }
         }
         if (!sp.greedy && sp.temperature > 0.f &&
             bk::sampler_list_len(sp.top_k, g_.n_vocab) > bk::kSamplerNarrowMax &&
@@ -5058,6 +5313,23 @@ private:
     float *xlat_ = nullptr, *lat_out_ = nullptr, *moe_out_ = nullptr, *sh_ = nullptr, *logits_ = nullptr, *lp_ = nullptr, *erows_ = nullptr, *ekv_ = nullptr, *evalid_ = nullptr;
     int32_t* pick_ = nullptr;
     int32_t* pick_h_ = nullptr;   // pinned: a batch draw's picks, read after the batch's sync
+    bk::GpuPenaltyRing pen_ring_;
+    cudaEvent_t pen_ev_ = nullptr;
+    cudaStream_t pen_ev_stream_ = nullptr;
+    bool pen_ev_recorded_ = false;
+    bool gpu_pen_pending_ = false;
+    int gpu_pen_row0_ = 0;
+    const int32_t* gpu_pen_tok_ = nullptr;
+    cudaStream_t gpu_pen_stream_ = nullptr;
+    bk::GpuAcceptOut accept_out_;
+    bk::MappedWindowResult *m_res_h_ = nullptr, *m_res_d_ = nullptr;
+    uint32_t res_epoch_ = 0;
+    int32_t *d_win_tok_ = nullptr, *d_batch_win_tok_ = nullptr, *d_batch_picks_ = nullptr;
+    bool batch_fast_ = false;
+    bool batch_fast_ready_ = false;
+    int batch_fast_last_ = -1;
+    uint32_t batch_fast_epoch_ = 0;
+    bk::GpuAcceptArgs batch_aa_{};
     struct Stage {
         uint8_t* blobs = nullptr;
         int32_t *tok = nullptr, *bounds = nullptr;

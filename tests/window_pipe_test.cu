@@ -439,6 +439,44 @@ __global__ void inc_counter_kernel(int32_t* cnt) {
     if (threadIdx.x == 0) *cnt += 1;
 }
 
+void test_prepare_dflash2_meta(cudaStream_t st) {
+    int32_t *d_anchor = nullptr, *d_meta = nullptr;
+    int64_t* d_pos = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_anchor, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_pos, sizeof(int64_t)));
+    CHECK_CUDA(cudaMalloc(&d_meta, 64 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMemset(d_meta, 0, 64 * sizeof(int32_t)));
+
+    const int32_t h_anchor = 4242;
+    const int64_t h_pos = 12345;
+    CHECK_CUDA(cudaMemcpyAsync(d_anchor, &h_anchor, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CHECK_CUDA(cudaMemcpyAsync(d_pos, &h_pos, sizeof(int64_t), cudaMemcpyHostToDevice, st));
+
+    // Case 1: tripled=true (block=8 -> meta[0]=anchor, meta[1+3*t..3+3*t]=pos+t).
+    gpu_prepare_dflash2_meta(d_anchor, d_pos, 8, d_meta, true, st);
+    std::vector<int32_t> got(1 + 3 * 8, -1);
+    CHECK_CUDA(cudaMemcpyAsync(got.data(), d_meta, got.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    REQUIRE(got[0] == h_anchor, "tripled anchor");
+    for (int t = 0; t < 8; ++t) {
+        for (int k = 0; k < 3; ++k)
+            REQUIRE(got[1 + 3 * t + k] == (int32_t) (h_pos + t), "tripled pos");
+    }
+
+    // Case 2: tripled=false (meta[0]=anchor, meta[1]=pos).
+    CHECK_CUDA(cudaMemsetAsync(d_meta, 0, 64 * sizeof(int32_t), st));
+    gpu_prepare_dflash2_meta(d_anchor, d_pos, 8, d_meta, false, st);
+    std::vector<int32_t> got2(2, -1);
+    CHECK_CUDA(cudaMemcpyAsync(got2.data(), d_meta, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+    CHECK_CUDA(cudaStreamSynchronize(st));
+    REQUIRE(got2[0] == h_anchor && got2[1] == (int32_t) h_pos, "pair meta");
+
+    CHECK_CUDA(cudaFree(d_anchor));
+    CHECK_CUDA(cudaFree(d_pos));
+    CHECK_CUDA(cudaFree(d_meta));
+    std::printf("PASS: test_prepare_dflash2_meta\n");
+}
+
 void test_draft_pub_and_cond_flags(cudaStream_t st) {
     // 1. MappedDraftPub test.
     void* pub_h = nullptr;
@@ -478,18 +516,32 @@ void test_draft_pub_and_cond_flags(cudaStream_t st) {
     CHECK_CUDA(cudaFree(d_confs));
     free_mapped_host(pub_h);
 
-    // 2. cudaGraphCondTypeIf + gpu_set_cond_from_flags test.
+    // 2. cudaGraphCondTypeIf + gpu_set_cond_from_flags(..., d_cond_ran) + gpu_publish_draft_tokens(..., d_ran)
+    //    across all 4 combinations of (any_stop, host_yield) in {0, 1}^2.
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
-    void* yf_h = nullptr;
-    void* yf_d = nullptr;
+    void *yf_h = nullptr, *yf_d = nullptr, *pub_h2 = nullptr, *pub_d2 = nullptr;
     REQUIRE(alloc_mapped_host(sizeof(uint32_t), &yf_h, &yf_d, err), err.c_str());
+    REQUIRE(alloc_mapped_host(sizeof(MappedDraftPub), &pub_h2, &pub_d2, err), err.c_str());
     auto* yield_h = static_cast<uint32_t*>(yf_h);
+    auto* m_pub2 = static_cast<MappedDraftPub*>(pub_h2);
+    m_pub2->done_epoch = 0;
 
-    uint32_t* d_stop = nullptr;
-    int32_t* d_cnt = nullptr;
+    uint32_t *d_stop = nullptr, *d_cond_ran = nullptr;
+    int32_t *d_cnt = nullptr, *d_toks2 = nullptr, *d_anchor2 = nullptr;
+    int64_t* d_pos2 = nullptr;
+    const std::vector<int32_t> h_toks2 = {701, 702, 703};
     CHECK_CUDA(cudaMalloc(&d_stop, sizeof(uint32_t)));
+    CHECK_CUDA(cudaMalloc(&d_cond_ran, sizeof(uint32_t)));
     CHECK_CUDA(cudaMalloc(&d_cnt, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_toks2, 3 * sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_anchor2, sizeof(int32_t)));
+    CHECK_CUDA(cudaMalloc(&d_pos2, sizeof(int64_t)));
     CHECK_CUDA(cudaMemset(d_cnt, 0, sizeof(int32_t)));
+    CHECK_CUDA(cudaMemcpyAsync(d_toks2, h_toks2.data(), 3 * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    const int32_t a2 = 555;
+    const int64_t p2 = 888;
+    CHECK_CUDA(cudaMemcpyAsync(d_anchor2, &a2, sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    CHECK_CUDA(cudaMemcpyAsync(d_pos2, &p2, sizeof(int64_t), cudaMemcpyHostToDevice, st));
 
     cudaGraph_t graph = nullptr;
     CHECK_CUDA(cudaGraphCreate(&graph, 0));
@@ -498,16 +550,15 @@ void test_draft_pub_and_cond_flags(cudaStream_t st) {
 
     cudaStream_t cap_st = nullptr;
     CHECK_CUDA(cudaStreamCreateWithFlags(&cap_st, cudaStreamNonBlocking));
-    CHECK_CUDA(cudaStreamBeginCaptureToGraph(cap_st, graph, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
-    REQUIRE(gpu_set_cond_from_flags((unsigned long long) handle, d_stop, static_cast<const uint32_t*>(yf_d), cap_st),
+    CHECK_CUDA(cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeThreadLocal));
+    REQUIRE(gpu_set_cond_from_flags((unsigned long long) handle, d_stop, static_cast<const uint32_t*>(yf_d), cap_st,
+                                    d_cond_ran),
             "gpu_set_cond_from_flags failed");
-    CHECK_CUDA(cudaStreamEndCapture(cap_st, &graph));
-
-    std::vector<cudaGraphNode_t> root_nodes;
-    size_t n_nodes = 0;
-    CHECK_CUDA(cudaGraphGetNodes(graph, nullptr, &n_nodes));
-    root_nodes.resize(n_nodes);
-    CHECK_CUDA(cudaGraphGetNodes(graph, root_nodes.data(), &n_nodes));
+    cudaGraph_t g0 = nullptr;
+    CHECK_CUDA(cudaStreamEndCapture(cap_st, &g0));
+    cudaGraphNode_t prev = nullptr;
+    CHECK_CUDA(cudaGraphAddChildGraphNode(&prev, graph, nullptr, 0, g0));
+    cudaGraphDestroy(g0);
 
     cudaGraphNodeParams cparams{};
     cparams.type = cudaGraphNodeTypeConditional;
@@ -515,7 +566,7 @@ void test_draft_pub_and_cond_flags(cudaStream_t st) {
     cparams.conditional.type = cudaGraphCondTypeIf;
     cparams.conditional.size = 1;
     cudaGraphNode_t cond_node = nullptr;
-    CHECK_CUDA(cudaGraphAddNode(&cond_node, graph, root_nodes.data(), nullptr, n_nodes, &cparams));
+    CHECK_CUDA(cudaGraphAddNode(&cond_node, graph, &prev, nullptr, 1, &cparams));
     cudaGraph_t body = cparams.conditional.phGraph_out[0];
 
     CHECK_CUDA(cudaStreamBeginCaptureToGraph(cap_st, body, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
@@ -526,36 +577,50 @@ void test_draft_pub_and_cond_flags(cudaStream_t st) {
     cudaGraphExec_t exec = nullptr;
     CHECK_CUDA(cudaGraphInstantiate(&exec, graph, 0));
 
-    // Case A: stop=0, yield=0 -> body executes (+1).
-    uint32_t z = 0, o = 1;
-    *yield_h = 0;
-    CHECK_CUDA(cudaMemcpyAsync(d_stop, &z, sizeof(uint32_t), cudaMemcpyHostToDevice, st));
-    CHECK_CUDA(cudaGraphLaunch(exec, st));
-    int32_t h_cnt = -1;
-    CHECK_CUDA(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-    CHECK_CUDA(cudaStreamSynchronize(st));
-    REQUIRE(h_cnt == 1, "cond body should run when stop==0 && yield==0");
-
-    // Case B: stop=0, yield=1 -> body skipped (stays 1).
-    *yield_h = 1;
-    CHECK_CUDA(cudaGraphLaunch(exec, st));
-    CHECK_CUDA(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-    CHECK_CUDA(cudaStreamSynchronize(st));
-    REQUIRE(h_cnt == 1, "cond body should skip when yield==1");
-
-    // Case C: stop=1, yield=0 -> body skipped (stays 1).
-    *yield_h = 0;
-    CHECK_CUDA(cudaMemcpyAsync(d_stop, &o, sizeof(uint32_t), cudaMemcpyHostToDevice, st));
-    CHECK_CUDA(cudaGraphLaunch(exec, st));
-    CHECK_CUDA(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-    CHECK_CUDA(cudaStreamSynchronize(st));
-    REQUIRE(h_cnt == 1, "cond body should skip when stop==1");
+    uint32_t epoch_ctr = 100;
+    struct Case { uint32_t stop, yield; int exp_cnt, exp_nd; };
+    const Case cases[4] = {
+        {0u, 0u, 1, 3},
+        {0u, 1u, 1, 0},
+        {1u, 0u, 1, 0},
+        {1u, 1u, 1, 0},
+    };
+    for (int ci = 0; ci < 4; ++ci) {
+        const Case& tc = cases[ci];
+        *yield_h = tc.yield;
+        CHECK_CUDA(cudaMemcpyAsync(d_stop, &tc.stop, sizeof(uint32_t), cudaMemcpyHostToDevice, st));
+        CHECK_CUDA(cudaGraphLaunch(exec, st));
+        GpuDraftPubArgs pa2{};
+        pa2.n_segs = 1;
+        pa2.epoch = ++epoch_ctr;
+        pa2.n_draft[0] = 3;
+        pa2.d_anchor = d_anchor2;
+        pa2.d_pos = d_pos2;
+        pa2.d_tokens[0] = d_toks2;
+        pa2.d_ran = d_cond_ran;
+        gpu_publish_draft_tokens(pa2, static_cast<MappedDraftPub*>(pub_d2), st);
+        int32_t h_cnt = -1;
+        CHECK_CUDA(cudaMemcpyAsync(&h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CHECK_CUDA(cudaStreamSynchronize(st));
+        REQUIRE(h_cnt == tc.exp_cnt, "cond counter mismatch");
+        REQUIRE(m_pub2->done_epoch == epoch_ctr, "cond pub epoch mismatch");
+        REQUIRE(m_pub2->n_draft[0] == tc.exp_nd, "cond pub n_draft mismatch");
+        REQUIRE(m_pub2->anchor[0] == a2 && m_pub2->pos[0] == p2, "cond pub anchor/pos mismatch");
+        if (tc.exp_nd == 3) {
+            for (int k = 0; k < 3; ++k) REQUIRE(m_pub2->tokens[k] == h_toks2[k], "cond pub tok mismatch");
+        }
+    }
 
     CHECK_CUDA(cudaGraphExecDestroy(exec));
     CHECK_CUDA(cudaGraphDestroy(graph));
     CHECK_CUDA(cudaFree(d_stop));
+    CHECK_CUDA(cudaFree(d_cond_ran));
     CHECK_CUDA(cudaFree(d_cnt));
+    CHECK_CUDA(cudaFree(d_toks2));
+    CHECK_CUDA(cudaFree(d_anchor2));
+    CHECK_CUDA(cudaFree(d_pos2));
     free_mapped_host(yf_h);
+    free_mapped_host(pub_h2);
     std::printf("PASS: test_draft_pub_and_cond_flags\n");
 #else
     std::printf("SKIP: cudaGraphCondTypeIf requires CUDART >= 12.4\n");
@@ -577,6 +642,7 @@ int main() {
     test_accept_solo_and_batch(st);
     test_penalty_ring_materialize_and_update(st);
     test_penalty_ring_rollback(st);
+    test_prepare_dflash2_meta(st);
     test_draft_pub_and_cond_flags(st);
 
     CHECK_CUDA(cudaStreamDestroy(st));

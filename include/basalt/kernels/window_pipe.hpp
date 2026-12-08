@@ -143,14 +143,23 @@ struct GpuDraftPubArgs {
     const int64_t* d_pos = nullptr;              ///< optional device [n_segs]
     const int32_t* d_tokens[kPipeMaxSegs] = {};  ///< device `[n_draft[sg]]`
     const float* d_conf[kPipeMaxSegs] = {};      ///< optional device `[n_draft[sg]]`
+    const uint32_t* d_ran = nullptr;             ///< optional device [1] (0 -> publish n_draft[sg]=0)
 };
 
 void gpu_publish_draft_tokens(const GpuDraftPubArgs& args, MappedDraftPub* m_pub, void* stream);
 
+/// Prepares DFlash2 block metadata (`d_meta_out`) from device scalars `d_next_anchor[0]` and `d_next_pos[0]`:
+/// `d_meta_out[0] = anchor`, plus if `tripled`, `d_meta_out[1 + 3*t .. 3 + 3*t] = (int32_t)(pos0 + t)` for `t < block`,
+/// else `d_meta_out[1] = (int32_t) pos0`. Capturable inside CUDA graphs (0 spills).
+void gpu_prepare_dflash2_meta(const int32_t* d_next_anchor, const int64_t* d_next_pos, int block,
+                              int32_t* d_meta_out, bool tripled, void* stream);
+
 /// Sets CUDA Graph conditional handle `cond_handle` to 1 iff `*d_any_stop == 0` AND
-/// (`m_host_yield_flag == nullptr || *m_host_yield_flag == 0`), else 0. Requires CUDART >= 12.4.
+/// (`m_host_yield_flag == nullptr || *m_host_yield_flag == 0`), else 0. If `d_cond_out != nullptr`, writes that
+/// 0/1 value to `*d_cond_out` so post-conditional `gpu_publish_draft_tokens` sees whether the body ran.
 bool gpu_set_cond_from_flags(unsigned long long cond_handle, const uint32_t* d_any_stop,
-                             const uint32_t* m_host_yield_flag, void* stream);
+                             const uint32_t* m_host_yield_flag, void* stream,
+                             uint32_t* d_cond_out = nullptr);
 
 /// Allocates/frees host-mapped zero-copy structs (`cudaHostAllocMapped | cudaHostAllocPortable`).
 bool alloc_mapped_host(size_t bytes, void** host_ptr, void** dev_ptr, std::string& err);

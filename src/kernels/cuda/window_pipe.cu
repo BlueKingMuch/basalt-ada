@@ -234,8 +234,9 @@ __global__ void __launch_bounds__(kPipeMaxSegs * 32)
 gpu_publish_draft_tokens_kernel(const GpuDraftPubArgs a, MappedDraftPub* m_pub) {
     const int sg = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
+    const bool ran = (a.d_ran == nullptr || *a.d_ran != 0u);
     if (sg < a.n_segs && m_pub != nullptr) {
-        const int nd = min(a.n_draft[sg], kPipeMaxT);
+        const int nd = ran ? min(a.n_draft[sg], kPipeMaxT) : 0;
         if (lane == 0) {
             m_pub->n_draft[sg] = nd;
             m_pub->anchor[sg] = a.d_anchor != nullptr ? a.d_anchor[sg] : a.static_anchor[sg];
@@ -256,12 +257,33 @@ gpu_publish_draft_tokens_kernel(const GpuDraftPubArgs a, MappedDraftPub* m_pub) 
     }
 }
 
+__global__ void __launch_bounds__(32)
+gpu_prepare_dflash2_meta_kernel(const int32_t* __restrict__ d_next_anchor, const int64_t* __restrict__ d_next_pos,
+                                int block, int32_t* __restrict__ d_meta_out, bool tripled) {
+    const int t = (int) threadIdx.x;
+    const int32_t p0 = (int32_t) (*d_next_pos);
+    if (t == 0) d_meta_out[0] = *d_next_anchor;
+    if (tripled) {
+        if (t < block) {
+            const int32_t pt = p0 + t;
+            d_meta_out[1 + 3 * t + 0] = pt;
+            d_meta_out[1 + 3 * t + 1] = pt;
+            d_meta_out[1 + 3 * t + 2] = pt;
+        }
+    } else {
+        if (t == 0) d_meta_out[1] = p0;
+    }
+}
+
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
 __global__ void gpu_set_cond_from_flags_kernel(unsigned long long handle, const uint32_t* d_any_stop,
-                                                 const volatile uint32_t* m_host_yield_flag) {
+                                                 const volatile uint32_t* m_host_yield_flag,
+                                                 uint32_t* d_cond_out) {
     const bool stop = d_any_stop != nullptr && *d_any_stop != 0u;
     const bool yield = m_host_yield_flag != nullptr && *m_host_yield_flag != 0u;
-    cudaGraphSetConditional((cudaGraphConditionalHandle) handle, (!stop && !yield) ? 1u : 0u);
+    const uint32_t go = (!stop && !yield) ? 1u : 0u;
+    if (d_cond_out != nullptr) *d_cond_out = go;
+    cudaGraphSetConditional((cudaGraphConditionalHandle) handle, go);
 }
 #endif
 
@@ -440,15 +462,24 @@ void gpu_publish_draft_tokens(const GpuDraftPubArgs& args, MappedDraftPub* m_pub
     check_wp("gpu_publish_draft_tokens");
 }
 
+void gpu_prepare_dflash2_meta(const int32_t* d_next_anchor, const int64_t* d_next_pos, int block,
+                              int32_t* d_meta_out, bool tripled, void* stream) {
+    if (d_next_anchor == nullptr || d_next_pos == nullptr || d_meta_out == nullptr || block < 1 || block > 32) return;
+    gpu_prepare_dflash2_meta_kernel<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+        d_next_anchor, d_next_pos, block, d_meta_out, tripled);
+    check_wp("gpu_prepare_dflash2_meta");
+}
+
 bool gpu_set_cond_from_flags(unsigned long long cond_handle, const uint32_t* d_any_stop,
-                             const uint32_t* m_host_yield_flag, void* stream) {
+                             const uint32_t* m_host_yield_flag, void* stream,
+                             uint32_t* d_cond_out) {
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12040
     gpu_set_cond_from_flags_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(
-        cond_handle, d_any_stop, reinterpret_cast<const volatile uint32_t*>(m_host_yield_flag));
+        cond_handle, d_any_stop, reinterpret_cast<const volatile uint32_t*>(m_host_yield_flag), d_cond_out);
     check_wp("gpu_set_cond_from_flags");
     return true;
 #else
-    (void) cond_handle; (void) d_any_stop; (void) m_host_yield_flag; (void) stream;
+    (void) cond_handle; (void) d_any_stop; (void) m_host_yield_flag; (void) stream; (void) d_cond_out;
     return false;
 #endif
 }

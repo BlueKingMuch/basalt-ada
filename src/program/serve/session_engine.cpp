@@ -1066,6 +1066,18 @@ public:
         auto_draft_ = auto_draft && !rt_.sfx;
         auto_draft_n_ = auto_draft_ ? auto_draft_n : 0;
     }
+    bool overlap_window_capable() const { return rt_.session().overlap_window_capable(); }
+    void rollback_speculative(int64_t target_pos, int64_t target_ids_len, bool& pen_synced) {
+        const basalt::model::Result r = rt_.session().rollback_speculative_window(target_pos, target_ids_len);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "speculative rollback failed: %s", r.message.c_str());
+        }
+        if (hist_n > 0 && pen_synced) {
+            bool exact_ok = false;
+            const basalt::model::Result pr = rt_.session().rollback_penalty_ring(target_ids_len, exact_ok);
+            if (!pr.ok() || !exact_ok) pen_synced = false;
+        }
+    }
     bool run_window(int T, int e0, int&) {
         basalt::model::DecodeRequest d;
         d.tokens = window.data();

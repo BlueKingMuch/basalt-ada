@@ -34,6 +34,7 @@ Flow Request::decode_loop(B& b) {
     b.decode_state_begin();
     d0 = Clock::now();
     b.decode_stats_begin();
+    if (!cancelled && !runtime_.halted() && !runtime_.has_pending_input()) runtime_.set_host_yield(false);
     if (cancelled) finish = "cancel";
 
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
@@ -119,7 +120,7 @@ Flow Request::decode_loop(B& b) {
         }
         bool next_auto_draft = false;
         int next_auto_n = 0;
-        if (fast_round && b.max_window() > 1) {
+        if (fast_round && b.max_window() > 1 && b.overlap_window_capable() && p + T < runtime_.o.max_context) {
             next_auto_n = drafts_ahead(T, b.max_window());
             next_auto_draft = next_auto_n > 0;
         }
@@ -278,6 +279,9 @@ Flow Request::decode_loop(B& b) {
             if (!drafted && b.draft_fatal()) return Flow::error;
         }
         if (!after_ran) after_launch();
+        if (next_auto_draft && (!will_draft || eos || grammar_dead || runtime_.halted() || !drafted)) {
+            b.rollback_speculative(p + keep, (int64_t) consumed.size(), pen_ring_synced);
+        }
         b.window_timing(T, a, from_sfx || from_grammar, round0, tw0, tw1, tw2);
         // the decode gap warnings: judge this window's gap since the last emit, and keep this slot's baselines
         rec.slot = slot_b < 0 ? 0 : slot_b;   // a plain solo GEN has no slot: the ConsoleStats mapping

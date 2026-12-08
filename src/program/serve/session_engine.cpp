@@ -1063,7 +1063,7 @@ public:
     void set_window_fast_meta(bool fast, bool use_gpu_ring, bool auto_draft, int auto_draft_n) {
         fast_path_ = fast;
         use_gpu_penalty_ring_ = use_gpu_ring;
-        auto_draft_ = auto_draft && !rt_.sfx;
+        auto_draft_ = auto_draft;
         auto_draft_n_ = auto_draft_ ? auto_draft_n : 0;
     }
     bool overlap_window_capable() const { return rt_.session().overlap_window_capable(); }
@@ -1159,7 +1159,7 @@ public:
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
         // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
-        if (rt_.sfx && ppl == nullptr && a >= e0) {
+        if (!auto_draft_ && rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
             const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
             if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&

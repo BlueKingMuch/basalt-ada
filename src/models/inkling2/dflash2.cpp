@@ -12,6 +12,8 @@
 #include "basalt/kernels/window_gemm.hpp"
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/log.hpp"
+#include "basalt/model/batch_driver.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/dspark_kernels.hpp"
@@ -21,6 +23,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -522,6 +526,8 @@ const Dflash2Weights::SharedScratch* Dflash2Weights::ensure_shared_scratch(std::
 // ---- the session's hook -----------------------------------------------------------------------------------------------
 
 Dflash2Hook::~Dflash2Hook() {
+    bk::free_mapped_host(m_pub_h_);
+    m_pub_h_ = m_pub_d_ = nullptr;
     for (cudaGraphExec_t g : g_stage_)
         if (g) cudaGraphExecDestroy(g);
     for (cudaGraphExec_t g : g_head_)
@@ -578,6 +584,10 @@ bool Dflash2Hook::init(const Dflash2Weights* w, const Geometry& g, int64_t conte
     if (ids_h_) pinned_.push_back(ids_h_);
     if (ok && cudaMallocHost((void**) &conf_h_, kDf2Block * 4) != cudaSuccess) ok = false;
     if (conf_h_) pinned_.push_back(conf_h_);
+    if (ok) {
+        std::string perr;
+        if (!bk::alloc_mapped_host(sizeof(bk::MappedDraftPub), (void**) &m_pub_h_, (void**) &m_pub_d_, perr)) ok = false;
+    }
 
     if (!ok) {
         err = "out of device memory for the DFlash 2 session";
@@ -813,8 +823,10 @@ void Dflash2Hook::stage(int k, int n, void* stream) {
                   s.tail_lse, stream, w.head_map, w.head_cols);
     dflash2_select(meta_d_, 2, s.cand, s.tail_lse, s.g, w.pred, w.succ, 1, n, d.logit_softcap, ids_d_, kDf2Block,
                    conf_d_, kDf2Block, stream, w.col_of, w.pred_all, w.succ_all);
-    cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
-    cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    if (m_pub_d_ == nullptr || n > bk::kPipeMaxT) {
+        cudaMemcpyAsync(ids_h_, ids_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+        cudaMemcpyAsync(conf_h_, conf_d_, (size_t) n * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    }
 }
 
 bool Dflash2Hook::stage_graph(int k, int n, void* stream) {
@@ -844,6 +856,8 @@ bool Dflash2Hook::stage_graph(int k, int n, void* stream) {
 model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream) {
     if (!w_) return {model::Status::NotImplemented, "inkling2: the pack has no drafter"};
     pending_ = 0;
+    pub_used_ = false;
+    draft_stream_ = nullptr;
     batch_owner_ = nullptr;
     batch_slot_ = -1;
     n = std::min(n, kDf2Drafts);
@@ -872,10 +886,25 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
                 stage(k, n, stream);
             }
         }
+        if (m_pub_d_ != nullptr && n <= bk::kPipeMaxT) {
+            bk::GpuDraftPubArgs pa{};
+            pa.n_segs = 1;
+            if (++pub_epoch_ == 0) ++pub_epoch_;
+            pa.epoch = pub_epoch_;
+            pa.d_tokens[0] = ids_d_;
+            pa.d_conf[0] = conf_d_;
+            pa.n_draft[0] = n;
+            pa.static_anchor[0] = anchor;
+            pa.static_pos[0] = pos;
+            bk::gpu_publish_draft_tokens(pa, m_pub_d_, stream);
+            if (stream != nullptr) (void) cudaStreamQuery((cudaStream_t) stream);
+            pub_used_ = true;
+        }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + e.what()};
     }
     pending_ = n;
+    draft_stream_ = stream;
     return {};
 }
 
@@ -889,18 +918,53 @@ model::Result Dflash2Hook::draft_end(int32_t* ids, float* conf, int max_n, int& 
         batch_owner_ = nullptr;
         batch_slot_ = -1;
         pending_ = 0;
+        draft_stream_ = nullptr;
         return owner->take(slot, pend, ids, conf, max_n, n);
     }
-    if (cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess)
+    const int pend = pending_;
+    pending_ = 0;
+    void* sync_st = draft_stream_ ? draft_stream_ : stream;
+    draft_stream_ = nullptr;
+    const bool use_pub = pub_used_;
+    pub_used_ = false;
+    if (use_pub && m_pub_h_ != nullptr) {
+        const uint32_t want = pub_epoch_;
+        volatile uint32_t* const ep = &m_pub_h_->done_epoch;
+        uint32_t spins = 0;
+        const auto wt0 = std::chrono::steady_clock::now();
+        while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+            basalt::platform::cpu_relax();
+            if ((++spins & 1023u) == 0) {
+                if (sync_st != nullptr) {
+                    const cudaError_t q = cudaStreamQuery((cudaStream_t) sync_st);
+                    if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                }
+                if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+            }
+        }
+        const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+        if ((__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want || san) && sync_st != nullptr) {
+            if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
+                return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const int lim = std::min(pend, max_n);
+        for (int i = 0; i < lim && m_pub_h_->tokens[i] >= 0 && m_pub_h_->tokens[i] < w_->n_vocab; ++i) {
+            ids[i] = m_pub_h_->tokens[i];
+            conf[i] = m_pub_h_->conf[i];
+            ++n;
+        }
+        return {};
+    }
+    if (cudaStreamSynchronize((cudaStream_t) sync_st) != cudaSuccess)
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
-    const int lim = std::min(pending_, max_n);
+    const int lim = std::min(pend, max_n);
     // the drafts end at the first id that is no token
     for (int i = 0; i < lim && ids_h_[i] >= 0 && ids_h_[i] < w_->n_vocab; ++i) {
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
         ++n;
     }
-    pending_ = 0;
     return {};
 }
 
@@ -1025,6 +1089,15 @@ bool Dflash2Hook::restore_cells(size_t kv_size, size_t at, int64_t positions, vo
 // ---- multi-session batched DFlash 2 commit & draft -------------------------------------------------------------------
 
 Dflash2Batch::~Dflash2Batch() {
+    for (BatchGraphEntry& e : bgraphs_) {
+        for (cudaGraphExec_t g : e.pre)
+            if (g) cudaGraphExecDestroy(g);
+        for (cudaGraphExec_t g : e.post)
+            if (g) cudaGraphExecDestroy(g);
+        if (e.head) cudaGraphExecDestroy(e.head);
+    }
+    bk::free_mapped_host(m_pub_h_);
+    m_pub_h_ = m_pub_d_ = nullptr;
     for (void* p : allocs_) cudaFree(p);
     for (void* p : pinned_) cudaFreeHost(p);
 }
@@ -1120,6 +1193,10 @@ bool Dflash2Batch::init(const Dflash2Weights* w, int max_sessions, int max_rows,
     if (ids_h_) pinned_.push_back(ids_h_);
     if (ok && cudaMallocHost((void**) &conf_h_, (size_t) S_all * kDf2Block * 4) != cudaSuccess) ok = false;
     if (conf_h_) pinned_.push_back(conf_h_);
+    if (ok) {
+        std::string perr;
+        if (!bk::alloc_mapped_host(sizeof(bk::MappedDraftPub), (void**) &m_pub_h_, (void**) &m_pub_d_, perr)) ok = false;
+    }
 
     if (!ok) {
         cudaGetLastError();
@@ -1203,6 +1280,8 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
     const Dflash2Weights& w = *w_;
     const Dflash2Geometry& d = w.geo;
     const cudaStream_t st = (cudaStream_t) stream;
+    if (st == nullptr) bgraphs_on_ = false;
+    pub_used_ = false;
     cudaMemcpyAsync(meta_d_, meta_h_, (size_t) B * 2 * sizeof(int32_t), cudaMemcpyHostToDevice, st);
 
     namespace wg = bk::wgemm;
@@ -1211,18 +1290,19 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
     };
 
     try {
-        bk::PdlScope pdl(true);
-        // a block of the anchor and as many masks as drafts are wanted: its attention sees only these rows (the drafts then
-        // differ from a whole block's); every slot's block runs in one pass, each product one launch over all its rows
         int n_max = 1;
         for (int b = 0; b < B; ++b) n_max = std::max(n_max, act_n[b]);
         const int blk = n_max + 1;
         const int R = B * blk;
-        dflash2_block_inputs_batch(w.embedding, meta_d_, w.embed_norm, w.target_eps, w.mask, blk, B, x_, st);
-        wg::norm_pack(x_, w.layer[0].attn_norm, d.rms_eps, kE, R, act_a_, xn_, st);
-        for (int l = 0; l < d.n_layers; ++l) {
+
+        auto run_pre = [&](int l) {
+            bk::PdlScope pdl(true);
             const Dflash2Layer& L = w.layer[(size_t) l];
             const float* sc = L.fp4_scale;
+            if (l == 0) {
+                dflash2_block_inputs_batch(w.embedding, meta_d_, w.embed_norm, w.target_eps, w.mask, blk, B, x_, st);
+                wg::norm_pack(x_, w.layer[0].attn_norm, d.rms_eps, kE, R, act_a_, xn_, st);
+            }
             wg::Call ca;
             ca.fmt = wg::Format::Q8;
             ca.K = kE;
@@ -1230,7 +1310,6 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             wg::gemm(ca, act_a_, R, ws_, st);
             dflash2_conv2_pack(xn_, dyn_, kDf2Dyn, L.base_a, blk, B, act_a_, z_, st);
 
-            // the window's products on Blackwell FP4 block-scaled tensor cores (W4A4), or Ada wgemm::gemm (BF16 x NVFP4)
             if (blackwell_) {
                 bp::fp4_dense::quantize(z_, R, kE, kE, a4_, gs4_, st);
                 bp::fp4_dense::product(L.wq, sc + 0, kDf2Q, kE, a4_, gs4_, R, q_, kDf2Q, false, st);
@@ -1255,19 +1334,12 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             }
             dflash2_block_qk_prep_batch(q_, kb_, vb_, L.q_norm, L.k_norm, d.rms_eps, d.rope_base, meta_d_, blk, B, qr_, kv,
                                         cap, st);
-            {   // every slot's block in one launch, split by the ring's cells as a solo block is
-                bk::GqaWindowSeg gsegs[bk::kWindowSegsMax] = {};
-                for (int c = 0; c < B; ++c) {
-                    const Dflash2Hook::Cache& cc = act[c]->cache_[(size_t) l];
-                    const int64_t p0 = act_pos[c];
-                    int64_t win = d.window;
-                    bool block_win = false;
-                    window_range(d, p0, act[c]->lo_, win, block_win);
-                    gsegs[c] = {cc.k, cc.v, p0, blk, p0 + blk, win, cc.cap, block_win};
-                }
-                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, B, att_scr_, att_cells_, attn_, st, true);
-            }
+        };
 
+        auto run_post = [&](int l) {
+            bk::PdlScope pdl(true);
+            const Dflash2Layer& L = w.layer[(size_t) l];
+            const float* sc = L.fp4_scale;
             if (blackwell_) {
                 bp::fp4_dense::quantize(attn_, R, kDf2Q, kDf2Q, a4_, gs4_, st);
                 bp::fp4_dense::product(L.wo, sc + 3, kE, kDf2Q, a4_, gs4_, R, z_, kE, false, st);
@@ -1316,39 +1388,142 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
             } else {
                 dflash2_conv2_add(z_, dyn_, kDf2Dyn, L.base_f, blk, B, x_, st);
             }
-        }
+        };
 
-        // the head over the draft rows, as many slots a pass as its kHeadDrafts rows a slot hold
-        const int head_slots = max_sessions_ * kHeadDrafts / n_max;
-        for (int s0 = 0; s0 < B; s0 += head_slots) {
-            const int cn = std::min(head_slots, B - s0);
-            const int D_rows = cn * n_max;
-            if (blackwell_ && w.head_fp4) {
-                dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, hd_, st);
-                // the head's rows (the draft vocabulary's, else every token's) screened on the FP4 block-scaled tensor cores
-                // (the rows as NVFP4 with a scale a row); the top candidates are rescored on the Q8 head by dflash2_top16
-                bp::fp4_dense::quantize(hd_, D_rows, kE, kE, head_act_, head_gs_, st);
-                bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, head_act_, head_gs_, D_rows, logits_,
-                                       w.head_rows, false, st);
-            } else {
-                dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, nullptr, st);
-                wg::gemm(head_call(w, logits_), act_a_, D_rows, ws_, st);
+        auto run_head = [&]() {
+            bk::PdlScope pdl(true);
+            const int head_slots = max_sessions_ * kHeadDrafts / n_max;
+            for (int s0 = 0; s0 < B; s0 += head_slots) {
+                const int cn = std::min(head_slots, B - s0);
+                const int D_rows = cn * n_max;
+                if (blackwell_ && w.head_fp4) {
+                    dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, hd_, st);
+                    bp::fp4_dense::quantize(hd_, D_rows, kE, kE, head_act_, head_gs_, st);
+                    bp::fp4_dense::product(w.head_fp4, w.head_fp4_scale, w.head_rows, kE, head_act_, head_gs_, D_rows, logits_,
+                                           w.head_rows, false, st);
+                } else {
+                    dflash2_norm_draft_pack(x_ + (size_t) s0 * blk * kE, w.norm, d.rms_eps, blk, cn, n_max, act_a_, hq_, nullptr, st);
+                    wg::gemm(head_call(w, logits_), act_a_, D_rows, ws_, st);
+                }
+
+                wg::Call sc_call;
+                sc_call.fmt = wg::Format::Bf16;
+                sc_call.K = kE;
+                sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, g_, kDf2Rank);
+                wg::gemm(sc_call, act_a_, D_rows, ws_, st);
+
+                dflash2_top16(logits_, w.head, w.head_planes, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_,
+                              tail_lse_, st, w.head_map, w.head_cols);
+                dflash2_select(meta_d_ + 2 * s0, 2, cand_, tail_lse_, g_, w.pred, w.succ, cn, n_max, d.logit_softcap,
+                               ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st,
+                               w.col_of, w.pred_all, w.succ_all);
             }
+        };
 
-            wg::Call sc_call;
-            sc_call.fmt = wg::Format::Bf16;
-            sc_call.K = kE;
-            sc_call.m[0] = mat(w.sel_h, kDf2Rank, nullptr, g_, kDf2Rank);
-            wg::gemm(sc_call, act_a_, D_rows, ws_, st);
-
-            dflash2_top16(logits_, w.head, w.head_planes, hq_, D_rows, w.n_vocab, w.head_rows, d.logit_softcap, top_scr_, cand_,
-                          tail_lse_, st, w.head_map, w.head_cols);
-            dflash2_select(meta_d_ + 2 * s0, 2, cand_, tail_lse_, g_, w.pred, w.succ, cn, n_max, d.logit_softcap,
-                           ids_d_ + (size_t) s0 * kDf2Block, kDf2Block, conf_d_ + (size_t) s0 * kDf2Block, kDf2Block, st,
-                           w.col_of, w.pred_all, w.succ_all);
+        BatchGraphEntry* ge = nullptr;
+        const bool cap_allowed = bgraphs_on_ && st != nullptr && !model::batch_capture_held().load(std::memory_order_relaxed);
+        if (cap_allowed) {
+            std::vector<uint64_t> key;
+            key.reserve((size_t) B + 2);
+            key.push_back((uint64_t) B);
+            key.push_back((uint64_t) n_max);
+            for (int c = 0; c < B; ++c) key.push_back((uint64_t) (uintptr_t) act[c]);
+            for (BatchGraphEntry& e : bgraphs_) {
+                if (e.key == key) { ge = &e; break; }
+            }
+            if (ge == nullptr) {
+                constexpr size_t kMaxBatchGraphs = 32;
+                if (bgraphs_.size() >= kMaxBatchGraphs) {
+                    (void) cudaStreamSynchronize(st);
+                    auto victim = std::min_element(bgraphs_.begin(), bgraphs_.end(),
+                                                   [](const BatchGraphEntry& a, const BatchGraphEntry& b) { return a.last_use < b.last_use; });
+                    for (cudaGraphExec_t g : victim->pre)
+                        if (g) cudaGraphExecDestroy(g);
+                    for (cudaGraphExec_t g : victim->post)
+                        if (g) cudaGraphExecDestroy(g);
+                    if (victim->head) cudaGraphExecDestroy(victim->head);
+                    *victim = BatchGraphEntry{};
+                    victim->key = std::move(key);
+                    ge = &*victim;
+                } else {
+                    bgraphs_.emplace_back();
+                    bgraphs_.back().key = std::move(key);
+                    ge = &bgraphs_.back();
+                }
+            }
+            ge->last_use = ++bgraph_tick_;
         }
-        cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
-        cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
+
+        auto exec_or_capture = [&](cudaGraphExec_t& gx, auto&& fn) {
+            if (!cap_allowed || ge == nullptr || !bgraphs_on_) { fn(); return; }
+            if (gx == nullptr) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    bgraphs_on_ = false;
+                    fn();
+                    return;
+                }
+                fn();
+                const cudaError_t ce = cudaStreamEndCapture(st, &graph);
+                const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&gx, graph, 0) : ce;
+                if (graph) cudaGraphDestroy(graph);
+                if (ci != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    gx = nullptr;
+                    bgraphs_on_ = false;
+                    basalt::log::warn("basalt inkling2", "dflash2: batch draft graph failed (%s); running without graphs",
+                                      cudaGetErrorString(ci));
+                    return;
+                }
+            }
+            if (cudaGraphLaunch(gx, st) != cudaSuccess) {
+                (void) cudaGetLastError();
+                bgraphs_on_ = false;
+                fn();
+            }
+        };
+
+        for (int l = 0; l < d.n_layers; ++l) {
+            cudaGraphExec_t dummy_pre = nullptr, dummy_post = nullptr;
+            exec_or_capture(ge ? ge->pre[l] : dummy_pre, [&] { run_pre(l); });
+            {   // every slot's block in one launch, split by the ring's cells as a solo block is
+                bk::GqaWindowSeg gsegs[bk::kWindowSegsMax] = {};
+                for (int c = 0; c < B; ++c) {
+                    const Dflash2Hook::Cache& cc = act[c]->cache_[(size_t) l];
+                    const int64_t p0 = act_pos[c];
+                    int64_t win = d.window;
+                    bool block_win = false;
+                    window_range(d, p0, act[c]->lo_, win, block_win);
+                    gsegs[c] = {cc.k, cc.v, p0, blk, p0 + blk, win, cc.cap, block_win};
+                }
+                bk::gqa_window_attn_segs(qr_, kDf2Heads, kDf2KvHeads, kDf2HeadDim, gsegs, B, att_scr_, att_cells_, attn_, st, true);
+            }
+            exec_or_capture(ge ? ge->post[l] : dummy_post, [&] { run_post(l); });
+        }
+
+        cudaGraphExec_t dummy_head = nullptr;
+        exec_or_capture(ge ? ge->head : dummy_head, [&] { run_head(); });
+
+        if (m_pub_d_ != nullptr && B <= bk::kPipeMaxSegs && n_max <= bk::kPipeMaxT) {
+            bk::GpuDraftPubArgs pa{};
+            pa.n_segs = B;
+            if (++pub_epoch_ == 0) ++pub_epoch_;
+            pa.epoch = pub_epoch_;
+            for (int b = 0; b < B; ++b) {
+                pa.d_tokens[b] = ids_d_ + (size_t) b * kDf2Block;
+                pa.d_conf[b] = conf_d_ + (size_t) b * kDf2Block;
+                pa.n_draft[b] = act_n[b];
+                pa.static_anchor[b] = meta_h_[2 * b];
+                pa.static_pos[b] = act_pos[b];
+            }
+            bk::gpu_publish_draft_tokens(pa, m_pub_d_, st);
+            (void) cudaStreamQuery(st);
+            pub_used_ = true;
+        } else {
+            cudaMemcpyAsync(ids_h_, ids_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(conf_h_, conf_d_, (size_t) B * kDf2Block * 4, cudaMemcpyDeviceToHost, st);
+        }
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + e.what()};
     }
@@ -1366,13 +1541,38 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
 model::Result Dflash2Batch::take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n) {
     n = 0;
     if (!synced_) {
-        if (cudaStreamSynchronize((cudaStream_t) sync_stream_) != cudaSuccess)
-            return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+        if (pub_used_ && m_pub_h_ != nullptr) {
+            const uint32_t want = pub_epoch_;
+            volatile uint32_t* const ep = &m_pub_h_->done_epoch;
+            uint32_t spins = 0;
+            const auto wt0 = std::chrono::steady_clock::now();
+            while (__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want) {
+                basalt::platform::cpu_relax();
+                if ((++spins & 1023u) == 0) {
+                    if (sync_stream_ != nullptr) {
+                        const cudaError_t q = cudaStreamQuery((cudaStream_t) sync_stream_);
+                        if (q != cudaErrorNotReady && q != cudaSuccess) break;
+                    }
+                    if (std::chrono::steady_clock::now() - wt0 > std::chrono::seconds(20)) break;
+                }
+            }
+            const bool san = std::getenv("NV_SANITIZER_INJECTION_TRANSPORT_TYPE") != nullptr;
+            if ((__atomic_load_n(ep, __ATOMIC_ACQUIRE) != want || san) && sync_stream_ != nullptr) {
+                if (cudaStreamSynchronize((cudaStream_t) sync_stream_) != cudaSuccess)
+                    return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+        } else {
+            if (cudaStreamSynchronize((cudaStream_t) sync_stream_) != cudaSuccess)
+                return {model::Status::Error, std::string("inkling2: dflash2 drafter: ") + cudaGetErrorString(cudaGetLastError())};
+        }
         synced_ = true;
     }
     const int lim = std::min(pending, max_n);
-    const int32_t* si = ids_h_ + (size_t) slot * kDf2Block;
-    const float* sc = conf_h_ + (size_t) slot * kDf2Block;
+    const int32_t* si = pub_used_ && m_pub_h_ != nullptr ? (m_pub_h_->tokens + (size_t) slot * bk::kPipeMaxT)
+                                                          : (ids_h_ + (size_t) slot * kDf2Block);
+    const float* sc = pub_used_ && m_pub_h_ != nullptr ? (m_pub_h_->conf + (size_t) slot * bk::kPipeMaxT)
+                                                        : (conf_h_ + (size_t) slot * kDf2Block);
     // the drafts end at the first id that is no token
     for (int i = 0; i < lim && si[i] >= 0 && si[i] < w_->n_vocab; ++i) {
         ids[i] = si[i];

@@ -17,6 +17,7 @@
 #include "basalt/core/elastic_array.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/window_gemm.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/models/inkling2/dflash2_kernels.hpp"
 #include "basalt/models/inkling2/kernels.hpp"
@@ -176,6 +177,11 @@ private:
     cudaGraphExec_t g_stage_[kDf2MaxLayers] = {};
     cudaGraphExec_t g_head_[kDf2Block] = {};
     bool graphs_ = true;
+    basalt::kernels::MappedDraftPub* m_pub_h_ = nullptr;
+    basalt::kernels::MappedDraftPub* m_pub_d_ = nullptr;
+    uint32_t pub_epoch_ = 0;
+    bool pub_used_ = false;
+    void* draft_stream_ = nullptr;
 
     int64_t lo_ = 0, hi_ = 0;
     int pending_ = 0;
@@ -220,6 +226,20 @@ private:
     int32_t *cand_ = nullptr, *meta_d_ = nullptr, *meta_h_ = nullptr;
     int32_t *ids_d_ = nullptr, *ids_h_ = nullptr;
     float *conf_d_ = nullptr, *conf_h_ = nullptr;
+    basalt::kernels::MappedDraftPub* m_pub_h_ = nullptr;
+    basalt::kernels::MappedDraftPub* m_pub_d_ = nullptr;
+    uint32_t pub_epoch_ = 0;
+    bool pub_used_ = false;
+    struct BatchGraphEntry {
+        std::vector<uint64_t> key;
+        uint64_t last_use = 0;
+        cudaGraphExec_t pre[kDf2MaxLayers] = {};
+        cudaGraphExec_t post[kDf2MaxLayers] = {};
+        cudaGraphExec_t head = nullptr;
+    };
+    std::vector<BatchGraphEntry> bgraphs_;
+    uint64_t bgraph_tick_ = 0;
+    bool bgraphs_on_ = true;
     void* sync_stream_ = nullptr;
     bool synced_ = true;
     bool blackwell_ = false;                        // Blackwell (major == 12) uses fp4_dense; Ada uses wgemm::gemm

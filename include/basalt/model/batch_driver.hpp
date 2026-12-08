@@ -177,7 +177,7 @@ public:
         cudaError_t synced = cudaSuccess;
         {
             core::window_clock::Timer t(core::window_clock::Part::gpu_wait);   // the window's one sync
-            synced = cudaStreamSynchronize(st);
+            if (!batch_wait(v, st, synced)) synced = cudaStreamSynchronize(st);
         }
         end.open = false;
         if (!batch_end(synced) || synced != cudaSuccess)
@@ -319,6 +319,11 @@ protected:
     virtual bool batch_key_per_seg() const { return true; }
     /// False when batch_forward's launches do not bake any session pointers (every session address read from device memory).
     virtual bool batch_key_sessions() const { return true; }
+    virtual bool batch_wait(const BatchView& v, cudaStream_t st, cudaError_t& synced) {
+        (void) v;
+        synced = cudaStreamSynchronize(st);
+        return true;
+    }
     /// False while this session holds state its batch path does not cover: the batch's windows run in turn.
     virtual bool batch_ready() const { return true; }
     /// On session i, queued on v.stream: segment i's head rows into its own logits (what row_logprobs, copy_logits and

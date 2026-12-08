@@ -1856,6 +1856,7 @@ bool launch_q5_k_tiled(const void* weights, const void* x_q8_1, float* y, int n_
     return true;
 }
 
+inline bool q80_mma_ok(int n_in, int n_out, int ncols);
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s);
 
 // Shared dynamic-SMEM opt-in + per-(device, 4KB bucket) occupancy cache for persistent 1-wave kernels.
@@ -2031,6 +2032,11 @@ bool launch_q80_wave(const void* weights, const void* x_q8_1, float* y, int n_in
     const auto* w = static_cast<const Q80Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const int nb = n_in / Q8K;
+    if constexpr (NCOLS <= 6) {
+        if (nb == 16) return launch_q80_wave_impl<NCOLS, 16>(w, x, y, n_in, n_out, smem, s);
+        if (nb == 20) return launch_q80_wave_impl<NCOLS, 20>(w, x, y, n_in, n_out, smem, s);
+        if (nb == 80) return launch_q80_wave_impl<NCOLS, 80>(w, x, y, n_in, n_out, smem, s);
+    }
     if (nb == 40) return launch_q80_wave_impl<NCOLS, 40>(w, x, y, n_in, n_out, smem, s);
     if (nb == 160) return launch_q80_wave_impl<NCOLS, 160>(w, x, y, n_in, n_out, smem, s);
     if (nb == 256) return launch_q80_wave_impl<NCOLS, 256>(w, x, y, n_in, n_out, smem, s);
@@ -2068,7 +2074,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 4) {
-        if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
+        if (launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
         if (launch_q80_wave<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
     if (n_in / F::DIV < F::BPI) {
@@ -2517,10 +2523,16 @@ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block*
                      n_in, p.n_out, sub, p.bx);
 }
 
+inline bool q80_mma_ok(int n_in, int n_out, int ncols) {
+    if (mmvq_mma_sms() == 0 || ncols < 4 || ncols > 65535 * kMvMaxCols) return false;
+    if (n_out >= 65536 || (n_in < 1024 && n_out >= 2048)) return true;
+    return ncols >= 7;
+}
+
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
-    // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
-    // columns, where 16-row blocks at two a SM hide less latency)
-    if (mmvq_mma_sms() == 0 || ncols > MAX_NCOLS || ncols < (n_out >= 65536 ? 4 : 7)) return false;
+    // a head-sized product (many blocks of 16 rows) or short-K wide projection from 4 columns, others from 7 (narrow
+    // dense products lose at 4-6 columns, where 16-row blocks at two a SM hide less latency)
+    if (!q80_mma_ok(n_in, n_out, ncols)) return false;
     const unsigned gy = unsigned((ncols + kMvMaxCols - 1) / kMvMaxCols);
     launch_pdl(native_q80_mma_kernel, dim3(unsigned((n_out + 15) / 16), gy), dim3(256), 0, s,
                static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols);
@@ -2991,11 +3003,11 @@ void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int 
         validate_pointer(seg.x[i]);
         validate_pointer(seg.y[i]);
         if (seg.n_out[i] <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
-        const bool m = ncols >= 4 && ncols <= MAX_NCOLS && mmvq_mma_sms() != 0 && ncols >= (seg.n_out[i] >= 65536 ? 4 : 7);
+        const bool m = ncols <= MAX_NCOLS && q80_mma_ok(n_in, seg.n_out[i], ncols);
         if (i == 0) mma = m;
         else if (m != mma) return separate();
     }
-    if (n_in / 32 < BPI || (ncols > 1 && !g_multi_exact)) return separate();
+    if ((!mma && n_in / 32 < BPI) || (ncols > 1 && !g_multi_exact)) return separate();
     const int rows_a_block = mma ? 16 : 1;
     SegArgs a{};
     int end = 0;
@@ -4013,6 +4025,16 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     if (tiled) {
         const size_t xrow = native_q8_1_bytes(n_in, 1);
         int c0 = 0;
+        if (ggml_type == 8 && g_multi_exact && n_in > 0 && n_in % 32 == 0 && n_out > 0) {
+            validate_pointer(weights);
+            validate_pointer(x_q8_1);
+            validate_pointer(y);
+            validate_stream(stream);
+            if (launch_q80_mma(weights, x_q8_1, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream))) {
+                launch_check();
+                return;
+            }
+        }
         if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
             const int tiles = ncols / MAX_NCOLS;
             const auto* w = static_cast<const Q6KBlock*>(weights);

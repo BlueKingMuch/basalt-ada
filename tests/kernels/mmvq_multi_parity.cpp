@@ -664,6 +664,38 @@ void bench_q80(cudaStream_t s) {
                     wbytes / us[0] / 1e3, us[1], wbytes / 1e6);
         cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(dy);
     }
+    {
+        constexpr int N_IN = 640, N_OUT = 2560, MAX_TB = 36;
+        const std::size_t wbytes = k::native_mmvq_weight_bytes(8, N_IN, N_OUT);
+        const std::size_t stride = (wbytes + 255) / 256 * 256;
+        const int copies = std::max<int>(2, (int) ((256u << 20) / stride));
+        uint8_t *dw = nullptr, *dq = nullptr;
+        float *dx = nullptr, *dy = nullptr;
+        if (ck(cudaMalloc(&dw, stride * copies), "malloc") &&
+            ck(cudaMalloc(&dq, k::native_q8_1_bytes(N_IN, MAX_TB)), "malloc") &&
+            ck(cudaMalloc(&dx, (std::size_t) N_IN * MAX_TB * 4), "malloc") &&
+            ck(cudaMalloc(&dy, (std::size_t) N_OUT * MAX_TB * 4), "malloc")) {
+            cudaMemset(dw, 0x11, stride * copies);
+            cudaMemset(dx, 0, (std::size_t) N_IN * MAX_TB * 4);
+            k::quantize_q8_1_rows(dx, MAX_TB, N_IN, dq, s);
+            std::printf("\n=== --bench: Q8_0 640 -> 2560 multi-column (weights cycled past L2) ===\n");
+            for (int T : {2, 3, 4, 6, 7, 8, 9, 12, 36}) {
+                for (int r = 0; r < copies; ++r) k::native_mmvq(8, dw + stride * r, dq, dy, N_IN, N_OUT, T, s);
+                const int N = copies * 2;
+                cudaEventRecord(e0, s);
+                for (int r = 0; r < N; ++r)
+                    k::native_mmvq(8, dw + stride * (r % copies), dq, dy, N_IN, N_OUT, T, s);
+                cudaEventRecord(e1, s);
+                cudaEventSynchronize(e1);
+                float ms = 0;
+                cudaEventElapsedTime(&ms, e0, e1);
+                const double us = 1000.0 * ms / N;
+                std::printf("  640 ->  2560 T=%2d: %7.2f us  %6.0f GB/s (%.2f MB)\n", T, us, wbytes / us / 1e3,
+                            wbytes / 1e6);
+            }
+            cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(dy);
+        }
+    }
     cudaEventDestroy(e0);
     cudaEventDestroy(e1);
 }
@@ -677,10 +709,13 @@ int q80_wave_section(cudaStream_t s) {
         {"Q8_0 15360", 8, 15360, 5120, 32, 34, {0, -1}},
         {"Q8_0 1280", 8, 1280, 32768, 32, 34, {0, -1}},
         {"Q8_0 5120", 8, 5120, 2304, 32, 34, {0, -1}},
+        {"Q8_0 640", 8, 640, 2560, 32, 34, {0, -1}},
+        {"Q8_0 512", 8, 512, 2048, 32, 34, {0, -1}},
     };
     int bad = 0;
     for (const Case& c : wave_cases) {
-        for (int T : {4, 5, 6, 7, 8}) {
+        for (int T : {2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 36}) {
+            if (c.n_in >= 1280 && (T < 4 || T > 8)) continue;
             long long nf = 0, dfin = 0;
             bool ran = false;
             const long long diff = compare(c, T, s, nf, dfin, ran);

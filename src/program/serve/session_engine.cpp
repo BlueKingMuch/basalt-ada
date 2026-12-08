@@ -123,11 +123,13 @@ public:
     }
     int init_after_input() override {
         if (!reserve_checkpoints()) return 1;
-        for (auto& s : sessions_)
+        for (auto& s : sessions_) {
             if (const basalt::model::Result r = s->prepare(); !r.ok()) {
                 basalt::log::error("basalt serve", "%s", r.message.c_str());
                 return 1;
             }
+            s->set_host_yield_flag(host_yield_dev(), host_yield_host());
+        }
         start_guard();
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", basalt::vision::video_line().c_str());
@@ -1048,6 +1050,22 @@ public:
     }
     void upload_history(int) {}
     void mark_before_run() {}
+    bool gpu_penalty_ring_capable() const { return rt_.session().gpu_penalty_ring_capable(); }
+    bool sync_penalty_ring(const int32_t* toks, int64_t n_toks) {
+        const basalt::model::Result r = rt_.session().sync_penalty_ring(toks, n_toks);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve", "GPU penalty ring seed failed (%s); falling back to host rows",
+                              r.message.c_str());
+            return false;
+        }
+        return true;
+    }
+    void set_window_fast_meta(bool fast, bool use_gpu_ring, bool auto_draft, int auto_draft_n) {
+        fast_path_ = fast;
+        use_gpu_penalty_ring_ = use_gpu_ring;
+        auto_draft_ = auto_draft && !rt_.sfx;
+        auto_draft_n_ = auto_draft_ ? auto_draft_n : 0;
+    }
     bool run_window(int T, int e0, int&) {
         basalt::model::DecodeRequest d;
         d.tokens = window.data();
@@ -1058,8 +1076,15 @@ public:
         if (tail_only) d.next_token = &outv[(size_t) e0];
         else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
         d.sampling = &req_sp;
-        d.history = hist_n > 0 ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
+        d.history = hist_n > 0 && !use_gpu_penalty_ring_ ? history_.data() + (tail_only ? (size_t) e0 * hist_n : 0) : nullptr;
         d.history_len = hist_n;
+        d.use_gpu_penalty_ring = use_gpu_penalty_ring_;
+        d.fast_path = fast_path_;
+        d.auto_draft = auto_draft_;
+        d.auto_draft_n = auto_draft_n_;
+        d.eos_ids = runtime_.o.eos_ids.data();
+        d.n_eos = (int) std::min<size_t>(runtime_.o.eos_ids.size(), basalt::kernels::kPipeMaxEos);
+        d.rem_tokens = std::max<int64_t>(1, max_new - produced_n);
         req_sp.counter = draws_;
         tree_acc_ = -1;
         if (T > 1 && !tail_only && own_drafts_ && !grammar_mutated_ && ppl == nullptr) d.tree_accepted = &tree_acc_;
@@ -1309,6 +1334,10 @@ private:
     uint64_t draws_ = 0;
     bool own_drafts_ = false;
     bool hybrid_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
+    bool fast_path_ = false;
+    bool use_gpu_penalty_ring_ = false;
+    bool auto_draft_ = false;
+    int auto_draft_n_ = 0;
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
@@ -1385,6 +1414,7 @@ bool SessionRuntime::swap_in(int b) {
     if (std::string e; r.ok() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e)) r = {basalt::model::Status::Error, e};
     if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
     if (r.ok() && (int64_t) sl.ids.size() >= sl.p) r = s.set_history(sl.ids.data(), sl.p);
+    sl.pen_ring_synced = false;
     if (!r.ok()) {
         basalt::log::warn("basalt serve", "KV pool: slot %d could not resume (%s)", b, r.message.c_str());
         return false;

@@ -15,6 +15,9 @@ Runtime::~Runtime() {
     if (!basalt::core::gpu_left_running().load()) {
         solo_out = nullptr;
         ckd_finish();
+        basalt::kernels::free_mapped_host(host_yield_h_);
+        host_yield_h_ = nullptr;
+        host_yield_d_ = nullptr;
     }
     if (basalt::core::trace::Recorder::get().running()) basalt::core::trace::Recorder::get().stop();
 }

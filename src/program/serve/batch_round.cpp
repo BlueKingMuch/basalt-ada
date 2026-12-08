@@ -78,6 +78,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.d.n_tokens = w.T;
         w.d.pos = sl.p;
         w.d.next_token = &w.out[(size_t) w.T - 1];
+        sl.pen_ring_synced = false;
         return;
     }
     const int own_limit = s.window_limit(sl.p);
@@ -143,10 +144,33 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     if (T > 1 && !w.from_sfx && !w.from_grammar) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
     w.d.drawn_drafts = !w.from_sfx && !grammar_added && T > 1;
+    const bool fast = !(sl.guard && sl.guard->on()) && sl.lp_top < 0 && !w.from_sfx && !w.from_grammar && !is_tree && !w.reading;
+    w.d.fast_path = fast;
+    w.d.eos_ids = o.eos_ids.data();
+    w.d.n_eos = (int) std::min<size_t>(o.eos_ids.size(), basalt::kernels::kPipeMaxEos);
+    w.d.rem_tokens = std::max<int64_t>(1, std::min<int64_t>(sl.max_new - sl.produced, (slot_context(b) - 1) - sl.p));
+    if (fast && !sl.sfx && s.max_window() > 1) {
+        const int want = drafts_ahead(T, s.max_window());
+        w.d.auto_draft = want > 0;
+        w.d.auto_draft_n = want;
+    }
     if (sl.pen_n > 0) {
-        w.history.resize((size_t) T * sl.pen_n);
-        basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
-        w.d.history = w.history.data();
+        bool use_gpu_ring = false;
+        if (fast && sl.pen_n <= basalt::kernels::kPenaltyRingCap && s.gpu_penalty_ring_capable()) {
+            if (!sl.pen_ring_synced)
+                sl.pen_ring_synced = s.sync_penalty_ring(sl.ids.data(), (int64_t) sl.ids.size()).ok();
+            use_gpu_ring = sl.pen_ring_synced;
+        } else {
+            sl.pen_ring_synced = false;
+        }
+        w.d.use_gpu_penalty_ring = use_gpu_ring;
+        if (!use_gpu_ring) {
+            w.history.resize((size_t) T * sl.pen_n);
+            basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
+            w.d.history = w.history.data();
+        } else {
+            w.d.history = nullptr;
+        }
         w.d.history_len = sl.pen_n;
     }
     sp.counter = (uint64_t) (sl.drawn0 + sl.produced);
@@ -209,6 +233,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     int a = 0;
     if (w.tree_acc >= 0) a = w.tree_acc;
     else while (a < T - 1 && win_[(size_t) a + 1] == out_[(size_t) a]) ++a;
+    if (w.tree_acc >= 0 || (sl.guard != nullptr && sl.guard->on())) sl.pen_ring_synced = false;
     const int64_t ctx = slot_context(b);
     int emit_a = a;   // last row whose pick is emitted (-1 if grammar hits a dead end on row 0)
     if (sl.guard != nullptr && sl.guard->on()) {
@@ -1109,6 +1134,18 @@ bool Runtime::batch_round() {
         for (const size_t i : group) group_rows += rows[i];
         const Clock::time_point tw0 = Clock::now();
         Clock::time_point tw1;   // set inside the Owner block below: the per-slot loop after it reads it
+        for (size_t gi = 0; gi < group.size(); ++gi) {
+            const size_t i = group[gi];
+            const int mw = ss[gi]->max_window();
+            if (mw > 1 && wins[i].d.fast_path && !bs[(size_t) act[i]].sfx) {
+                int want = drafts_ahead(wins[i].T, mw);
+                if (own_win) want = std::min(want, std::max(0, row_cap - n_act));
+                else if (confident && want > 0) want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
+                else want = std::min(want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
+                wins[i].d.auto_draft = want > 0;
+                wins[i].d.auto_draft_n = want;
+            }
+        }
         {
             const basalt::core::window_clock::Owner owner;   // this thread owns the group's window: its timers fill the parts
             {
@@ -1181,8 +1218,7 @@ bool Runtime::batch_round() {
         struct Resume {
             ~Resume() { basalt::model::beside_yield().store(false, std::memory_order_release); }
         } resume;
-        // the tokens go out while the drafter runs (a model whose drafts are read lazily leaves it running to here)
-        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+        // start the next window's drafter first, then emit tokens in the GPU drafter's shadow
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
@@ -1192,6 +1228,7 @@ bool Runtime::batch_round() {
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
+        for (const size_t i : group) slot_window_emit(act[i], wins[i]);
         stats_lookups_end();
         for (const size_t i : group)
             if (!slot_window_end(act[i], wins[i])) return false;

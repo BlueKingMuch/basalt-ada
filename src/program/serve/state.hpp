@@ -16,6 +16,7 @@
 #include "basalt/core/progress.hpp"
 #include "basalt/core/trace_recorder.hpp"
 #include "basalt/kernels/sampler.hpp"
+#include "basalt/kernels/window_pipe.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/platform/file.hpp"
@@ -334,6 +335,18 @@ public:
     void prompt_command(const std::string& line);
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
+    uint32_t* host_yield_h_{};   ///< host-mapped cooperative yield flag (1 = new command/stop arrived)
+    uint32_t* host_yield_d_{};   ///< device-alias pointer for host_yield_h_
+    const uint32_t* host_yield_dev() const { return host_yield_d_; }
+    const uint32_t* host_yield_host() const { return host_yield_h_; }
+    void set_host_yield(bool v) {
+        if (host_yield_h_ != nullptr)
+            std::atomic_ref<uint32_t>(*host_yield_h_).store(v ? 1u : 0u, std::memory_order_release);
+    }
+    bool has_pending_input() {
+        std::lock_guard<std::mutex> lk(in_mu);
+        return !in_lines.empty() || in_eof;
+    }
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
@@ -388,6 +401,7 @@ public:
         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
+        bool pen_ring_synced = false;  ///< true while session GPU penalty ring matches sl.ids
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
         // the request's part before the slot, for the summary line its end prints (as a solo request's): the prompt clause,

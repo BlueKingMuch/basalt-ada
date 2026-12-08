@@ -45,6 +45,7 @@ Flow Request::decode_loop(B& b) {
     bool armed = false;
     basalt::core::WindowParts wp0{}, wp1{};
     WindowRecord rec;
+    bool pen_ring_synced = false;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
@@ -96,14 +97,33 @@ Flow Request::decode_loop(B& b) {
         const double kv_ms = std::chrono::duration<double, std::milli>(Clock::now() - kv0).count();
         if (room_verdict == 1) break;
         if (room_verdict == 2) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }
+        const bool fast_round = kSpec && e0 == 0 && (gguard == nullptr || !gguard->on()) && req_logprobs < 0 &&
+                                ppl == nullptr && !from_sfx && !from_grammar && !b.is_tree_draft() && !b.window_held();
+        bool use_gpu_ring = false;
         if (hist_n > 0) {
-            // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
-            // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
-            // what plain decode would have counted there
-            basalt::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
-                                          hist_n, b.history_stage());
-            b.upload_history(T);
+            if (fast_round && hist_n <= basalt::kernels::kPenaltyRingCap && b.gpu_penalty_ring_capable()) {
+                if (!pen_ring_synced)
+                    pen_ring_synced = b.sync_penalty_ring(consumed.data(), (int64_t) consumed.size());
+                use_gpu_ring = pen_ring_synced;
+            } else {
+                pen_ring_synced = false;
+            }
+            if (!use_gpu_ring) {
+                // the tails the penalties count over, one per row: the tokens the state has consumed, the fed-back
+                // head `x` (it joins `consumed` only after this window commits), then the drafts before that row -
+                // what plain decode would have counted there
+                basalt::kernels::penalty_rows(consumed.data(), (int64_t) consumed.size(), window.data(), T,
+                                              hist_n, b.history_stage());
+                b.upload_history(T);
+            }
         }
+        bool next_auto_draft = false;
+        int next_auto_n = 0;
+        if (fast_round && b.max_window() > 1) {
+            next_auto_n = drafts_ahead(T, b.max_window());
+            next_auto_draft = next_auto_n > 0;
+        }
+        b.set_window_fast_meta(fast_round, use_gpu_ring, next_auto_draft, next_auto_n);
         b.mark_before_run();
         runtime_.stats_lookups_begin();
         typename B::TierStep tier(b);
@@ -123,6 +143,7 @@ Flow Request::decode_loop(B& b) {
         bool held_run = false;
         if constexpr (kSpec) held_run = b.take_held(T);
         if (!ran || b.window_failed()) {
+            pen_ring_synced = false;
             std::printf("ERR %s\n", b.window_error());
             return b.window_refused() ? Flow::next : Flow::error;   // refused: the session holds what it held, the engine serves on
         }

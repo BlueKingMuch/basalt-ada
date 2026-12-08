@@ -242,6 +242,21 @@ int Runtime::init_protocol() {
     gent_seq = 0;
     stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running
+    if (host_yield_h_ == nullptr) {
+        std::string yerr;
+        void* yh = nullptr;
+        void* yd = nullptr;
+        if (basalt::kernels::alloc_mapped_host(sizeof(uint32_t), &yh, &yd, yerr)) {
+            host_yield_h_ = static_cast<uint32_t*>(yh);
+            host_yield_d_ = static_cast<uint32_t*>(yd);
+            *host_yield_h_ = 0;
+        } else {
+            basalt::log::warn("basalt serve", "mapped host yield flag allocation failed (%s); Stage 2 overlap disabled",
+                              yerr.c_str());
+        }
+    } else {
+        set_host_yield(false);
+    }
 
     in_eof = false;
     // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
@@ -375,7 +390,7 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "STOP") { stop_req.store(true); set_host_yield(true); continue; }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.
@@ -413,12 +428,16 @@ int Runtime::init_protocol() {
                     break;
                 }
             }
+            if (l == "QUIT" || l.rfind("BSTOP ", 0) == 0 || l.rfind("BGEN", 0) == 0 ||
+                l.rfind("GEN", 0) == 0 || l.rfind("SGEN", 0) == 0)
+                set_host_yield(true);
             std::lock_guard<std::mutex> lk(in_mu);
             in_lines.push_back(l);
             in_cv.notify_one();
         }
         stdin_lost.store(true);
         stop_req.store(true);
+        set_host_yield(true);
         std::lock_guard<std::mutex> lk(in_mu);
         in_eof = true;
         in_cv.notify_one();

@@ -298,7 +298,7 @@ bool GpuAcceptOut::alloc(std::string& err) {
         err = std::string("window_pipe: alloc GpuAcceptOut: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    if (cudaMemset(d_alloc, 0, bytes) != cudaSuccess) {
+    if (cudaMemset(d_alloc, 0, bytes) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
         err = std::string("window_pipe: zero GpuAcceptOut: ") + cudaGetErrorString(cudaGetLastError());
         free();
         return false;
@@ -335,7 +335,7 @@ bool GpuPenaltyRing::alloc(std::string& err) {
         err = std::string("window_pipe: alloc GpuPenaltyRing: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
-    if (cudaMemset(d_alloc, 0, total) != cudaSuccess) {
+    if (cudaMemset(d_alloc, 0, total) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
         err = std::string("window_pipe: zero GpuPenaltyRing: ") + cudaGetErrorString(cudaGetLastError());
         free();
         return false;

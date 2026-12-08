@@ -905,15 +905,20 @@ void Gemm::warm_ple_products(int64_t rows) {
     cudaGetDevice(&dev);
     if (rows <= 0) return;
     const int64_t E = basalt::kernels::ple_n_embd(), HD = basalt::kernels::ple_hc_dim();
+    const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2,
+                 yb = (size_t) rows * std::max(HD, E) * 4, wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < wb + xb + yb + wsb + (768ull << 20)) {
+        (void) cudaGetLastError();
+        return;
+    }
     std::lock_guard<std::mutex> lk(mu);
     if (!done.insert({dev, rows}).second) return;
-    pending.push_back(std::async(std::launch::async, [dev, rows, E, HD] {
+    pending.push_back(std::async(std::launch::async, [dev, rows, E, HD, wb, xb, yb, wsb] {
         cudaSetDevice(dev);
         cublasHandle_t h = nullptr;
         cudaStream_t st = nullptr;
         uint8_t* tmp = nullptr;
-        const size_t wb = (size_t) std::max(HD, E) * E * 2, xb = (size_t) rows * E * 2, yb = (size_t) rows * std::max(HD, E) * 4,
-                     wsb = 32u << 20;   // the prompt path's cuBLAS workspace (GEMM_WS)
         if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
             cudaMalloc((void**) &tmp, wb + xb + yb + wsb) == cudaSuccess) {
             void *W = tmp, *X = tmp + wb, *ws = tmp + wb + xb + yb;

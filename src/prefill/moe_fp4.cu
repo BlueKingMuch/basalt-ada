@@ -1782,6 +1782,12 @@ void run_batch(const Batch& b, void* stream) {
 }
 
 void warm() {
+    int dev = 0, major = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || major < 10) {
+        (void) cudaGetLastError();
+        return;
+    }
     cudaFuncAttributes a;
     (void) cudaFuncGetAttributes(&a, rebase_kernel);
     (void) cudaGetLastError();

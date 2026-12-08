@@ -127,4 +127,7 @@ void dflash2_select(const int32_t* meta, int meta_stride, const int32_t* cand, c
 /// Copies `n_words` 32-bit words on SMs (`dst` and/or `src` may be mapped host memory) without using the DMA Copy Engine.
 void dflash2_copy_words(void* dst, const void* src, int n_words, void* stream);
 
+/// Computes the FP32 mean across `hc` mHC residual streams in `R` (`[rows][hc][width]`) and writes to `dst` (`[rows][dst_ld]`).
+void dflash2_tap_mean_f32(const float* R, int hc, int rows, int width, float* dst, int64_t dst_ld, void* stream);
+
 }  // namespace basalt::models::qwen4exp

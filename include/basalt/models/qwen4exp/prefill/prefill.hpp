@@ -83,11 +83,12 @@ public:
     void set_run_chunk(int64_t tokens) { run_chunk_ = tokens; }
     /// The block drafter's taps: when a chunk completes layer l (one of `layers`, slot k), the mean of the streams of its
     /// last min(T, rows) rows goes to taps + r * ld + k * n_embd (r from 0); on_chunk reads them.  Null: none.
-    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers) {
+    void set_dflash2_taps(float* taps, int64_t ld, int64_t rows, std::vector<int> layers, bool tap_mean = false) {
         df_taps_ = taps;
         df_ld_ = ld;
         df_rows_ = rows;
         df_layers_ = std::move(layers);
+        df_tap_mean_ = tap_mean;
     }
     /// The rows of a chunk of T the taps hold (its last ones).
     int64_t dflash2_tap_rows(int64_t T) const { return df_taps_ != nullptr ? std::min(T, df_rows_) : 0; }
@@ -235,6 +236,7 @@ private:
     float* df_taps_ = nullptr;   ///< set_dflash2_taps
     int64_t df_ld_ = 0, df_rows_ = 0;
     std::vector<int> df_layers_;
+    bool df_tap_mean_ = false;
     uint16_t* df2_tap_bf16_ = nullptr;   ///< legacy inert stub for run.cpp guard
     int64_t df2_tap_cap_ = 0;
     int64_t df2_keep0_ = 0;

@@ -179,8 +179,9 @@ int QfnEngine::init_verify() {
         return 1;
     }
     if (df_on) {   // the windows and the prompt chunks write the block drafter's taps
-        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets);
-        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows, dflash2.config().targets);
+        ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets, dflash2.config().tap_mean);
+        sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows,
+                            dflash2.config().targets, dflash2.config().tap_mean);
     }
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());

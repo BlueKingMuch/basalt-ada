@@ -15,6 +15,7 @@
 #include "basalt/models/qwen4exp/kernels/mid_chain.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -245,12 +246,18 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
     }
     stamp(l, 1);
-    // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows), what the drafter was
-    // trained on
+    // the block drafter's taps of layer l - 1: layer l's block input (the hc read's mixed rows, or unweighted mean across
+    // the mHC streams for legacy BSLTDF2 sidecars such as Qwen3.8-Flash-Next)
     for (size_t k = 0; k < v_.df_layers_.size() && v_.df_taps_ != nullptr; ++k)
-        if (v_.df_layers_[k] + 1 == l)
-            cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_, (size_t) N * sizeof(float),
-                              (size_t) N * sizeof(float), (size_t) n, cudaMemcpyDeviceToDevice, cs);
+        if (v_.df_layers_[k] + 1 == l) {
+            if (v_.df_tap_mean_)
+                basalt::models::qwen4exp::dflash2_tap_mean_f32(Rt(0), (int) HC, n, (int) N, v_.df_taps_ + k * N,
+                                                               v_.df_ld_, cs);
+            else
+                cudaMemcpy2DAsync(v_.df_taps_ + k * N, (size_t) v_.df_ld_ * sizeof(float), v_.mixed_,
+                                  (size_t) N * sizeof(float), (size_t) N * sizeof(float), (size_t) n,
+                                  cudaMemcpyDeviceToDevice, cs);
+        }
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
         const int64_t r = l - v_.lb_;

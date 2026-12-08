@@ -1161,4 +1161,31 @@ void dflash2_copy_words(void* dst, const void* src, int n_words, void* stream) {
     check("copy_words");
 }
 
+namespace {
+__global__ void __launch_bounds__(256) tap_mean_f32_kernel(const float* __restrict__ R, int hc, int width,
+                                                           float* __restrict__ dst, int64_t dst_ld) {
+    const int r = (int) blockIdx.x;
+    const int col = (int) blockIdx.y * 256 + (int) threadIdx.x;
+    if (col >= width) return;
+    const float* base = R + ((int64_t) r * hc) * width + col;
+    float s = 0.0f;
+    if (hc == 4) {
+        s = 0.25f * ((base[0] + base[width]) + (base[2 * width] + base[3 * width]));
+    } else {
+        for (int c = 0; c < hc; ++c) s += base[(int64_t) c * width];
+        s /= (float) hc;
+    }
+    dst[(int64_t) r * dst_ld + col] = s;
+}
+}  // namespace
+
+void dflash2_tap_mean_f32(const float* R, int hc, int rows, int width, float* dst, int64_t dst_ld, void* stream) {
+    if (rows <= 0 || width <= 0 || hc <= 0) return;
+    const unsigned gy = (unsigned) ((width + 255) / 256);
+    launch_pdl(tap_mean_f32_kernel, dim3((unsigned) rows, gy), dim3(256), 0, (cudaStream_t) stream,
+               R, hc, width, dst, dst_ld);
+    if (!stream) cudaDeviceSynchronize();
+    check("tap_mean_f32");
+}
+
 }  // namespace basalt::models::qwen4exp

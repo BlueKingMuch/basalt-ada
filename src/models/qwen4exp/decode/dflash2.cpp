@@ -136,6 +136,14 @@ bool parse_bsltdf2(const FileRange& section, const ModelGeometry& g, Dflash2Conf
     if (const Json* jc = root.get("is_causal"); jc != nullptr && jc->type == Json::Type::Bool) c.causal = jc->b;
     else if (const Json* jc2 = root.get("causal"); jc2 != nullptr && jc2->type == Json::Type::Bool) c.causal = jc2->b;
     else c.causal = false;
+    // BSLTDF2 sidecars for Qwen3.8-Flash-Next (arch="qwen3_5_moe") were trained on the unweighted mean across the
+    // mHC residual streams R[0..hc-1] rather than the weighted mHC read mix.
+    const Json* jarch = root.get("arch");
+    c.tap_mean = (jarch != nullptr && jarch->type == Json::Type::String && jarch->s == "qwen3_5_moe");
+    if (const char* env_tm = std::getenv("BASALT_DFLASH2_TAP_MEAN")) {
+        if (std::strcmp(env_tm, "1") == 0) c.tap_mean = true;
+        else if (std::strcmp(env_tm, "0") == 0) c.tap_mean = false;
+    }
     c.targets.clear();
     if (t->count != t->items.size()) { err = "dflash2: more target layers than the engine reads"; return false; }
     for (const Json& x : t->items) {

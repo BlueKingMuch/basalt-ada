@@ -53,6 +53,7 @@ struct Dflash2Config {
     int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, ff = 0, conv_group = 0;
     int rank = 0, top_k = 0;
     bool causal = false;
+    bool tap_mean = false;      ///< true for BSLTDF2 sidecars trained on mean(R[0..hc-1]) instead of mixed mHC read rows
     float theta = 0.0f, eps = 1e-6f;
     std::vector<int> targets;   ///< zero-based ids of the target layers it taps (each through the next layer's block input), in the fc's order
     /// meta.dflash2 of a pack, checked against the target's widths; false with `err` when it cannot run.

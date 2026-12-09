@@ -3,10 +3,12 @@
 
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/trace_recorder.hpp"
+#include "basalt/protocol.hpp"
 
 namespace basalt::program::serve {
 
 Runtime::~Runtime() {
+    disk.set_on_write_complete({});
     stop_split_pipeline();
     reader_stop_.store(true);
     if (reader_.joinable()) reader_.join();
@@ -326,17 +328,60 @@ int Runtime::run_requests() {
     }
 }
 
+int64_t Runtime::effective_disk_min_tokens() const {
+    const int64_t base = disk.is_arena()
+                             ? std::min<int64_t>(disk_min_tokens(), 2 * (int64_t) disk.extent_cells())
+                             : disk_min_tokens();
+    return std::max<int64_t>(base, o.conversation_cache_min_tokens);
+}
+
+void Runtime::report_kv_ssd(bool log_line) {
+    if (!disk.is_arena()) return;
+    const auto st = disk.arena_stats();
+    if (log_line) {
+        basalt::log::info(
+            "basalt serve",
+            "kv_ssd written=%llu (init=%llu/extent=%llu/record=%llu/journal=%llu) read=%llu "
+            "clean_skips=%llu dedupe=%llu lineage_mismatch=%llu cap_refusals=%llu day=%.3fGB",
+            (unsigned long long) st.written_total(), (unsigned long long) st.written_init,
+            (unsigned long long) st.written_extent, (unsigned long long) st.written_record,
+            (unsigned long long) st.written_journal, (unsigned long long) st.read_bytes,
+            (unsigned long long) st.clean_skips, (unsigned long long) st.dedupe,
+            (unsigned long long) st.lineage_mismatch, (unsigned long long) st.cap_refusals,
+            (double) st.day_bytes / 1e9);
+    }
+    char buf[768];
+    std::snprintf(
+        buf, sizeof buf,
+        "INFO kv_ssd_written_total=%llu kv_ssd_written_init=%llu kv_ssd_written_extent=%llu "
+        "kv_ssd_written_record=%llu kv_ssd_written_journal=%llu kv_ssd_read=%llu "
+        "kv_ssd_clean_skips=%llu kv_ssd_dedupe=%llu kv_ssd_lineage_mismatch=%llu "
+        "kv_ssd_cap_refusals=%llu kv_ssd_day_bytes=%llu kv_ssd_max_bytes_per_day=%llu "
+        "kv_ssd_free_units=%u kv_ssd_n_units=%u kv_ssd_unit_bytes=%llu "
+        "kv_ssd_writes_sync=%d kv_ssd_submit_median_us=%.1f\n",
+        (unsigned long long) st.written_total(), (unsigned long long) st.written_init,
+        (unsigned long long) st.written_extent, (unsigned long long) st.written_record,
+        (unsigned long long) st.written_journal, (unsigned long long) st.read_bytes,
+        (unsigned long long) st.clean_skips, (unsigned long long) st.dedupe,
+        (unsigned long long) st.lineage_mismatch, (unsigned long long) st.cap_refusals,
+        (unsigned long long) st.day_bytes, (unsigned long long) st.max_bytes_per_day,
+        st.free_units, st.n_units, (unsigned long long) st.unit_bytes,
+        st.writes_sync ? 1 : 0, st.submit_median_us);
+    basalt::protocol::emit_text(buf);
+}
+
 // Whether the disk tier needs no new copy of a conversation: it is short (below the disk's minimum, or below
 // --conversation-cache-min-tokens when that is higher), or a stored prefix of it reaches within
-// kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
-// from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
+// kDiskStaleTokens (or one extent for KvSsdArena) of the chain's deepest checkpoint (the point its next turn goes on
+// from; a restore from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
 bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
-    if ((int64_t) ids.size() < std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens)) return true;
+    if ((int64_t) ids.size() < effective_disk_min_tokens()) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
     if (deepest <= 0) deepest = (int64_t) ids.size();
+    const int64_t stale = disk.is_arena() ? (int64_t) disk.extent_cells() : kDiskStaleTokens;
     const auto m = disk.best(ids.data(), ids.size(), imgs, cvec);
-    return m.tokens > 0 && m.tokens + kDiskStaleTokens >= deepest;
+    return m.tokens > 0 && m.tokens + stale >= deepest;
 }
 
 int Runtime::shutdown() {
@@ -360,6 +405,8 @@ int Runtime::shutdown() {
                           (double) st.bytes / 1073741824.0, st.written, (double) st.written_bytes / 1073741824.0,
                           (double) st.whole_bytes / 1073741824.0, st.restored, (double) st.read_bytes / 1073741824.0,
                           st.evicted, st.dropped);
+        report_kv_ssd(true);
+        disk.set_on_write_complete({});
     }
     at_exit();
     return 0;

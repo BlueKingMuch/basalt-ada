@@ -190,17 +190,30 @@ Flow Runtime::dispatch() {
         round_end_ = {};   // idle: the gap from here to a later first round is not command work
         kv_ceiling_note();   // between requests too: the free VRAM also moves without the KV
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
-        // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
-        // waits
-        bool got = false, parking = true;
+        // lose goes to disk (for the legacy file backend; for KvSsdArena, default --kv-ssd-write park writes only on
+        // demotion/exit, while --kv-ssd-write sealed spills after >= 30 s idle), then the idle conversations whose
+        // time is up leave VRAM, one at a time while no line waits
+        const bool files_disk = disk.enabled() && !disk.is_arena();
+        const bool arena_sealed = disk.is_arena() && o.kv_ssd_write == basalt::program::CommonOptions::KvSsdWritePolicy::Sealed;
+        bool got = false, parking = true, sealed_spilled = !arena_sealed;
+        const auto idle_t0 = Clock::now();
         std::string pe;
-        while (!got && (disk.enabled() || parking)) {
+        while (!got && (files_disk || !sealed_spilled || parking)) {
             const int r = next_line_within(line, 1000);
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
-            while (!got && !(got = try_next_line(line)) && disk.enabled()) {
-                const BusyScope busy_scope("spill to disk");
-                if (spill_to_disk(false, 1) == 0) break;
+            if (!got && files_disk) {
+                while (!got && !(got = try_next_line(line))) {
+                    const BusyScope busy_scope("spill to disk");
+                    if (spill_to_disk(false, 1) == 0) break;
+                }
+            } else if (!got && !sealed_spilled &&
+                       std::chrono::duration<double>(Clock::now() - idle_t0).count() >= 30.0) {
+                while (!got && !(got = try_next_line(line))) {
+                    const BusyScope busy_scope("spill to disk");
+                    if (spill_to_disk(false, 1) == 0) break;
+                }
+                sealed_spilled = true;
             }
             if (got) break;
             if (parking) {
@@ -208,7 +221,7 @@ Flow Runtime::dispatch() {
                 parking = park_idle_engine(pe);
             }
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
-            if (!parking) break;
+            if (!parking && sealed_spilled) break;
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }

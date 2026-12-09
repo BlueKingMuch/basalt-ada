@@ -299,7 +299,8 @@ class ProcessEngine:
                  env: dict | None = None, lazy: bool = False):
         self.spawn = (engine_bin, list(args), cwd, log, env)   # to start it again
         self.model_path = flag_value(args, "--model") or ""
-        self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
+        self.quit_s = QUIT_DISK_S if ((flag_value(args, "--conversation-cache-disk-mib") or "0") != "0"
+                                      or bool(flag_value(args, "--kv-ssd-path"))) else QUIT_S
         self.log_path = log
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()

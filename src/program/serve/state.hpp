@@ -282,6 +282,9 @@ public:
     // and a prompt that starts with a stored conversation reads it back, after a restart too
     basalt::core::ConversationStore disk{};
     virtual int64_t disk_min_tokens() const = 0;
+    int64_t effective_disk_min_tokens() const;
+    /// Logs the §6.5 kv_ssd telemetry line (when `log_line`) and emits `INFO kv_ssd_*=...` for /v1/status.
+    void report_kv_ssd(bool log_line = false);
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
     uint64_t disk_floor{};

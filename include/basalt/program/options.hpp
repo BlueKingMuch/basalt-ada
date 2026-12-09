@@ -171,6 +171,13 @@ struct CommonOptions {
     /// read back when a prompt starts with it, after a restart too (conversation_store.hpp)
     std::string conversation_cache_dir;
     int64_t conversation_cache_disk_mib = 0;   ///< byte budget of the disk tier, least recently used first; above 0 turns it on
+    /// --serve: Tier-3 preallocated write-once NVMe arena (`KvSsdArena`), replacing the per-block file backend when set.
+    std::string kv_ssd_path;                   ///< --kv-ssd-path DIR|FILE.bka (empty = off)
+    int64_t kv_ssd_gb = 0;                     ///< --kv-ssd-gb N (0 = open existing; >0 = create or verify exact GiB size)
+    int kv_ssd_extent_cells = 1024;            ///< --kv-ssd-extent-cells E (power of 2 in [256, 4096], default 1024)
+    int64_t kv_ssd_max_gb_day = 32;            ///< --kv-ssd-max-gb-day G (rolling 24h TBW budget in GB; 0 = unlimited)
+    enum class KvSsdWritePolicy { Park, Sealed };
+    KvSsdWritePolicy kv_ssd_write = KvSsdWritePolicy::Park;   ///< --kv-ssd-write park|sealed (default park)
     /// --serve: which parked conversation leaves the RAM cache first when it is under pressure: Lru (the default,
     /// the oldest) or Value (the one expected to save the least prefill per MiB of RAM it keeps, weighted by how
     /// often it was reused and how long it has sat idle since)

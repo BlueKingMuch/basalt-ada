@@ -336,8 +336,10 @@ Flow Request::restore() {
                               "dropped", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            basalt::log::info("basalt serve", "conversation cache: read %lld tokens from disk in %.1f ms "
-                              "(%.2f GB of state)", (long long) on_disk.tokens, ms, (double) image.bytes() / 1e9);
+            basalt::log::info("basalt serve", "conversation cache: read %lld tokens from %s in %.1f ms "
+                              "(%.2f GB of state)", (long long) on_disk.tokens,
+                              runtime_.disk.is_arena() ? "disk (kv_ssd)" : "disk", ms, (double) image.bytes() / 1e9);
+            runtime_.report_kv_ssd(false);
             incoming.emplace(std::move(image));
             in_tokens = on_disk.tokens;
             in_live = true;

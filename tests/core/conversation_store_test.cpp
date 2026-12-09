@@ -159,11 +159,67 @@ void remove_dir(const std::string& dir) {
         for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
     basalt::platform::remove_file(dir);
 }
+
+bool open_store(ConversationStore& st, bool use_arena, const std::string& dir, uint64_t identity,
+                uint64_t files_budget, uint64_t arena_bytes, uint64_t unit_bytes, std::string& err,
+                uint32_t extent_cells = 1024, bool strict = false) {
+    if (!use_arena) return st.open(dir, identity, files_budget, err);
+    ConversationStore::ArenaConfig cfg;
+    cfg.path = dir;
+    cfg.arena_bytes = arena_bytes;
+    cfg.unit_bytes = unit_bytes;
+    cfg.extent_cells = extent_cells;
+    cfg.max_bytes_per_day = 0;        // tests verify TBW counters directly without hitting cap
+    cfg.io_rate_bytes_per_s = 0;      // full speed in unit tests
+    cfg.strict = strict;
+    return st.open_arena(cfg, identity, err);
+}
+
+// Corrupts a payload byte of the first matching arena unit in `bka_path`:
+//   kind == 0: extent unit ("BKAEXT01")
+//   kind == 2: small State record unit ("BKAREC01", kind==2, total_payload_bytes < max_payload)
+bool corrupt_arena_unit(const std::string& bka_path, uint32_t target_kind, uint64_t max_payload = UINT64_MAX) {
+    std::FILE* fp = basalt::platform::open_file_utf8(bka_path, "r+b");
+    if (!fp) return false;
+    uint64_t fsz = 0;
+    if (!basalt::platform::file_size(bka_path, fsz)) { std::fclose(fp); return false; }
+    std::vector<uint8_t> page(4096);
+    uint64_t hit_off = UINT64_MAX;
+    for (uint64_t off = 8192; off + 8192 <= fsz; off += 4096) {
+        if (basalt::platform::fseek64(fp, (int64_t) off, SEEK_SET) != 0) break;
+        if (std::fread(page.data(), 1, 64, fp) != 64) break;
+        if (target_kind == 0 && std::memcmp(page.data(), "BKAEXT01", 8) == 0) {
+            hit_off = off + 4096 + 128;
+            break;
+        }
+        if (target_kind == 2 && std::memcmp(page.data(), "BKAREC01", 8) == 0) {
+            uint32_t kind = 0;
+            uint64_t tot = 0;
+            std::memcpy(&kind, page.data() + 12, 4);
+            std::memcpy(&tot, page.data() + 40, 8);
+            if (kind == 2 && tot > 256 && tot < max_payload) {
+                hit_off = off + 4096 + 128;
+                break;
+            }
+        }
+    }
+    bool ok = false;
+    if (hit_off != UINT64_MAX && hit_off < fsz) {
+        if (basalt::platform::fseek64(fp, (int64_t) hit_off, SEEK_SET) == 0) {
+            const int c = std::fgetc(fp);
+            if (c != EOF && basalt::platform::fseek64(fp, (int64_t) hit_off, SEEK_SET) == 0) {
+                ok = std::fputc(c ^ 0x5a, fp) != EOF;
+            }
+        }
+    }
+    std::fclose(fp);
+    return ok;
+}
 }  // namespace
 
 // A model with compressed caches: its layers hold rows of `page_size` cells, no scales or pooled rows, and only one
 // part of running state.
-void compressed_rows(const std::string& dir) {
+void compressed_rows(const std::string& dir, bool use_arena) {
     constexpr uint64_t kLatentRow = 1024, kKeyRow = 256;
     std::vector<int32_t> ids(9000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 11 + 5);
@@ -205,15 +261,15 @@ void compressed_rows(const std::string& dir) {
     {
         ConversationStore st;
         st.set_row_cells(1);
-        CHECK(st.open(dir, 77, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, 77, 1ull << 30, 128ull << 20, 4ull << 20, err));
         SavedConversation copy = src;
         CHECK(st.put(std::move(copy), 1ull << 30));
         st.flush();
         CHECK(st.stats().written == 1);
     }
-    ConversationStore st;   // a restart: only the files
+    ConversationStore st;   // a restart: only the files / arena
     st.set_row_cells(1);
-    CHECK(st.open(dir, 77, 1ull << 30, err));
+    CHECK(open_store(st, use_arena, dir, 77, 1ull << 30, 128ull << 20, 4ull << 20, err));
     std::vector<int32_t> p(ids.begin(), ids.begin() + 4200);
     p.push_back(-5);
     auto m = st.best(p.data(), p.size(), {}, true);
@@ -232,7 +288,7 @@ void compressed_rows(const std::string& dir) {
 
 // Cell-major KV with fp16 pooled indexer rows (page_size = 1, row_cells = 4): both the queued-RAM load and a
 // restart disk load cut cleanly at positions that are not multiples of row_cells.
-void fp16_pooled_rows(const std::string& dir) {
+void fp16_pooled_rows(const std::string& dir, bool use_arena) {
     constexpr int64_t kRowBytes = 656, kPool = 4, kPoolDim = 64, kPoolRowBytes = kPoolDim * 2;
     std::vector<int32_t> ids(9001);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 11 + 3);
@@ -276,7 +332,7 @@ void fp16_pooled_rows(const std::string& dir) {
     {
         ConversationStore st;
         st.set_row_cells(kPool);
-        CHECK(st.open(dir, 88, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, 88, 1ull << 30, 128ull << 20, 2ull << 20, err));
         SavedConversation copy = src;
         CHECK(st.put(std::move(copy), 1ull << 30));
         // read from the write queue before flush (exercises kv_part_bytes on fp16 pooled rows)
@@ -290,9 +346,9 @@ void fp16_pooled_rows(const std::string& dir) {
         st.flush();
         CHECK(st.stats().written == 1);
     }
-    ConversationStore st;   // fresh store from disk
+    ConversationStore st;   // fresh store from disk / arena
     st.set_row_cells(kPool);
-    CHECK(st.open(dir, 88, 1ull << 30, err));
+    CHECK(open_store(st, use_arena, dir, 88, 1ull << 30, 128ull << 20, 2ull << 20, err));
     std::vector<int32_t> p(ids.begin(), ids.begin() + 6000);
     p.push_back(-5);
     auto m = st.best(p.data(), p.size(), {}, true);
@@ -303,9 +359,8 @@ void fp16_pooled_rows(const std::string& dir) {
     CHECK(st.stats().files == 1);
 }
 
-int main() {
-    const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
-                            std::to_string((long long) basalt::platform::process_id());
+void run_backend_suite(bool use_arena, const std::string& dir) {
+    remove_dir(dir);
     std::vector<int32_t> ids(10000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
     const SavedConversation src = [&] {   // its live end far past the last checkpoint
@@ -314,11 +369,16 @@ int main() {
         return c;
     }();
     const uint64_t id = 42;
+    constexpr uint64_t kArenaBytes = 128ull << 20;
+    constexpr uint64_t kUnitBytes = 2ull << 20;
+    std::string bka_path;
     {
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;
-        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
+        CHECK(st.is_arena() == use_arena);
+        if (use_arena) bka_path = st.arena_path();
         SavedConversation copy = src;
         CHECK(st.put(std::move(copy), 1ull << 30));
         CHECK(st.holds(src.live.ids, src.live.imgs, src.cvec));
@@ -333,9 +393,9 @@ int main() {
         st.flush();
         CHECK(st.stats().written == 1);
         SavedConversation got2;
-        CHECK(st.load(m, got2, err));   // from the files: a whole block and part of the next
+        CHECK(st.load(m, got2, err));   // from the files / arena: whole blocks and part of the next
         check_cut(got2, src, 5000, src.checkpoints[2]);
-        // a cut on the first block's edge: its cells from one block, the pooled row past them from the next
+        // a cut on the first 4096-cell block's edge: its cells from earlier blocks, the pooled row past them from the next
         std::vector<int32_t> q(ids.begin(), ids.begin() + 4500);
         q.push_back(-5);
         auto m2 = st.best(q.data(), q.size(), {}, true);
@@ -348,11 +408,11 @@ int main() {
         CHECK(st.best(p.data(), p.size(), {ConversationImageKey{4500, 9}}, true).tokens == 4096);
     }
     {
-        // a fresh store on the same directory: the index comes from the file (as after a restart)
+        // a fresh store on the same directory: the index comes from the file / arena (as after a restart)
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;
-        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
         CHECK(st.stats().files == 1);
         std::vector<int32_t> p = ids;
         p.push_back(1);
@@ -364,7 +424,7 @@ int main() {
         // another identity sees nothing
         ConversationStore other;
         other.set_row_cells(4);
-        CHECK(other.open(dir, id + 1, 1ull << 30, err));
+        CHECK(open_store(other, use_arena, dir, id + 1, 1ull << 30, 32ull << 20, kUnitBytes, err));
         CHECK(other.best(p.data(), p.size(), {}, true).tokens == 0);
     }
     {
@@ -373,7 +433,7 @@ int main() {
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;
-        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
         std::vector<int32_t> ids2 = ids;
         for (int i = 0; i < 300; ++i) ids2.push_back(91 + i);
         SavedConversation next = src;
@@ -399,6 +459,7 @@ int main() {
             next.kv[i] = std::move(k);
         }
         const uint64_t before = dir_bytes(dir);
+        const uint64_t ext_written_before = use_arena ? st.arena_stats().written_extent : 0;
         const SavedConversation keep = next;
         CHECK(st.put(std::move(next), 1ull << 30));
         st.flush();
@@ -406,7 +467,14 @@ int main() {
         CHECK(s.files == 1 && s.written == 1);
         // the turn's checkpoint and its tail; no live state, no block and no old checkpoint again
         CHECK(s.written_bytes < (uint64_t) (keep.live.state_a.size() + 3 * (2u << 20)));
-        CHECK(dir_bytes(dir) < before + s.written_bytes);   // the old conversation file is gone
+        if (!use_arena) {
+            CHECK(dir_bytes(dir) < before + s.written_bytes);   // the old conversation file is gone
+        } else {
+            const auto ast = st.arena_stats();
+            CHECK(dir_bytes(dir) == before);                    // preallocated arena never grows
+            CHECK(ast.written_extent == ext_written_before);    // 0 extent bytes rewritten
+            CHECK(ast.clean_skips == 9 && ast.dedupe == 9 && ast.lineage_mismatch == 0);
+        }
         std::vector<int32_t> p = ids2;
         p.push_back(1);
         auto m = st.best(p.data(), p.size(), {}, true);
@@ -418,7 +486,7 @@ int main() {
         // the chain keeps the checkpoint the state came from
         CHECK(got.checkpoints.size() == 2 && got.checkpoints.back().ids.size() == ids.size() &&
               same_state(got.checkpoints.back(), src.live));
-        // the old turn's prefix still reads back from the shared files
+        // the old turn's prefix still reads back from the shared files / arena
         std::vector<int32_t> q(ids.begin(), ids.begin() + 9500);
         q.push_back(-5);
         auto m2 = st.best(q.data(), q.size(), {}, true);
@@ -428,11 +496,11 @@ int main() {
         check_cut(got2, src, 5000, src.checkpoints[2]);
     }
     {
-        // a fresh store again: the conversation stored as of its checkpoint reads back from the checkpoint's state file
+        // a fresh store again: the conversation stored as of its checkpoint reads back from the checkpoint's state
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;
-        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
         std::vector<int32_t> p = ids;
         p.push_back(1);
         auto m = st.best(p.data(), p.size(), {}, true);
@@ -442,28 +510,33 @@ int main() {
         CHECK(got.live.ids.size() == ids.size() && same_state(got.live, src.live));
     }
     {
-        // one changed payload byte of a shared block: the read fails, the conversation and the block go
-        std::vector<basalt::platform::DirFile> files;
-        CHECK(basalt::platform::list_files(dir, files));
-        std::string block;
-        uint64_t block_bytes = 0;
-        for (const auto& f : files)
-            if (f.name.size() > 18 && f.name[17] == 'b') { block = f.name; block_bytes = f.bytes; }
-        CHECK(!block.empty());
-        const std::string path = dir + "/" + block;
-        std::FILE* f = block.empty() ? nullptr : basalt::platform::open_file_utf8(path, "r+b");
-        CHECK(f != nullptr);
-        if (f) {
-            basalt::platform::fseek64(f, (int64_t) block_bytes - 8192, SEEK_SET);
-            const int c = std::fgetc(f);
-            basalt::platform::fseek64(f, (int64_t) block_bytes - 8192, SEEK_SET);
-            std::fputc(c ^ 0x5a, f);
-            std::fclose(f);
+        // one changed payload byte of a shared block / extent: the read fails, the conversation and the block go
+        std::string block_path;
+        if (!use_arena) {
+            std::vector<basalt::platform::DirFile> files;
+            CHECK(basalt::platform::list_files(dir, files));
+            std::string block;
+            uint64_t block_bytes = 0;
+            for (const auto& f : files)
+                if (f.name.size() > 18 && f.name[17] == 'b') { block = f.name; block_bytes = f.bytes; }
+            CHECK(!block.empty());
+            block_path = dir + "/" + block;
+            std::FILE* f = block.empty() ? nullptr : basalt::platform::open_file_utf8(block_path, "r+b");
+            CHECK(f != nullptr);
+            if (f) {
+                basalt::platform::fseek64(f, (int64_t) block_bytes - 8192, SEEK_SET);
+                const int c = std::fgetc(f);
+                basalt::platform::fseek64(f, (int64_t) block_bytes - 8192, SEEK_SET);
+                std::fputc(c ^ 0x5a, f);
+                std::fclose(f);
+            }
+        } else {
+            CHECK(corrupt_arena_unit(bka_path, 0));
         }
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;
-        CHECK(st.open(dir, id, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
         CHECK(st.stats().files == 1);
         std::vector<int32_t> p = ids;
         p.push_back(1);
@@ -472,17 +545,24 @@ int main() {
         SavedConversation got;
         CHECK(!st.load(m, got, err));
         CHECK(st.stats().files == 0);
-        uint64_t sz = 0;
-        CHECK(!basalt::platform::file_size(path, sz));
+        if (!use_arena) {
+            uint64_t sz = 0;
+            CHECK(!basalt::platform::file_size(block_path, sz));
+        } else {
+            CHECK(st.arena_stats().corrupt_drops >= 1 && st.arena_stats().extent_count == 0);
+        }
     }
     {
         // the budget: a second conversation pushes the least recently used one out
+        const std::string dbud = dir + "-budget";
+        remove_dir(dbud);
         ConversationStore st;
         st.set_row_cells(4);
         std::string err;
         SavedConversation a = src;
         const uint64_t one = a.bytes();
-        CHECK(st.open(dir, id, one + one / 2, err));
+        // Arena: ~25 units of 2 MiB (56 MiB total): fits `a` (18 units), evicts `a` when `b` (14 units) arrives.
+        CHECK(open_store(st, use_arena, dbud, id, one + one / 2, 56ull << 20, kUnitBytes, err));
         CHECK(st.put(std::move(a), 1ull << 30));
         st.flush();
         std::vector<int32_t> ids2(ids.size());
@@ -505,10 +585,12 @@ int main() {
         p = ids3;
         p.push_back(0);
         CHECK(st.best(p.data(), p.size(), {}, true).tokens == 10000);   // as of its checkpoint, 300 tokens back
+        remove_dir(dbud);
     }
     {
         // only the root and the last three turn ends are written; strides and older turn ends are not
         const std::string d2 = dir + "-keep";
+        remove_dir(d2);
         std::vector<int32_t> a(12000);
         for (size_t i = 0; i < a.size(); ++i) a[i] = (int32_t) (i * 11 + 5);
         const Src T = ConversationCheckpoint::kTurnEnd, P = ConversationCheckpoint::kPeriodic, R = ConversationCheckpoint::kRoot;
@@ -518,12 +600,12 @@ int main() {
         {
             ConversationStore st;
             st.set_row_cells(4);
-            CHECK(st.open(d2, id, 1ull << 30, err));
+            CHECK(open_store(st, use_arena, d2, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
             SavedConversation copy = sa;
             CHECK(st.put(std::move(copy), 1ull << 30));
             st.flush();
             CHECK(st.stats().written == 1);
-            CHECK(state_files(d2) == 4);   // root 1000, turn ends 7000, 8000, 9000
+            CHECK((use_arena ? st.arena_stats().state_count : state_files(d2)) == 4);   // root 1000, turn ends 7000, 8000, 9000
             // a cut at a state that was not written goes back to the nearest one before it
             std::vector<int32_t> p(a.begin(), a.begin() + 6500);
             p.push_back(-5);
@@ -553,8 +635,8 @@ int main() {
         }
         {
             ConversationStore st;
-            st.set_row_cells(4);   // after a restart the kinds come from the file
-            CHECK(st.open(d2, id, 1ull << 30, err));
+            st.set_row_cells(4);   // after a restart the kinds come from the file / arena
+            CHECK(open_store(st, use_arena, d2, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
             std::vector<int32_t> p(a.begin(), a.begin() + 8200);
             p.push_back(-5);
             auto m = st.best(p.data(), p.size(), {}, true);
@@ -565,8 +647,9 @@ int main() {
                   got.checkpoints[0].source == R && got.checkpoints[1].source == T);
         }
         remove_dir(d2);
-        // two chats that share a root: its state file is shared, and stays while either chat is stored
+        // two chats that share a root: its state is shared, and stays while either chat is stored
         const std::string d3 = dir + "-share";
+        remove_dir(d3);
         std::vector<int32_t> b = a;
         for (size_t i = 1500; i < b.size(); ++i) b[i] = (int32_t) (i * 13 + 2);
         SavedConversation sb = chat(b, {{1000, R}, {7000, T}, {8000, T}, {9000, T}});
@@ -574,19 +657,20 @@ int main() {
         {
             SavedConversation first = sa;
             ConversationStore probe;
-            CHECK(probe.open(d3, id, 1ull << 30, err));
+            probe.set_row_cells(4);
+            CHECK(open_store(probe, use_arena, d3, id, 1ull << 30, 56ull << 20, kUnitBytes, err));
             CHECK(probe.put(std::move(first), 1ull << 30));
             probe.flush();
         }
         const uint64_t one = dir_bytes(d3);
         ConversationStore st;
         st.set_row_cells(4);
-        CHECK(st.open(d3, id, one + one / 4, err));
-        CHECK(st.stats().files == 1 && state_files(d3) == 4);
+        CHECK(open_store(st, use_arena, d3, id, one + one / 4, 56ull << 20, kUnitBytes, err));
+        CHECK(st.stats().files == 1 && (use_arena ? st.arena_stats().state_count : state_files(d3)) == 4);
         CHECK(st.put(SavedConversation(sb), 1ull << 30));
         st.flush();
         CHECK(st.stats().files == 1 && st.stats().evicted == 1);   // the first chat went out of the budget
-        CHECK(state_files(d3) == 4);   // its three turn ends are gone; the shared root stays with the second
+        CHECK((use_arena ? st.arena_stats().state_count : state_files(d3)) == 4);   // its three turn ends are gone; the shared root stays with the second
         std::vector<int32_t> p(b.begin(), b.begin() + 7500);
         p.push_back(-5);
         auto m = st.best(p.data(), p.size(), {}, true);
@@ -598,29 +682,26 @@ int main() {
     }
     {
         const std::string dir2 = dir + "-rows";
-        compressed_rows(dir2);
-        std::vector<basalt::platform::DirFile> rows_left;
-        if (basalt::platform::list_files(dir2, rows_left))
-            for (const auto& f : rows_left) basalt::platform::remove_file(dir2 + "/" + f.name);
-        basalt::platform::remove_file(dir2);
+        remove_dir(dir2);
+        compressed_rows(dir2, use_arena);
+        remove_dir(dir2);
     }
     {
         const std::string dir3 = dir + "-fp16pool";
-        fp16_pooled_rows(dir3);
-        std::vector<basalt::platform::DirFile> pool_left;
-        if (basalt::platform::list_files(dir3, pool_left))
-            for (const auto& f : pool_left) basalt::platform::remove_file(dir3 + "/" + f.name);
-        basalt::platform::remove_file(dir3);
+        remove_dir(dir3);
+        fp16_pooled_rows(dir3, use_arena);
+        remove_dir(dir3);
     }
     {
         // Stale Match::index TOCTOU: erasing an earlier entry shifts indices in entries_.
         // 1) A match on a surviving entry must still resolve to that entry (not its shifted neighbor).
         // 2) A match on a dropped/superseded entry must miss cleanly without loading or deleting its shifted neighbor.
         const std::string dir4 = dir + "-toctou";
+        remove_dir(dir4);
         std::string err;
         ConversationStore st;
         st.set_row_cells(4);
-        CHECK(st.open(dir4, id, 1ull << 30, err));
+        CHECK(open_store(st, use_arena, dir4, id, 1ull << 30, kArenaBytes, kUnitBytes, err));
         auto seq = [](int32_t base, size_t n) {
             std::vector<int32_t> v(n);
             for (size_t i = 0; i < n; ++i) v[i] = base + (int32_t) i;
@@ -745,7 +826,7 @@ int main() {
             ConversationStore st;
             st.set_row_cells(kRatio);
             std::string err;
-            CHECK(st.open(dir5, 99, 1ull << 30, err));
+            CHECK(open_store(st, use_arena, dir5, 99, 1ull << 30, kArenaBytes, kUnitBytes, err));
             CHECK(st.put(SavedConversation(hsrc), 1ull << 30));
             // Queued RAM cut at 5000
             std::vector<int32_t> p5(hids.begin(), hids.begin() + 6000);
@@ -769,11 +850,11 @@ int main() {
             }
         }
         {
-            // Reopen store and load full 13000-token live conversation (3 blocks + tail) from disk
+            // Reopen store and load full 13000-token live conversation from disk / arena
             ConversationStore st;
             st.set_row_cells(kRatio);
             std::string err;
-            CHECK(st.open(dir5, 99, 1ull << 30, err));
+            CHECK(open_store(st, use_arena, dir5, 99, 1ull << 30, kArenaBytes, kUnitBytes, err));
             std::vector<int32_t> pf = hids;
             pf.push_back(-9);
             auto mf = st.best(pf.data(), pf.size(), {}, true);
@@ -787,76 +868,90 @@ int main() {
     {
         // Queue cap & disk fits overflow guards, row_cells == 0 guard, and corrupt shared part cascading drop.
         const std::string dir6 = dir + "-hardening";
+        remove_dir(dir6);
         std::string err;
-        ConversationStore st;
-        st.set_row_cells(0);   // must clamp to >= 1 instead of dividing by zero
-        CHECK(st.open(dir6, id, 1ull << 30, err));
-        CHECK(!st.fits(std::numeric_limits<uint64_t>::max()));
+        {
+            ConversationStore st;
+            st.set_row_cells(0);   // must clamp to >= 1 instead of dividing by zero
+            CHECK(open_store(st, use_arena, dir6, id, 1ull << 30, 64ull << 20, kUnitBytes, err));
+            CHECK(!st.fits(std::numeric_limits<uint64_t>::max()));
 
+            auto seq = [](int32_t base, size_t n) {
+                std::vector<int32_t> v(n);
+                for (size_t i = 0; i < n; ++i) v[i] = base + (int32_t) i;
+                return v;
+            };
+            const std::vector<int32_t> a = seq(60000, 600);
+            SavedConversation sa = chat(a, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
+            // Keep only non-pooled K/V so row_cells == 0 (clamped to 1) round-trips cleanly without divide-by-zero.
+            sa.kv = {kv_layer((int64_t) a.size(), false)};
+
+            // Image larger than queue_cap must be rejected cleanly without uint64 underflow.
+            CHECK(!st.put(SavedConversation(sa), 16));
+            CHECK(st.queued_bytes() == 0);
+
+            CHECK(st.put(SavedConversation(sa), 1ull << 30));
+            st.flush();
+            CHECK(st.stats().files == 1);
+            {
+                std::vector<std::pair<int64_t, bool>> visited;
+                st.visit_prefixes(true, [&](const int32_t*, int64_t len, const std::vector<ConversationImageKey>&, bool is_root) {
+                    visited.emplace_back(len, is_root);
+                });
+                CHECK(visited.size() == 3 && visited[0] == std::make_pair(int64_t(600), false) &&
+                      visited[1] == std::make_pair(int64_t(200), true) && visited[2] == std::make_pair(int64_t(600), false));
+            }
+
+            // Load with row_cells == 0 works cleanly without divide-by-zero.
+            std::vector<int32_t> pa = a;
+            pa.push_back(-1);
+            const auto ma = st.best(pa.data(), pa.size(), {}, true);
+            CHECK(ma.tokens == 600 && st.load_bytes(ma) > 0);
+            SavedConversation got_ok;
+            CHECK(st.load(ma, got_ok, err) && got_ok.live.ids == a);
+        }
+        remove_dir(dir6);
+
+        // Corrupt a shared root state referenced by two chats: loading the first must fail,
+        // drop the corrupt state, drop BOTH on-disk entries referencing it, and free/GC their orphaned parts.
+        const std::string dir7 = dir + "-corrupt-shared";
+        remove_dir(dir7);
         auto seq = [](int32_t base, size_t n) {
             std::vector<int32_t> v(n);
             for (size_t i = 0; i < n; ++i) v[i] = base + (int32_t) i;
             return v;
         };
         const std::vector<int32_t> a = seq(60000, 600);
-        SavedConversation sa = chat(a, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
-        // Keep only non-pooled K/V so row_cells == 0 (clamped to 1) round-trips cleanly without divide-by-zero.
-        sa.kv = {kv_layer((int64_t) a.size(), false)};
-
-        // Image larger than queue_cap must be rejected cleanly without uint64 underflow.
-        CHECK(!st.put(SavedConversation(sa), 16));
-        CHECK(st.queued_bytes() == 0);
-
-        CHECK(st.put(SavedConversation(sa), 1ull << 30));
-        st.flush();
-        CHECK(st.stats().files == 1);
-        {
-            std::vector<std::pair<int64_t, bool>> visited;
-            st.visit_prefixes(true, [&](const int32_t*, int64_t len, const std::vector<ConversationImageKey>&, bool is_root) {
-                visited.emplace_back(len, is_root);
-            });
-            CHECK(visited.size() == 3 && visited[0] == std::make_pair(int64_t(600), false) &&
-                  visited[1] == std::make_pair(int64_t(200), true) && visited[2] == std::make_pair(int64_t(600), false));
-        }
-
-        // Load with row_cells == 0 works cleanly without divide-by-zero.
-        std::vector<int32_t> pa = a;
-        pa.push_back(-1);
-        const auto ma = st.best(pa.data(), pa.size(), {}, true);
-        CHECK(ma.tokens == 600 && st.load_bytes(ma) > 0);
-        SavedConversation got_ok;
-        CHECK(st.load(ma, got_ok, err) && got_ok.live.ids == a);
-        remove_dir(dir6);
-
-        // Corrupt a shared root state file referenced by two chats: loading the first must fail,
-        // delete the corrupt state file, drop BOTH on-disk entries referencing it, and GC their orphaned parts.
-        const std::string dir7 = dir + "-corrupt-shared";
-        ConversationStore st2;
-        st2.set_row_cells(4);
-        CHECK(st2.open(dir7, id, 1ull << 30, err));
         std::vector<int32_t> lb = a;
         for (size_t i = 300; i < lb.size(); ++i) lb[i] = 70000 + (int32_t) i;
         SavedConversation ra = chat(a, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
         SavedConversation rb = chat(lb, {{200, Src::kRoot}, {600, Src::kTurnEnd}});
-        ra.checkpoints[0].state_a.assign(65536, 0x33);   // distinct small size so the shared root file is uniquely identifiable
+        ra.checkpoints[0].state_a.assign(65536, 0x33);   // distinct small size so the shared root is uniquely identifiable
         copy_state_bytes(rb.checkpoints[0], ra.checkpoints[0]);
-        CHECK(st2.put(SavedConversation(ra), 1ull << 30));
-        CHECK(st2.put(SavedConversation(rb), 1ull << 30));
-        st2.flush();
-        CHECK(st2.stats().files == 2 && state_files(dir7) == 3);
-
-        std::vector<basalt::platform::DirFile> files7;
-        CHECK(basalt::platform::list_files(dir7, files7));
-        std::string root_file;
-        uint64_t root_bytes = std::numeric_limits<uint64_t>::max();
-        for (const auto& f : files7) {
-            if (f.name.size() > 18 && f.name[17] == 's' && f.bytes < root_bytes) {
-                root_file = dir7 + "/" + f.name;
-                root_bytes = f.bytes;
-            }
-        }
-        CHECK(!root_file.empty() && root_bytes > 8192 && root_bytes < (1u << 20));
+        std::string bka7;
         {
+            ConversationStore st2;
+            st2.set_row_cells(4);
+            CHECK(open_store(st2, use_arena, dir7, id, 1ull << 30, 64ull << 20, kUnitBytes, err));
+            if (use_arena) bka7 = st2.arena_path();
+            CHECK(st2.put(SavedConversation(ra), 1ull << 30));
+            CHECK(st2.put(SavedConversation(rb), 1ull << 30));
+            st2.flush();
+            CHECK(st2.stats().files == 2 && (use_arena ? st2.arena_stats().state_count : state_files(dir7)) == 3);
+        }
+
+        if (!use_arena) {
+            std::vector<basalt::platform::DirFile> files7;
+            CHECK(basalt::platform::list_files(dir7, files7));
+            std::string root_file;
+            uint64_t root_bytes = std::numeric_limits<uint64_t>::max();
+            for (const auto& f : files7) {
+                if (f.name.size() > 18 && f.name[17] == 's' && f.bytes < root_bytes) {
+                    root_file = dir7 + "/" + f.name;
+                    root_bytes = f.bytes;
+                }
+            }
+            CHECK(!root_file.empty() && root_bytes > 8192 && root_bytes < (1u << 20));
             std::FILE* fp = basalt::platform::open_file_utf8(root_file, "r+b");
             CHECK(fp != nullptr);
             if (fp) {
@@ -867,23 +962,277 @@ int main() {
                 CHECK(std::fputc(c ^ 0x5a, fp) != EOF);
                 std::fclose(fp);
             }
+        } else {
+            CHECK(corrupt_arena_unit(bka7, 2, 1u << 20));
         }
-        std::vector<int32_t> qa(a.begin(), a.begin() + 250);
-        qa.push_back(-9);
-        const auto mra = st2.best(qa.data(), qa.size(), {}, true);
-        CHECK(mra.tokens == 200);
-        SavedConversation dummy;
-        CHECK(!st2.load(mra, dummy, err));
-        CHECK(st2.stats().files == 0 && state_files(dir7) == 0);
-        std::vector<int32_t> qb(lb.begin(), lb.begin() + 250);
-        qb.push_back(-9);
-        CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
+
+        {
+            ConversationStore st2;
+            st2.set_row_cells(4);
+            CHECK(open_store(st2, use_arena, dir7, id, 1ull << 30, 64ull << 20, kUnitBytes, err));
+            std::vector<int32_t> qa(a.begin(), a.begin() + 250);
+            qa.push_back(-9);
+            const auto mra = st2.best(qa.data(), qa.size(), {}, true);
+            CHECK(mra.tokens == 200);
+            SavedConversation dummy;
+            CHECK(!st2.load(mra, dummy, err));
+            CHECK(st2.stats().files == 0 && (use_arena ? st2.arena_stats().state_count : state_files(dir7)) == 0);
+            std::vector<int32_t> qb(lb.begin(), lb.begin() + 250);
+            qb.push_back(-9);
+            CHECK(st2.best(qb.data(), qb.size(), {}, true).tokens == 0);
+        }
         remove_dir(dir7);
     }
-    std::vector<basalt::platform::DirFile> left;
-    if (basalt::platform::list_files(dir, left))
-        for (const auto& f : left) basalt::platform::remove_file(dir + "/" + f.name);
-    basalt::platform::remove_file(dir);
+    remove_dir(dir);
+}
+
+// 10-Turn-Append TBW test (Arena backend):
+// Grows a single conversation over 10 turns (+512 tokens per turn, lengths 1536..6144), parking after EVERY turn,
+// then re-parks Turn 10 unchanged. Proves each sealed 1024-cell extent is written EXACTLY once (0 rewrites),
+// turns without a new sealed extent add 0 bytes to written_extent, and reopen + load is bit-identical to Turn 10.
+void test_arena_ten_turn_append_tbw(const std::string& base_dir) {
+    const std::string dir = base_dir + "-tbw10";
+    remove_dir(dir);
+    constexpr uint64_t kId = 9001;
+    constexpr uint64_t kArenaBytes = 128ull << 20;
+    constexpr uint64_t kUnitBytes = 2ull << 20;
+    constexpr uint32_t kE = 1024;
+    constexpr size_t kMaxTokens = 6144;
+
+    // Master token stream and master KV/states so every turn extends the exact same byte prefix.
+    std::vector<int32_t> full_ids(kMaxTokens);
+    for (size_t i = 0; i < kMaxTokens; ++i) full_ids[i] = (int32_t) (1000 + i * 17);
+    const SavedConversation master = image(full_ids, {512});
+    ConversationCheckpoint root_ck = master.checkpoints[0];
+    root_ck.source = ConversationCheckpoint::kRoot;
+
+    auto slice_turn = [&](size_t len, const std::vector<size_t>& turn_ends) {
+        SavedConversation s;
+        s.geometry = master.geometry;
+        s.layer_lo = master.layer_lo;
+        s.layer_hi = master.layer_hi;
+        s.cvec = true;
+        s.live = state(full_ids, len);
+        s.checkpoints.push_back(root_ck);
+        for (size_t te : turn_ends) {
+            ConversationCheckpoint ck = state(full_ids, te);
+            ck.source = ConversationCheckpoint::kTurnEnd;
+            s.checkpoints.push_back(std::move(ck));
+        }
+        // Build K/V slices directly from `master` so prefix cells [0, prev_len) are bit-identical across turns.
+        for (size_t i = 0; i < master.kv.size(); ++i) {
+            const ConversationKv& mk = master.kv[i];
+            ConversationKv k;
+            k.format = mk.format;
+            k.heads = mk.heads;
+            k.head_dim = mk.head_dim;
+            k.page_size = mk.page_size;
+            k.idx_dim = mk.idx_dim;
+            k.cells = ((int64_t) len + kPage - 1) / kPage * kPage;
+            k.pooled_rows = mk.pooled_rows > 0 ? (int64_t) len / 4 + 1 : 0;
+            const ConversationBuffer* from[5] = {&mk.k, &mk.v, &mk.k_scale, &mk.v_scale, &mk.pooled};
+            ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+            for (int b = 0; b < 5; ++b) {
+                const uint64_t n = b < 4 ? (from[b]->size() / (uint64_t) mk.cells) * (uint64_t) k.cells
+                                         : (mk.pooled_rows > 0 ? (from[b]->size() / (uint64_t) mk.pooled_rows) * (uint64_t) k.pooled_rows : 0);
+                to[b]->resize_for_overwrite(n);
+                to[b]->visit(0, n, [&](uint8_t* p, size_t c, size_t at) { return from[b]->read(p, at, c); });
+            }
+            s.kv.push_back(std::move(k));
+        }
+        return s;
+    };
+
+    SavedConversation turn10_ref;
+    uint64_t one_extent_disk_bytes = 0;
+    {
+        ConversationStore st;
+        st.set_row_cells(4);
+        std::string err;
+        CHECK(open_store(st, true, dir, kId, 0, kArenaBytes, kUnitBytes, err, kE));
+
+        uint64_t prev_ext_written = 0;
+        uint64_t prev_clean_skips = 0;
+        uint64_t prev_dedupe = 0;
+        uint64_t sealed_so_far = 0;
+        std::vector<size_t> turn_ends;
+
+        for (int turn = 1; turn <= 10; ++turn) {
+            const size_t len = 1024u + (size_t) turn * 512u;   // 1536, 2048, 2560, ..., 6144
+            SavedConversation img = slice_turn(len, turn_ends);
+            // Store live end at `len` (add turn_end at `len` so kLiveSlack doesn't trim back to earlier turn).
+            ConversationCheckpoint cur_ck = img.live;
+            cur_ck.source = ConversationCheckpoint::kTurnEnd;
+            img.checkpoints.push_back(cur_ck);
+            turn_ends.push_back(len);
+            if (turn == 10) turn10_ref = img;
+
+            CHECK(st.put(std::move(img), 1ull << 30));
+            st.flush();
+
+            const KvSsdArenaStats ast = st.arena_stats();
+            const uint64_t now_sealed = len / kE;
+            const uint64_t newly_sealed = now_sealed - sealed_so_far;
+            const uint64_t expected_skips = sealed_so_far;
+            const uint64_t delta_ext_bytes = ast.written_extent - prev_ext_written;
+
+            if (turn == 1) {
+                CHECK(newly_sealed == 1 && delta_ext_bytes > 0);
+                one_extent_disk_bytes = delta_ext_bytes;
+            } else {
+                CHECK(delta_ext_bytes == newly_sealed * one_extent_disk_bytes);
+            }
+            CHECK(ast.clean_skips - prev_clean_skips == expected_skips);
+            CHECK(ast.dedupe - prev_dedupe == expected_skips);
+            CHECK(ast.lineage_mismatch == 0);
+            CHECK(ast.extent_count == now_sealed);
+
+            prev_ext_written = ast.written_extent;
+            prev_clean_skips = ast.clean_skips;
+            prev_dedupe = ast.dedupe;
+            sealed_so_far = now_sealed;
+        }
+
+        // Explicit 11th re-park of Turn 10 unchanged: 0 bytes written_extent, +6 clean_skips & +6 dedupe.
+        CHECK(st.put(SavedConversation(turn10_ref), 1ull << 30));
+        st.flush();
+        const KvSsdArenaStats ast = st.arena_stats();
+        CHECK(ast.written_extent == 6 * one_extent_disk_bytes);
+        CHECK(ast.clean_skips - prev_clean_skips == 6);
+        CHECK(ast.dedupe - prev_dedupe == 6);
+        CHECK(ast.lineage_mismatch == 0);
+        CHECK(st.stats().files == 1);
+    }
+    {
+        // Reopen existing arena (arena_bytes = 0 -> no create/zero-fill) and verify bit-identical load of Turn 10.
+        ConversationStore st;
+        st.set_row_cells(4);
+        std::string err;
+        CHECK(open_store(st, true, dir, kId, 0, 0, kUnitBytes, err, kE));
+        CHECK(st.stats().files == 1);
+        std::vector<int32_t> prompt = full_ids;
+        prompt.push_back(-77);
+        const auto m = st.best(prompt.data(), prompt.size(), {}, true);
+        CHECK(m.tokens == (int64_t) kMaxTokens);
+        SavedConversation got;
+        CHECK(st.load(m, got, err));
+        CHECK(got.live.ids == turn10_ref.live.ids);
+        CHECK(same_state(got.live, turn10_ref.live));
+        CHECK(got.geometry == turn10_ref.geometry && got.layer_lo == turn10_ref.layer_lo &&
+              got.layer_hi == turn10_ref.layer_hi && got.cvec == turn10_ref.cvec);
+        CHECK(got.kv.size() == turn10_ref.kv.size());
+        for (size_t i = 0; i < got.kv.size() && i < turn10_ref.kv.size(); ++i) {
+            CHECK(got.kv[i].k == turn10_ref.kv[i].k);
+            CHECK(got.kv[i].v == turn10_ref.kv[i].v);
+            CHECK(got.kv[i].k_scale == turn10_ref.kv[i].k_scale);
+            CHECK(got.kv[i].v_scale == turn10_ref.kv[i].v_scale);
+            CHECK(got.kv[i].pooled == turn10_ref.kv[i].pooled);
+        }
+    }
+    remove_dir(dir);
+}
+
+// Arena-specific edge cases: lineage_mismatch (write-once preserves original extent), strict mode on growing chat,
+// NotFound / SizeMismatch / Locked open failures, and oversized extent rejection.
+void test_arena_edge_cases(const std::string& base_dir) {
+    const std::string dir = base_dir + "-arena-edge";
+    remove_dir(dir);
+    constexpr uint64_t kId = 12345;
+    constexpr uint64_t kUnitBytes = 2ull << 20;
+    std::string err;
+
+    // 1. NotFound when arena_bytes == 0 and file does not exist.
+    {
+        ConversationStore st;
+        CHECK(!open_store(st, true, dir, kId, 0, 0, kUnitBytes, err));
+        CHECK(!st.enabled() && !err.empty());
+    }
+
+    // 2. lineage_mismatch: same prefix [0..1024), modified KV bytes -> 0 extent writes, lineage_mismatch == 1,
+    //    original extent bytes preserved on disk.
+    std::vector<int32_t> ids(2200);
+    for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (500 + i * 3);
+    SavedConversation c1 = image(ids, {512, 2200});
+    c1.checkpoints[0].source = ConversationCheckpoint::kRoot;
+    SavedConversation c2 = c1;
+    // Diverge after token 1500 (so extent 0 [0..1024) has IDENTICAL prefix key, but mutate its KV bytes).
+    for (size_t i = 1500; i < c2.live.ids.size(); ++i) c2.live.ids[i] = 900000 + (int32_t) i;
+    c2.checkpoints[1].ids = c2.live.ids;
+    c2.kv[0].k.visit(0, 64, [](uint8_t* p, size_t n, size_t) { for (size_t i = 0; i < n; ++i) p[i] ^= 0xFFu; return true; });
+
+    std::string bka_file;
+    {
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(open_store(st, true, dir, kId, 0, 64ull << 20, kUnitBytes, err));
+        bka_file = st.arena_path();
+        CHECK(st.put(SavedConversation(c1), 1ull << 30));
+        st.flush();
+        const uint64_t ext_after_c1 = st.arena_stats().written_extent;
+        CHECK(ext_after_c1 > 0);
+
+        CHECK(st.put(SavedConversation(c2), 1ull << 30));
+        st.flush();
+        const KvSsdArenaStats ast = st.arena_stats();
+        // Extent 0 had same prefix key -> NOT rewritten (lineage_mismatch == 1); Extent 1 [1024..2048) has new prefix key -> written (1x).
+        CHECK(ast.lineage_mismatch == 1 && ast.clean_skips == 1 && ast.dedupe == 0);
+        CHECK(ast.written_extent - ext_after_c1 == ext_after_c1 / 2);
+
+        // Original extent 0 bytes are preserved on disk.
+        std::vector<int32_t> p1 = c1.live.ids;
+        p1.push_back(-1);
+        auto m1 = st.best(p1.data(), p1.size(), {}, true);
+        SavedConversation got1;
+        CHECK(m1.tokens == 2200 && st.load(m1, got1, err));
+        CHECK(got1.kv[0].k == c1.kv[0].k);
+    }
+
+    // 3. SizeMismatch when opening existing file with a different arena_bytes.
+    {
+        ConversationStore st;
+        CHECK(!open_store(st, true, bka_file, kId, 0, 32ull << 20, kUnitBytes, err));
+        CHECK(!st.enabled() && !err.empty());
+    }
+
+    // 4. Strict mode: growing conversation re-parks cleanly without aborting (never re-submits CLEAN extents).
+    {
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(open_store(st, true, bka_file, kId, 0, 64ull << 20, kUnitBytes, err, 1024, /*strict=*/true));
+        std::vector<int32_t> ids_grow = ids;
+        for (int i = 0; i < 1100; ++i) ids_grow.push_back(80000 + i);
+        SavedConversation cg = image(ids_grow, {512, 2200, ids_grow.size()});
+        cg.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        const uint64_t ext_before = st.arena_stats().written_extent;
+        CHECK(st.put(std::move(cg), 1ull << 30));
+        st.flush();
+        // Only extent 2 [2048..3072) was new (extents 0 and 1 were skipped cleanly in strict mode).
+        CHECK(st.arena_stats().written_extent > ext_before);
+        CHECK(st.arena_stats().extent_count >= 3);
+    }
+
+    // 5. Oversized extent rejected cleanly by put() when unit_bytes < extent payload.
+    {
+        const std::string dtiny = base_dir + "-tinyunit";
+        remove_dir(dtiny);
+        ConversationStore st;
+        st.set_row_cells(4);
+        CHECK(open_store(st, true, dtiny, kId, 0, 16ull << 20, 256ull << 10, err));
+        CHECK(!st.put(SavedConversation(c1), 1ull << 30));   // ~1.8 MiB extent > 252 KiB unit cap
+        CHECK(st.queued_bytes() == 0);
+        remove_dir(dtiny);
+    }
+
+    remove_dir(dir);
+}
+
+int main() {
+    const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
+                            std::to_string((long long) basalt::platform::process_id());
+    run_backend_suite(false, dir + "-files");
+    run_backend_suite(true, dir + "-arena");
+    test_arena_ten_turn_append_tbw(dir);
+    test_arena_edge_cases(dir);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

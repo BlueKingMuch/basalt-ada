@@ -71,7 +71,56 @@ public:
                               o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
-        if (o.conversation_cache_disk_mib > 0) {
+        if (!o.kv_ssd_path.empty()) {
+            if (o.conversation_cache_disk_mib > 0) {
+                basalt::log::info("basalt serve",
+                                  "kv_ssd: --kv-ssd-path overrides --conversation-cache-disk-mib %lld",
+                                  (long long) o.conversation_cache_disk_mib);
+            }
+            const auto t0 = Clock::now();
+            std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " +
+                               (o.vision_in_engine ? "1" : "0");
+            if (!o.kv.empty()) text += " kv " + o.kv;
+            if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
+            text += " kv_ssd_extent_cells " + std::to_string(o.kv_ssd_extent_cells);
+            const uint64_t identity = basalt::core::conversation_store_hash_file(
+                o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
+            std::string de;
+            disk.set_row_cells(session().disk_row_cells());
+            if (o.prompt_cache <= 0) {
+                basalt::log::warn("basalt serve", "kv_ssd: Tier 3 off (--prompt-cache 0)");
+            } else {
+                const uint64_t raw_cells = session().cells_bytes(o.kv_ssd_extent_cells);
+                constexpr uint64_t kMiB = 1ull << 20;
+                const uint64_t unit_bytes =
+                    std::max<uint64_t>(kMiB, ((raw_cells + (256ull << 10) + kMiB - 1) / kMiB) * kMiB);
+                basalt::core::ConversationStore::ArenaConfig acfg;
+                acfg.path = o.kv_ssd_path;
+                acfg.arena_bytes = o.kv_ssd_gb > 0 ? ((uint64_t) o.kv_ssd_gb << 30) : 0;
+                acfg.unit_bytes = unit_bytes;
+                acfg.extent_cells = (uint32_t) o.kv_ssd_extent_cells;
+                acfg.max_bytes_per_day =
+                    o.kv_ssd_max_gb_day > 0 ? (uint64_t) o.kv_ssd_max_gb_day * 1000000000ull : 0;
+                acfg.strict = basalt::core::exp_flag("kv_ssd_strict", 0.0) != 0.0;
+                if (!disk.open_arena(acfg, identity, de)) {
+                    basalt::log::warn("basalt serve", "kv_ssd: Tier 3 off (%s)", de.c_str());
+                } else {
+                    conversations->set_spill(true);
+                    disk.set_on_write_complete([this] { report_kv_ssd(false); });
+                    const auto st = disk.stats();
+                    const auto ast = disk.arena_stats();
+                    basalt::log::info(
+                        "basalt serve",
+                        "kv_ssd: %s, %zu conversations of this model, arena %.2f GiB (%u units x %llu MiB), "
+                        "extent %u cells, budget %lld GB/day, write=%s%s, indexed in %.0f ms",
+                        disk.arena_path().c_str(), st.files, (double) ast.arena_bytes / 1073741824.0, ast.n_units,
+                        (unsigned long long) (ast.unit_bytes >> 20), ast.extent_cells, (long long) o.kv_ssd_max_gb_day,
+                        o.kv_ssd_write == CommonOptions::KvSsdWritePolicy::Sealed ? "sealed" : "park",
+                        acfg.strict ? " [strict]" : "",
+                        std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                }
+            }
+        } else if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             std::string text = "basalt conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
@@ -136,6 +185,7 @@ public:
         std::printf("INFO %s%s\n", (identity_words() + sessions_[0]->info_words()).c_str(),
                     sessions_[0]->prefill_yieldable() ? " prefill_yield_media=1" : "");
         kv_ceiling_note();
+        report_kv_ssd(false);
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
         return 0;
@@ -332,7 +382,7 @@ public:
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
         const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
-        const bool on_disk = keep && !to_ram && disk.enabled() && positions >= disk_min_tokens() &&
+        const bool on_disk = keep && !to_ram && disk.enabled() && positions >= effective_disk_min_tokens() &&
                              disk_has(ids, imgs, cks, cvec);
         if (!to_ram && !on_disk && keep) {
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;

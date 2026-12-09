@@ -27,6 +27,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <unordered_set>
 
 namespace basalt::core {
 
@@ -314,6 +315,20 @@ bool write_container(const std::string& path, Header h, Srcs& srcs, std::vector<
     return ok;
 }
 
+struct ArenaKvMeta {
+    int32_t format = 0;
+    int32_t pad = 0;
+    int64_t cells = 0;
+    int64_t heads = 0;
+    int64_t head_dim = 0;
+    int64_t page_size = 0;
+    int64_t pooled_rows = 0;
+    int64_t idx_dim = 0;
+    uint64_t rate_cell[4] = {0, 0, 0, 0};
+    uint64_t rate_row = 0;
+    uint64_t tail_bytes[5] = {0, 0, 0, 0, 0};
+};
+
 }  // namespace
 
 uint64_t conversation_store_hash(const void* data, size_t n, uint64_t seed) {
@@ -349,6 +364,15 @@ struct ConversationStore::Job {
     uint64_t key = 0, bytes = 0;
     std::vector<std::string> held;            ///< part files it refers to, counted while it is written
     std::vector<uint64_t> blocks, check_keys;
+    // Arena backend fields
+    uint64_t arena_record_key = 0;
+    std::vector<uint64_t> supersedes;
+    std::vector<ArenaKvMeta> arena_kv;
+    uint64_t arena_live_state_bytes = 0;
+    uint64_t arena_check_state_bytes = 0;
+    uint64_t arena_conv_bytes = 0;
+    int64_t arena_extent_cells = 0;
+    int64_t arena_row_cells = 1;
 };
 
 struct ConversationStore::Entry {
@@ -360,13 +384,20 @@ struct ConversationStore::Entry {
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order
-    std::vector<uint64_t> check_keys;         ///< each checkpoint's state file
+    std::vector<uint64_t> check_keys;         ///< each checkpoint's state file / arena state record
     std::vector<uint8_t> sources;             ///< what took each checkpoint (ConversationCheckpoint::Source)
-    std::vector<uint64_t> blocks;             ///< the K/V block files, in cell order
+    std::vector<uint64_t> blocks;             ///< the K/V block files / arena extent keys, in cell order
     std::vector<std::string> refs;            ///< the part files counted for it
     std::vector<Section> table;               ///< the file's sections (empty while queued)
     Header head{};
     std::shared_ptr<Job> job;                 ///< queued, not yet written
+    // Arena backend fields
+    uint64_t arena_record_key = 0;
+    std::vector<ArenaKvMeta> arena_kv;
+    uint64_t arena_live_state_bytes = 0;
+    uint64_t arena_check_state_bytes = 0;
+    int64_t arena_extent_cells = 0;
+    int64_t arena_row_cells = 1;
 };
 
 // ------------------------------------------------------------------------------------------------ file reading
@@ -512,6 +543,248 @@ struct Rate {
     uint64_t row = 0;
 };
 
+// ------------------------------------------------------------------------------------------------ Arena payload formats
+
+constexpr char kArenaExtentMagic[4] = {'B', 'C', 'S', 'X'};
+constexpr char kArenaStateMagic[4]  = {'B', 'C', 'S', 'S'};
+constexpr char kArenaConvMagic[4]   = {'B', 'C', 'S', 'C'};
+constexpr size_t kArenaMaxExtentsPerBatch = 32;
+
+uint64_t arena_conv_key(uint64_t identity, uint64_t conv_key) {
+    const uint64_t salt[2] = {identity, 0x434F4E5653544F52ull};
+    return conversation_store_hash(salt, sizeof salt, conv_key);
+}
+
+uint64_t arena_state_key(uint64_t identity, uint64_t prefix_key, int64_t position) {
+    const uint64_t salt[3] = {identity, 0x5354415452454300ull, (uint64_t) position};
+    return conversation_store_hash(salt, sizeof salt, prefix_key);
+}
+
+uint64_t arena_extent_key(uint64_t identity, uint64_t prefix_key, int64_t cells_end) {
+    const uint64_t salt[3] = {identity, 0x4558544E4B455900ull, (uint64_t) cells_end};
+    return conversation_store_hash(salt, sizeof salt, prefix_key);
+}
+
+struct ArenaExtentHead {
+    char magic[4];
+    uint32_t version;
+    uint64_t identity;
+    uint64_t prefix_key;
+    int64_t cells_from;
+    int64_t extent_cells;
+    int64_t row_cells;
+    int64_t n_kv;
+    uint32_t cvec;
+    uint32_t pad;
+};
+static_assert(sizeof(ArenaExtentHead) == 64, "ArenaExtentHead must be 64 bytes");
+
+struct ArenaStateHead {
+    char magic[4];
+    uint32_t version;
+    uint64_t identity;
+    uint64_t prefix_key;
+    int64_t position;
+    uint32_t cvec;
+    uint32_t pad;
+    uint64_t sizes[5];
+};
+static_assert(sizeof(ArenaStateHead) == 80, "ArenaStateHead must be 80 bytes");
+
+struct ArenaConvHead {
+    char magic[4];
+    uint32_t version;
+    uint64_t identity;
+    uint64_t conv_key;
+    int64_t geometry[18];
+    int64_t layer_lo;
+    int64_t layer_hi;
+    int64_t n_ids;
+    int64_t n_imgs;
+    int64_t n_checks;
+    int64_t n_kv;
+    int64_t extent_cells;
+    int64_t n_extents;
+    int64_t row_cells;
+    uint32_t cvec;
+    uint32_t has_live_state;
+    uint64_t live_state_sizes[5];
+};
+
+struct ArenaCheckMeta {
+    int64_t tokens;
+    int64_t n_imgs;
+    uint64_t state_key;
+    uint8_t source;
+    uint8_t pad[7];
+};
+static_assert(sizeof(ArenaCheckMeta) == 32, "ArenaCheckMeta must be 32 bytes");
+
+// Computes per-layer K/V rates, number of whole extents of `block_cells`, and total payload bytes per extent.
+void compute_kv_layout(const SavedConversation& img, int64_t block_cells, int64_t ib, std::vector<Rate>& rates,
+                       int64_t& nb, uint64_t& extent_payload_bytes) {
+    const int64_t n_ids = (int64_t) img.live.ids.size();
+    rates.assign(img.kv.size(), Rate{});
+    bool blocky = !img.kv.empty() && block_cells > 0 && block_cells % ib == 0;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKv& kv = img.kv[i];
+        const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
+        for (int k = 0; k < 4; ++k) {
+            rates[i].cell[k] = kv.cells > 0 ? b[k]->size() / (uint64_t) kv.cells : 0;
+            if (kv.cells <= 0 || b[k]->size() % (uint64_t) kv.cells) blocky = false;
+        }
+        rates[i].row = kv.pooled_rows > 0 ? kv.pooled.size() / (uint64_t) kv.pooled_rows : 0;
+        if ((kv.pooled_rows > 0 && kv.pooled.size() % (uint64_t) kv.pooled_rows) ||
+            (kv.pooled_rows == 0 && kv.pooled.size() != 0))
+            blocky = false;
+        if (kv.page_size <= 0 || block_cells % kv.page_size || kv.cells < n_ids ||
+            (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
+            blocky = false;
+    }
+    nb = blocky ? n_ids / block_cells : 0;
+    extent_payload_bytes = 0;
+    if (nb > 0) {
+        uint64_t tot = sizeof(ArenaExtentHead) + (uint64_t) img.kv.size() * 5 * sizeof(uint64_t);
+        for (size_t i = 0; i < img.kv.size(); ++i) {
+            for (int k = 0; k < 4; ++k) {
+                uint64_t part = 0;
+                if (!mul_u64(rates[i].cell[k], (uint64_t) block_cells, part) || !add_u64(tot, part, tot)) {
+                    tot = std::numeric_limits<uint64_t>::max();
+                    break;
+                }
+            }
+            if (tot == std::numeric_limits<uint64_t>::max()) break;
+            uint64_t part = 0;
+            if (!mul_u64(rates[i].row, (uint64_t) (block_cells / ib), part) || !add_u64(tot, part, tot)) {
+                tot = std::numeric_limits<uint64_t>::max();
+                break;
+            }
+        }
+        extent_payload_bytes = tot;
+    }
+}
+
+struct ParsedArenaConv {
+    ArenaConvHead head{};
+    std::vector<int32_t> ids;
+    std::vector<ConversationImageKey> imgs;
+    std::vector<ArenaCheckMeta> checks;
+    std::vector<uint64_t> extent_keys;
+    std::vector<ArenaKvMeta> kv_meta;
+    size_t live_state_off = 0;
+    size_t tail_off = 0;
+};
+
+bool parse_arena_conv(const std::vector<uint8_t>& raw, uint64_t expect_identity, ParsedArenaConv& out,
+                      std::string& error) {
+    if (raw.size() < sizeof(ArenaConvHead)) { error = "truncated conversation record"; return false; }
+    std::memcpy(&out.head, raw.data(), sizeof(ArenaConvHead));
+    const ArenaConvHead& h = out.head;
+    if (std::memcmp(h.magic, kArenaConvMagic, sizeof kArenaConvMagic) != 0 || h.version != kConversationFormat ||
+        h.identity != expect_identity) {
+        error = "bad conversation record header";
+        return false;
+    }
+    if (h.n_ids <= 0 || h.n_imgs < 0 || h.n_checks < 0 || h.n_kv < 0 || h.n_extents < 0 || h.extent_cells < 0 ||
+        h.row_cells <= 0) {
+        error = "inconsistent conversation record counts";
+        return false;
+    }
+    uint64_t off = sizeof(ArenaConvHead);
+    auto take_bytes = [&](uint64_t count, uint64_t elem, uint64_t& bytes_out) -> bool {
+        uint64_t b = 0, next = 0;
+        if (!mul_u64(count, elem, b) || !add_u64(off, b, next) || next > raw.size()) return false;
+        bytes_out = b;
+        off = next;
+        return true;
+    };
+    uint64_t ids_b = 0, imgs_b = 0, checks_b = 0, ext_b = 0, kv_b = 0;
+    const uint64_t ids_off = off;
+    if (!take_bytes((uint64_t) h.n_ids, sizeof(int32_t), ids_b)) { error = "truncated ids"; return false; }
+    const uint64_t imgs_off = off;
+    if (!take_bytes((uint64_t) h.n_imgs, sizeof(ConversationImageKey), imgs_b)) { error = "truncated imgs"; return false; }
+    const uint64_t checks_off = off;
+    if (!take_bytes((uint64_t) h.n_checks, sizeof(ArenaCheckMeta), checks_b)) { error = "truncated checks"; return false; }
+    const uint64_t ext_off = off;
+    if (!take_bytes((uint64_t) h.n_extents, sizeof(uint64_t), ext_b)) { error = "truncated extent keys"; return false; }
+    const uint64_t kv_off = off;
+    if (!take_bytes((uint64_t) h.n_kv, sizeof(ArenaKvMeta), kv_b)) { error = "truncated kv meta"; return false; }
+
+    out.ids.resize((size_t) h.n_ids);
+    if (ids_b > 0) std::memcpy(out.ids.data(), raw.data() + ids_off, (size_t) ids_b);
+    out.imgs.resize((size_t) h.n_imgs);
+    if (imgs_b > 0) std::memcpy(out.imgs.data(), raw.data() + imgs_off, (size_t) imgs_b);
+    out.checks.resize((size_t) h.n_checks);
+    if (checks_b > 0) std::memcpy(out.checks.data(), raw.data() + checks_off, (size_t) checks_b);
+    out.extent_keys.resize((size_t) h.n_extents);
+    if (ext_b > 0) std::memcpy(out.extent_keys.data(), raw.data() + ext_off, (size_t) ext_b);
+    out.kv_meta.resize((size_t) h.n_kv);
+    if (kv_b > 0) std::memcpy(out.kv_meta.data(), raw.data() + kv_off, (size_t) kv_b);
+
+    out.live_state_off = (size_t) off;
+    if (h.has_live_state != 0) {
+        for (int k = 0; k < 5; ++k) {
+            uint64_t next = 0;
+            if (!add_u64(off, h.live_state_sizes[k], next) || next > raw.size()) {
+                error = "truncated live state";
+                return false;
+            }
+            off = next;
+        }
+    }
+    out.tail_off = (size_t) off;
+    for (const ArenaKvMeta& km : out.kv_meta) {
+        for (int k = 0; k < 5; ++k) {
+            uint64_t next = 0;
+            if (!add_u64(off, km.tail_bytes[k], next) || next > raw.size()) {
+                error = "truncated kv tail";
+                return false;
+            }
+            off = next;
+        }
+    }
+    if (off != raw.size()) { error = "conversation record size mismatch"; return false; }
+    if (key_of(out.ids, out.imgs, h.cvec != 0) != h.conv_key) {
+        error = "its tokens do not match its key";
+        return false;
+    }
+    for (const ArenaCheckMeta& ck : out.checks) {
+        if (ck.tokens <= 0 || ck.tokens > h.n_ids) { error = "checkpoint out of range"; return false; }
+    }
+    return true;
+}
+
+bool unpack_arena_state(const std::vector<uint8_t>& raw, uint64_t expect_identity, uint64_t expect_prefix_key,
+                        int64_t expect_pos, bool expect_cvec, ConversationCheckpoint& dst, std::string& error) {
+    if (raw.size() < sizeof(ArenaStateHead)) { error = "truncated state record"; return false; }
+    ArenaStateHead sh{};
+    std::memcpy(&sh, raw.data(), sizeof sh);
+    if (std::memcmp(sh.magic, kArenaStateMagic, sizeof kArenaStateMagic) != 0 || sh.version != kConversationFormat ||
+        sh.identity != expect_identity || sh.prefix_key != expect_prefix_key || sh.position != expect_pos ||
+        (sh.cvec != 0) != expect_cvec) {
+        error = "state record header mismatch";
+        return false;
+    }
+    uint64_t off = sizeof(ArenaStateHead);
+    CheckpointBytes* fields[5] = {&dst.state_a, &dst.state_b, &dst.state_c, &dst.state_d, &dst.state_e};
+    for (int k = 0; k < 5; ++k) {
+        uint64_t next = 0;
+        if (!add_u64(off, sh.sizes[k], next) || next > raw.size()) {
+            error = "truncated state payload";
+            return false;
+        }
+        off = next;
+    }
+    if (off != raw.size()) { error = "state record size mismatch"; return false; }
+    off = sizeof(ArenaStateHead);
+    for (int k = 0; k < 5; ++k) {
+        fields[k]->resize(sh.sizes[k]);
+        if (sh.sizes[k] > 0) std::memcpy(fields[k]->data(), raw.data() + off, (size_t) sh.sizes[k]);
+        off += sh.sizes[k];
+    }
+    return true;
+}
+
 // Name parts: `<16 hex>-<16 hex>.bcs` a conversation, `<16 hex>-b<16 hex>.bcs` a block, `-s` a state.
 enum class NameKind { kOther, kConversation, kBlock, kState };
 NameKind name_kind(const std::string& name, const std::string& prefix) {
@@ -533,9 +806,172 @@ ConversationStore::~ConversationStore() {
     {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
+        on_write_complete_ = nullptr;
     }
     cv_.notify_all();
     if (thread_.joinable()) thread_.join();
+    if (backend_ == Backend::Arena) arena_.close();
+}
+
+KvSsdArenaStats ConversationStore::arena_stats() const {
+    if (backend_ != Backend::Arena || !open_) return KvSsdArenaStats{};
+    return arena_.stats();
+}
+
+void ConversationStore::set_on_write_complete(std::function<void()> cb) {
+    std::lock_guard<std::mutex> lk(mu_);
+    on_write_complete_ = std::move(cb);
+}
+
+void ConversationStore::sync_arena_entries_locked(bool count_dropped) {
+    for (size_t i = 0; i < entries_.size();) {
+        Entry& e = *entries_[i];
+        if (!e.job && e.mine && !arena_.has_record(e.arena_record_key)) {
+            entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            if (count_dropped) ++stats_.dropped;
+            continue;
+        }
+        ++i;
+    }
+}
+
+bool ConversationStore::open_arena(const ArenaConfig& cfg, uint64_t identity, std::string& error) {
+    if (open_) { error = "conversation store: already open"; return false; }
+    if (cfg.path.empty()) { error = "kv_ssd: empty arena path"; return false; }
+    if (cfg.extent_cells < 256 || cfg.extent_cells > 4096 || (cfg.extent_cells & (cfg.extent_cells - 1)) != 0) {
+        error = "kv_ssd: extent_cells must be a power of 2 in [256, 4096]";
+        return false;
+    }
+
+    const std::string id_hex = KvSsdArena::format_identity_hex(identity);
+    const std::vector<std::string> candidates = KvSsdArena::candidate_paths(cfg.path, id_hex, 3);
+    if (candidates.empty()) { error = "kv_ssd: invalid arena path " + cfg.path; return false; }
+
+    const std::string first_unlocked = KvSsdArena::resolve_path(cfg.path, id_hex, 3);
+    if (first_unlocked.empty()) {
+        error = "kv_ssd: all arena paths are locked by other instances (" + cfg.path + ")";
+        return false;
+    }
+
+    KvSsdArenaOptions opts;
+    opts.arena_bytes = cfg.arena_bytes;
+    opts.unit_bytes = cfg.unit_bytes;
+    opts.extent_cells = cfg.extent_cells;
+    opts.identity = identity;
+    opts.max_bytes_per_day = cfg.max_bytes_per_day;
+    opts.io_rate_bytes_per_s = cfg.io_rate_bytes_per_s;
+    opts.io_burst_bytes = cfg.io_burst_bytes;
+    opts.writer_cap_bytes = cfg.writer_cap_bytes;
+    opts.io_qd = cfg.io_qd;
+    opts.create = cfg.arena_bytes > 0;
+    opts.strict = cfg.strict;
+    opts.probe_on_open = cfg.probe_on_open;
+    opts.clock_fn = cfg.clock_fn;
+
+    // Start at the unlocked candidate from resolve_path(); retry subsequent candidates on lock race.
+    size_t start_idx = 0;
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        if (candidates[i] == first_unlocked) { start_idx = i; break; }
+    }
+    KvSsdOpenStatus st = KvSsdOpenStatus::Locked;
+    for (size_t i = start_idx; i < candidates.size(); ++i) {
+        error.clear();
+        st = arena_.open(candidates[i], opts, error);
+        if (st == KvSsdOpenStatus::Ok) break;
+        if (st != KvSsdOpenStatus::Locked) {
+            if (error.empty()) error = std::string("kv_ssd: ") + kv_ssd_open_status_name(st);
+            return false;
+        }
+    }
+    if (st != KvSsdOpenStatus::Ok) {
+        if (error.empty()) error = "kv_ssd: all arena paths are locked (" + cfg.path + ")";
+        return false;
+    }
+
+    backend_ = Backend::Arena;
+    identity_ = identity;
+    extent_cells_ = arena_.extent_cells();
+    arena_strict_ = cfg.strict;
+    arena_evicted_base_ = arena_.stats().evicted_records;
+
+    // Index every Conversation record belonging to this identity in LRU order (oldest first).
+    std::vector<KvSsdRecordInfo> recs = arena_.list_records(KvSsdRecordKind::Conversation);
+    std::sort(recs.begin(), recs.end(), [](const KvSsdRecordInfo& a, const KvSsdRecordInfo& b) {
+        return a.lru_clock < b.lru_clock;
+    });
+    for (const KvSsdRecordInfo& r : recs) {
+        if (r.identity != identity_) continue;
+        std::vector<uint8_t> raw;
+        std::string why;
+        bool ok = arena_.read_record(r.key, raw, nullptr, why);
+        ParsedArenaConv parsed;
+        if (ok) ok = parse_arena_conv(raw, identity_, parsed, why);
+        if (ok && arena_conv_key(identity_, parsed.head.conv_key) != r.key) {
+            why = "conversation record key mismatch";
+            ok = false;
+        }
+        if (ok && parsed.head.n_extents > 0 && parsed.head.extent_cells != (int64_t) extent_cells_) {
+            why = "extent_cells mismatch";
+            ok = false;
+        }
+        if (ok) {
+            for (uint64_t ek : parsed.extent_keys) {
+                if (!arena_.has_extent(ek)) { why = "missing extent"; ok = false; break; }
+            }
+        }
+        if (ok) {
+            for (const ArenaCheckMeta& ck : parsed.checks) {
+                if (!arena_.has_record(ck.state_key)) { why = "missing state record"; ok = false; break; }
+            }
+        }
+        if (!ok) {
+            basalt::log::warn("basalt serve", "kv_ssd: conversation 0x%016llx dropped on open (%s)",
+                              (unsigned long long) r.key, why.c_str());
+            if (arena_.has_record(r.key)) {
+                std::string ign;
+                (void) arena_.drop_record(r.key, ign);
+            }
+            ++stats_.dropped;
+            continue;
+        }
+
+        auto e = std::make_unique<Entry>();
+        e->id = ++next_id_;
+        e->name = conversation_name(identity_, parsed.head.conv_key);
+        e->key = parsed.head.conv_key;
+        e->arena_record_key = r.key;
+        e->bytes = raw.size();
+        e->used = ++clock_;
+        e->mine = true;
+        e->cvec = parsed.head.cvec != 0;
+        e->ids = std::move(parsed.ids);
+        e->imgs = std::move(parsed.imgs);
+        e->blocks = std::move(parsed.extent_keys);
+        e->arena_kv = std::move(parsed.kv_meta);
+        e->arena_extent_cells = parsed.head.extent_cells;
+        e->arena_row_cells = parsed.head.row_cells;
+        if (parsed.head.has_live_state != 0) {
+            uint64_t lb = 0;
+            for (int k = 0; k < 5; ++k) lb += parsed.head.live_state_sizes[k];
+            e->arena_live_state_bytes = lb;
+        }
+        for (const ArenaCheckMeta& ck : parsed.checks) {
+            e->checks.push_back(ck.tokens);
+            e->check_keys.push_back(ck.state_key);
+            e->sources.push_back(ck.source == ConversationCheckpoint::kPeriodic ||
+                                         ck.source == ConversationCheckpoint::kRoot
+                                     ? ck.source : (uint8_t) ConversationCheckpoint::kTurnEnd);
+            KvSsdRecordInfo sinfo;
+            if (arena_.get_record_info(ck.state_key, sinfo)) {
+                e->arena_check_state_bytes = std::max(e->arena_check_state_bytes, sinfo.payload_bytes);
+            }
+        }
+        entries_.push_back(std::move(e));
+    }
+
+    open_ = true;
+    thread_ = std::thread([this] { writer(); });
+    return true;
 }
 
 bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error) {
@@ -544,6 +980,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
         error = "conversation store: cannot create the directory " + dir;
         return false;
     }
+    backend_ = Backend::Files;
     dir_ = dir;
     identity_ = identity;
     budget_ = budget;
@@ -776,6 +1213,21 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
     if (ep == nullptr) return 0;
     const Entry& e = *ep;
     if (e.job) return e.job->image.bytes();   // an upper bound for a copy out of the queue
+    if (backend_ == Backend::Arena) {
+        uint64_t n = (uint64_t) m.tokens * 4 * 3;
+        const int64_t ib = std::max<int64_t>(1, row_cells_);
+        for (const ArenaKvMeta& km : e.arena_kv) {
+            if (km.cells < 0) continue;
+            const int64_t limit = m.tokens <= std::numeric_limits<int64_t>::max() - 4
+                                      ? m.tokens + 4
+                                      : std::numeric_limits<int64_t>::max();
+            const int64_t cells = std::max<int64_t>(0, std::min<int64_t>(limit, km.cells));
+            const uint64_t per_cell = km.rate_cell[0] + km.rate_cell[1] + km.rate_cell[2] + km.rate_cell[3];
+            n += per_cell * (uint64_t) cells + km.rate_row * (uint64_t) (cells / ib + 1);
+        }
+        const uint64_t state = e.arena_live_state_bytes > 0 ? e.arena_live_state_bytes : e.arena_check_state_bytes;
+        return n + state * 3;
+    }
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
@@ -890,6 +1342,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         ++stats_.restored;
         return true;
     }
+    if (backend_ == Backend::Arena) return load_arena(m, out, error);
     // the files of the read: the conversation's, then each block and state file it needs
     struct Opened {
         std::string name;
@@ -1175,6 +1628,268 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     return true;
 }
 
+bool ConversationStore::load_arena(const Match& m, SavedConversation& out, std::string& error) {
+    uint64_t arena_rec_key = 0;
+    std::string name;
+    std::vector<int32_t> all_ids;
+    std::vector<ConversationImageKey> all_imgs;
+    std::vector<int64_t> checks;
+    std::vector<uint64_t> check_keys, blocks;
+    std::vector<uint8_t> kinds;
+    bool entry_cvec = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        if (ep == nullptr) { error = "conversation store: no such entry"; return false; }
+        const Entry& e = *ep;
+        arena_rec_key = e.arena_record_key;
+        name = e.name;
+        all_ids = e.ids;
+        all_imgs = e.imgs;
+        checks = e.checks;
+        check_keys = e.check_keys;
+        kinds = e.sources;
+        blocks = e.blocks;
+        entry_cvec = e.cvec;
+    }
+
+    const uint64_t read_before = arena_.stats().read_bytes;
+    auto fail = [&](const std::string& why) {
+        error = "conversation store: " + name + ": " + why;
+        if (arena_.has_record(arena_rec_key)) {
+            std::string ign;
+            (void) arena_.drop_record(arena_rec_key, ign);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t before_n = entries_.size();
+        sync_arena_entries_locked(true);
+        if (entries_.size() == before_n) ++stats_.dropped;
+        return false;
+    };
+
+    std::vector<uint8_t> conv_raw;
+    std::string rerr;
+    if (!arena_.read_record(arena_rec_key, conv_raw, nullptr, rerr)) return fail(rerr);
+    ParsedArenaConv parsed;
+    if (!parse_arena_conv(conv_raw, identity_, parsed, rerr)) return fail(rerr);
+    if (parsed.ids != all_ids || parsed.imgs != all_imgs || (parsed.head.cvec != 0) != entry_cvec ||
+        parsed.extent_keys != blocks) {
+        return fail("changed in arena");
+    }
+
+    const int64_t P = m.tokens;
+    const Cut cut = plan_cut(checks, P);
+    if (P != parsed.head.n_ids && cut.live < 0) return fail("no state at the match");
+
+    SavedConversation img;
+    img.live.ids.assign(all_ids.begin(), all_ids.begin() + (size_t) P);
+    img.live.imgs = imgs_below(all_imgs, P);
+    std::copy(std::begin(parsed.head.geometry), std::end(parsed.head.geometry), img.geometry.begin());
+    img.layer_lo = parsed.head.layer_lo;
+    img.layer_hi = parsed.head.layer_hi;
+    img.cvec = parsed.head.cvec != 0;
+
+    // Live state at the match (embedded or from checkpoint state record).
+    if (cut.live < 0) {
+        if (parsed.head.has_live_state == 0) return fail("no state at the match");
+        CheckpointBytes* fields[5] = {&img.live.state_a, &img.live.state_b, &img.live.state_c,
+                                      &img.live.state_d, &img.live.state_e};
+        size_t off = parsed.live_state_off;
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t sz = parsed.head.live_state_sizes[k];
+            fields[k]->resize(sz);
+            if (sz > 0) std::memcpy(fields[k]->data(), conv_raw.data() + off, (size_t) sz);
+            off += (size_t) sz;
+        }
+    } else {
+        std::vector<uint8_t> st_raw;
+        if (!arena_.read_record(check_keys[(size_t) cut.live], st_raw, nullptr, rerr)) return fail(rerr);
+        const uint64_t pkey = key_of(all_ids.data(), (size_t) checks[(size_t) cut.live], all_imgs, img.cvec);
+        if (!unpack_arena_state(st_raw, identity_, pkey, checks[(size_t) cut.live], img.cvec, img.live, rerr))
+            return fail(rerr);
+    }
+
+    // Root checkpoint state (shortest checkpoint before the match).
+    ConversationCheckpoint root, at;
+    if (cut.root >= 0) {
+        root.ids.assign(img.live.ids.begin(), img.live.ids.begin() + checks[(size_t) cut.root]);
+        root.imgs = imgs_below(img.live.imgs, checks[(size_t) cut.root]);
+        std::vector<uint8_t> rt_raw;
+        if (!arena_.read_record(check_keys[(size_t) cut.root], rt_raw, nullptr, rerr)) return fail(rerr);
+        const uint64_t rkey = key_of(all_ids.data(), (size_t) checks[(size_t) cut.root], all_imgs, img.cvec);
+        if (!unpack_arena_state(rt_raw, identity_, rkey, checks[(size_t) cut.root], img.cvec, root, rerr))
+            return fail(rerr);
+    }
+
+    // K/V layers: validate geometry and sizes before allocating buffers.
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t E = parsed.head.extent_cells;
+    const int64_t n_ext = parsed.head.n_extents;
+    if (n_ext > 0) {
+        if (E <= 0 || E % ib != 0 || (int64_t) parsed.extent_keys.size() != n_ext ||
+            n_ext > std::numeric_limits<int64_t>::max() / E) {
+            return fail("inconsistent extents");
+        }
+    }
+    const int64_t tail_from = n_ext > 0 ? n_ext * E : 0;
+    if (tail_from > parsed.head.n_ids) return fail("inconsistent extents");
+
+    const size_t n_kv = parsed.kv_meta.size();
+    img.kv.resize(n_kv);
+    std::vector<std::array<ConversationBuffer*, 5>> dsts(n_kv);
+    std::vector<std::array<uint64_t, 5>> want_bytes(n_kv);
+    std::vector<std::array<uint64_t, 5>> covered_bytes(n_kv);
+
+    for (size_t i = 0; i < n_kv; ++i) {
+        const ArenaKvMeta& km = parsed.kv_meta[i];
+        ConversationKv& k = img.kv[i];
+        k.format = km.format;
+        k.heads = km.heads;
+        k.head_dim = km.head_dim;
+        k.page_size = km.page_size;
+        k.idx_dim = km.idx_dim;
+        if (k.page_size <= 0 || km.cells < tail_from || km.pooled_rows < 0 || k.idx_dim < 0 ||
+            P > std::numeric_limits<int64_t>::max() - (k.page_size - 1)) {
+            return fail("bad K/V extents");
+        }
+        k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
+        k.pooled_rows = km.pooled_rows > 0 ? P / ib + 1 : 0;
+        if (k.cells > km.cells || k.pooled_rows > km.pooled_rows) return fail("K/V shorter than the match");
+
+        dsts[i] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        covered_bytes[i] = {0, 0, 0, 0, 0};
+        for (int b = 0; b < 4; ++b) {
+            if (!mul_u64(km.rate_cell[b], (uint64_t) k.cells, want_bytes[i][(size_t) b]))
+                return fail("K/V size overflows");
+        }
+        if (!mul_u64(km.rate_row, (uint64_t) k.pooled_rows, want_bytes[i][4]))
+            return fail("K/V size overflows");
+    }
+
+    for (size_t i = 0; i < n_kv; ++i)
+        for (int b = 0; b < 5; ++b)
+            dsts[i][(size_t) b]->resize_for_overwrite(want_bytes[i][(size_t) b]);
+
+    auto copy_slice = [&](size_t i, int kind, int64_t from_unit, int64_t to_unit, const uint8_t* src,
+                          uint64_t src_bytes) -> bool {
+        const ArenaKvMeta& km = parsed.kv_meta[i];
+        const uint64_t unit = kind < 4 ? km.rate_cell[kind] : km.rate_row;
+        if (to_unit <= from_unit || unit == 0) return true;
+        uint64_t need = 0, base = 0;
+        if (!mul_u64((uint64_t) (to_unit - from_unit), unit, need) ||
+            !mul_u64((uint64_t) from_unit, unit, base) || need > src_bytes) {
+            return false;
+        }
+        const uint64_t total = want_bytes[i][(size_t) kind];
+        if (base > total || need > total - base) return false;
+        uint64_t next_covered = 0;
+        if (!add_u64(covered_bytes[i][(size_t) kind], need, next_covered) || next_covered > total) return false;
+        covered_bytes[i][(size_t) kind] = next_covered;
+        dsts[i][(size_t) kind]->visit((size_t) base, (size_t) need, [&](uint8_t* q, size_t m2, size_t at_off) {
+            std::memcpy(q, src + (at_off - base), m2);
+            return true;
+        });
+        return true;
+    };
+
+    // Read only the sealed extents overlapping [0, k.cells) or [0, k.pooled_rows).
+    for (int64_t b = 0; b < n_ext; ++b) {
+        const int64_t c0 = b * E;
+        bool needed = false;
+        for (size_t i = 0; i < n_kv; ++i) {
+            const ConversationKv& k = img.kv[i];
+            needed = needed || c0 < k.cells || (k.pooled_rows > 0 && c0 / ib < k.pooled_rows);
+        }
+        if (!needed) break;
+
+        std::vector<uint8_t> ext_raw;
+        KvSsdExtentInfo einfo;
+        if (!arena_.read_extent(parsed.extent_keys[(size_t) b], ext_raw, &einfo, rerr)) return fail(rerr);
+
+        const uint64_t dir_bytes = (uint64_t) n_kv * 5 * sizeof(uint64_t);
+        if (ext_raw.size() < sizeof(ArenaExtentHead) + dir_bytes) return fail("truncated extent payload");
+        ArenaExtentHead eh{};
+        std::memcpy(&eh, ext_raw.data(), sizeof eh);
+        const uint64_t expect_pkey = key_of(all_ids.data(), (size_t) ((b + 1) * E), all_imgs, img.cvec);
+        if (std::memcmp(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic) != 0 ||
+            eh.version != kConversationFormat || eh.identity != identity_ || eh.prefix_key != expect_pkey ||
+            eh.cells_from != c0 || eh.extent_cells != E || eh.row_cells != ib || eh.n_kv != (int64_t) n_kv ||
+            (eh.cvec != 0) != img.cvec) {
+            return fail("extent header mismatch");
+        }
+
+        std::vector<uint64_t> lens(n_kv * 5, 0);
+        if (dir_bytes > 0) std::memcpy(lens.data(), ext_raw.data() + sizeof(ArenaExtentHead), (size_t) dir_bytes);
+        uint64_t data_off = sizeof(ArenaExtentHead) + dir_bytes;
+        for (size_t i = 0; i < n_kv; ++i) {
+            const ArenaKvMeta& km = parsed.kv_meta[i];
+            const ConversationKv& k = img.kv[i];
+            for (int kind = 0; kind < 5; ++kind) {
+                const uint64_t slen = lens[i * 5 + (size_t) kind];
+                uint64_t expect_len = 0;
+                const bool ok_mul = kind < 4 ? mul_u64(km.rate_cell[kind], (uint64_t) E, expect_len)
+                                             : mul_u64(km.rate_row, (uint64_t) (E / ib), expect_len);
+                if (!ok_mul || slen != expect_len || slen > ext_raw.size() - data_off) {
+                    return fail("extent layer shape mismatch");
+                }
+                const bool copied = kind < 4
+                                        ? copy_slice(i, kind, c0, std::min<int64_t>(k.cells, c0 + E),
+                                                     ext_raw.data() + data_off, slen)
+                                        : copy_slice(i, kind, c0 / ib, std::min<int64_t>(k.pooled_rows, (c0 + E) / ib),
+                                                     ext_raw.data() + data_off, slen);
+                if (!copied) return fail("extent copy out of bounds");
+                data_off += slen;
+            }
+        }
+        if (data_off != ext_raw.size()) return fail("extent payload size mismatch");
+    }
+
+    // Copy K/V tail from the conversation record.
+    size_t tail_cursor = parsed.tail_off;
+    for (size_t i = 0; i < n_kv; ++i) {
+        const ArenaKvMeta& km = parsed.kv_meta[i];
+        const ConversationKv& k = img.kv[i];
+        for (int kind = 0; kind < 5; ++kind) {
+            const uint64_t tlen = km.tail_bytes[kind];
+            const bool copied = kind < 4 ? copy_slice(i, kind, tail_from, k.cells, conv_raw.data() + tail_cursor, tlen)
+                                         : copy_slice(i, kind, tail_from / ib, k.pooled_rows,
+                                                      conv_raw.data() + tail_cursor, tlen);
+            if (!copied) return fail("K/V tail sizes do not line up");
+            tail_cursor += (size_t) tlen;
+        }
+    }
+
+    for (size_t i = 0; i < n_kv; ++i)
+        for (int kind = 0; kind < 5; ++kind)
+            if (covered_bytes[i][(size_t) kind] != want_bytes[i][(size_t) kind])
+                return fail("K/V extents do not cover the match");
+
+    auto source_of = [&](int j) {
+        return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
+                                                   : ConversationCheckpoint::kTurnEnd;
+    };
+    root.source = source_of(cut.root);
+    at.source = source_of(cut.live);
+    if (cut.root >= 0) img.checkpoints.push_back(std::move(root));
+    if (cut.live >= 0) {
+        at.ids = img.live.ids;
+        at.imgs = img.live.imgs;
+        at.state_a = img.live.state_a;
+        at.state_b = img.live.state_b;
+        at.state_c = img.live.state_c;
+        at.state_d = img.live.state_d;
+        at.state_e = img.live.state_e;
+        img.checkpoints.push_back(std::move(at));
+    }
+    out = std::move(img);
+
+    const uint64_t read_after = arena_.stats().read_bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    ++stats_.restored;
+    if (read_after > read_before) stats_.read_bytes += (read_after - read_before);
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------ writing
 
 namespace {
@@ -1217,12 +1932,26 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         image.live.state_e = {};
     }
     const uint64_t bytes = image.bytes();
+    if (backend_ == Backend::Arena) {
+        std::vector<Rate> check_rates;
+        int64_t check_nb = 0;
+        uint64_t ext_bytes = 0;
+        compute_kv_layout(image, (int64_t) extent_cells_, std::max<int64_t>(1, row_cells_), check_rates, check_nb,
+                          ext_bytes);
+        if (check_nb > 0 && ext_bytes > arena_.max_extent_payload_bytes()) {
+            basalt::log::warn("basalt serve",
+                              "kv_ssd: extent payload (%llu B) exceeds unit capacity (%llu B); conversation not queued",
+                              (unsigned long long) ext_bytes, (unsigned long long) arena_.max_extent_payload_bytes());
+            return false;
+        }
+    }
     std::lock_guard<std::mutex> lk(mu_);
     if (bytes > queue_cap || queue_bytes_ + writing_bytes_ > queue_cap - bytes) return false;
     auto job = std::make_shared<Job>();
     job->key = key_of(image.live.ids, image.live.imgs, image.cvec);
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
+    if (backend_ == Backend::Arena) job->arena_record_key = arena_conv_key(identity_, job->key);
     // the same conversation a turn back: its deepest checkpoint is one this chain holds
     auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
         if ((size_t) len > image.live.ids.size() ||
@@ -1240,7 +1969,27 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                                 imgs_below(e.imgs, entry_deepest) == imgs_below(image.live.imgs, entry_deepest);
         if (same || superseded) {
             if (!same) ++stats_.dropped;
-            drop_locked(i);   // its block and state files stay until the writer has used them for this one
+            if (backend_ == Backend::Arena) {
+                if (e.job) {
+                    auto qit = std::find(queue_.begin(), queue_.end(), e.job);
+                    if (qit != queue_.end()) {
+                        for (uint64_t sk : (*qit)->supersedes) {
+                            if (sk != job->arena_record_key) job->supersedes.push_back(sk);
+                        }
+                        queue_bytes_ -= (*qit)->bytes;
+                        queue_.erase(qit);
+                    } else if (e.arena_record_key != 0 && e.arena_record_key != job->arena_record_key) {
+                        // In-flight write: writer() will see mine==nullptr and defer its drop safely.
+                        pending_arena_drops_.push_back(e.arena_record_key);
+                    }
+                } else if (e.arena_record_key != 0 && e.arena_record_key != job->arena_record_key) {
+                    // Defer drop until AFTER commit_batch commits the new record so shared extents/states stay pinned.
+                    job->supersedes.push_back(e.arena_record_key);
+                }
+                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+            } else {
+                drop_locked(i);   // its block and state files stay until the writer has used them for this one
+            }
             continue;
         }
         ++i;
@@ -1250,6 +1999,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     e->id = ++next_id_;
     e->name = job->name;
     e->key = job->key;
+    e->arena_record_key = job->arena_record_key;
     e->bytes = bytes;
     e->used = ++clock_;
     e->cvec = job->image.cvec;
@@ -1341,6 +2091,79 @@ void ConversationStore::writer() {
         }
         std::string why;
         uint64_t wrote = 0, whole = 0;
+        if (backend_ == Backend::Arena) {
+            const bool ok = write_job_arena(*job, wrote, whole, why);
+            if (!ok) basalt::log::warn("basalt serve", "kv_ssd: %s", why.c_str());
+            std::vector<uint64_t> to_drop;
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                writing_bytes_ = 0;
+                stats_.written_bytes += wrote;
+                Entry* mine = nullptr;
+                for (auto& e : entries_) if (e->job == job) mine = e.get();
+                if (mine == nullptr) {
+                    // Superseded while in flight: defer dropping old records until queue drains.
+                    for (uint64_t sk : job->supersedes) pending_arena_drops_.push_back(sk);
+                    if (ok && job->arena_record_key != 0) pending_arena_drops_.push_back(job->arena_record_key);
+                } else if (!ok) {
+                    for (size_t i = 0; i < entries_.size(); ++i)
+                        if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
+                    ++stats_.dropped;
+                } else {
+                    mine->bytes = job->arena_conv_bytes;
+                    mine->blocks = job->blocks;
+                    mine->check_keys = job->check_keys;
+                    mine->arena_kv = std::move(job->arena_kv);
+                    mine->arena_live_state_bytes = job->arena_live_state_bytes;
+                    mine->arena_check_state_bytes = job->arena_check_state_bytes;
+                    mine->arena_extent_cells = job->arena_extent_cells;
+                    mine->arena_row_cells = job->arena_row_cells;
+                    mine->job.reset();
+                    ++stats_.written;
+                    stats_.whole_bytes += whole;
+                    for (uint64_t sk : job->supersedes) {
+                        if (sk != job->arena_record_key) to_drop.push_back(sk);
+                    }
+                }
+                sync_arena_entries_locked(false);
+                if (queue_.empty() && !pending_arena_drops_.empty()) {
+                    to_drop.insert(to_drop.end(), pending_arena_drops_.begin(), pending_arena_drops_.end());
+                    pending_arena_drops_.clear();
+                }
+                if (!to_drop.empty()) {
+                    std::unordered_set<uint64_t> live_keys;
+                    for (const auto& e : entries_) {
+                        if (e->arena_record_key != 0) live_keys.insert(e->arena_record_key);
+                    }
+                    std::vector<uint64_t> filtered;
+                    std::unordered_set<uint64_t> seen;
+                    for (uint64_t dk : to_drop) {
+                        if (dk != 0 && live_keys.count(dk) == 0 && seen.insert(dk).second) filtered.push_back(dk);
+                    }
+                    to_drop.swap(filtered);
+                }
+                cb = on_write_complete_;
+                if (to_drop.empty()) {
+                    busy_ = false;
+                    idle_.notify_all();
+                }
+            }
+            if (!to_drop.empty()) {
+                for (uint64_t dk : to_drop) {
+                    if (arena_.has_record(dk)) {
+                        std::string ign;
+                        (void) arena_.drop_record(dk, ign);
+                    }
+                }
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_arena_entries_locked(false);
+                busy_ = false;
+                idle_.notify_all();
+            }
+            if (cb) cb();
+            continue;
+        }
         const uint64_t free_bytes = basalt::platform::disk_free_bytes(dir_);
         const bool room = free_bytes >= kSpaceFloor && job->bytes <= free_bytes - kSpaceFloor;
         const bool ok = room && write_job(*job, wrote, whole, why);
@@ -1563,12 +2386,382 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     return true;
 }
 
+bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error) {
+    const SavedConversation& img = job.image;
+    const int64_t n_ids = (int64_t) img.live.ids.size();
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t E = (int64_t) extent_cells_;
+
+    std::vector<Rate> rates;
+    int64_t nb = 0;
+    uint64_t extent_payload_bytes = 0;
+    compute_kv_layout(img, E, ib, rates, nb, extent_payload_bytes);
+    if (nb > 0 && extent_payload_bytes > arena_.max_extent_payload_bytes()) {
+        error = "extent payload (" + std::to_string(extent_payload_bytes) + " B) exceeds unit capacity (" +
+                std::to_string(arena_.max_extent_payload_bytes()) + " B)";
+        return false;
+    }
+    const int64_t tail_from = nb * E;
+
+    // Geometry hash for extent metadata.
+    uint64_t geom_hash = conversation_store_hash(img.geometry.data(), img.geometry.size() * sizeof(int64_t), 19);
+    const int64_t layer_bounds[3] = {img.layer_lo, img.layer_hi, (int64_t) img.kv.size()};
+    geom_hash = conversation_store_hash(layer_bounds, sizeof layer_bounds, geom_hash);
+    for (const Rate& r : rates) geom_hash = conversation_store_hash(&r, sizeof r, geom_hash);
+
+    auto serialize_extent = [&](int64_t b, uint64_t pkey, std::vector<uint8_t>& buf) {
+        const int64_t c0 = b * E;
+        buf.resize((size_t) extent_payload_bytes);
+        ArenaExtentHead eh{};
+        std::memcpy(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic);
+        eh.version = kConversationFormat;
+        eh.identity = identity_;
+        eh.prefix_key = pkey;
+        eh.cells_from = c0;
+        eh.extent_cells = E;
+        eh.row_cells = ib;
+        eh.n_kv = (int64_t) img.kv.size();
+        eh.cvec = img.cvec ? 1u : 0u;
+        std::memcpy(buf.data(), &eh, sizeof eh);
+
+        const size_t dir_off = sizeof(ArenaExtentHead);
+        size_t data_off = dir_off + img.kv.size() * 5 * sizeof(uint64_t);
+        for (size_t i = 0; i < img.kv.size(); ++i) {
+            const ConversationKv& kv = img.kv[i];
+            const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
+                const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
+                const uint64_t n = unit * (uint64_t) (k < 4 ? E : E / ib);
+                std::memcpy(buf.data() + dir_off + (i * 5 + (size_t) k) * sizeof(uint64_t), &n, sizeof n);
+                if (n > 0) bufs[k]->read(buf.data() + data_off, (size_t) base, (size_t) n);
+                data_off += (size_t) n;
+            }
+        }
+    };
+
+    // 1. Classify sealed extents: already present vs new.
+    job.blocks.clear();
+    job.blocks.reserve((size_t) nb);
+    struct NewExt {
+        int64_t idx = 0;
+        uint64_t key = 0;
+        uint64_t pkey = 0;
+    };
+    std::vector<NewExt> new_extents;
+    std::vector<uint8_t> scratch;
+    const uint64_t ext_disk_bytes =
+        kKvSsdPageBytes + ((extent_payload_bytes + kKvSsdPageBytes - 1) / kKvSsdPageBytes) * kKvSsdPageBytes;
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const int64_t c0 = b * E;
+        const uint64_t pkey = key_of(img.live.ids.data(), (size_t) (c0 + E), img.live.imgs, img.cvec);
+        const uint64_t ekey = arena_extent_key(identity_, pkey, c0 + E);
+        job.blocks.push_back(ekey);
+        whole += ext_disk_bytes;
+
+        if (arena_.has_extent(ekey)) {
+            if (!arena_strict_) {
+                // Zero-I/O write-once dedupe/lineage check on KvSsdArena (updates clean_skips + dedupe/lineage_mismatch).
+                serialize_extent(b, pkey, scratch);
+                KvSsdExtentPut ep;
+                ep.key = ekey;
+                ep.identity = identity_;
+                ep.geom_hash = geom_hash;
+                ep.cells_from = c0;
+                ep.n_cells = (uint32_t) E;
+                ep.user_meta[0] = kConversationFormat;
+                ep.user_meta[1] = pkey;
+                ep.user_meta[2] = (uint64_t) img.kv.size();
+                ep.user_meta[3] = (uint64_t) ib;
+                ep.data = scratch.data();
+                ep.bytes = scratch.size();
+                std::string perr;
+                const KvSsdPutStatus ps = arena_.put_extent(ep, perr);
+                if (!kv_ssd_put_ok(ps)) {
+                    error = perr.empty() ? "extent write-once check failed" : perr;
+                    return false;
+                }
+                if (ps == KvSsdPutStatus::Written) wrote += ext_disk_bytes;
+            }
+            continue;
+        }
+        new_extents.push_back({b, ekey, pkey});
+    }
+    scratch.clear();
+    scratch.shrink_to_fit();
+
+    // 2. Serialize new checkpoint State records (existing ones are referenced without rewriting).
+    job.check_keys.clear();
+    job.check_keys.reserve(img.checkpoints.size());
+    job.arena_check_state_bytes = 0;
+    std::unordered_set<uint64_t> batch_state_keys;
+    std::vector<std::vector<uint8_t>> state_bufs;
+    std::vector<KvSsdRecordPut> state_puts;
+    for (const auto& c : img.checkpoints) {
+        const uint64_t pkey = key_of(img.live.ids.data(), c.ids.size(), img.live.imgs, img.cvec);
+        const uint64_t skey = arena_state_key(identity_, pkey, (int64_t) c.ids.size());
+        job.check_keys.push_back(skey);
+
+        const uint64_t sizes[5] = {c.state_a.size(), c.state_b.size(), c.state_c.size(), c.state_d.size(),
+                                   c.state_e.size()};
+        const uint64_t total_s = sizeof(ArenaStateHead) + sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
+        whole += total_s;
+        job.arena_check_state_bytes = std::max(job.arena_check_state_bytes, total_s);
+
+        if (!arena_.has_record(skey) && batch_state_keys.insert(skey).second) {
+            std::vector<uint8_t> sbuf((size_t) total_s);
+            ArenaStateHead sh{};
+            std::memcpy(sh.magic, kArenaStateMagic, sizeof kArenaStateMagic);
+            sh.version = kConversationFormat;
+            sh.identity = identity_;
+            sh.prefix_key = pkey;
+            sh.position = (int64_t) c.ids.size();
+            sh.cvec = img.cvec ? 1u : 0u;
+            std::memcpy(sh.sizes, sizes, sizeof sizes);
+            std::memcpy(sbuf.data(), &sh, sizeof sh);
+            size_t off = sizeof(ArenaStateHead);
+            const CheckpointBytes* fields[5] = {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e};
+            for (int k = 0; k < 5; ++k) {
+                if (sizes[k] > 0) std::memcpy(sbuf.data() + off, fields[k]->data(), (size_t) sizes[k]);
+                off += (size_t) sizes[k];
+            }
+            state_bufs.push_back(std::move(sbuf));
+
+            KvSsdRecordPut rp;
+            rp.kind = KvSsdRecordKind::State;
+            rp.key = skey;
+            rp.identity = identity_;
+            rp.user_meta[0] = kConversationFormat;
+            rp.user_meta[1] = pkey;
+            rp.user_meta[2] = (uint64_t) c.ids.size();
+            rp.user_meta[3] = img.cvec ? 1u : 0u;
+            state_puts.push_back(std::move(rp));
+        }
+    }
+
+    // 3. Serialize Conversation record (tokens, images, checkpoint refs, extent refs, K/V meta, live state, tail).
+    bool live_checked = false;
+    for (const auto& c : img.checkpoints) live_checked = live_checked || (int64_t) c.ids.size() == n_ids;
+
+    ArenaConvHead ch{};
+    std::memcpy(ch.magic, kArenaConvMagic, sizeof kArenaConvMagic);
+    ch.version = kConversationFormat;
+    ch.identity = identity_;
+    ch.conv_key = job.key;
+    std::copy(img.geometry.begin(), img.geometry.end(), ch.geometry);
+    ch.layer_lo = img.layer_lo;
+    ch.layer_hi = img.layer_hi;
+    ch.n_ids = n_ids;
+    ch.n_imgs = (int64_t) img.live.imgs.size();
+    ch.n_checks = (int64_t) img.checkpoints.size();
+    ch.n_kv = (int64_t) img.kv.size();
+    ch.extent_cells = nb > 0 ? E : 0;
+    ch.n_extents = nb;
+    ch.row_cells = ib;
+    ch.cvec = img.cvec ? 1u : 0u;
+    ch.has_live_state = live_checked ? 0u : 1u;
+
+    job.arena_live_state_bytes = 0;
+    if (!live_checked) {
+        ch.live_state_sizes[0] = img.live.state_a.size();
+        ch.live_state_sizes[1] = img.live.state_b.size();
+        ch.live_state_sizes[2] = img.live.state_c.size();
+        ch.live_state_sizes[3] = img.live.state_d.size();
+        ch.live_state_sizes[4] = img.live.state_e.size();
+        for (int k = 0; k < 5; ++k) job.arena_live_state_bytes += ch.live_state_sizes[k];
+    }
+
+    std::vector<ArenaCheckMeta> ck_meta(img.checkpoints.size());
+    for (size_t j = 0; j < img.checkpoints.size(); ++j) {
+        ck_meta[j].tokens = (int64_t) img.checkpoints[j].ids.size();
+        ck_meta[j].n_imgs = (int64_t) img.checkpoints[j].imgs.size();
+        ck_meta[j].state_key = job.check_keys[j];
+        ck_meta[j].source = (uint8_t) img.checkpoints[j].source;
+    }
+
+    job.arena_kv.resize(img.kv.size());
+    uint64_t tail_total = 0;
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKv& kv = img.kv[i];
+        ArenaKvMeta& km = job.arena_kv[i];
+        km.format = kv.format;
+        km.cells = kv.cells;
+        km.heads = kv.heads;
+        km.head_dim = kv.head_dim;
+        km.page_size = kv.page_size;
+        km.pooled_rows = kv.pooled_rows;
+        km.idx_dim = kv.idx_dim;
+        for (int k = 0; k < 4; ++k) km.rate_cell[k] = rates[i].cell[k];
+        km.rate_row = rates[i].row;
+        const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t base = nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
+                                                       : rates[i].row * (uint64_t) (tail_from / ib));
+            km.tail_bytes[k] = bufs[k]->size() > base ? bufs[k]->size() - base : 0;
+            tail_total += km.tail_bytes[k];
+        }
+    }
+
+    const uint64_t ids_b = img.live.ids.size() * sizeof(int32_t);
+    const uint64_t imgs_b = img.live.imgs.size() * sizeof(ConversationImageKey);
+    const uint64_t checks_b = ck_meta.size() * sizeof(ArenaCheckMeta);
+    const uint64_t ext_refs_b = job.blocks.size() * sizeof(uint64_t);
+    const uint64_t kv_meta_b = job.arena_kv.size() * sizeof(ArenaKvMeta);
+    const uint64_t conv_total =
+        sizeof(ArenaConvHead) + ids_b + imgs_b + checks_b + ext_refs_b + kv_meta_b + job.arena_live_state_bytes +
+        tail_total;
+
+    std::vector<uint8_t> conv_buf((size_t) conv_total);
+    size_t off = 0;
+    auto put_bytes = [&](const void* p, size_t n) {
+        if (n > 0) std::memcpy(conv_buf.data() + off, p, n);
+        off += n;
+    };
+    put_bytes(&ch, sizeof ch);
+    put_bytes(img.live.ids.data(), (size_t) ids_b);
+    put_bytes(img.live.imgs.data(), (size_t) imgs_b);
+    put_bytes(ck_meta.data(), (size_t) checks_b);
+    put_bytes(job.blocks.data(), (size_t) ext_refs_b);
+    put_bytes(job.arena_kv.data(), (size_t) kv_meta_b);
+    if (!live_checked) {
+        const CheckpointBytes* fields[5] = {&img.live.state_a, &img.live.state_b, &img.live.state_c,
+                                            &img.live.state_d, &img.live.state_e};
+        for (int k = 0; k < 5; ++k) put_bytes(fields[k]->data(), fields[k]->size());
+    }
+    for (size_t i = 0; i < img.kv.size(); ++i) {
+        const ConversationKv& kv = img.kv[i];
+        const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t n = job.arena_kv[i].tail_bytes[k];
+            if (n > 0) {
+                const uint64_t base = nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
+                                                           : rates[i].row * (uint64_t) (tail_from / ib));
+                bufs[k]->read(conv_buf.data() + off, (size_t) base, (size_t) n);
+                off += (size_t) n;
+            }
+        }
+    }
+
+    job.arena_conv_bytes = conv_total;
+    job.arena_extent_cells = nb > 0 ? E : 0;
+    job.arena_row_cells = ib;
+    whole += conv_total;
+
+    // Pre-check total units required against total arena capacity before flushing intermediate chunks.
+    const uint64_t chunk_cap = arena_.max_record_chunk_bytes();
+    uint64_t total_units_need = new_extents.size();
+    for (const auto& sb : state_bufs) total_units_need += sb.empty() ? 1ull : (sb.size() + chunk_cap - 1) / chunk_cap;
+    total_units_need += conv_buf.empty() ? 1ull : (conv_buf.size() + chunk_cap - 1) / chunk_cap;
+    if (total_units_need > arena_.n_units()) {
+        error = "conversation requires " + std::to_string(total_units_need) + " units (arena has " +
+                std::to_string(arena_.n_units()) + ")";
+        return false;
+    }
+
+    // 4. Commit intermediate extent chunks if a huge cold conversation has > kArenaMaxExtentsPerBatch new extents.
+    size_t ext_cursor = 0;
+    while (new_extents.size() - ext_cursor > kArenaMaxExtentsPerBatch) {
+        const size_t take = std::min<size_t>(16, new_extents.size() - ext_cursor);
+        std::vector<std::vector<uint8_t>> chunk_bufs(take);
+        KvSsdBatch chunk_batch;
+        chunk_batch.extents.reserve(take);
+        for (size_t j = 0; j < take; ++j) {
+            const NewExt& ne = new_extents[ext_cursor + j];
+            serialize_extent(ne.idx, ne.pkey, chunk_bufs[j]);
+            KvSsdExtentPut ep;
+            ep.key = ne.key;
+            ep.identity = identity_;
+            ep.geom_hash = geom_hash;
+            ep.cells_from = ne.idx * E;
+            ep.n_cells = (uint32_t) E;
+            ep.user_meta[0] = kConversationFormat;
+            ep.user_meta[1] = ne.pkey;
+            ep.user_meta[2] = (uint64_t) img.kv.size();
+            ep.user_meta[3] = (uint64_t) ib;
+            ep.data = chunk_bufs[j].data();
+            ep.bytes = chunk_bufs[j].size();
+            chunk_batch.extents.push_back(std::move(ep));
+        }
+        const KvSsdBatchResult cr = arena_.commit_batch(chunk_batch);
+        if (!kv_ssd_put_ok(cr.status)) {
+            error = cr.error.empty() ? "arena extent batch commit failed" : cr.error;
+            return false;
+        }
+        wrote += cr.bytes_written_extent + cr.bytes_written_record + cr.bytes_written_journal;
+        ext_cursor += take;
+    }
+
+    // 5. Final atomic commit: remaining new extents + new state records + conversation record.
+    const size_t rem_ext = new_extents.size() - ext_cursor;
+    std::vector<std::vector<uint8_t>> final_ext_bufs(rem_ext);
+    KvSsdBatch batch;
+    batch.extents.reserve(rem_ext);
+    for (size_t j = 0; j < rem_ext; ++j) {
+        const NewExt& ne = new_extents[ext_cursor + j];
+        serialize_extent(ne.idx, ne.pkey, final_ext_bufs[j]);
+        KvSsdExtentPut ep;
+        ep.key = ne.key;
+        ep.identity = identity_;
+        ep.geom_hash = geom_hash;
+        ep.cells_from = ne.idx * E;
+        ep.n_cells = (uint32_t) E;
+        ep.user_meta[0] = kConversationFormat;
+        ep.user_meta[1] = ne.pkey;
+        ep.user_meta[2] = (uint64_t) img.kv.size();
+        ep.user_meta[3] = (uint64_t) ib;
+        ep.data = final_ext_bufs[j].data();
+        ep.bytes = final_ext_bufs[j].size();
+        batch.extents.push_back(std::move(ep));
+    }
+
+    batch.records.reserve(state_puts.size() + 1);
+    for (size_t j = 0; j < state_puts.size(); ++j) {
+        state_puts[j].data = state_bufs[j].data();
+        state_puts[j].bytes = state_bufs[j].size();
+        batch.records.push_back(std::move(state_puts[j]));
+    }
+
+    KvSsdRecordPut conv_put;
+    conv_put.kind = KvSsdRecordKind::Conversation;
+    conv_put.key = job.arena_record_key;
+    conv_put.identity = identity_;
+    conv_put.user_meta[0] = kConversationFormat;
+    conv_put.user_meta[1] = job.key;
+    conv_put.user_meta[2] = (uint64_t) n_ids;
+    conv_put.user_meta[3] = img.cvec ? 1u : 0u;
+    conv_put.data = conv_buf.data();
+    conv_put.bytes = conv_buf.size();
+    conv_put.ref_extents = job.blocks;
+    conv_put.ref_states = job.check_keys;
+    batch.records.push_back(std::move(conv_put));
+
+    const KvSsdBatchResult br = arena_.commit_batch(batch);
+    if (!kv_ssd_put_ok(br.status)) {
+        error = br.error.empty() ? "arena commit failed" : br.error;
+        return false;
+    }
+    wrote += br.bytes_written_extent + br.bytes_written_record + br.bytes_written_journal;
+    return true;
+}
+
 void ConversationStore::flush() {
     std::unique_lock<std::mutex> lk(mu_);
     idle_.wait(lk, [&] { return queue_.empty() && !busy_; });
 }
 
 ConversationStore::Stats ConversationStore::stats() const {
+    if (backend_ == Backend::Arena && open_) {
+        const KvSsdArenaStats ast = arena_.stats();
+        std::lock_guard<std::mutex> lk(mu_);
+        Stats s = stats_;
+        s.files = 0;
+        for (const auto& e : entries_)
+            if (e->mine) ++s.files;
+        s.bytes = (uint64_t) (ast.n_units >= ast.free_units ? ast.n_units - ast.free_units : 0) * ast.unit_bytes;
+        s.evicted = ast.evicted_records >= arena_evicted_base_ ? (size_t) (ast.evicted_records - arena_evicted_base_) : 0;
+        return s;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     Stats s = stats_;
     s.files = 0;
@@ -1586,6 +2779,20 @@ uint64_t ConversationStore::queued_bytes() const {
 
 bool ConversationStore::fits(uint64_t bytes) const {
     if (!open_) return false;
+    if (backend_ == Backend::Arena) {
+        const KvSsdArenaStats ast = arena_.stats();
+        const uint64_t data_cap = (uint64_t) ast.n_units * ast.unit_bytes;
+        const bool size_ok = bytes <= data_cap && bytes <= ast.arena_bytes;
+        const bool budget_ok = ast.max_bytes_per_day == 0 || ast.day_bytes < ast.max_bytes_per_day;
+        const bool room = size_ok && budget_ok;
+        if (!budget_ok && !full_said_.exchange(true))
+            basalt::log::warn("basalt serve",
+                              "kv_ssd: daily write budget reached (%.2f / %.2f GB); refusing new parks until window rolls",
+                              (double) ast.day_bytes / 1e9, (double) ast.max_bytes_per_day / 1e9);
+        else if (budget_ok && full_said_.exchange(false))
+            basalt::log::info("basalt serve", "kv_ssd: daily write budget open again");
+        return room;
+    }
     const uint64_t queued = queued_bytes(), free_bytes = basalt::platform::disk_free_bytes(dir_);
     const bool room = free_bytes >= kSpaceFloor && queued <= free_bytes - kSpaceFloor &&
                       bytes <= free_bytes - kSpaceFloor - queued;

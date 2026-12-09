@@ -239,6 +239,7 @@ Flow Request::complete() {
                           prompt_txt, (long long) produced_n, decode_ms, decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0,
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
+        runtime_.report_kv_ssd(true);
     }
 
     return Flow::next;

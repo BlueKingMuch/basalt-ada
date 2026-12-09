@@ -16,6 +16,7 @@
 #pragma once
 
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/kv_ssd_arena.hpp"
 
 #include <atomic>
 #include <condition_variable>
@@ -53,6 +54,21 @@ public:
         uint64_t whole_bytes = 0;   ///< what the written conversations hold, their shared files counted in full
     };
 
+    struct ArenaConfig {
+        std::string path;                                                 ///< DIR or explicit FILE.bka
+        uint64_t arena_bytes = 0;                                         ///< 0 = open existing; >0 = create or verify exact size
+        uint64_t unit_bytes = 0;                                          ///< uniform unit size U (0 = read from superblock)
+        uint32_t extent_cells = kKvSsdDefaultExtentCells;                 ///< E (power of 2 in [256, 4096], default 1024)
+        uint64_t max_bytes_per_day = kKvSsdDefaultMaxBytesPerDay;         ///< rolling 24h TBW budget (0 = unlimited)
+        uint64_t io_rate_bytes_per_s = kKvSsdDefaultIoRateBytesPerSec;    ///< shared read/write token bucket (0 = unlimited)
+        uint64_t io_burst_bytes = kKvSsdDefaultIoBurstBytes;
+        uint64_t writer_cap_bytes = kKvSsdDefaultWriterCapBytes;
+        int      io_qd = 0;
+        bool     strict = false;                                          ///< test mode (--exp kv_ssd_strict=1)
+        bool     probe_on_open = false;
+        std::function<int64_t()> clock_fn;                                ///< injectable Unix-seconds clock for tests
+    };
+
     ConversationStore();
     ~ConversationStore();
     ConversationStore(const ConversationStore&) = delete;
@@ -61,7 +77,18 @@ public:
     /// Creates `dir` if needed and indexes the files written under `identity`.  `budget` bytes of files at most (every
     /// identity's files count).  False with `error` when the directory cannot be used.
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
+
+    /// Opens (or creates when `cfg.arena_bytes > 0`) a preallocated write-once KvSsdArena under `identity` and indexes
+    /// its stored conversations.  False with `error` on lock/permission/version/size/preallocation failure.
+    bool open_arena(const ArenaConfig& cfg, uint64_t identity, std::string& error);
+
     bool enabled() const { return open_; }
+    bool is_arena() const { return open_ && backend_ == Backend::Arena; }
+    uint32_t extent_cells() const { return backend_ == Backend::Arena ? extent_cells_ : 4096u; }
+    std::string arena_path() const { return backend_ == Backend::Arena ? arena_.path() : std::string(); }
+    KvSsdArenaStats arena_stats() const;
+    /// Optional callback invoked on the writer thread after an arena job finishes (for live INFO telemetry).
+    void set_on_write_complete(std::function<void()> cb);
 
     /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and control-vector
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
@@ -98,6 +125,7 @@ public:
     bool fits(uint64_t bytes) const;
 
 private:
+    enum class Backend { None, Files, Arena };
     struct Entry;
     struct Job;
     struct PartFile {                        ///< a block or state file: its size and the conversations that use it
@@ -107,13 +135,23 @@ private:
     };
     void writer();
     bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
+    bool write_job_arena(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
+    bool load_arena(const Match& m, SavedConversation& out, std::string& error);
+    void sync_arena_entries_locked(bool count_dropped);
     Entry* find_entry_locked(const Match& m) const;
     void evict_locked();
     void drop_locked(size_t index);
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old
 
+    Backend backend_ = Backend::None;
     std::string dir_;
+    KvSsdArena arena_;
+    uint32_t extent_cells_ = kKvSsdDefaultExtentCells;
+    bool arena_strict_ = false;
+    uint64_t arena_evicted_base_ = 0;
+    std::vector<uint64_t> pending_arena_drops_;
+    std::function<void()> on_write_complete_;
     mutable std::atomic<bool> full_said_{false};   ///< fits() said the volume is full, once until it has room again
     uint64_t identity_ = 0, budget_ = 0;
     bool open_ = false;

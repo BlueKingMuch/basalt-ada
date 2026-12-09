@@ -220,6 +220,46 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             o.conversation_cache_eviction = v == "lru" ? CommonOptions::ConversationEviction::Lru
                                                        : CommonOptions::ConversationEviction::Value;
         }
+        else if (a == "--kv-ssd-path") o.kv_ssd_path = next("--kv-ssd-path");
+        else if (a == "--kv-ssd-gb") {
+            const std::string value = next("--kv-ssd-gb");
+            int64_t number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 ||
+                number > (INT64_MAX >> 30)) {
+                basalt::log::error("basalt", "--kv-ssd-gb needs a nonnegative integer within range");
+                return 2;
+            }
+            o.kv_ssd_gb = number;
+        }
+        else if (a == "--kv-ssd-extent-cells") {
+            const std::string value = next("--kv-ssd-extent-cells");
+            int number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() ||
+                number < 256 || number > 4096 || (number & (number - 1)) != 0) {
+                basalt::log::error("basalt", "--kv-ssd-extent-cells: power of 2 in [256, 4096]");
+                return 2;
+            }
+            o.kv_ssd_extent_cells = number;
+        }
+        else if (a == "--kv-ssd-max-gb-day") {
+            const std::string value = next("--kv-ssd-max-gb-day");
+            int64_t number = 0;
+            const auto result = std::from_chars(value.data(), value.data() + value.size(), number);
+            if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || number < 0 ||
+                number > INT64_MAX / 1000000000LL) {
+                basalt::log::error("basalt", "--kv-ssd-max-gb-day needs a nonnegative integer within range");
+                return 2;
+            }
+            o.kv_ssd_max_gb_day = number;
+        }
+        else if (a == "--kv-ssd-write") {
+            const std::string v = next("--kv-ssd-write");
+            if (v == "park") o.kv_ssd_write = CommonOptions::KvSsdWritePolicy::Park;
+            else if (v == "sealed") o.kv_ssd_write = CommonOptions::KvSsdWritePolicy::Sealed;
+            else { basalt::log::error("basalt", "--kv-ssd-write: park or sealed"); return 2; }
+        }
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
         else if (a == "--stall-seconds") o.stall_seconds = std::atoi(next("--stall-seconds"));
         else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }

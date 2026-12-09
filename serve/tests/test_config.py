@@ -401,6 +401,9 @@ class Precedence(unittest.TestCase):
         self.assertEqual(start_items([], []), [])
         self.assertEqual(start_items(["--conversation-cache-dir", "/x"], []), [])
         self.assertEqual(start_items(["--conversation-cache-dir", "/x"], [], debug=True), ["conversation-cache-dir=/x"])
+        self.assertEqual(start_items(["--kv-ssd-path", "/ssd", "--kv-ssd-gb", "64"], []), ["ssd-kv=64"])
+        self.assertEqual(start_items(["--kv-ssd-path", "/ssd", "--kv-ssd-gb", "64"], [], debug=True),
+                         ["kv-ssd-path=/ssd", "ssd-kv=64"])
 
     def test_model_line_pads_the_name(self):
         self.assertEqual(model_line("Qwen", 12, ["kv=int8", "ctx=8192"]), "[server] Qwen         kv=int8 ctx=8192")

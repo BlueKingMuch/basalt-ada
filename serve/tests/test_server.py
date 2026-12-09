@@ -2817,6 +2817,7 @@ class UsageAndStatus(unittest.TestCase):
         self.assertEqual(s["last_timings"]["cache_n"], ClockedEngine.REUSED)
         self.assertIn("at", s["last_timings"])
         self.assertIsNone(s["context"]["elastic_kv_ceiling"])             # an engine without an elastic KV
+        self.assertIsNone(s["context"]["kv_ssd"])                         # an engine without a KV-SSD arena
 
     def test_v1_status_elastic_kv_ceiling(self):
         """The ceiling is the engine's latest INFO elastic_kv_ceiling, as it moves."""
@@ -2825,6 +2826,50 @@ class UsageAndStatus(unittest.TestCase):
         for cells in (180224, 179968):
             self.engine.info = {"elastic_kv_ceiling": cells}
             self.assertEqual(json.loads(self.request("/v1/status")[1])["context"]["elastic_kv_ceiling"], cells)
+
+    def test_v1_status_kv_ssd(self):
+        """context.kv_ssd exposes the arena telemetry emitted via INFO kv_ssd_* facts."""
+        self.assertFalse(hasattr(self.engine, "info"))
+        self.addCleanup(delattr, self.engine, "info")
+        self.engine.info = {
+            "kv_ssd_written_total": 10485760,
+            "kv_ssd_written_init": 1048576,
+            "kv_ssd_written_extent": 8388608,
+            "kv_ssd_written_record": 524288,
+            "kv_ssd_written_journal": 524288,
+            "kv_ssd_read": 4194304,
+            "kv_ssd_clean_skips": 5,
+            "kv_ssd_dedupe": 5,
+            "kv_ssd_lineage_mismatch": 0,
+            "kv_ssd_cap_refusals": 0,
+            "kv_ssd_day_bytes": 9437184,
+            "kv_ssd_max_bytes_per_day": 32000000000,
+            "kv_ssd_free_units": 900,
+            "kv_ssd_n_units": 1024,
+            "kv_ssd_unit_bytes": 4194304,
+            "kv_ssd_writes_sync": 1,
+            "kv_ssd_submit_median_us": 450.5,
+        }
+        kv_ssd = json.loads(self.request("/v1/status")[1])["context"]["kv_ssd"]
+        self.assertEqual(kv_ssd["written"], {
+            "total": 10485760,
+            "init": 1048576,
+            "extent": 8388608,
+            "record": 524288,
+            "journal": 524288,
+        })
+        self.assertEqual(kv_ssd["read"], 4194304)
+        self.assertEqual(kv_ssd["clean_skips"], 5)
+        self.assertEqual(kv_ssd["dedupe"], 5)
+        self.assertEqual(kv_ssd["lineage_mismatch"], 0)
+        self.assertEqual(kv_ssd["cap_refusals"], 0)
+        self.assertEqual(kv_ssd["day_bytes"], 9437184)
+        self.assertEqual(kv_ssd["max_bytes_per_day"], 32000000000)
+        self.assertEqual(kv_ssd["free_units"], 900)
+        self.assertEqual(kv_ssd["n_units"], 1024)
+        self.assertEqual(kv_ssd["unit_bytes"], 4194304)
+        self.assertIs(kv_ssd["writes_sync"], True)
+        self.assertEqual(kv_ssd["submit_median_us"], 450.5)
 
     def test_no_clock(self):
         """An engine without a clock (MockEngine): no timings, nothing cached."""

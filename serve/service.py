@@ -69,6 +69,45 @@ def available_ram_mib() -> int | None:
     return meminfo_mib("MemAvailable")
 
 
+def _kv_ssd_status(info: dict) -> dict | None:
+    """Tier-3 NVMe KV arena telemetry parsed from the engine's INFO kv_ssd_* facts, or None when inactive."""
+    if not info or not any(k.startswith("kv_ssd_") for k in info):
+        return None
+
+    def _int(k: str) -> int:
+        try:
+            return int(info.get(k, 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _float(k: str) -> float:
+        try:
+            return float(info.get(k, 0.0))
+        except (TypeError, ValueError):
+            return 0.0
+
+    w_init = _int("kv_ssd_written_init")
+    w_ext = _int("kv_ssd_written_extent")
+    w_rec = _int("kv_ssd_written_record")
+    w_jrn = _int("kv_ssd_written_journal")
+    w_tot = _int("kv_ssd_written_total") if "kv_ssd_written_total" in info else (w_init + w_ext + w_rec + w_jrn)
+    return {
+        "written": {"total": w_tot, "init": w_init, "extent": w_ext, "record": w_rec, "journal": w_jrn},
+        "read": _int("kv_ssd_read"),
+        "clean_skips": _int("kv_ssd_clean_skips"),
+        "dedupe": _int("kv_ssd_dedupe"),
+        "lineage_mismatch": _int("kv_ssd_lineage_mismatch"),
+        "cap_refusals": _int("kv_ssd_cap_refusals"),
+        "day_bytes": _int("kv_ssd_day_bytes"),
+        "max_bytes_per_day": _int("kv_ssd_max_bytes_per_day"),
+        "free_units": _int("kv_ssd_free_units"),
+        "n_units": _int("kv_ssd_n_units"),
+        "unit_bytes": _int("kv_ssd_unit_bytes"),
+        "writes_sync": bool(_int("kv_ssd_writes_sync")),
+        "submit_median_us": _float("kv_ssd_submit_median_us"),
+    }
+
+
 # trailing effort turn (effort_end): sentences for the non-default efforts
 EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
                       "conclusion without unnecessary elaboration.",
@@ -1287,7 +1326,8 @@ class Service:
             "cache_max_tokens": ctx,
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
-                        "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling")},
+                        "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling"),
+                        "kv_ssd": _kv_ssd_status(getattr(self.engine, "info", {}) or {})},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             **self.scheduler()},

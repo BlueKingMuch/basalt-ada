@@ -218,9 +218,9 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
         }
         __syncthreads();
         if (warp == 0) {   // lane l holds bins 255 - 8l .. 248 - 8l; the digit is the bin where the count from the top reaches need
-            int b[8], s = 0;
+            int s = 0;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) { b[j] = f.hist[255 - 8 * lane - j]; s += b[j]; }
+            for (int j = 0; j < 8; ++j) s += f.hist[255 - 8 * lane - j];
             int incl = s;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
@@ -230,7 +230,7 @@ __device__ __forceinline__ unsigned long long kth_key(Final& f, int nc, const fl
             const int need = f.need, excl = incl - s;
             if (excl < need && incl >= need) {
                 int acc = excl, j = 0;
-                while (acc + b[j] < need) acc += b[j++];
+                while (j < 7 && acc + f.hist[255 - 8 * lane - j] < need) acc += f.hist[255 - 8 * lane - j++];
                 f.want = want | ((unsigned long long) (255 - 8 * lane - j) << shift);
                 f.need = need - acc;
             }

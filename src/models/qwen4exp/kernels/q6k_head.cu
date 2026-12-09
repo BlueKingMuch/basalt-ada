@@ -451,16 +451,18 @@ __global__ void q6k_vproxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t 
 // tile (its column fragments stay in registers) and the block adds the four partial sums in warp order.  Each block
 // adds its per-column maximum to the histogram.
 template <int NC, int BPR>
-__global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict__ wq, const uint4* __restrict__ sc,
-                                                         const Q81Block* __restrict__ x, float* __restrict__ y,
-                                                         int n_out, VScratch* __restrict__ vs,
-                                                         const int* __restrict__ col_from, int ncols = NC) {
+__global__ void __launch_bounds__(128, (BPR <= 8 && NC <= 8) ? 4 : 3)
+q6k_vscore_kernel(const uint4* __restrict__ wq, const uint4* __restrict__ sc,
+                  const Q81Block* __restrict__ x, float* __restrict__ y,
+                  int n_out, VScratch* __restrict__ vs,
+                  const int* __restrict__ col_from, int ncols = NC) {
     constexpr int G = BPR * 8, VQ = BPR * 2, QW = VQ / 4, GW = G / 4;
     static_assert(VQ % 4 == 0 && GW == 4 * QW);
     constexpr int CG = (NC + 7) / 8;
     constexpr int MC = 8 * CG;
     const int n_cols = NC <= 16 ? NC : ncols;
-    __shared__ float4 xf[G][4 * CG];    // per group and column pair: the two scales, then -1.5 x scale x sum of q
+    __shared__ float2 xf_xs[G][4 * CG];   // per group and column pair: -1.5 x scale x sum of q
+    __shared__ half2  xf_dd[G][4 * CG];   // per group and column pair: lossless FP16 Q8_1 block scales
     __shared__ float red[4][16][MC + 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int n_tiles = n_out / 16;
@@ -478,25 +480,27 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
     if (col_from != nullptr && *(volatile const int*) col_from >= n_cols) return;
     for (int i = tid; i < G * MC; i += 128) {
         const int grp = i / MC, col = i % MC;
-        float dd = 0.0f, xs = 0.0f;
+        __half dh = __float2half_rn(0.0f);
+        float xs = 0.0f;
         if (col < n_cols) {
             const Q81Block* b = x + (size_t) col * G + grp;
             const int* q = reinterpret_cast<const int*>(b->qs);
             int sum = 0;
 #pragma unroll
             for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
-            dd = __low2float(b->ds);
-            xs = -1.5f * dd * (float) sum;
+            dh = __low2half(b->ds);
+            xs = -1.5f * __half2float(dh) * (float) sum;
         }
-        float* f = reinterpret_cast<float*>(&xf[grp][col >> 1]);
-        f[col & 1] = dd;
-        f[2 + (col & 1)] = xs;
+        reinterpret_cast<__half*>(&xf_dd[grp][col >> 1])[col & 1] = dh;
+        reinterpret_cast<float*>(&xf_xs[grp][col >> 1])[col & 1] = xs;
     }
-    constexpr int BF_CG = CG <= 2 ? CG : 1;   // for wide windows (CG > 2), stream x via L1 __ldg to stay register-light (STACK: 0)
-    uint32_t bf[BF_CG][GW][2];
-    if constexpr (CG <= 2) {
+    // Keep 2 column groups (16 columns = 64 GPRs) in registers for all CG >= 2 on BPR == 8: leaves at most 8..16
+    // remaining columns (18..36 KiB << 64 KiB L1) to stream via __ldg while fitting 3 CTAs/SM (<= 168 regs, 0 spills).
+    constexpr int BF_CG = (BPR <= 8) ? (CG >= 2 ? 2 : 1) : (CG == 1 ? 1 : 0);
+    uint32_t bf[BF_CG > 0 ? BF_CG : 1][GW][2];
+    if constexpr (BF_CG > 0) {
 #pragma unroll
-        for (int cg = 0; cg < CG; ++cg) {
+        for (int cg = 0; cg < BF_CG; ++cg) {
             const int col = 8 * cg + g;
 #pragma unroll
             for (int j = 0; j < GW; ++j) {
@@ -517,13 +521,16 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
 #pragma unroll
     for (int cg = 0; cg < CG; ++cg) vmax[cg] = __int_as_float(0xff800000);
     for (; tile < n_tiles; tile += gridDim.x) {
+        constexpr int PRE_QW = (BPR <= 8 && CG >= 3) ? 1 : QW;
         const int nt = tile + gridDim.x;
-        uint4 nw[QW], ns[QW];
-        if (nt < n_tiles) {
+        uint4 nw[PRE_QW > 0 ? PRE_QW : 1], ns[PRE_QW > 0 ? PRE_QW : 1];
+        if constexpr (PRE_QW > 0) {
+            if (nt < n_tiles) {
 #pragma unroll
-            for (int j = 0; j < QW; ++j) {
-                nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * QW + j) * 32 + lane);
-                ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QW + j) * 8 + g);
+                for (int j = 0; j < PRE_QW; ++j) {
+                    nw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * QW + j) * 32 + lane);
+                    ns[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QW + j) * 8 + g);
+                }
             }
         }
         float acc[CG][4];
@@ -542,9 +549,18 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
 #pragma unroll
                 for (int cg = 0; cg < CG; ++cg) {
                     uint32_t b0 = 0u, b1 = 0u;
-                    if constexpr (CG <= 2) {
-                        b0 = bf[cg][jj][0];
-                        b1 = bf[cg][jj][1];
+                    if constexpr (BF_CG > 0) {
+                        if (cg < BF_CG) {
+                            b0 = bf[cg][jj][0];
+                            b1 = bf[cg][jj][1];
+                        } else {
+                            const int col = 8 * cg + g;
+                            if (col < n_cols) {
+                                const int* q = reinterpret_cast<const int*>(x[(size_t) col * G + warp * GW + jj].qs);
+                                b0 = (uint32_t) __ldg(q + t);
+                                b1 = (uint32_t) __ldg(q + 4 + t);
+                            }
+                        }
                     } else {
                         const int col = 8 * cg + g;
                         if (col < n_cols) {
@@ -555,11 +571,12 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
                     }
                     int c[4];
                     mma_s8(c, a, b0, b1);
-                    const float4 f = xf[warp * GW + jj][4 * cg + t];
-                    acc[cg][0] += s2.x * fmaf(f.x, (float) c[0], f.z);
-                    acc[cg][1] += s2.x * fmaf(f.y, (float) c[1], f.w);
-                    acc[cg][2] += s2.y * fmaf(f.x, (float) c[2], f.z);
-                    acc[cg][3] += s2.y * fmaf(f.y, (float) c[3], f.w);
+                    const float2 fdd = __half22float2(xf_dd[warp * GW + jj][4 * cg + t]);
+                    const float2 fxs = xf_xs[warp * GW + jj][4 * cg + t];
+                    acc[cg][0] += s2.x * fmaf(fdd.x, (float) c[0], fxs.x);
+                    acc[cg][1] += s2.x * fmaf(fdd.y, (float) c[1], fxs.y);
+                    acc[cg][2] += s2.y * fmaf(fdd.x, (float) c[2], fxs.x);
+                    acc[cg][3] += s2.y * fmaf(fdd.y, (float) c[3], fxs.y);
                 }
             }
         }
@@ -581,8 +598,17 @@ __global__ void __launch_bounds__(128) q6k_vscore_kernel(const uint4* __restrict
             }
         }
         __syncthreads();
+        if constexpr (PRE_QW > 0) {
 #pragma unroll
-        for (int j = 0; j < QW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+            for (int j = 0; j < PRE_QW; ++j) { cw[j] = nw[j]; cs[j] = ns[j]; }
+        }
+        if (nt < n_tiles) {
+#pragma unroll
+            for (int j = PRE_QW; j < QW; ++j) {
+                cw[j] = __ldcs(wq + ((size_t) nt * VQ + warp * QW + j) * 32 + lane);
+                cs[j] = __ldcs(sc + ((size_t) nt * VQ + warp * QW + j) * 8 + g);
+            }
+        }
     }
     // the block's column maxima (16 lanes per column) into the histogram
 #pragma unroll
@@ -754,14 +780,14 @@ void vscore_launch(const void* proxy, const void* x, float* y, int n_out, VScrat
     const unsigned grid = (unsigned) vscore_grid<BPR>(n_out);
     const uint4* wq = (const uint4*) proxy;
     const uint4* sc = (const uint4*) ((const char*) proxy + vlevels_bytes<BPR>(n_out));
-    if constexpr (NC == 32) {
-        static std::atomic<bool> set32[64];
-        const int dev = opt_in_device("q6k_vhead32");
-        if (!set32[dev].load(std::memory_order_acquire)) {
+    if constexpr (NC >= 24) {
+        static std::atomic<bool> set_wide[64];
+        const int dev = opt_in_device("q6k_vhead_wide");
+        if (!set_wide[dev].load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> lk(opt_in_mutex());
-            if (!set32[dev].load(std::memory_order_relaxed)) {
-                cudaFuncSetAttribute(q6k_vscore_kernel<32, BPR>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
-                set32[dev].store(true, std::memory_order_release);
+            if (!set_wide[dev].load(std::memory_order_relaxed)) {
+                cudaFuncSetAttribute(q6k_vscore_kernel<NC, BPR>, cudaFuncAttributePreferredSharedMemoryCarveout, 50);
+                set_wide[dev].store(true, std::memory_order_release);
             }
         }
     }

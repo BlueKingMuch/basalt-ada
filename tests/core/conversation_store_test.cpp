@@ -1223,6 +1223,73 @@ void test_arena_edge_cases(const std::string& base_dir) {
         remove_dir(dtiny);
     }
 
+    // 6. BudgetExceeded on growing conversation preserves the on-disk predecessor in RAM index (no lost prefix, no
+    //    orphaned arena record when rolling 24h budget later resets and Turn 3 supersedes Turn 1).
+    {
+        const std::string dbud = base_dir + "-budget-supersede";
+        remove_dir(dbud);
+        std::atomic<int64_t> fake_now{1700000000};
+        ConversationStore st;
+        st.set_row_cells(4);
+        ConversationStore::ArenaConfig cfg;
+        cfg.path = dbud;
+        cfg.arena_bytes = 64ull << 20;
+        cfg.unit_bytes = kUnitBytes;
+        cfg.extent_cells = 1024;
+        // 12 MiB daily budget: Turn 1 (~10.2 MiB: 2 extents + 2 states + conv) fits; Turn 2 (+5.4 MiB) exceeds 12 MiB;
+        // after +25h rolling reset, Turn 3 (~5.8 MiB delta reusing Turn 1's 2 extents & states) fits in 12 MiB.
+        cfg.max_bytes_per_day = 12ull << 20;
+        cfg.io_rate_bytes_per_s = 0;
+        cfg.clock_fn = [&]() { return fake_now.load(); };
+        CHECK(st.open_arena(cfg, kId, err));
+
+        // Turn 1 (2200 tokens): succeeds and lands in arena.
+        CHECK(st.put(SavedConversation(c1), 1ull << 30));
+        st.flush();
+        const uint64_t ext_after_t1 = st.arena_stats().written_extent;
+        CHECK(ext_after_t1 > 0);
+        CHECK(st.arena_stats().conversation_count == 1);
+        CHECK(st.arena_stats().cap_refusals == 0);
+
+        // Turn 2 (3300 tokens, extending Turn 1): rejected by 24h TBW budget in writer().
+        std::vector<int32_t> ids_t2 = ids;
+        for (int i = 0; i < 1100; ++i) ids_t2.push_back(71000 + i);
+        SavedConversation c_t2 = image(ids_t2, {512, 2200, ids_t2.size()});
+        c_t2.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        CHECK(st.put(std::move(c_t2), 1ull << 30));
+        st.flush();
+        CHECK(st.arena_stats().cap_refusals == 1);
+        CHECK(st.arena_stats().conversation_count == 1);
+
+        // Without reopening, Turn 1 (2200 tokens) MUST still be indexed and loadable via best()/load()!
+        std::vector<int32_t> prompt_t3 = ids_t2;
+        for (int i = 0; i < 300; ++i) prompt_t3.push_back(82000 + i);
+        const auto m_after_refusal = st.best(prompt_t3.data(), prompt_t3.size(), {}, true);
+        CHECK(m_after_refusal.tokens == 2200);
+        SavedConversation got_t1;
+        CHECK(st.load(m_after_refusal, got_t1, err));
+        CHECK(got_t1.live.ids == c1.live.ids && got_t1.kv[0].k == c1.kv[0].k);
+
+        // Advance clock by +25h so rolling 24h budget resets, then park Turn 3: must skip Turn 1's 2 extents (0 rewrites)
+        // AND drop Turn 1's old conversation record cleanly (conversation_count == 1, no orphaned predecessor).
+        fake_now.fetch_add(25 * 3600);
+        SavedConversation c_t3 = image(prompt_t3, {512, 2200, prompt_t3.size()});
+        c_t3.checkpoints[0].source = ConversationCheckpoint::kRoot;
+        const uint64_t clean_before = st.arena_stats().clean_skips;
+        CHECK(st.put(std::move(c_t3), 1ull << 30));
+        st.flush();
+        const KvSsdArenaStats ast3 = st.arena_stats();
+        CHECK(ast3.conversation_count == 1);
+        CHECK(ast3.clean_skips - clean_before == 2);
+        CHECK(ast3.written_extent - ext_after_t1 == ext_after_t1 / 2);
+        std::vector<int32_t> query_t4 = prompt_t3;
+        query_t4.push_back(-1);
+        const auto m_t3 = st.best(query_t4.data(), query_t4.size(), {}, true);
+        CHECK(m_t3.tokens == (int64_t) prompt_t3.size());
+
+        remove_dir(dbud);
+    }
+
     remove_dir(dir);
 }
 

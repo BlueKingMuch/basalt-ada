@@ -367,6 +367,7 @@ struct ConversationStore::Job {
     // Arena backend fields
     uint64_t arena_record_key = 0;
     std::vector<uint64_t> supersedes;
+    std::vector<std::unique_ptr<Entry>> superseded_entries;
     std::vector<ArenaKvMeta> arena_kv;
     uint64_t arena_live_state_bytes = 0;
     uint64_t arena_check_state_bytes = 0;
@@ -1976,17 +1977,30 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
                         for (uint64_t sk : (*qit)->supersedes) {
                             if (sk != job->arena_record_key) job->supersedes.push_back(sk);
                         }
+                        for (auto& se : (*qit)->superseded_entries) {
+                            job->superseded_entries.push_back(std::move(se));
+                        }
                         queue_bytes_ -= (*qit)->bytes;
                         queue_.erase(qit);
-                    } else if (e.arena_record_key != 0 && e.arena_record_key != job->arena_record_key) {
-                        // In-flight write: writer() will see mine==nullptr and defer its drop safely.
-                        pending_arena_drops_.push_back(e.arena_record_key);
+                        entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+                    } else {
+                        // In-flight write: move Entry into job->superseded_entries so writer() finalizes it first,
+                        // restoring it on successor failure (e.g. BudgetExceeded) or dropping its record on success.
+                        if (e.arena_record_key != 0 && e.arena_record_key != job->arena_record_key) {
+                            job->supersedes.push_back(e.arena_record_key);
+                        }
+                        job->superseded_entries.push_back(std::move(entries_[i]));
+                        entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                     }
-                } else if (e.arena_record_key != 0 && e.arena_record_key != job->arena_record_key) {
-                    // Defer drop until AFTER commit_batch commits the new record so shared extents/states stay pinned.
-                    job->supersedes.push_back(e.arena_record_key);
+                } else {
+                    // Defer drop until AFTER commit_batch commits the new record so shared extents/states stay pinned,
+                    // and hold the on-disk Entry so a failed/budget-capped write restores it back into entries_.
+                    if (e.arena_record_key != 0 && e.arena_record_key != job->arena_record_key) {
+                        job->supersedes.push_back(e.arena_record_key);
+                    }
+                    job->superseded_entries.push_back(std::move(entries_[i]));
+                    entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 }
-                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
             } else {
                 drop_locked(i);   // its block and state files stay until the writer has used them for this one
             }
@@ -2100,16 +2114,82 @@ void ConversationStore::writer() {
                 std::lock_guard<std::mutex> lk(mu_);
                 writing_bytes_ = 0;
                 stats_.written_bytes += wrote;
+                auto restore_superseded = [&](std::vector<std::unique_ptr<Entry>>& sup, uint64_t failed_key) {
+                    for (auto& se : sup) {
+                        if (!se || se->job || se->arena_record_key == 0 || !arena_.has_record(se->arena_record_key)) continue;
+                        bool dup = false;
+                        for (const auto& cur : entries_) {
+                            if (cur->arena_record_key == se->arena_record_key) { dup = true; break; }
+                        }
+                        if (!dup) {
+                            if (se->key != failed_key && stats_.dropped > 0) --stats_.dropped;
+                            entries_.push_back(std::move(se));
+                        }
+                    }
+                };
                 Entry* mine = nullptr;
                 for (auto& e : entries_) if (e->job == job) mine = e.get();
                 if (mine == nullptr) {
-                    // Superseded while in flight: defer dropping old records until queue drains.
-                    for (uint64_t sk : job->supersedes) pending_arena_drops_.push_back(sk);
-                    if (ok && job->arena_record_key != 0) pending_arena_drops_.push_back(job->arena_record_key);
+                    // Superseded while in flight: locate the queued successor holding our Entry, if any.
+                    Job* holder_job = nullptr;
+                    size_t holder_idx = 0;
+                    auto find_holder = [&](Job& cand) -> bool {
+                        for (size_t si = 0; si < cand.superseded_entries.size(); ++si) {
+                            if (cand.superseded_entries[si] && cand.superseded_entries[si]->job == job) {
+                                holder_job = &cand;
+                                holder_idx = si;
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    for (const auto& qj : queue_) {
+                        if (qj && find_holder(*qj)) break;
+                    }
+                    if (holder_job != nullptr) {
+                        if (ok) {
+                            Entry& se = *holder_job->superseded_entries[holder_idx];
+                            se.bytes = job->arena_conv_bytes;
+                            se.blocks = job->blocks;
+                            se.check_keys = job->check_keys;
+                            se.arena_kv = std::move(job->arena_kv);
+                            se.arena_live_state_bytes = job->arena_live_state_bytes;
+                            se.arena_check_state_bytes = job->arena_check_state_bytes;
+                            se.arena_extent_cells = job->arena_extent_cells;
+                            se.arena_row_cells = job->arena_row_cells;
+                            se.job.reset();
+                            ++stats_.written;
+                            stats_.whole_bytes += whole;
+                            for (uint64_t sk : job->supersedes) {
+                                if (sk != job->arena_record_key) to_drop.push_back(sk);
+                            }
+                        } else {
+                            ++stats_.dropped;
+                            auto& hs = holder_job->supersedes;
+                            hs.erase(std::remove(hs.begin(), hs.end(), job->arena_record_key), hs.end());
+                            for (uint64_t sk : job->supersedes) {
+                                if (sk != holder_job->arena_record_key) hs.push_back(sk);
+                            }
+                            holder_job->superseded_entries.erase(holder_job->superseded_entries.begin() +
+                                                                 (std::ptrdiff_t) holder_idx);
+                            for (auto& se : job->superseded_entries) {
+                                holder_job->superseded_entries.push_back(std::move(se));
+                            }
+                        }
+                    } else {
+                        if (ok) {
+                            for (uint64_t sk : job->supersedes) pending_arena_drops_.push_back(sk);
+                            if (job->arena_record_key != 0) pending_arena_drops_.push_back(job->arena_record_key);
+                        } else {
+                            ++stats_.dropped;
+                            restore_superseded(job->superseded_entries, job->key);
+                        }
+                    }
                 } else if (!ok) {
                     for (size_t i = 0; i < entries_.size(); ++i)
                         if (entries_[i].get() == mine) { entries_.erase(entries_.begin() + (std::ptrdiff_t) i); break; }
                     ++stats_.dropped;
+                    restore_superseded(job->superseded_entries, job->key);
                 } else {
                     mine->bytes = job->arena_conv_bytes;
                     mine->blocks = job->blocks;

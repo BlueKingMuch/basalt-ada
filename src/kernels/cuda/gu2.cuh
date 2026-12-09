@@ -310,8 +310,8 @@ template<> struct Fmt2<23> {   // IQ4_XS: 136-byte blocks of 256 values (d, scal
                                // the 16-entry codebook is Split<23>'s table lookup, the sub-block scale its integer sum
     static constexpr int kGridWords = 4;   // no grid
     using W = Split<23>::W;
-    __device__ static W load(const uint8_t* row, int k, const uint32_t*) { return Split<23>::load(row, k >> 3, 4 * (k & 7)); }
-    __device__ static void apply(const W& r, const block_q8_1* __restrict__ x, float& d, float& f) {
+    __device__ __forceinline__ static W load(const uint8_t* row, int k, const uint32_t*) { return Split<23>::load(row, k >> 3, 4 * (k & 7)); }
+    __device__ __forceinline__ static void apply(const W& r, const block_q8_1* __restrict__ x, float& d, float& f) {
         int sumi = 0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -423,7 +423,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
                 if (c < n) {
                     float d, f;
                     F::apply(w2, xc[c] + k2, d, f);
-                    const float dB = __shfl_down_sync(0xffffffffu, d, 16), fB = __shfl_down_sync(0xffffffffu, f, 16);
+                    const float dB = ptx_shfl_down_sync(0xffffffffu, d, 16), fB = ptx_shfl_down_sync(0xffffffffu, f, 16);
                     if (lane < 16) {
                         sA[c] = __fmaf_rn(d, f, sA[c]);
                         sB[c] = __fmaf_rn(dB, fB, sB[c]);
@@ -579,7 +579,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const floa
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        const float h = __fmul_rn(q8_1_fdiv_rn(g, 1.0f + __expf(-g)), up[i]);
         q8_1_store<Q5_DOWN>(h, hq, i);
     }
 }

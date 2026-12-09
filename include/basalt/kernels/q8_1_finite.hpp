@@ -14,6 +14,43 @@ namespace basalt::kernels {
 
 constexpr float kHalfMax = 65504.0f;
 
+/// Bit-exact IEEE-754 round-to-nearest-even float division (Karp-Markstein) without emitting nvcc's out-of-line
+/// $__cuda_sm3x_div_rn_noftz_f32_slowpath CALL.REL.NOINC subroutine in translation units compiled without fast-math.
+__device__ __forceinline__ float q8_1_fdiv_rn(const float a, const float b) {
+#if defined(__CUDA_ARCH__)
+    const unsigned ua = __float_as_uint(a) & 0x7fffffffu;
+    const unsigned ub = __float_as_uint(b) & 0x7fffffffu;
+    if (ua >= 0x01800000u && ua < 0x7e000000u && ub >= 0x01800000u && ub < 0x7d800000u) {
+        float y;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(b));
+        const float e = __fmaf_rn(-b, y, 1.0f);
+        y = __fmaf_rn(e, y, y);
+        const float q = __fmul_rn(a, y);
+        const float rem = __fmaf_rn(-b, q, a);
+        return __fmaf_rn(y, rem, q);
+    }
+    if (ua == 0u || ub == 0u || ua >= 0x7f800000u || ub >= 0x7f800000u) {
+        float r;
+        asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+        return r;
+    }
+    const float sa = (ua < 0x01800000u) ? 16777216.0f : (ua > 0x7d800000u ? 0.00390625f : 1.0f);
+    const float sa_inv = (ua < 0x01800000u) ? 5.9604644775390625e-8f : (ua > 0x7d800000u ? 256.0f : 1.0f);
+    const float sb = (ub < 0x01800000u) ? 16777216.0f : (ub > 0x7d000000u ? 0.00390625f : 1.0f);
+    const float as = __fmul_rn(a, sa), bs = __fmul_rn(b, sb);
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(bs));
+    const float e = __fmaf_rn(-bs, y, 1.0f);
+    y = __fmaf_rn(e, y, y);
+    float q = __fmul_rn(as, y);
+    const float rem = __fmaf_rn(-bs, q, as);
+    q = __fmaf_rn(y, rem, q);
+    return __fmul_rn(q, __fmul_rn(sa_inv, sb));
+#else
+    return a / b;
+#endif
+}
+
 __device__ __forceinline__ float q8_1_finite(const float v) {
     return fabsf(v) > kHalfMax ? copysignf(kHalfMax, v) : v;
 }
@@ -21,7 +58,7 @@ __device__ __forceinline__ float q8_1_finite(const float v) {
 /// The block's quantized value of `xi` for the (finite) scale `d`; `amax` = 0 is an all-zero block.
 __device__ __forceinline__ int8_t q8_1_quant(const float xi, const float d, const float amax) {
     if (amax == 0.0f) return 0;
-    const float q = roundf(xi / d);
+    const float q = roundf(q8_1_fdiv_rn(xi, d));
     return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
 }
 

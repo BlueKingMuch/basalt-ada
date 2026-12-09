@@ -48,9 +48,64 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     if (shared) sum += shared[col];
     output[col] = sum;
 }
+
+__device__ __forceinline__ float c4_mul_ftz(float a, float b) {
+    float d;
+    asm("mul.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+__device__ __forceinline__ float c4_fma_ftz(float a, float b, float c) {
+    float d;
+    asm("fma.rn.ftz.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
+    return d;
+}
+__device__ __forceinline__ float c4_add_ftz(float a, float b) {
+    float d;
+    asm("add.ftz.f32 %0, %1, %2;" : "=f"(d) : "f"(a), "f"(b));
+    return d;
+}
+
+template<int KK>
+__global__ void __launch_bounds__(128)
+combine4_fixed_kernel(const float* __restrict__ parts, const float* __restrict__ weights,
+                      const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd) {
+    const int64_t tk = blockIdx.y;
+    const int64_t col = 4 * (int64_t(blockIdx.x) * blockDim.x + threadIdx.x);
+    if (col >= n_embd) return;
+    parts += tk * KK * n_embd + col;
+    weights += tk * KK;
+    float4 v[KK];
+    float w[KK];
+#pragma unroll
+    for (int j = 0; j < KK; ++j) {
+        w[j] = weights[j];
+        v[j] = *reinterpret_cast<const float4*>(parts + int64_t(j) * n_embd);
+    }
+    const float4 h = shared ? *reinterpret_cast<const float4*>(shared + tk * n_embd + col)
+                            : make_float4(0.f, 0.f, 0.f, 0.f);
+    float sx = c4_mul_ftz(v[0].x, w[0]), sy = c4_mul_ftz(v[0].y, w[0]);
+    float sz = c4_mul_ftz(v[0].z, w[0]), sw = c4_mul_ftz(v[0].w, w[0]);
+#pragma unroll
+    for (int j = 1; j < KK; ++j) {
+        sx = c4_fma_ftz(v[j].x, w[j], sx);
+        sy = c4_fma_ftz(v[j].y, w[j], sy);
+        sz = c4_fma_ftz(v[j].z, w[j], sz);
+        sw = c4_fma_ftz(v[j].w, w[j], sw);
+    }
+    if (shared) {
+        sx = c4_add_ftz(sx, h.x);
+        sy = c4_add_ftz(sy, h.y);
+        sz = c4_add_ftz(sz, h.z);
+        sw = c4_add_ftz(sw, h.w);
+    }
+    *reinterpret_cast<float4*>(output + tk * n_embd + col) = make_float4(sx, sy, sz, sw);
+}
 bool valid_span(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % alignof(float) == 0 && bytes <= UINTPTR_MAX - address;
+}
+bool valid_span16(const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
 }
 bool overlap(const void* a, size_t an, const void* b, size_t bn) {
     const auto ap = reinterpret_cast<uintptr_t>(a), bp = reinterpret_cast<uintptr_t>(b);
@@ -69,6 +124,21 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
+    if ((n_embd & 3) == 0 && valid_span16(parts) && valid_span16(output) && (!shared || valid_span16(shared))) {
+        const dim3 g4(unsigned((n_embd / 4 + 127) / 128), 1u);
+        if (k == 8) {
+            combine4_fixed_kernel<8><<<g4, 128, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared, output, n_embd);
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+            return;
+        }
+        if (k == 10) {
+            combine4_fixed_kernel<10><<<g4, 128, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared, output, n_embd);
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+            return;
+        }
+    }
     combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();
@@ -78,6 +148,21 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    if ((n_embd & 3) == 0 && valid_span16(parts) && valid_span16(output) && (!shared || valid_span16(shared))) {
+        const dim3 g4(unsigned((n_embd / 4 + 127) / 128), (unsigned) n_tok);
+        if (k == 8) {
+            combine4_fixed_kernel<8><<<g4, 128, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared, output, n_embd);
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+            return;
+        }
+        if (k == 10) {
+            combine4_fixed_kernel<10><<<g4, 128, 0, static_cast<cudaStream_t>(stream)>>>(parts, weights, shared, output, n_embd);
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+            return;
+        }
+    }
     combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         parts, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();

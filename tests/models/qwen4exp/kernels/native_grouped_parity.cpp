@@ -739,7 +739,7 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool do_bench = false, gu2 = false, do_glue = false, glue_one = false;
+    bool do_bench = false, gu2 = false, do_glue = false, glue_one = false, a3b_only = false;
     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
     BenchOptions bo;
     for (int i = 1; i < argc; ++i)
@@ -748,6 +748,7 @@ int main(int argc, char** argv) {
         const std::string a = argv[i];
         auto num = [&](int& dst) { if (i + 1 < argc) dst = std::atoi(argv[++i]); };
         if (a == "--bench") do_bench = true;
+        else if (a == "--a3b") a3b_only = true;
         else if (a == "--wide") num(wide);
         else if (a == "--wide-type") num(wide_type);   // 40 NVFP4, 46 MXFP8
         else if (a == "--wide-phase") num(wide_phase);   // 1 gate/up + SwiGLU, 2 down
@@ -777,6 +778,14 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
+    if (a3b_only) {
+        check(23, 12, 512, 256, s, rng);
+        check(23, 12, 2048, 512, s, rng, 6);
+        check(23, 12, 2048, 512, s, rng, 16);
+        std::printf("native_grouped_parity: %d failures\n", g_fail);
+        cudaStreamDestroy(s);
+        return g_fail ? 1 : 0;
+    }
     if (wide > 0) {   // only the wide batch call: its bits against v1 and its timing
         bench_wide(s, rng, wide, wide_type, wide_phase);
         std::printf("native_grouped_parity: %d failures\n", g_fail);
@@ -810,6 +819,7 @@ int main(int argc, char** argv) {
     check(21, 23, 2560, 768, s, rng);
     check(18, 20, 2560, 640, s, rng);
     check(18, 20, 512, 256, s, rng, 12);                                // groups of more than 8 entries
+    check(23, 12, 2048, 512, s, rng, 16);                               // Qwen4-35B-A3B shape (IQ4_XS IMMA + Q4_K stream, m up to 16)
     {   // --gu2: the new launches take native_gu2_kernel (2560-value rows only), v1 the multi kernel
         if (gu2) {
             for (int gu : {16, 17, 18, 21, 22, 42})

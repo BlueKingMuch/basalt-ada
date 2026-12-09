@@ -112,3 +112,19 @@ static __device__ __forceinline__ float ptx_shfl_sync(unsigned int mask, float v
     return __shfl_sync(mask, var, src_lane, width);
 #endif
 }
+
+static __device__ __forceinline__ unsigned int ptx_ballot_sync(unsigned int mask, int pred) {
+#if defined(__CUDA_ARCH__)
+    unsigned int ret;
+    asm volatile("{\n\t"
+                 ".reg .pred %%p;\n\t"
+                 "setp.ne.b32 %%p, %1, 0;\n\t"
+                 "vote.sync.ballot.b32 %0, %%p, %2;\n\t"
+                 "}"
+                 : "=r"(ret)
+                 : "r"(pred), "r"(mask));
+    return ret;
+#else
+    return __ballot_sync(mask, pred);
+#endif
+}

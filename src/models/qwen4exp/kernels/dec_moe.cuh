@@ -794,7 +794,7 @@ __device__ __forceinline__ void dm_swiglu_q8(const float* __restrict__ gate, con
     const size_t base = (size_t) e0 * n_ff;
     for (int i = tid; i < nv; i += kDmThreads) {   // n_ff is a multiple of 32: whole warps
         const float g = __ldcg(gate + base + i);   // written by other blocks of this launch
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), __ldcg(up + base + i));
+        const float h = __fmul_rn(q8_1_fdiv_rn(g, 1.0f + __expf(-g)), __ldcg(up + base + i));
         q8_1_store<TD == 6>(h, s_hq, i);
     }
 }
@@ -814,6 +814,29 @@ __device__ __forceinline__ void dm_down_item(const uint8_t* rows, int e0, int e1
         const int rl = tid >> 3, r = rb * 32 + rl, t = tid & 7;
         if (r >= L.n_embd) return;
         const uint8_t* wr = rows + (size_t) rl * L.d_row;
+        if constexpr (TD == 12) {
+            if (hb == 16) {
+                using S = DownSplit<12>;
+                const typename S::W w0 = S::load(wr, 0, 2 * t);
+                const typename S::W w1 = S::load(wr, 0, 16 + 2 * t);
+                const typename S::W w2 = S::load(wr, 1, 2 * t);
+                const typename S::W w3 = S::load(wr, 1, 16 + 2 * t);
+                const int ne = e1 - e0;
+                for (int c = 0; c < ne; ++c) {
+                    const float a0 = __fadd_rn(0.0f, S::apply(w0, s_hq + c * 16, 2 * t));
+                    const float a1 = __fadd_rn(0.0f, S::apply(w1, s_hq + c * 16, 16 + 2 * t));
+                    const float a2 = __fadd_rn(0.0f, S::apply(w2, s_hq + c * 16 + 8, 2 * t));
+                    const float a3 = __fadd_rn(0.0f, S::apply(w3, s_hq + c * 16 + 8, 16 + 2 * t));
+                    float s = __fadd_rn(__fadd_rn(a0, a2), __fadd_rn(a1, a3));
+#pragma unroll
+                    for (int o = 4; o > 0; o >>= 1) s += ptx_shfl_xor_sync(0xffffffffu, s, o);
+                    if (t == 0) s_out[c * ROWS + rl] = s;
+                }
+                return;
+            }
+        } else {
+            (void) 0;
+        }
         constexpr int KC512 = (512 % Fmt<TD>::qk == 0) ? (512 / Fmt<TD>::qk) * Fmt<TD>::ipb : 0;
         const int K = nb * Fmt<TD>::ipb;
         for (int e = e0; e < e1; e += GRP_NC) {

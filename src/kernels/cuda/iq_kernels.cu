@@ -2780,7 +2780,7 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
 // unrolled (NVFP4: 72 at n_ff 1152, 32 at n_ff 512; Q8_0 / MXFP8: 144 at n_ff 1152).
 constexpr int kDownSub8Calls = 72;
 constexpr int kDownSub8Rows = 32;
-template<int TD> inline constexpr int kDownSub8MinBlocks = (TD == 8 || TD == 46) ? 1 : (TD == 12 || TD == 13 || TD == 39 || TD == 40) ? 2 : 3;
+template<int TD> inline constexpr int kDownSub8MinBlocks = (TD == 8 || TD == 46) ? 1 : (TD == 13 || TD == 39 || TD == 40) ? 2 : 3;
 template<int TD> inline constexpr bool kDownSub8Possible = TD == 8 || TD == 40 || TD == 46 || (!kDown40<TD> && TD != 42 && (Fmt<TD>::qk == 256 || TD == 39));
 template<int TD, bool DEP = false>
 __global__ void __launch_bounds__(256, kDownSub8MinBlocks<TD>) native_down_sub8_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -2805,9 +2805,44 @@ __global__ void __launch_bounds__(256, kDownSub8MinBlocks<TD>) native_down_sub8_
     constexpr int kSub8Kc = TD == 40 ? kDownSub8Calls : (TD == 8 || TD == 46) ? 144 : 0;   // n_ff 1152 (NVFP4, Q8_0): the unrolled row
     constexpr int kSub8Kc512 = (512 % Fmt<TD>::qk == 0 && TD != 14) ? (512 / Fmt<TD>::qk) * Fmt<TD>::ipb : 0;
     const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
-    __shared__ uint32_t s_hq_buf[GRP_NC * 16 * 9];
+    __shared__ uint32_t s_hq_buf[(TD == 12 ? 8 : GRP_NC) * 16 * 9];
     if (hb == 16) {
         const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+        if constexpr (TD == 12) {
+            using S = DownSplit<12>;
+            for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
+                const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                if (e0 >= e1) continue;
+                typename S::W w0{}, w1{}, w2{}, w3{};
+                if (valid_r) {
+                    w0 = S::load(wr, 0, 2 * t);
+                    w1 = S::load(wr, 0, 16 + 2 * t);
+                    w2 = S::load(wr, 1, 2 * t);
+                    w3 = S::load(wr, 1, 16 + 2 * t);
+                }
+                for (int e = e0; e < e1; e += 8) {
+                    const int n = min(8, e1 - e);
+                    const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+                    const int words = n * (16 * 9);
+                    __syncthreads();
+                    for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+                    __syncthreads();
+                    if (valid_r) {
+                        for (int c = 0; c < n; ++c) {
+                            const float a0 = __fadd_rn(0.0f, S::apply(w0, s_hq + c * 16, 2 * t));
+                            const float a1 = __fadd_rn(0.0f, S::apply(w1, s_hq + c * 16, 16 + 2 * t));
+                            const float a2 = __fadd_rn(0.0f, S::apply(w2, s_hq + c * 16 + 8, 2 * t));
+                            const float a3 = __fadd_rn(0.0f, S::apply(w3, s_hq + c * 16 + 8, 16 + 2 * t));
+                            float s = __fadd_rn(__fadd_rn(a0, a2), __fadd_rn(a1, a3));
+#pragma unroll
+                            for (int o = 4; o > 0; o >>= 1) s += ptx_shfl_xor_sync(0xffffffffu, s, o);
+                            if (t == 0) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s;
+                        }
+                    }
+                }
+            }
+        } else {
         for (int g = blockIdx.y; g < ng; g += gridDim.y) {
             const uint8_t* wr = global_at<const uint8_t>(grp_ptr[g]) + w_off;
             const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -2845,6 +2880,7 @@ __global__ void __launch_bounds__(256, kDownSub8MinBlocks<TD>) native_down_sub8_
                     }
                 }
             }
+        }
         }
         return;
     }
@@ -2892,7 +2928,7 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restric
         amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, o));
         if constexpr (!Q5_DOWN) sum += ptx_shfl_xor_sync(0xffffffffu, sum, o);
     }
-    const float d = q8_1_finite(amax / 127.0f);   // q8_1_finite.hpp - the same bits for every finite block
+    const float d = q8_1_finite(q8_1_fdiv_rn(amax, 127.0f));   // q8_1_finite.hpp - the same bits for every finite block
     const int8_t q = q8_1_quant(xi, d, amax);
     const long long ib = i / 32, iqs = i % 32;
     y[ib].qs[iqs] = q;
@@ -2940,7 +2976,7 @@ __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* _
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
         const float g = gate[i];
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        const float h = __fmul_rn(q8_1_fdiv_rn(g, 1.0f + __expf(-g)), up[i]);
         q8_1_store<Q5_DOWN>(h, hq, i);
     }
 }
@@ -3741,7 +3777,10 @@ void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned
     if (cap_entries < kStreamWide) launch_down_stream<TY, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else launch_down_stream<TY, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
+
 }  // namespace
+
+#include "a3b_grouped_mma.cuh"
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 int native_grouped_gu2() { return g_gu2; }
@@ -4102,6 +4141,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         native_gu_nvfp4_mma_kernel<<<gm, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0 && stream_usable()) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
+    } else if (!v1 && !g_old_kernels && L.gu_type == 23 && L.up_type == 23 && L.n_embd == 2048 && L.n_ff % kGx4Rows == 0 &&
+               iq4xs_mma_on()) {
+        launch_gu_iq4xs_mma(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else
     switch (L.gu_type) {
 #define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, gu_rows2_on() && cap_entries <= 16); break;
@@ -4171,6 +4213,9 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         else native_down_nvfp4_mma_kernel<false><<<gm, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else if (!v1 && !g_old_kernels && L.d_type == 46 && cap_groups <= kNvMaxGroups && L.n_ff == 1152 && L.n_embd % 16 == 0 && stream_usable()) {
         down_stream<46>(cap_entries, s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);   // every row count: its bits
+    } else if (!v1 && !g_old_kernels && L.d_type == 12 && L.n_ff == 512 && L.n_embd % kDownSub8Rows == 0 &&
+               q4k_stream_on()) {
+        launch_down_q4k_512_stream(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     } else switch (L.d_type) {
 #define DOWN_CASE(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, chain); break;
         D_FMTS(DOWN_CASE)

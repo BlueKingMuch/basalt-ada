@@ -99,7 +99,7 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
         float *h, *gate, *beta, *y, *o, *qkv;
         uint16_t* y16;
         void* yq;
-    } o[2];
+    } o[3];
     const size_t yq_bytes = (size_t) rows * (VD / 32) * 36;
     for (Out& x : o) {
         x.h = (float*) zeros((size_t) 2 * kDecMaxT * C * 4);
@@ -112,10 +112,10 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
         x.yq = zeros(yq_bytes);
     }
     // with SegDst, segment k's rows go to its own stretch (row 2 k kDecMaxT / seg size .. ) of each buffer
-    std::vector<SegDst> dh[2];
-    SegDst* dd[2] = {nullptr, nullptr};
+    std::vector<SegDst> dh[3];
+    SegDst* dd[3] = {nullptr, nullptr, nullptr};
     float* gates = (float*) zeros((size_t) 2 * rows * g.h_v * 4);
-    for (int p = 0; p < 2; ++p) {
+    for (int p = 0; p < 3; ++p) {
         if (!use_dst) continue;
         for (size_t k = 0; k < seg.size(); ++k) {
             const size_t r = k * (2 * kDecMaxT / seg.size());
@@ -123,18 +123,21 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
         }
         dd[p] = up(dh[p]);
     }
-    for (int p = 0; p < 2; ++p) {
+    for (int p = 0; p < 3; ++p) {
         DecRecArgs b = a;
         b.h = o[p].h; b.gate = o[p].gate; b.beta = o[p].beta; b.y = o[p].y; b.y16 = o[p].y16; b.yq = o[p].yq;
         if (p == 0) dec_gdn_rec_seg(b, d_rows, 0, (int) seg.size(), max_n, S0, dd[0]);
-        else {
+        else if (p == 1) {
             b.o = o[p].o;
             dec_gdn_gates(b, rows, gates, S0);
             dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[1], 0, 0, gates);
+        } else {
+            b.o = o[p].o;
+            dec_gdn_rec_seg_split(b, d_rows, 0, (int) seg.size(), max_n, rows, S0, dd[2], 0, 0, nullptr);
         }
     }
     bool ok = cudaStreamSynchronize(S0) == cudaSuccess;
-    for (int p = 1; p < 2; ++p) {
+    for (int p = 1; p < 3; ++p) {
     ok = same("h", o[0].h, o[p].h, (size_t) 2 * kDecMaxT * C * 4) && ok;
     ok = same("gate", o[0].gate, o[p].gate, (size_t) 2 * kDecMaxT * g.h_v * 4) && ok;
     ok = same("beta", o[0].beta, o[p].beta, (size_t) 2 * kDecMaxT * g.h_v * 4) && ok;
@@ -152,7 +155,7 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     for (int32_t* p : parents) cudaFree(p);
     for (const void* p : {(const void*) d_rows, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x, (const void*) a.w_alpha,
                           (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a, (const void*) a.z, (const void*) a.gamma,
-                          (const void*) dd[0], (const void*) dd[1], (const void*) gates})
+                          (const void*) dd[0], (const void*) dd[1], (const void*) dd[2], (const void*) gates})
         cudaFree(const_cast<void*>(p));
     for (Out& x : o) {
         for (void* p : {(void*) x.h, (void*) x.gate, (void*) x.beta, (void*) x.qkv, (void*) x.y, (void*) x.y16, x.yq}) cudaFree(p);
@@ -160,24 +163,101 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
     }
 }
 
+void bench_a3b_c4() {
+    const int SS = 128, HK = 16, HV = 32, C = 2 * HK * SS + HV * SS, VD = HV * SS, E = 2048;
+    const int NL = 30, NSEG = 4;
+    const size_t sf = (size_t) SS * HV * SS + (size_t) C * 3;   // 548,864 floats = 2.195 MB/layer/slot
+    // 4 slots * 30 layers * 2.195 MB = 263.5 MB cold GDN states (>> 64 MiB L2)
+    std::vector<float*> slot_st(NSEG);
+    for (int sl = 0; sl < NSEG; ++sl) slot_st[sl] = up(randn((size_t) NL * sf, 0.05f));
+    for (const int seg_len : {4, 5, 8}) {
+        const int rows = NSEG * seg_len;
+        std::vector<SegRow> h_rows(NSEG);
+        for (int sg = 0; sg < NSEG; ++sg)
+            h_rows[sg] = SegRow{slot_st[sg], sg * seg_len, 0, seg_len, seg_len, sg, 0, nullptr};
+        SegRow* d_rows = up(h_rows);
+        DecRecArgs a;
+        a.qkv = up(randn((size_t) rows * C, 1.f));
+        a.conv_w = up(randn((size_t) C * 4, 0.5f));
+        a.x = up(randn((size_t) rows * E, 1.f));
+        a.w_alpha = up(randbf((size_t) HV * E, 0.02f));
+        a.w_beta = up(randbf((size_t) HV * E, 0.02f));
+        a.dt = up(randn(HV, 0.5f));
+        a.ssm_a = up(randn(HV, 0.5f));
+        a.z = up(randn((size_t) rows * VD, 1.f));
+        a.gamma = up(randn(SS, 1.f));
+        a.C = C; a.n_embd = E; a.h_k = HK; a.h_v = HV; a.eps = 1e-6f; a.gate_act = GdnGate::Silu;
+        a.h = (float*) zeros((size_t) rows * C * 4);
+        a.gate = (float*) zeros((size_t) rows * HV * 4);
+        a.beta = (float*) zeros((size_t) rows * HV * 4);
+        a.o = (float*) zeros((size_t) rows * VD * 4);
+        a.yq = zeros((size_t) rows * (VD / 32) * 36);
+        float* gates = (float*) zeros((size_t) 2 * rows * HV * 4);
+        for (int fused = 0; fused < 2; ++fused) {
+            cudaGraph_t gr; cudaGraphExec_t ge;
+            cudaStreamBeginCapture(S0, cudaStreamCaptureModeGlobal);
+            for (int l = 0; l < NL; ++l) {
+                if (!fused) {
+                    dec_gdn_gates(a, rows, gates, S0);
+                    dec_gdn_rec_seg_split(a, d_rows, (size_t) l * sf, NSEG, seg_len, rows, S0, nullptr, 0, 0, gates);
+                } else {
+                    dec_gdn_rec_seg_split(a, d_rows, (size_t) l * sf, NSEG, seg_len, rows, S0, nullptr, 0, 0, nullptr);
+                }
+            }
+            cudaStreamEndCapture(S0, &gr);
+            cudaGraphInstantiate(&ge, gr, 0);
+            for (int w = 0; w < 3; ++w) cudaGraphLaunch(ge, S0);
+            cudaStreamSynchronize(S0);
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            constexpr int REPS = 20;
+            cudaEventRecord(e0, S0);
+            for (int r = 0; r < REPS; ++r) cudaGraphLaunch(ge, S0);
+            cudaEventRecord(e1, S0);
+            cudaEventSynchronize(e1);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            const double win_us = ms * 1000.0 / REPS;
+            const double state_mb = (double) NSEG * NL * SS * HV * SS * 4 / 1e6;
+            std::printf("A3B c=4 Batch-GDN (%s, 30 layers, 4x%d=%2d rows, %.1f MB cold states): %7.1f us/win (%5.2f us/layer, %.1f GB/s state BW)\n",
+                        fused ? "fused   " : "ext-gate", seg_len, rows, state_mb, win_us, win_us / NL, state_mb * 1e3 / win_us);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(gr);
+        }
+        for (const void* p : {(const void*) d_rows, (const void*) a.qkv, (const void*) a.conv_w, (const void*) a.x,
+                              (const void*) a.w_alpha, (const void*) a.w_beta, (const void*) a.dt, (const void*) a.ssm_a,
+                              (const void*) a.z, (const void*) a.gamma, (const void*) a.h, (const void*) a.gate,
+                              (const void*) a.beta, (const void*) a.o, (const void*) a.yq, (const void*) gates})
+            cudaFree(const_cast<void*>(p));
+    }
+    for (float* p : slot_st) cudaFree(p);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
+    cudaStreamCreate(&S0);
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            bench_a3b_c4();
+            return 0;
+        }
     if (!dec_gdn_rec_supported(2560)) {
         std::printf("gdn_seg_split_parity: cluster reference unsupported on this device\n");
         return 77;
     }
-    cudaStreamCreate(&S0);
-    const Geo big{5120, 16, 48}, small{2560, 16, 32};
+    const Geo big{5120, 16, 48}, small{2560, 16, 32}, a3b{2048, 16, 32};
     const std::vector<std::vector<int>> mixes = {{1, 1}, {5, 3}, {8, 8}, {2, 14}, {16}, {4, 4, 4}, {9, 7}};
-    // compute capability 8.9 has the one-launch reference at width 2560 only
+    // compute capability 8.9 has the one-launch reference at widths 2048 and 2560 only
     const bool wide = dec_gdn_rec_supported(big.n_embd);
     if (!wide) std::printf("gdn_seg_split_parity: no one-launch reference at width %d on this device, skipped\n", big.n_embd);
-    for (const Geo& g : {big, small})
+    for (const Geo& g : {big, small, a3b})
         if (g.n_embd != big.n_embd || wide)
-            for (const auto& m : mixes) run(g, m, false, GdnGate::Sigmoid, false);
+            for (const auto& m : mixes) run(g, m, false, g.n_embd == 2048 ? GdnGate::Silu : GdnGate::Sigmoid, false);
+    for (const auto& m : mixes) run(a3b, m, true, GdnGate::Silu, true);
+    run(a3b, {4, 5, 1, 6}, false, GdnGate::Silu, true, true);
     if (wide)
         for (const auto& m : mixes) run(big, m, true, GdnGate::Silu, true);
     run(small, {6, 3}, true, GdnGate::Sigmoid, true);

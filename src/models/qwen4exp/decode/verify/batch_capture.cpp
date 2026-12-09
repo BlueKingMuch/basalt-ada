@@ -107,7 +107,8 @@ bool Verifier::capture_commit_batch(int R, std::string& err) {
             ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_rows = (int) std::min<int64_t>(R, segf_cap_);
             ga.single_in_place = batch_gdn_in_place(g.n_embd) ? 1 : 0;
             for (int64_t l = lb_; l < le_; ++l) ga.n_layers += is_qsa_layer(g, l) ? 0 : 1;
-            gdn_commit_layers_seg(ga, cm_, kCommitBlocks);
+            const int seg_blocks = ga.n_rows > 1 && fin_blocks_ > 0 ? std::max(16, fin_blocks_ / ga.n_rows) : kCommitBlocks;
+            gdn_commit_layers_seg(ga, cm_, seg_blocks);
         }
         {   // every QSA layer's indexer tail restore and appends, per segment, in one launch
             QsaSegCommit qc;

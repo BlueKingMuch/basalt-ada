@@ -69,7 +69,7 @@ __device__ __forceinline__ float conv_silu_smem(const float (&hist)[3], const fl
     }
     const float v0 = win[0], v1 = win[1], v2 = win[2], x = xv[t][col];
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + x * w[3];
-    return sum / (1.0f + __expf(-sum));
+    return silu_expf_rn(sum);
 }
 
 template<int M, int STRIDE>
@@ -82,7 +82,7 @@ __device__ __forceinline__ float conv_silu_tree_smem(const float (&hist)[3], con
     const float v1 = p2 >= 0 ? xv[p2][col] : (p1 >= 0 ? hist[2] : hist[1]);
     const float v0 = p3 >= 0 ? xv[p3][col] : (p2 >= 0 ? hist[2] : (p1 >= 0 ? hist[1] : hist[0]));
     float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xv[t][col] * w[3];
-    return sum / (1.0f + __expf(-sum));
+    return silu_expf_rn(sum);
 }
 
 // per-phase %globaltimer of each block's thread 0 (a bench hook; null in the engine); GROUPS (rec_groups_kernel): of
@@ -147,7 +147,7 @@ __device__ __forceinline__ void ab_pair(const DecRecArgs& a, const uint4 (&w_sm)
         u += ptx_shfl_xor_sync(0xffffffffu, u, o);
         v += ptx_shfl_xor_sync(0xffffffffu, v, o);
     }
-    beta = 1.0f / (1.0f + __expf(-v));
+    beta = sigmoid_expf_rn(v);
     const float g = u + dt;
     const float sp = g > 20.0f ? g : log1pf(__expf(g));
     alpha = sp * sa;
@@ -242,8 +242,8 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
                                           DmRecClusterPtr cluster, RecCore<rec_rows(MAXT)>* groups = nullptr,
                                           uint4 (*wab_g)[2][32 * NJ] = nullptr) {
     const DecRecArgs a = rec_global(a_in);
-    const int rg = (GROUPS ? threadIdx.x % S : threadIdx.x) / 32, lane = threadIdx.x % 32,
-              tid = GROUPS ? threadIdx.x % S : threadIdx.x;
+    const int tid = GROUPS ? (int) (threadIdx.x % S) : (int) threadIdx.x;
+    const int rg = ptx_uniform_i32(tid >> 5), lane = tid & 31;
     uint4 (&wab)[2][32 * NJ] = *[&] {   // the head's alpha/beta rows
         if constexpr (GROUPS) return wab_g;
         else return &sm.wab;
@@ -610,7 +610,7 @@ template<int MAXT, int NJ>
 __device__ __forceinline__ void rec_groups_block(const DecRecArgs& a, int T, int head, unsigned char* dyn) {
     auto* groups = reinterpret_cast<RecCore<rec_rows(MAXT)>*>(dyn);
     auto* wab = reinterpret_cast<uint4 (*)[2][32 * NJ]>(dyn + 4 * sizeof(RecCore<rec_rows(MAXT)>));
-    const int rank = (int) (threadIdx.x / S);
+    const int rank = ptx_uniform_i32((int) (threadIdx.x / S));
     rec_block<MAXT, NJ, false, false, true>(a, T, head, rank, groups[rank], nullptr, groups, wab);
 }
 template<int MAXT, int NJ>
@@ -693,39 +693,45 @@ __device__ __forceinline__ void cp_async_wait() {
 // q and k channels of key head x (thread tid = channel tid of the head, as rec_block's cq / ck); else value head
 // x - h_k's v channels (thread tid = column tid, as rec_block's cv).  The raw rows sit in shared memory, so a tree's
 // parent rows are read by index.
-template<int MAXT>
+template<int MAXT, int NJ>
 struct SegConvSmem {
+    union {
+        struct {
+            float x[2][MAXT][S];
+            float part[2][MAXT][RG];
+        };
+        struct {
+            float x0[MAXT][S];
+            uint4 wab[2][32 * NJ];
+        };
+    };
+};
+template<int MAXT>
+struct SegConvSmem<MAXT, 0> {
     float x[2][MAXT][S];
     float part[2][MAXT][RG];
 };
-template<int MAXT>
+
+template<int MAXT, int NJ = 0>
 __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
                                                      const SegDst* dst, size_t off_c, size_t off_hv, const float* gates,
                                                      int n_tok) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
-    __shared__ SegConvSmem<MAXT> sm;
+    __shared__ SegConvSmem<MAXT, NJ> sm;
     const DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
-    const int T = r.n, tid = threadIdx.x, rg = tid / 32, lane = tid % 32;
+    const int T = r.n, tid = threadIdx.x, rg = ptx_uniform_i32(tid >> 5), lane = tid & 31;
     const int qk = S * a.h_k, C = a.C;
     const float* hist = a.state + (size_t) S * a.h_v * S;
     const bool is_tree = a.tree_parent != nullptr;
-    const auto conv = [&](const float (&h)[3], const float (&w)[4], const float* xs, int t) {   // conv_silu(_tree)'s sums
-        float v0, v1, v2;
-        if (is_tree) {
-            const int p1 = a.tree_parent[t];
-            const int p2 = p1 >= 0 ? a.tree_parent[p1] : -1;
-            const int p3 = p2 >= 0 ? a.tree_parent[p2] : -1;
-            v2 = p1 >= 0 ? xs[p1 * S] : h[2];
-            v1 = p2 >= 0 ? xs[p2 * S] : (p1 >= 0 ? h[2] : h[1]);
-            v0 = p3 >= 0 ? xs[p3 * S] : (p2 >= 0 ? h[2] : (p1 >= 0 ? h[1] : h[0]));
-        } else {
-            v0 = t < 3 ? h[t] : xs[(t - 3) * S];
-            v1 = t + 1 < 3 ? h[t + 1] : xs[(t - 2) * S];
-            v2 = t + 2 < 3 ? h[t + 2] : xs[(t - 1) * S];
-        }
-        float sum = v0 * w[0] + v1 * w[1] + v2 * w[2] + xs[t * S] * w[3];
-        return sum / (1.0f + __expf(-sum));
+    const auto conv_tree = [&](const float (&h)[3], const float (&w)[4], const float* xs, int t) {
+        const int p1 = a.tree_parent[t];
+        const int p2 = p1 >= 0 ? a.tree_parent[p1] : -1;
+        const int p3 = p2 >= 0 ? a.tree_parent[p2] : -1;
+        const float v2 = p1 >= 0 ? xs[p1 * S] : h[2];
+        const float v1 = p2 >= 0 ? xs[p2 * S] : (p1 >= 0 ? h[2] : h[1]);
+        const float v0 = p3 >= 0 ? xs[p3 * S] : (p2 >= 0 ? h[2] : (p1 >= 0 ? h[1] : h[0]));
+        return silu_expf_rn(v0 * w[0] + v1 * w[1] + v2 * w[2] + xs[t * S] * w[3]);
     };
     if ((int) blockIdx.x < a.h_k) {   // key head qh's q and k channels
         const int qh = blockIdx.x, cq = qh * S + tid, ck = qk + qh * S + tid;
@@ -736,24 +742,60 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
         for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; }
         pdl_wait();
         float yq[MAXT], yk[MAXT];
-        for (int t = 0; t < T; ++t) {
-            cp_async4(&sm.x[0][t][tid], a.qkv + (size_t) t * C + cq);
-            cp_async4(&sm.x[1][t][tid], a.qkv + (size_t) t * C + ck);
-        }
-        cp_async_wait();
-        if (a.qkv_out != nullptr)
-            for (int t = 0; t < T; ++t) { a.qkv_out[(size_t) t * C + cq] = sm.x[0][t][tid]; a.qkv_out[(size_t) t * C + ck] = sm.x[1][t][tid]; }
+        if (!is_tree) {
+            float xq[MAXT], xk[MAXT];
 #pragma unroll
-        for (int t = 0; t < MAXT; ++t) {
-            if (t >= T) break;
-            yq[t] = conv(hq, wq, &sm.x[0][0][tid], t);
-            yk[t] = conv(hk, wk, &sm.x[1][0][tid], t);
-            float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
-            for (int o = 16; o > 0; o >>= 1) {
-                sq += ptx_shfl_xor_sync(0xffffffffu, sq, o);
-                sk += ptx_shfl_xor_sync(0xffffffffu, sk, o);
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                xq[t] = a.qkv[(size_t) t * C + cq];
+                xk[t] = a.qkv[(size_t) t * C + ck];
             }
-            if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
+            if (a.qkv_out != nullptr) {
+#pragma unroll
+                for (int t = 0; t < MAXT; ++t) {
+                    if (t >= T) break;
+                    a.qkv_out[(size_t) t * C + cq] = xq[t];
+                    a.qkv_out[(size_t) t * C + ck] = xk[t];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                const float vq0 = t < 3 ? hq[t] : xq[t >= 3 ? t - 3 : 0];
+                const float vq1 = t + 1 < 3 ? hq[t + 1] : xq[t >= 2 ? t - 2 : 0];
+                const float vq2 = t + 2 < 3 ? hq[t + 2] : xq[t >= 1 ? t - 1 : 0];
+                yq[t] = silu_expf_rn(vq0 * wq[0] + vq1 * wq[1] + vq2 * wq[2] + xq[t] * wq[3]);
+                const float vk0 = t < 3 ? hk[t] : xk[t >= 3 ? t - 3 : 0];
+                const float vk1 = t + 1 < 3 ? hk[t + 1] : xk[t >= 2 ? t - 2 : 0];
+                const float vk2 = t + 2 < 3 ? hk[t + 2] : xk[t >= 1 ? t - 1 : 0];
+                yk[t] = silu_expf_rn(vk0 * wk[0] + vk1 * wk[1] + vk2 * wk[2] + xk[t] * wk[3]);
+                float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
+                for (int o = 16; o > 0; o >>= 1) {
+                    sq += ptx_shfl_xor_sync(0xffffffffu, sq, o);
+                    sk += ptx_shfl_xor_sync(0xffffffffu, sk, o);
+                }
+                if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
+            }
+        } else {
+            for (int t = 0; t < T; ++t) {
+                cp_async4(&sm.x[0][t][tid], a.qkv + (size_t) t * C + cq);
+                cp_async4(&sm.x[1][t][tid], a.qkv + (size_t) t * C + ck);
+            }
+            cp_async_wait();
+            if (a.qkv_out != nullptr)
+                for (int t = 0; t < T; ++t) { a.qkv_out[(size_t) t * C + cq] = sm.x[0][t][tid]; a.qkv_out[(size_t) t * C + ck] = sm.x[1][t][tid]; }
+#pragma unroll
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                yq[t] = conv_tree(hq, wq, &sm.x[0][0][tid], t);
+                yk[t] = conv_tree(hk, wk, &sm.x[1][0][tid], t);
+                float sq = yq[t] * yq[t], sk = yk[t] * yk[t];
+                for (int o = 16; o > 0; o >>= 1) {
+                    sq += ptx_shfl_xor_sync(0xffffffffu, sq, o);
+                    sk += ptx_shfl_xor_sync(0xffffffffu, sk, o);
+                }
+                if (lane == 0) { sm.part[0][t][rg] = sq; sm.part[1][t][rg] = sk; }
+            }
         }
         __syncthreads();
 #pragma unroll
@@ -764,34 +806,90 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
             a.h[(size_t) t * C + cq] = yq[t] * rsqrtf(ssq + a.eps);
             a.h[(size_t) t * C + ck] = yk[t] * rsqrtf(ssk + a.eps);
         }
-    } else {   // value head gh's v channels, and its gates for the commit
+    } else {   // value head gh's v channels, and its gates (fused when NJ > 0, or copied from `gates`)
         const int gh = blockIdx.x - a.h_k, cv = 2 * qk + gh * S + tid;
+        if constexpr (NJ > 0) {
+            for (int i = tid; i < 2 * 32 * NJ; i += S) {
+                const int rw = i / (32 * NJ), k = i % (32 * NJ);
+                const uint4* src = reinterpret_cast<const uint4*>((rw ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd) + k;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(&sm.wab[rw][k])),
+                             "l"(src) : "memory");
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
         float wv[4], hv[3];
 #pragma unroll
         for (int j = 0; j < 4; ++j) wv[j] = a.conv_w[cv * 4 + j];
 #pragma unroll
         for (int j = 0; j < 3; ++j) hv[j] = hist[cv * 3 + j];
-        pdl_wait();
-        for (int t = 0; t < T; ++t) cp_async4(&sm.x[0][t][tid], a.qkv + (size_t) t * C + cv);
-        cp_async_wait();
-        if (a.qkv_out != nullptr)
-            for (int t = 0; t < T; ++t) a.qkv_out[(size_t) t * C + cv] = sm.x[0][t][tid];
-#pragma unroll
-        for (int t = 0; t < MAXT; ++t) {
-            if (t >= T) break;
-            a.h[(size_t) t * C + cv] = conv(hv, wv, &sm.x[0][0][tid], t);
+        [[maybe_unused]] float dt = 0.0f, sa = 0.0f;
+        if constexpr (NJ > 0) {
+            dt = a.dt[gh];
+            sa = a.ssm_a[gh];
         }
-        if (tid < T) {
-            const float* ga = gates + (size_t) r.row0 * a.h_v;   // dec_gdn_gates' rows: alpha [n_tok][h_v], then beta
-            a.gate[(size_t) tid * a.h_v + gh] = ga[(size_t) tid * a.h_v + gh];
-            a.beta[(size_t) tid * a.h_v + gh] = ga[((size_t) n_tok + tid) * a.h_v + gh];
+        pdl_wait();
+        if constexpr (NJ > 0) {
+            asm volatile("cp.async.wait_all;" ::: "memory");
+            __syncthreads();
+            for (int t = rg; t < T; t += RG) {
+                float al, be;
+                ab_pair<NJ>(a, sm.wab, t, lane, dt, sa, al, be);
+                if (lane == 0) {
+                    a.gate[(size_t) t * a.h_v + gh] = al;
+                    a.beta[(size_t) t * a.h_v + gh] = be;
+                }
+            }
+        }
+        if (!is_tree) {
+            float xv[MAXT];
+#pragma unroll
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                xv[t] = a.qkv[(size_t) t * C + cv];
+            }
+            if (a.qkv_out != nullptr) {
+#pragma unroll
+                for (int t = 0; t < MAXT; ++t) {
+                    if (t >= T) break;
+                    a.qkv_out[(size_t) t * C + cv] = xv[t];
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                const float v0 = t < 3 ? hv[t] : xv[t >= 3 ? t - 3 : 0];
+                const float v1 = t + 1 < 3 ? hv[t + 1] : xv[t >= 2 ? t - 2 : 0];
+                const float v2 = t + 2 < 3 ? hv[t + 2] : xv[t >= 1 ? t - 1 : 0];
+                a.h[(size_t) t * C + cv] = silu_expf_rn(v0 * wv[0] + v1 * wv[1] + v2 * wv[2] + xv[t] * wv[3]);
+            }
+        } else {
+            float (*xbuf)[S] = [&] {
+                if constexpr (NJ > 0) return sm.x0;
+                else return sm.x[0];
+            }();
+            for (int t = 0; t < T; ++t) cp_async4(&xbuf[t][tid], a.qkv + (size_t) t * C + cv);
+            cp_async_wait();
+            if (a.qkv_out != nullptr)
+                for (int t = 0; t < T; ++t) a.qkv_out[(size_t) t * C + cv] = xbuf[t][tid];
+#pragma unroll
+            for (int t = 0; t < MAXT; ++t) {
+                if (t >= T) break;
+                a.h[(size_t) t * C + cv] = conv_tree(hv, wv, &xbuf[0][tid], t);
+            }
+        }
+        if constexpr (NJ == 0) {
+            if (tid < T) {
+                const float* ga = gates + (size_t) r.row0 * a.h_v;   // dec_gdn_gates' rows: alpha [n_tok][h_v], then beta
+                a.gate[(size_t) tid * a.h_v + gh] = ga[(size_t) tid * a.h_v + gh];
+                a.beta[(size_t) tid * a.h_v + gh] = ga[((size_t) n_tok + tid) * a.h_v + gh];
+            }
         }
     }
 }
 
 // dec_gdn_rec_seg_split's recurrence: rec_block's sums (SPLIT) for block (value head x / 4, column group x % 4) of
-// segment row y, on the normalized q/k and conv'd v seg_conv_kernel left in h and the gates of dec_gdn_gates.  The
-// state is loaded before the wait; one barrier a chain row (the reductions alternate between two buffers).
+// segment row y, on the normalized q/k and conv'd v seg_conv_kernel left in h and the gates (dec_gdn_gates or fused).
+// The state is loaded before the wait; one barrier a chain row (the reductions alternate between two buffers).
 template<int MAXT>
 struct SegRecSmem {
     float qn[MAXT][S], kn[MAXT][S];
@@ -799,81 +897,111 @@ struct SegRecSmem {
     float red_kv[2][RG][32], red_o[2][RG][32];
     float g[MAXT], b[MAXT], gt[MAXT];
 };
+
 template<int MAXT>
-__global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows, size_t state_off,
-                                                             const SegDst* dst, size_t off_c, size_t off_hv,
-                                                             const float* gates, int n_tok) {
+__device__ __forceinline__ void rec_split_seg_tree(const int32_t* tree_parent, int T, int rg, int lane, int value_dim,
+                                                   const float (&s)[RPG], SegRecSmem<MAXT>& sm, float* out) {
+    const auto dot128 = [&](const float* x, const float* y) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += ptx_shfl_xor_sync(0xffffffffu, acc, o);
+        return acc;
+    };
+    for (int t = 0; t < T; ++t) {
+        float kv = 0.0f, o = 0.0f;
+#pragma unroll
+        for (int i = 0; i < RPG; ++i) {
+            kv = fmaf(s[i], sm.kn[t][rg * RPG + i], kv);
+            o = fmaf(s[i], sm.qn[t][rg * RPG + i], o);
+        }
+        sm.red_kv[0][rg][lane] = kv;
+        sm.red_o[0][rg][lane] = o;
+        __syncthreads();
+        if (rg == 0) {
+            const int p = tree_parent[t];
+            const float gp = p >= 0 ? sm.gt[p] : 0.0f;
+            const float gtt = gp + sm.g[t];
+            if (lane == 0) sm.gt[t] = gtt;
+            const float exp_g = __expf(sm.g[t]);
+            const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
+            const float kv_base = sm.red_kv[0][0][lane] + sm.red_kv[0][1][lane] + sm.red_kv[0][2][lane] + sm.red_kv[0][3][lane];
+            const float o_base = sm.red_o[0][0][lane] + sm.red_o[0][1][lane] + sm.red_o[0][2][lane] + sm.red_o[0][3][lane];
+            float kv_col = exp_gp * kv_base;
+            float o_col = exp_gp * o_base;
+            for (int u = p; u >= 0; u = tree_parent[u]) {
+                const float dec = __expf(gp - sm.gt[u]);
+                const float kk = dot128(sm.kn[u], sm.kn[t]);
+                const float kq = dot128(sm.kn[u], sm.qn[t]);
+                const float du = dec * sm.v[u][lane];
+                kv_col = fmaf(kk, du, kv_col);
+                o_col = fmaf(kq, du, o_col);
+            }
+            const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
+            sm.v[t][lane] = dt_val;
+            o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
+            out[(size_t) t * value_dim] = o_col * rsqrtf((float) S);
+        }
+        __syncthreads();
+    }
+}
+
+template<int MAXT>
+__global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0, const SegRow* rows,
+                                                                             size_t state_off, const SegDst* dst,
+                                                                             size_t off_c, size_t off_hv,
+                                                                             const float* gates, int n_tok) {
     const SegRow r = rows[blockIdx.y];
     if (r.j != 0) return;
     __shared__ SegRecSmem<MAXT> sm;
-    const DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
-    const int T = r.n, head = blockIdx.x / 4, rank = blockIdx.x % 4;
-    const int rg = threadIdx.x / 32, lane = threadIdx.x % 32, tid = threadIdx.x;
-    const int col = rank * 32 + lane, gh = head, qh = head % a.h_k;
-    const int qk = S * a.h_k, value_dim = S * a.h_v, C = a.C;
+    const int T = r.n, head = blockIdx.x >> 2, rank = blockIdx.x & 3;
+    const int tid = threadIdx.x, rg = ptx_uniform_i32(tid >> 5), lane = tid & 31;
+    const int col = rank * 32 + lane, gh = head, qh = head % a0.h_k;
+    const int qk = S * a0.h_k, value_dim = S * a0.h_v, C = a0.C;
     float s[RPG];
-    const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
-    const size_t row_stride = (size_t) a.h_v * S;
+    {
+        const float* base = global_ptr(r.gdn + state_off) + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
+        const size_t row_stride = (size_t) a0.h_v * S;
 #pragma unroll
-    for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
-    if (a.early_trigger) pdl_launch_dependents();   // the norm may launch
+        for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+    }
+    if (a0.early_trigger) pdl_launch_dependents();   // the norm may launch
     pdl_wait();
-    const float* ga = gates + (size_t) r.row0 * a.h_v;
-    if (tid < T) { cp_async4(&sm.g[tid], ga + (size_t) tid * a.h_v + gh); cp_async4(&sm.b[tid], ga + ((size_t) n_tok + tid) * a.h_v + gh); }
+    const float* h_ptr;
+    const float* g_ptr;
+    const float* b_ptr;
+    if (!dst) {
+        h_ptr = global_ptr(a0.h) + (size_t) r.row0 * C;
+        g_ptr = global_ptr(a0.gate) + (size_t) r.row0 * a0.h_v;
+        b_ptr = global_ptr(a0.beta) + (size_t) r.row0 * a0.h_v;
+    } else {
+        const SegDst d = dst[blockIdx.y];
+        h_ptr = global_ptr(d.h) + off_c;
+        g_ptr = global_ptr(d.gate) + off_hv;
+        b_ptr = global_ptr(d.beta) + off_hv;
+    }
+    if (tid < T) {
+        if (gates != nullptr) {
+            const float* ga = global_ptr(gates) + (size_t) r.row0 * a0.h_v;
+            cp_async4(&sm.g[tid], ga + (size_t) tid * a0.h_v + gh);
+            cp_async4(&sm.b[tid], ga + ((size_t) n_tok + tid) * a0.h_v + gh);
+        } else {
+            cp_async4(&sm.g[tid], g_ptr + (size_t) tid * a0.h_v + gh);
+            cp_async4(&sm.b[tid], b_ptr + (size_t) tid * a0.h_v + gh);
+        }
+    }
     const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + gh * S + rank * 32;
     for (int t = 0; t < T; ++t) {
-        cp_async4(&sm.qn[t][tid], a.h + (size_t) t * C + cq);
-        cp_async4(&sm.kn[t][tid], a.h + (size_t) t * C + ck);
-        if (rg == t % RG) cp_async4(&sm.v[t][lane], a.h + (size_t) t * C + cv + lane);
+        cp_async4(&sm.qn[t][tid], h_ptr + (size_t) t * C + cq);
+        cp_async4(&sm.kn[t][tid], h_ptr + (size_t) t * C + ck);
+        if (rg == (t & 3)) cp_async4(&sm.v[t][lane], h_ptr + (size_t) t * C + cv + lane);
     }
     cp_async_wait();
     __syncthreads();
-    float* out = a.o + head * S + col;
-    if (a.tree_parent != nullptr) {   // rec_block's factorized tree recurrence
-        const auto dot128 = [&](const float* x, const float* y) {
-            float acc = 0.0f;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) acc = fmaf(x[lane + 32 * k], y[lane + 32 * k], acc);
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) acc += ptx_shfl_xor_sync(0xffffffffu, acc, o);
-            return acc;
-        };
-        for (int t = 0; t < T; ++t) {
-            float kv = 0.0f, o = 0.0f;
-#pragma unroll
-            for (int i = 0; i < RPG; ++i) {
-                kv = fmaf(s[i], sm.kn[t][rg * RPG + i], kv);
-                o = fmaf(s[i], sm.qn[t][rg * RPG + i], o);
-            }
-            sm.red_kv[0][rg][lane] = kv;
-            sm.red_o[0][rg][lane] = o;
-            __syncthreads();
-            if (rg == 0) {
-                const int p = a.tree_parent[t];
-                const float gp = p >= 0 ? sm.gt[p] : 0.0f;
-                const float gtt = gp + sm.g[t];
-                if (lane == 0) sm.gt[t] = gtt;
-                const float exp_g = __expf(sm.g[t]);
-                const float exp_gp = p >= 0 ? __expf(gp) : 1.0f;
-                const float kv_base = sm.red_kv[0][0][lane] + sm.red_kv[0][1][lane] + sm.red_kv[0][2][lane] + sm.red_kv[0][3][lane];
-                const float o_base = sm.red_o[0][0][lane] + sm.red_o[0][1][lane] + sm.red_o[0][2][lane] + sm.red_o[0][3][lane];
-                float kv_col = exp_gp * kv_base;
-                float o_col = exp_gp * o_base;
-                for (int u = p; u >= 0; u = a.tree_parent[u]) {
-                    const float dec = __expf(gp - sm.gt[u]);
-                    const float kk = dot128(sm.kn[u], sm.kn[t]);
-                    const float kq = dot128(sm.kn[u], sm.qn[t]);
-                    const float du = dec * sm.v[u][lane];
-                    kv_col = fmaf(kk, du, kv_col);
-                    o_col = fmaf(kq, du, o_col);
-                }
-                const float dt_val = (sm.v[t][lane] - exp_g * kv_col) * sm.b[t];
-                sm.v[t][lane] = dt_val;
-                o_col = fmaf(dot128(sm.kn[t], sm.qn[t]), dt_val, exp_g * o_col);
-                out[(size_t) t * value_dim] = o_col * rsqrtf((float) S);
-            }
-            __syncthreads();
-        }
+    float* out = global_ptr(a0.o) + (size_t) r.row0 * value_dim + head * S + col;
+    if (r.tree_parent != nullptr) {   // rec_block's factorized tree recurrence
+        rec_split_seg_tree<MAXT>(global_ptr(r.tree_parent), T, rg, lane, value_dim, s, sm, out);
         return;
     }
     // the chain: row t's kv partials in red_kv[t & 1], its output partials in red_o[t & 1]; the barrier of row t + 1
@@ -906,8 +1034,9 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
         out[(size_t) (T - 1) * value_dim] = (sm.red_o[u][0][lane] + sm.red_o[u][1][lane] + sm.red_o[u][2][lane] + sm.red_o[u][3][lane]) *
                                             rsqrtf((float) S);
     }
-    if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
-        float* sb = const_cast<float*>(base);
+    if (a0.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
+        float* sb = global_ptr(r.gdn + state_off) + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
+        const size_t row_stride = (size_t) a0.h_v * S;
 #pragma unroll
         for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
     }
@@ -917,7 +1046,8 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
 template<int NJ>
 __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_tok, float* gates) {
     __shared__ uint4 wab[2][32 * NJ];
-    const int gh = blockIdx.x, lane = threadIdx.x % 32, t = blockIdx.y * 4 + threadIdx.x / 32;
+    const int gh = blockIdx.x, lane = threadIdx.x & 31;
+    const int t = ptx_uniform_i32((int) (blockIdx.y * 4 + (threadIdx.x >> 5)));
     for (int i = threadIdx.x; i < 2 * 32 * NJ; i += 128) {
         const int r = i / (32 * NJ), k = i % (32 * NJ);
         wab[r][k] = reinterpret_cast<const uint4*>((r ? a.w_beta : a.w_alpha) + (size_t) gh * a.n_embd)[k];
@@ -935,20 +1065,24 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
     if (a.early_trigger) pdl_launch_dependents();   // the out projection may stage its weights
     pdl_wait();
-    const int w = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int w = ptx_uniform_i32((int) (blockIdx.x * 4 + (threadIdx.x >> 5))), lane = threadIdx.x & 31;
     const int nvl = a.nk > 0 ? a.nk * (a.h_v / a.h_k) : a.h_v;
     if (w >= T * nvl) return;
     const int t = w / nvl, head = w % nvl;
     const size_t base = (size_t) t * S * nvl + head * S + lane;
-    float oc[4], q[4];
+    float oc[4], z[4], gam[4], q[4];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) oc[r] = a.o[base + 32 * r];
+    for (int r = 0; r < 4; ++r) {
+        oc[r] = a.o[base + 32 * r];
+        z[r] = a.z[base + 32 * r];
+        gam[r] = a.gamma[32 * r + lane];
+    }
 #pragma unroll
     for (int r = 0; r < 4; ++r) q[r] = sq32(oc[r]);
     const float ss = q[0] + q[1] + q[2] + q[3];
 #pragma unroll
     for (int r = 0; r < 4; ++r)
-        norm_q8(a, t, head, nvl, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
+        norm_q8(a, t, head, nvl, r, lane, oc[r], ss, gam[r], z[r]);
 }
 
 }  // namespace
@@ -1108,7 +1242,7 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
-    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o || !gates ||
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o ||
         !rec_width_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
         basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
         std::exit(1);
@@ -1120,10 +1254,17 @@ void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state
         launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
                    n_tok);
     };
-    if (max_n <= 2) launch(seg_conv_kernel<2>, rec_split_seg_kernel<2>);
-    else if (max_n <= 4) launch(seg_conv_kernel<4>, rec_split_seg_kernel<4>);
-    else if (max_n <= 8) launch(seg_conv_kernel<8>, rec_split_seg_kernel<8>);
-    else launch(seg_conv_kernel<16>, rec_split_seg_kernel<16>);
+    const auto by_t = [&](auto tag) {
+        constexpr int NJ = decltype(tag)::value;
+        if (max_n <= 2) launch(seg_conv_kernel<2, NJ>, rec_split_seg_kernel<2>);
+        else if (max_n <= 4) launch(seg_conv_kernel<4, NJ>, rec_split_seg_kernel<4>);
+        else if (max_n <= 8) launch(seg_conv_kernel<8, NJ>, rec_split_seg_kernel<8>);
+        else launch(seg_conv_kernel<16, NJ>, rec_split_seg_kernel<16>);
+    };
+    if (gates != nullptr) by_t(std::integral_constant<int, 0>{});
+    else if (a.n_embd == 5120) by_t(std::integral_constant<int, 20>{});
+    else if (a.n_embd == 2048) by_t(std::integral_constant<int, 8>{});
+    else by_t(std::integral_constant<int, 10>{});
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
     dec_gdn_rec_norm(a, n_tok, stream);

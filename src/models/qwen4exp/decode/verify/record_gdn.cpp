@@ -55,8 +55,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         goto gdn_done;
     }
     if (v_.batch_rec_ && batch_gdn_in_place(N)) {
-        // the gates in one launch, qkv + z, the recurrence of each segment (a one-row segment writes its state back) and
-        // the gated norm with the output's q8_1, then the out projection
+        // qkv + z, the recurrence of each segment (gates fused into seg_conv_kernel; a one-row segment writes its state
+        // back) and the gated norm with the output's q8_1, then the out projection
         const bool pair_ok = kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
                              ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0;
         DecRecArgs ra;
@@ -65,9 +65,8 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;
         ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta; ra.yq = v_.xq_;
         ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV; ra.eps = EPS; ra.gate_act = gate_act;
-        ra.o = v_.y_; ra.single_in_place = true;
+        ra.o = v_.y_; ra.single_in_place = true; ra.early_trigger = pdl;
         if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
-        dec_gdn_gates(ra, n, v_.gab_, cs);
         if (pair_ok) {
             kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C, wg->native_type, wg->native_data,
                                    v_.z_, (int) ZV, v_.xq_, (int) N, n, cs);
@@ -76,7 +75,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
             dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, cs);
         }
         dec_gdn_rec_seg_split(ra, v_.segf_, (size_t) gi * gdn_floats, std::min(n, v_.segf_cap_), std::min(n, kVerifySegMaxT), n, cs, nullptr, 0, 0,
-                              v_.gab_);
+                              nullptr);
         out_proj();
         return true;
     }

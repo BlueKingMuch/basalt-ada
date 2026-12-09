@@ -21,6 +21,8 @@
 
 namespace basalt::kernels {
 using gdn_dev::CommitPre;
+using gdn_dev::CommitSmem;
+using gdn_dev::commit_cp_wait;
 using gdn_dev::commit_pre_load;
 using gdn_dev::commit_pre_run;
 using gdn_dev::commit_layers_body;
@@ -318,18 +320,23 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
     __syncthreads();
     int i = (int) s_c[0], in = (int) s_c[1];
     __syncthreads();
+    __shared__ CommitSmem<kVerifySegMaxT> sm;
     CommitPre<kVerifySegMaxT> cur, nxt;
+    int cur_slot = 0;
     bool cur_state = i < total && i % per_layer < per_state && !in_place_item(a, i, per_layer);
-    if (cur_state) commit_pre_load(a, per_layer, n, i, cur);
+    if (cur_state) commit_pre_load(a, per_layer, n, i, cur_slot, sm, cur);
     int unpub = 0;
     int slot = 0;
     while (i < total) {
         uint32_t nn = 0;
         if (lead) nn = atomicAdd(claim, 1u);
         const bool next_state = in < total && in % per_layer < per_state && !in_place_item(a, in, per_layer);
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        const int nxt_slot = cur_slot ^ 1;
+        if (next_state) commit_pre_load(a, per_layer, n, in, nxt_slot, sm, nxt);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            if (next_state) commit_cp_wait<1>();
+            else commit_cp_wait<0>();
+            commit_pre_run(a, per_layer, n, i, cur_slot, sm, cur);
         } else if (i % per_layer >= per_state && !in_place_item(a, i, per_layer)) {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
@@ -351,7 +358,10 @@ __device__ __forceinline__ void commit_drain(const GdnCommitLayers& a, int n, in
         in = (int) s_c[slot];
         slot ^= 1;
         cur_state = next_state;
-        if (next_state) cur = nxt;
+        if (next_state) {
+            cur = nxt;
+            cur_slot = nxt_slot;
+        }
     }
     if (unpub > 0) {
         __syncthreads();
@@ -422,6 +432,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = commit_total(a, conv_blocks);
     const int must = per_layer * must_layers;
     __shared__ int s_i;
+    __shared__ CommitSmem<kVerifySegMaxT> sm_lazy;
     const bool lead = threadIdx.x == 0 && threadIdx.y == 0;
     if (total > 0) {
         uint32_t* const claim = ctl->w + (size_t) kCtlWords * 10;
@@ -440,8 +451,9 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
             const int l = i / per_layer, j = i - l * per_layer;
             if (j < per_state) {
                 CommitPre<kVerifySegMaxT> p;
-                commit_pre_load(a, per_layer, n, i, p);
-                commit_pre_run(a, per_layer, n, i, p);
+                commit_pre_load(a, per_layer, n, i, 0, sm_lazy, p);
+                commit_cp_wait<0>();
+                commit_pre_run(a, per_layer, n, i, 0, sm_lazy, p);
             } else {
                 gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
                                   a.qkv + (size_t) l * a.h_stride, a.C, n,
@@ -501,7 +513,66 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_lazy_kernel(GdnCommitLayer
     if (acc == 0x9e3779b9u && ctl != nullptr) ctl->w[(size_t) kCtlWords * 10 + 1] = acc;   // keeps the reads (never in practice)
 }
 
-// the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row)
+// the same over a segmented window: blockIdx.y = the window row whose segment it commits (only a segment's first row).
+// Prefetches only the next item's cold state rows while loading the current item's token inputs in one unrolled burst,
+// avoiding scattered h/gate/beta DRAM requests interrupting the 4-segment state stream.
+template <int MAXT>
+__device__ __forceinline__ void seg_commit_state_load(const GdnCommitLayers& a, int per_layer, int i, float (&s)[RPG]) {
+    const int l = i / per_layer, j = i - l * per_layer;
+    const int head = j >> 2, cblk = j & 3;
+    const int col = cblk * 32 + threadIdx.x;
+    const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+}
+
+template <int MAXT>
+__device__ __forceinline__ void seg_commit_state_run(const GdnCommitLayers& a, int per_layer, int n, int i, float (&s)[RPG]) {
+    __shared__ float sk[MAXT][S];
+    __shared__ float red[2][RG][32];
+    const int l = i / per_layer, j = i - l * per_layer;
+    const int head = j >> 2, cblk = j & 3;
+    const int col_local = threadIdx.x, rg = threadIdx.y;
+    const int col = cblk * 32 + col_local;
+    const int tid = rg * 32 + col_local;
+    const int qk = S * a.h_k, qh = head % a.h_k;
+    const float* hbuf = a.h + (size_t) l * a.h_stride;
+    const float* gate = a.gate + (size_t) l * a.gb_stride;
+    const float* beta = a.beta + (size_t) l * a.gb_stride;
+    float vl[MAXT], gl[MAXT], bl[MAXT];
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= n) break;
+        const float* ht = hbuf + (size_t) t * a.C;
+        sk[t][tid] = ht[qk + qh * S + tid];
+        vl[t] = ht[2 * qk + head * S + col];
+        gl[t] = gate[(size_t) t * a.h_v + head];
+        bl[t] = beta[(size_t) t * a.h_v + head];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int t = 0; t < MAXT; ++t) {
+        if (t >= n) break;
+        const float gt = __expf(gl[t]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[t][rg * RPG + r], kv);
+        red[t & 1][rg][col_local] = kv;
+        __syncthreads();
+        const float kv_col = red[t & 1][0][col_local] + red[t & 1][1][col_local] + red[t & 1][2][col_local] +
+                             red[t & 1][3][col_local];
+        const float delta = (vl[t] - gt * kv_col) * bl[t];
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) s[r] = fmaf(gt, s[r], sk[t][rg * RPG + r] * delta);
+    }
+    float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+    const size_t row_stride = (size_t) a.h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+}
+
 __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommitSeg s, int conv_blocks) {
     const SegRow r = s.rows[blockIdx.y];
     const int n = min(r.n_keep, kVerifySegMaxT);
@@ -513,7 +584,31 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+    const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
+    const int step = gridDim.x;
+    float cur[RPG], nxt[RPG];
+    const bool states = a.conv_only == 0;
+    bool cur_state = states && (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;
+    if (cur_state) seg_commit_state_load<kVerifySegMaxT>(a, per_layer, blockIdx.x, cur);
+    for (int i = blockIdx.x; i < total; i += step) {
+        const int in = i + step;
+        const bool next_state = states && in < total && in % per_layer < per_state;
+        if (!states && i % per_layer < per_state) continue;
+        if (next_state) seg_commit_state_load<kVerifySegMaxT>(a, per_layer, in, nxt);
+        if (cur_state) {
+            seg_commit_state_run<kVerifySegMaxT>(a, per_layer, n, i, cur);
+        } else {
+            const int l = i / per_layer, j = i - l * per_layer;
+            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
+                              a.qkv + (size_t) l * a.h_stride, a.C, n,
+                              (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
+        }
+        cur_state = next_state;
+        if (next_state) {
+#pragma unroll
+            for (int rr = 0; rr < RPG; ++rr) cur[rr] = nxt[rr];
+        }
+    }
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)

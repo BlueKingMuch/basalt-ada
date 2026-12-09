@@ -172,7 +172,7 @@ void set_commit(int32_t* d, int n_keep, int p0) {
     CK(cudaMemcpy(d, h, sizeof(h), cudaMemcpyHostToDevice));
 }
 
-bool parity(cudaStream_t s) {
+bool parity(cudaStream_t s, bool quick = false) {
     std::mt19937 rng(7);
     int32_t* commit = nullptr;
     CK(cudaMalloc(&commit, (2 + MT) * 4));
@@ -182,8 +182,10 @@ bool parity(cudaStream_t s) {
     Qsa q = make_qsa(rng, 3, commit + 2);
     const auto q0 = qsa_snapshot(q);
     bool ok = true, offset_moves = false;
-    for (int n_keep = 0; n_keep <= MT; ++n_keep)
+    for (int n_keep = 0; n_keep <= MT; ++n_keep) {
+        if (quick && n_keep != 3 && n_keep != 7) continue;
         for (int p0 : {0, 1, 5, 6, 1001}) {
+            if (quick && p0 != 5) continue;
             set_commit(commit, n_keep, p0);
             CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
             CK(cudaDeviceSynchronize());
@@ -191,6 +193,7 @@ bool parity(cudaStream_t s) {
             CK(cudaStreamSynchronize(s));
             const auto ra = host(g.state, g.nl * GDN_FLOATS * 4);
             for (int blocks : {1, 7, 24, 32, 170}) {
+                if (quick && blocks != 7 && blocks != 32) continue;
                 CK(cudaMemcpy(g.state, g.state0, g.nl * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
                 CK(cudaDeviceSynchronize());
                 gdn_new(g, commit, s, blocks);
@@ -234,8 +237,61 @@ bool parity(cudaStream_t s) {
                 offset_moves = offset_moves || ra_off != qa;
             }
         }
+    }
     if (!offset_moves) { std::printf("  QSA: a rotary offset never changed the pooled keys (no power)\n"); ok = false; }
-    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv, QSA indexer with and without a rotary offset): %s\n",
+    // Multi-segment multi-row gdn_commit_layers_seg parity (mixed n_keep = {1, 3, 5, 7}, blocks = 20 & 32)
+    {
+        constexpr int NSEG = 4;
+        const int NL_S = g.nl;
+        const int keeps[NSEG] = {1, 3, 5, 7};
+        std::vector<float*> st(NSEG), st_ref(NSEG);
+        std::vector<int32_t*> d_keep(NSEG);
+        std::vector<SegRow> rows(NSEG);
+        int r0 = 0;
+        for (int k = 0; k < NSEG; ++k) {
+            CK(cudaMalloc(&st[k], NL_S * GDN_FLOATS * 4));
+            CK(cudaMalloc(&st_ref[k], NL_S * GDN_FLOATS * 4));
+            CK(cudaMemcpyAsync(st_ref[k], g.state0, NL_S * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice, s));
+            CK(cudaMalloc(&d_keep[k], 4));
+            CK(cudaMemcpy(d_keep[k], &keeps[k], 4, cudaMemcpyHostToDevice));
+            rows[k] = SegRow{st[k], r0, 0, keeps[k], keeps[k], k, 100, nullptr};
+            r0 += keeps[k];
+        }
+        float* hs = dev_rand<float>(rng, (size_t) NL_S * r0 * C, 0.1f);
+        float* qkvs = dev_rand<float>(rng, (size_t) NL_S * r0 * C, 0.1f);
+        float* gates_s = dev_rand<float>(rng, (size_t) NL_S * r0 * HV, 0.1f);
+        float* betas_s = dev_rand<float>(rng, (size_t) NL_S * r0 * HV, 0.1f);
+        for (int k = 0, off = 0; k < NSEG; off += keeps[k++]) {
+            GdnCommitLayers a;
+            a.state = st_ref[k]; a.h = hs + (size_t) off * C; a.qkv = qkvs + (size_t) off * C;
+            a.gate = gates_s + (size_t) off * HV; a.beta = betas_s + (size_t) off * HV;
+            a.state_stride = GDN_FLOATS; a.h_stride = (size_t) r0 * C; a.gb_stride = (size_t) r0 * HV;
+            a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = NL_S; a.n_keep = d_keep[k];
+            gdn_commit_layers(a, s, 32);
+        }
+        SegRow* d_rows = nullptr;
+        CK(cudaMalloc(&d_rows, NSEG * sizeof(SegRow)));
+        CK(cudaMemcpy(d_rows, rows.data(), NSEG * sizeof(SegRow), cudaMemcpyHostToDevice));
+        for (int blk : {20, 32}) {
+            for (int k = 0; k < NSEG; ++k)
+                CK(cudaMemcpyAsync(st[k], g.state0, NL_S * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice, s));
+            GdnCommitSeg a;
+            a.rows = d_rows; a.state_stride = GDN_FLOATS;
+            a.h_stride = (size_t) r0 * C; a.gb_stride = (size_t) r0 * HV;
+            a.h = hs; a.qkv = qkvs; a.gate = gates_s; a.beta = betas_s;
+            a.C = C; a.h_k = HK; a.h_v = HV; a.n_layers = NL_S; a.n_rows = NSEG;
+            gdn_commit_layers_seg(a, s, blk);
+            CK(cudaStreamSynchronize(s));
+            for (int k = 0; k < NSEG; ++k)
+                if (host(st[k], NL_S * GDN_FLOATS * 4) != host(st_ref[k], NL_S * GDN_FLOATS * 4)) {
+                    std::printf("  GDN seg k=%d blocks=%d: state differs\n", k, blk);
+                    ok = false;
+                }
+        }
+        for (int k = 0; k < NSEG; ++k) { CK(cudaFree(st[k])); CK(cudaFree(st_ref[k])); CK(cudaFree(d_keep[k])); }
+        for (void* p : {(void*) d_rows, (void*) hs, (void*) qkvs, (void*) gates_s, (void*) betas_s}) CK(cudaFree(p));
+    }
+    std::printf("dec_commit parity (n_keep 0..7, GDN state + conv + seg, QSA indexer with and without a rotary offset): %s\n",
                 ok ? "BITWISE" : "FAILED");
     return ok;
 }
@@ -362,6 +418,55 @@ void bench_seg(cudaStream_t s) {
                     nseg, us[0], us[1], gb / (us[1] * 1e-6), same ? "bitwise" : "DIFFER");
         for (int k = 0; k < nseg; ++k) { CK(cudaFree(st[k])); CK(cudaFree(st_ref[k])); CK(cudaFree(keep[k])); }
         CK(cudaFree(d_rows));
+    }
+    // A3B c=4 batch commit profile: NL=30 GDN layers, HV=32, HK=16, C=8192, nseg=4 slots, n_keep=5 rows/slot
+    {
+        constexpr int NL3 = 30, HV3 = 32, HK3 = 16, C3 = 2 * HK3 * S + HV3 * S, NSEG3 = 4, KEEP3 = 5;
+        constexpr size_t SF3 = (size_t) S * HV3 * S + (size_t) C3 * 3;
+        std::vector<float*> st(NSEG3);
+        std::vector<SegRow> rows(NSEG3);
+        for (int k = 0; k < NSEG3; ++k) {
+            st[k] = dev_rand<float>(rng, NL3 * SF3, 0.05f);
+            rows[k] = SegRow{st[k], k * KEEP3, 0, KEEP3, KEEP3, k, 100, nullptr};
+        }
+        SegRow* d_rows = nullptr;
+        CK(cudaMalloc(&d_rows, NSEG3 * sizeof(SegRow)));
+        CK(cudaMemcpy(d_rows, rows.data(), NSEG3 * sizeof(SegRow), cudaMemcpyHostToDevice));
+        const int tot_rows = NSEG3 * KEEP3;
+        float* h3 = dev_rand<float>(rng, (size_t) NL3 * tot_rows * C3, 0.1f);
+        float* qkv3 = dev_rand<float>(rng, (size_t) NL3 * tot_rows * C3, 0.1f);
+        float* gate3 = dev_rand<float>(rng, (size_t) NL3 * tot_rows * HV3, 0.1f);
+        float* beta3 = dev_rand<float>(rng, (size_t) NL3 * tot_rows * HV3, 0.1f);
+        GdnCommitSeg a;
+        a.rows = d_rows; a.state_stride = SF3;
+        a.h_stride = (size_t) tot_rows * C3; a.gb_stride = (size_t) tot_rows * HV3;
+        a.h = h3; a.qkv = qkv3; a.gate = gate3; a.beta = beta3;
+        a.C = C3; a.h_k = HK3; a.h_v = HV3; a.n_layers = NL3; a.n_rows = NSEG3;
+        const double gb3 = 2.0 * NSEG3 * NL3 * (double) (SF3 * 4) / 1e9;
+        for (int blocks : {16, 20, 32, 40, 48, 60, 80}) {
+            cudaGraph_t gr; cudaGraphExec_t ge;
+            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal));
+            gdn_commit_layers_seg(a, s, blocks);
+            CK(cudaStreamEndCapture(s, &gr));
+            CK(cudaGraphInstantiate(&ge, gr, 0));
+            for (int w = 0; w < 3; ++w) CK(cudaGraphLaunch(ge, s));
+            cudaEvent_t e0, e1;
+            CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            constexpr int REPS = 25;
+            CK(cudaEventRecord(e0, s));
+            for (int r = 0; r < REPS; ++r) CK(cudaGraphLaunch(ge, s));
+            CK(cudaEventRecord(e1, s));
+            CK(cudaEventSynchronize(e1));
+            float ms = 0;
+            CK(cudaEventElapsedTime(&ms, e0, e1));
+            const double u = ms * 1000.0 / REPS;
+            std::printf("  A3B c=4 seg commit (NL=30, HV=32, S=4, n_keep=5) blocks=%2d (%3d CTAs): %7.1f us (%.1f GB/s)\n",
+                        blocks, blocks * NSEG3, u, gb3 / (u * 1e-6));
+            CK(cudaEventDestroy(e0)); CK(cudaEventDestroy(e1));
+            CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(gr));
+        }
+        for (int k = 0; k < NSEG3; ++k) CK(cudaFree(st[k]));
+        for (void* p : {(void*) d_rows, (void*) h3, (void*) qkv3, (void*) gate3, (void*) beta3}) CK(cudaFree(p));
     }
 }
 
@@ -1045,6 +1150,25 @@ int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "";
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
+    if (mode == "--quick") {
+        bool ok = parity(s, true);
+        std::mt19937 rng(31);
+        Rig r;
+        rig_init(r, rng);   // exercises gdn_commit_begin_kernel, gdn_commit_layers_dyn_kernel, gdn_commit_finish_kernel
+        Lazy z;
+        lazy_init(z, rng, 3);
+        set_commit(z.commit, 4, 100);
+        CK(cudaMemcpy(z.g.state, z.g.state0, 3 * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+        gdn_new(z.g, z.commit, s, 32);
+        CK(cudaStreamSynchronize(s));
+        const auto ref = host(z.g.state, 3 * GDN_FLOATS * 4);
+        CK(cudaMemcpy(z.g.state, z.g.state0, 3 * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice));
+        lazy_begin(z, s);
+        gdn_commit_lazy(lazy_args(z), z.ctl, 3, nullptr, 0, s, 32);
+        CK(cudaStreamSynchronize(s));
+        if (host(z.g.state, 3 * GDN_FLOATS * 4) != ref) { std::printf("  quick lazy differs\n"); ok = false; }
+        return ok ? 0 : 1;
+    }
     bool ok = parity(s);
     if (mode == "--bench") { bench(s); bench_seg(s); contention(s); }
     if (mode == "--finisher") {

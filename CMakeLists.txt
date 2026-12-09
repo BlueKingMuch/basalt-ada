@@ -978,7 +978,7 @@ endif()
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -1044,6 +1044,17 @@ if(BUILD_TESTING)
   target_include_directories(conversation_memory_test PRIVATE include)
   target_link_libraries(conversation_memory_test PRIVATE platform)
   basalt_cpu_test(NAME conversation_memory_test COMMAND conversation_memory_test)
+  # preallocated write-once Tier-3 NVMe arena: superblock A/B, journal replay, snapshot A/B, TBW budget, lock, LRU/refcount
+  add_executable(kv_ssd_arena_test tests/core/kv_ssd_arena_test.cpp)
+  target_compile_definitions(kv_ssd_arena_test PRIVATE BASALT_TEST_TMPDIR="${CMAKE_CURRENT_BINARY_DIR}")
+  target_link_libraries(kv_ssd_arena_test PRIVATE tiers warnings)
+  basalt_embed_manifest(kv_ssd_arena_test)
+  basalt_cpu_test(NAME kv_ssd_arena_test COMMAND kv_ssd_arena_test)
+  set_tests_properties(kv_ssd_arena_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
+  if(UNIX)
+    basalt_cpu_test(NAME kv_ssd_arena_noaio_test COMMAND kv_ssd_arena_test)
+    set_tests_properties(kv_ssd_arena_noaio_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1;BASALT_DIRECTFILE_NO_AIO=1" TIMEOUT 120)
+  endif()
   add_executable(checkpoint_transfer_test tests/core/checkpoint_transfer_test.cpp)
   target_link_libraries(checkpoint_transfer_test PRIVATE core)
   basalt_gpu_test(NAME checkpoint_transfer_test COMMAND checkpoint_transfer_test)

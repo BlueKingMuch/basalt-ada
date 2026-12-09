@@ -29,6 +29,13 @@ bool Prefill::Run::execute() {
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     owner.rows_in_place_ = false;
     if (m.hist_on && !rows_in_place) m.hist_tokens += n;   // a kept chunk's tokens counted in the run that kept it
+    // Kick off Chunk 0's PLE gather immediately since all prompt token IDs are already known: overlaps NVMe O_DIRECT
+    // reads with mmq::iota, cuBLAS PLE product warmup, QSA step-table preparation, token embedding gather, and blk.0.
+    if (ple_on && n > 0 && !ple_next.valid()) {
+        ple_next = std::async(std::launch::async, [this, b = ple_buf] {
+            return ple_gather(0, b, ple_next_err);
+        });
+    }
     // the MMQ row table lives in the borrowed cache slots, which the refill after a prompt overwrites with experts:
     // write it again for every prompt (a layout is reused as long as the chunk and the slots are the same)
     if (m.ids_identity != nullptr) mmq::iota(m.ids_identity, m.T * K, m.cs);

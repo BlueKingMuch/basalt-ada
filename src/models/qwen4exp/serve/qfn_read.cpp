@@ -180,17 +180,22 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     }
     auto [want_full, head_tok] = serve_loans::one_card_chunks(tokens, cap, !beside_ && rt_.stages.empty(),
                                                            rt_.o.prefill_auto_fit);
-    // When external PLE is active on an `auto` read, start with a compact Chunk 0 so Layer 1's cold NVMe O_DIRECT wait
-    // shrinks while the remaining tokens overlap their SSD gathers behind GPU compute.
-    if (!beside_ && rt_.stages.empty() && rt_.o.prefill_auto_fit && rt_.ss.ple.ready() && tokens > cap && head_tok == 0) {
-        const int64_t total_chunks = (tokens + cap - 1) / cap;
-        const int64_t min_head = ((tokens - (total_chunks - 1) * cap + 255) / 256) * 256;
-        const int64_t ple_head = std::min(cap, std::max<int64_t>(2048, min_head));
-        if (total_chunks >= 2 && ple_head < want_full) {
-            const int64_t rem = tokens - ple_head;
-            const int64_t rem_parts = total_chunks - 1;
-            want_full = serve_loans::request_chunk((rem + rem_parts - 1) / rem_parts, cap);
-            if (ple_head < want_full) head_tok = ple_head;
+    // When external PLE runs in Direct NVMe mode on an `auto` read, start with a compact Chunk 0 (<= 4096 tokens) so
+    // Layer 1's initial cold O_DIRECT wait shrinks while subsequent chunks overlap 100% of their SSD gathers behind GPU
+    // compute. Gated strictly on PleIo::Direct so RAM-backed PLE never splits a prompt unnecessarily.
+    const bool ple_direct = rt_.ss.ple.ready() && rt_.ss.ple.table != nullptr &&
+                            rt_.ss.ple.table->mode() == basalt::kernels::PleIo::Direct;
+    if (!beside_ && rt_.stages.empty() && rt_.o.prefill_auto_fit && ple_direct && tokens >= 6144 && head_tok == 0) {
+        const int64_t base_chunks = (tokens + cap - 1) / cap;
+        const int64_t min_head = ((tokens - (base_chunks - 1) * cap + 255) / 256) * 256;
+        const bool compact_in_base = base_chunks >= 2 && min_head <= 4096;
+        const int64_t ple_head = compact_in_base ? std::max<int64_t>(2048, min_head) : 2048;
+        const int64_t rem = tokens - ple_head;
+        const int64_t rem_parts = compact_in_base ? (base_chunks - 1) : std::max<int64_t>(1, (rem + cap - 1) / cap);
+        const int64_t body = serve_loans::request_chunk((rem + rem_parts - 1) / rem_parts, cap);
+        if (ple_head < body) {
+            want_full = body;
+            head_tok = ple_head;
         }
     }
     // a chunk the read must have: a split read's, or the one the read this continues had (if it fits)

@@ -619,7 +619,24 @@ bool PleTable::gather_rows(const uint32_t* rows, size_t n_tokens, float* out, st
         if (raw.size() < n * impl_->rb) raw.resize(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        if (n >= 1024) {
+            struct DirectCtx {
+                const Impl* im;
+                const uint32_t* rows;
+                const uint8_t* raw;
+                float* out;
+                size_t n;
+            } ctx{impl_, rows, raw.data(), out, n};
+            constexpr size_t kChunk = 256;
+            gather_pool().run([](const void* p, size_t c) {
+                const DirectCtx& x = *static_cast<const DirectCtx*>(p);
+                const size_t i1 = std::min(x.n, (c + 1) * kChunk);
+                for (size_t i = c * kChunk; i < i1; ++i)
+                    x.im->decode(x.rows[i], x.raw + i * x.im->rb, x.out + i * x.im->hd);
+            }, &ctx, (n + kChunk - 1) / kChunk);
+        } else {
+            for (size_t i = 0; i < n; ++i) impl_->decode(rows[i], raw.data() + i * impl_->rb, out + i * impl_->hd);
+        }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

@@ -171,6 +171,7 @@ struct PleReader::Impl {
         double submit_us;
     };
     std::vector<Sent> sending;            // the worker's batch of slots being submitted
+    std::vector<platform::ReadRequest> batch_reqs;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * PAGE; }
     /// Tells collectors that a ticket may have completed or the reader failed (`mu` held or not).
@@ -210,14 +211,34 @@ struct PleReader::Impl {
         lk.unlock();
         std::string serr;
         bool row_failed = false;
-        for (Sent& x : sending) {
+        for (size_t i = 0; i < sending.size();) {
             if (row_failed) break;                 // the rest stay unsent
-            Job& j = inflight[x.slot];
-            j.issued_us = now_us();
-            std::string kerr;
-            x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, j.keepalive ? kerr : serr);
-            x.submit_us = now_us() - j.issued_us;
-            if (!x.ok && !j.keepalive) row_failed = true;
+            if (inflight[sending[i].slot].keepalive) {
+                Sent& x = sending[i++];
+                Job& j = inflight[x.slot];
+                j.issued_us = now_us();
+                std::string kerr;
+                x.ok = file.submit(j.offset, slot_buf(x.slot), PAGE, x.slot, kerr);
+                x.submit_us = now_us() - j.issued_us;
+                continue;
+            }
+            const size_t i0 = i;
+            batch_reqs.clear();
+            while (i < sending.size() && !inflight[sending[i].slot].keepalive) {
+                const uint32_t s = sending[i].slot;
+                batch_reqs.push_back(platform::ReadRequest{inflight[s].offset, slot_buf(s), PAGE, s});
+                ++i;
+            }
+            const double t0 = now_us();
+            const size_t queued = file.submit_batch(batch_reqs.data(), batch_reqs.size(), serr);
+            const double per_req_us = (now_us() - t0) / (double) batch_reqs.size();
+            for (size_t k = 0; k < queued; ++k) {
+                Sent& x = sending[i0 + k];
+                inflight[x.slot].issued_us = t0;
+                x.ok = true;
+                x.submit_us = per_req_us;
+            }
+            if (queued < batch_reqs.size()) row_failed = true;
         }
         lk.lock();
         for (const Sent& x : sending) {
@@ -929,28 +950,14 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
             split.emplace_back(x.row, x.dst);
         }
     }
-    std::stable_sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
+    std::sort(parts.begin(), parts.end(), [](const Part& a, const Part& b) { return a.page < b.page; });
     std::vector<uint32_t> start;          // the first entry of `parts` for each unique page, then the end
     start.reserve(parts.size() + 1);
     for (size_t i = 0; i < parts.size(); ++i)
         if (i == 0 || parts[i].page != parts[i - 1].page) start.push_back((uint32_t) i);
     const size_t pages = start.size();
     start.push_back((uint32_t) parts.size());
-    // The reads go out in a pseudo-random order over the whole request: a drive serves scattered pages faster
-    // than one ascending sweep, and two adjacent pages read together stall each other. The order depends only
-    // on the page count (fixed-seed Fisher-Yates); every row still lands at its own `dst`.
-    std::vector<uint32_t> order(pages);
-    for (size_t i = 0; i < pages; ++i) order[i] = (uint32_t) i;
-    uint64_t seed = 0x9E3779B97F4A7C15ull;
-    for (size_t i = pages; i > 1; --i) {
-        seed += 0x9E3779B97F4A7C15ull;
-        uint64_t z = seed;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        z ^= z >> 31;
-        std::swap(order[i - 1], order[(size_t) (z % i)]);
-    }
-    // Planned reads go to the worker in batches while the rest are planned, so the drive starts at once.
+    // Planned reads go to the worker in ascending offset batches while the rest are planned, so the NVMe queue fills at once.
     constexpr size_t kBatch = 1024;
     std::vector<Job> jobs;
     jobs.reserve(std::min(pages, kBatch));
@@ -982,7 +989,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     };
     for (size_t p = 0; p < pages; ++p) {
         if (jobs.size() == kBatch) flush(false);
-        const uint32_t a = start[order[p]], b = start[order[p] + 1];
+        const uint32_t a = start[p], b = start[p + 1];
         Job j;
         j.ticket = id;
         j.offset = parts[a].page;

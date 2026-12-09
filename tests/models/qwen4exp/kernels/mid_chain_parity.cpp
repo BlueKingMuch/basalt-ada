@@ -73,9 +73,23 @@ std::vector<float> randn(size_t n, float sd, std::mt19937& r) {
     for (auto& x : v) x = nd(r);
     return v;
 }
-int sb_bytes(int type) { return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 : 136; }
-// random super-blocks of a type with finite scales (d, and dmin for Q4_K / Q5_K; Q6_K's d is its last 2 bytes)
-std::vector<uint8_t> rand_type_host(int type, size_t nb, std::mt19937& r) {
+int sb_bytes(int type) {
+    return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 21 ? 110 : type == 8 ? 272 :
+           type == K::kNativeI8Row ? 256 : 136;
+}
+// random super-blocks of a type with finite scales (d, and dmin for Q4_K / Q5_K; Q6_K's d is its last 2 bytes;
+// kNativeI8Row has n_out FP32 row scales after the codes)
+std::vector<uint8_t> rand_type_host(int type, size_t nb, std::mt19937& r, int n_out_i8 = 0) {
+    if (type == K::kNativeI8Row) {
+        std::vector<uint8_t> w(nb * 256 + (size_t) n_out_i8 * 4);
+        for (size_t i = 0; i < nb * 256; ++i) w[i] = (uint8_t) (r() & 0xff);
+        std::normal_distribution<float> sd(0.01f, 0.002f);
+        for (int row = 0; row < n_out_i8; ++row) {
+            const float sc = sd(r);
+            std::memcpy(&w[nb * 256 + (size_t) row * 4], &sc, 4);
+        }
+        return w;
+    }
     const int sb = sb_bytes(type);
     std::vector<uint8_t> w(nb * sb);
     for (auto& v : w) v = (uint8_t) (r() & 0xff);
@@ -130,20 +144,28 @@ struct Bufs {
 };
 }  // namespace
 
-// --a3b-bench: the mid chain at Qwen4-35B-A3B's widths (2048 wide, 32 GDN value heads, Q6_K projections), cold weights (48
-// distinct layers, more than L2 holds), plain launches in a graph: the whole chain, its projection pair alone (the weight
-// stream without the recurrence), today's dense_tc_pair, and dense_tc over the same bytes as one projection; then the chain's
-// phase times from its stamps.  Timing only: the inputs are random and nothing is compared.
-static int a3b_bench() {
+// --a3b-bench [i8|q6k|all] [--only-t N]: the mid chain at Qwen4-35B-A3B's widths (2048 wide, 32 GDN value heads, I8ROW and Q6_K
+// projections), cold weights (32 distinct layers > 64 MiB L2), plain/PDL launches in a graph: full middle (mid_chain + external
+// out_proj when !out), mid_chain kernel alone, today's 3 unfused kernels (dense_tc_pair + dec_gdn_rec + dense_tc), mid_chain pair
+// only, and dense_tc_pair; then detailed %globaltimer phase stamps across T = 1..8.
+static int a3b_bench(int argc, char** argv) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
+    bool do_i8 = true, do_q6 = false;
+    int only_t = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "q6k") == 0) { do_i8 = false; do_q6 = true; }
+        else if (std::strcmp(argv[i], "all") == 0) { do_i8 = true; do_q6 = true; }
+        else if (std::strcmp(argv[i], "i8") == 0) { do_i8 = true; do_q6 = false; }
+        else if (std::strcmp(argv[i], "--only-t") == 0 && i + 1 < argc) only_t = std::atoi(argv[++i]);
+    }
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO_IN = ZV, NO = N, NB = N / 256;
-    const int TM = K::kMidChainMaxT, NL = 48, reps = 20;
+    const int TM = K::kMidChainMaxT, NL = 32, reps = 20;
     K::mid_chain_init();
     std::mt19937 rng(23);
     auto zf = [&](size_t n) { return upload(std::vector<float>(n)); };
     float *qkv = zf((size_t) TM * C), *z = zf((size_t) TM * ZV), *hh = zf((size_t) TM * C), *gate = zf(TM * HV), *beta = zf(TM * HV);
-    float *yrec = zf((size_t) TM * ZV), *bo = zf((size_t) TM * 2560), *x = upload(randn((size_t) TM * N, 1.f, rng)), *ycat = zf((size_t) TM * (NQ + NZ));
+    float *yrec = zf((size_t) TM * ZV), *bo = zf((size_t) TM * 2560), *x = upload(randn((size_t) TM * N, 1.f, rng));
     uint8_t* xq = upload(std::vector<uint8_t>((size_t) TM * (ZV / 32) * 36));
     uint8_t* yq = upload(std::vector<uint8_t>((size_t) TM * (ZV / 32) * 36));
     {   // q8_1 rows with finite scales: a half scale and sum, then 32 int8 values, per block
@@ -155,123 +177,191 @@ static int a3b_bench() {
         }
         CK(cudaMemcpy(xq, h.data(), h.size(), cudaMemcpyHostToDevice));
     }
-    struct L3 { uint8_t *wq, *wz, *wo, *wcat; K::DecRecArgs rec; };
-    std::vector<L3> ls(NL);
-    for (auto& l : ls) {
-        auto hq = rand_type_host(14, (size_t) NQ * NB, rng), hz = rand_type_host(14, (size_t) NZ * NB, rng);
-        l.wq = upload(hq); l.wz = upload(hz); l.wo = upload(rand_type_host(14, (size_t) NO * (NO_IN / 256), rng));
-        hq.insert(hq.end(), hz.begin(), hz.end());
-        l.wcat = upload(hq);
-        K::DecRecArgs& a = l.rec;
-        a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
-        a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
-        std::vector<float> sa(HV), gm(S);
-        for (auto& v : sa) v = -std::exp(randn(1, 1.f, rng)[0]);
-        for (auto& v : gm) v = 1.f + randn(1, 0.1f, rng)[0];
-        a.dt = upload(randn(HV, 1.f, rng)); a.ssm_a = upload(sa); a.gamma = upload(gm);
-        std::vector<uint16_t> wa((size_t) HV * N), wb((size_t) HV * N);
-        std::normal_distribution<float> nd3(0.f, 0.03f);
-        for (auto& v : wa) v = bf16(nd3(rng));
-        for (auto& v : wb) v = bf16(nd3(rng));
-        a.w_alpha = upload(wa); a.w_beta = upload(wb);
-        a.qkv = qkv; a.x = x; a.z = z; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = 1e-6f;
-        a.h = hh; a.gate = gate; a.beta = beta; a.y = yrec; a.yq = yq;
-    }
-    auto margs = [&](const L3& l, int T, int ord) {
-        K::MidChainArgs a;
-        a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = 14;
-        a.rec = l.rec; a.bo = bo; a.ord = ord;
-        a.out = K::mid_chain_out_exact(14, l.wo);
-        return a;
-    };
-    if (!K::mid_chain_supported(margs(ls[0], 1, 0))) { std::printf("a3b bench: the mid chain does not take this shape\n"); return 1; }
-    const double pair_mb = (double) (NQ + NZ) * NB * 210 / 1e6;
-    std::printf("Qwen4-35B-A3B mid chain (Q6_K pair %.2f MB a layer, out in the chain: %s), cold: %d distinct layers, plain launches in a graph, %d reps\n",
-                pair_mb, margs(ls[0], 1, 0).out ? "yes" : "no", NL, reps);
     cudaStream_t s;
     CK(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking));
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
-    enum { kChain, kPair, kOldPair, kDense, kModes };
-    const char* names[] = {"mid_chain (pair + recurrence)", "mid_chain pair only", "dense_tc_pair (today's pair kernel)", "dense_tc, same bytes as one projection"};
-    std::printf("  T   %-40s us/layer   GB/s of the pair's bytes\n", "");
-    const bool dense_ok = K::dense_tc_supported(14, N, NQ + NZ, ls[0].wcat);
-    for (const int T : {1, 3, 8}) {
-        for (int m = 0; m < kModes; ++m) {
-            if (m == kDense && !dense_ok) { std::printf("  %d   %-40s (dense_tc does not take this shape)\n", T, names[m]); continue; }
-            cudaGraph_t g; cudaGraphExec_t ge;
-            CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
-            for (int i = 0; i < NL; ++i) {
-                K::PdlScope ps(false);
-                if (m == kChain || m == kPair) {
-                    K::MidChainArgs a = margs(ls[i], T, i);
-                    a.pair_only = m == kPair;
-                    K::mid_chain(a, s);
-                } else if (m == kOldPair) {
-                    K::dense_tc_pair(14, ls[i].wq, qkv, NQ, 14, ls[i].wz, z, NZ, xq, N, T, s);
-                } else {
-                    K::dense_tc(14, ls[i].wcat, xq, ycat, N, NQ + NZ, T, s);
-                }
-            }
-            CK(cudaStreamEndCapture(s, &g));
-            CK(cudaGraphInstantiate(&ge, g, 0));
-            for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(ge, s));
-            CK(cudaStreamSynchronize(s));
-            CK(cudaEventRecord(e0, s));
-            for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(ge, s));
-            CK(cudaEventRecord(e1, s));
-            CK(cudaEventSynchronize(e1));
-            float ms = 0;
-            CK(cudaEventElapsedTime(&ms, e0, e1));
-            const double us = 1e3 * ms / reps / NL;
-            std::printf("  %d   %-40s %8.2f   %7.1f\n", T, names[m], us, pair_mb * 1e3 / us);
-            CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
-        }
-    }
-    // the phase times of the stamping instance: us from the first CTA's pass of the wait; median over the layers
     int dev = 0, sms = 0;
     CK(cudaGetDevice(&dev));
     CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
-    const int P = K::kMidStampPts, CT = K::kMidStampCtas, E_WAIT = 1, E_PAIR_END = 13;
-    unsigned long long* sd;
-    CK(cudaMalloc(&sd, (size_t) NL * CT * P * 8));
-    std::printf("phase times (stamps, cold, plain launches; us after the first CTA's wait, median over layers; CTA first/median/last):\n");
-    std::printf("  T  mode        pair-end f/m/l          last stamp of any CTA\n");
-    for (const int T : {1, 3, 8}) {
-        for (int pairo = 0; pairo < 2; ++pairo) {
-            CK(cudaMemset(sd, 0, (size_t) NL * CT * P * 8));
+
+    auto run_for_type = [&](int ty, const char* tname) -> int {
+        struct L3 { uint8_t *wq, *wz, *wo; K::DecRecArgs rec; };
+        std::vector<L3> ls(NL);
+        for (auto& l : ls) {
+            auto hq = rand_type_host(ty, (size_t) NQ * NB, rng, NQ);
+            auto hz = rand_type_host(ty, (size_t) NZ * NB, rng, NZ);
+            auto ho = rand_type_host(ty, (size_t) NO * (NO_IN / 256), rng, NO);
+            l.wq = upload(hq); l.wz = upload(hz); l.wo = upload(ho);
+            K::DecRecArgs& a = l.rec;
+            a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
+            a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
+            std::vector<float> sa(HV), gm(S);
+            for (auto& v : sa) v = -std::exp(randn(1, 1.f, rng)[0]);
+            for (auto& v : gm) v = 1.f + randn(1, 0.1f, rng)[0];
+            a.dt = upload(randn(HV, 1.f, rng)); a.ssm_a = upload(sa); a.gamma = upload(gm);
+            std::vector<uint16_t> wa((size_t) HV * N), wb((size_t) HV * N);
+            std::normal_distribution<float> nd3(0.f, 0.03f);
+            for (auto& v : wa) v = bf16(nd3(rng));
+            for (auto& v : wb) v = bf16(nd3(rng));
+            a.w_alpha = upload(wa); a.w_beta = upload(wb);
+            a.qkv = qkv; a.x = x; a.z = z; a.C = C; a.n_embd = N; a.h_k = HK; a.h_v = HV; a.eps = 1e-6f;
+            a.h = hh; a.gate = gate; a.beta = beta; a.y = yrec; a.yq = yq;
+        }
+        auto margs = [&](const L3& l, int T, int ord) {
+            K::MidChainArgs a;
+            a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = ty;
+            a.rec = l.rec; a.bo = bo; a.ord = ord;
+            a.out = K::mid_chain_out_prefer(ty, l.wo, T);
+            return a;
+        };
+        if (!K::mid_chain_supported(margs(ls[0], 1, 0))) {
+            std::printf("a3b bench (%s): mid_chain does not take this shape\n", tname);
+            return 1;
+        }
+        const bool has_out1 = margs(ls[0], 1, 0).out, has_out8 = margs(ls[0], TM, 0).out;
+        const double pair_b = (double) (NQ + NZ) * NB * sb_bytes(ty) + (ty == K::kNativeI8Row ? (double) (NQ + NZ) * 4 : 0.0);
+        const double out_b = (double) NO * (NO_IN / 256) * sb_bytes(ty) + (ty == K::kNativeI8Row ? (double) NO * 4 : 0.0);
+        const double state_b = (double) S * HV * S * 4 + (double) C * 3 * 4 + (double) (2 * HV * N * 2 + C * 4 * 4);
+        const double full_mb = (pair_b + out_b + state_b) / 1e6;
+        const double pair_mb = pair_b / 1e6;
+        std::printf("\n=== Qwen4-35B-A3B mid_chain [%s] (pair %.2f MB, out %.2f MB, state+ab %.2f MB, out_in_chain=%s), cold %d layers (%.0f MB), %d reps ===\n",
+                    tname, pair_mb, out_b / 1e6, state_b / 1e6,
+                    has_out1 == has_out8 ? (has_out1 ? "YES" : "NO") : "T<=4:YES,T>=5:NO", NL, NL * full_mb, reps);
+        if (only_t > 0) {
             for (int i = 0; i < NL; ++i) {
-                K::PdlScope ps(false);
-                K::MidChainArgs a = margs(ls[i], T, i);
-                a.pair_only = pairo == 1;
-                a.stamps = sd;
+                K::PdlScope ps(true, i == 0);
+                K::MidChainArgs a = margs(ls[i], only_t, i);
                 K::mid_chain(a, s);
             }
             CK(cudaStreamSynchronize(s));
-            std::vector<unsigned long long> h((size_t) NL * CT * P);
-            CK(cudaMemcpy(h.data(), sd, h.size() * 8, cudaMemcpyDeviceToHost));
-            std::vector<double> pf, pm, pl, endv;
-            for (int l = 0; l < NL; ++l) {
-                unsigned long long w0 = ~0ull, last = 0;
-                std::vector<double> pe;
-                for (int c = 0; c < std::min(sms, CT); ++c) {
-                    const unsigned long long* r = &h[((size_t) l * CT + c) * P];
-                    if (r[E_WAIT]) w0 = std::min(w0, r[E_WAIT]);
-                    for (int k = 0; k < P; ++k) last = std::max(last, r[k]);
+        } else {
+            enum { kFullMid, kKmidOnly, kUnfused3, kPairMid, kOldPair, kModes };
+            const char* names[] = {
+                "full middle (k_mid + ext out if !out)",
+                "k_mid kernel alone",
+                "unfused 3 kernels (pair+rec+out)",
+                "k_mid pair_only",
+                "dense_tc_pair"
+            };
+            std::printf("  T   %-38s   us/layer   eff GB/s\n", "mode");
+            for (int T = 1; T <= TM; ++T) {
+                const bool t_has_out = margs(ls[0], T, 0).out;
+                const double t_kmid_mb = (pair_b + (t_has_out ? out_b : 0.0) + state_b) / 1e6;
+                for (int m = 0; m < kModes; ++m) {
+                    if (m == kKmidOnly && t_has_out) continue;
+                    cudaGraph_t g; cudaGraphExec_t ge;
+                    CK(cudaStreamBeginCapture(s, cudaStreamCaptureModeGlobal));
+                    for (int i = 0; i < NL; ++i) {
+                        if (m == kFullMid) {
+                            K::MidChainArgs a = margs(ls[i], T, i);
+                            { K::PdlScope pm(true, i == 0); K::mid_chain(a, s); }
+                            if (!a.out) { K::PdlScope po(false); K::dense_tc(ty, ls[i].wo, yq, bo, NO_IN, NO, T, s); }
+                        } else if (m == kKmidOnly || m == kPairMid) {
+                            K::PdlScope pm(true, i == 0);
+                            K::MidChainArgs a = margs(ls[i], T, i);
+                            a.pair_only = (m == kPairMid);
+                            K::mid_chain(a, s);
+                        } else if (m == kUnfused3) {
+                            K::PdlScope ps(true);
+                            K::dense_tc_pair(ty, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
+                            K::dec_gdn_rec(ls[i].rec, T, s);
+                            K::dense_tc(ty, ls[i].wo, yq, bo, NO_IN, NO, T, s);
+                        } else {
+                            K::PdlScope ps(true);
+                            K::dense_tc_pair(ty, ls[i].wq, qkv, NQ, ty, ls[i].wz, z, NZ, xq, N, T, s);
+                        }
+                    }
+                    CK(cudaStreamEndCapture(s, &g));
+                    CK(cudaGraphInstantiate(&ge, g, 0));
+                    for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(ge, s));
+                    CK(cudaStreamSynchronize(s));
+                    CK(cudaEventRecord(e0, s));
+                    for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(ge, s));
+                    CK(cudaEventRecord(e1, s));
+                    CK(cudaEventSynchronize(e1));
+                    float ms = 0;
+                    CK(cudaEventElapsedTime(&ms, e0, e1));
+                    const double us = 1e3 * ms / reps / NL;
+                    const double mb = (m == kFullMid || m == kUnfused3) ? full_mb : (m == kKmidOnly ? t_kmid_mb : pair_mb);
+                    std::printf("  %d   %-38s   %8.2f   %8.1f\n", T, names[m], us, mb * 1e3 / us);
+                    CK(cudaGraphExecDestroy(ge)); CK(cudaGraphDestroy(g));
                 }
-                for (int c = 0; c < std::min(sms, CT); ++c) {
-                    const unsigned long long* r = &h[((size_t) l * CT + c) * P];
-                    if (r[E_PAIR_END] && w0 != ~0ull) pe.push_back((r[E_PAIR_END] - w0) / 1e3);
-                }
-                if (pe.empty() || w0 == ~0ull) continue;
-                std::sort(pe.begin(), pe.end());
-                pf.push_back(pe.front()); pm.push_back(pe[pe.size() / 2]); pl.push_back(pe.back()); endv.push_back((last - w0) / 1e3);
             }
-            auto med = [](std::vector<double> v) { if (v.empty()) return -1.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
-            std::printf("  %d  %-10s  %6.1f/%6.1f/%6.1f     %6.1f   (%zu layers stamped)\n", T, pairo ? "pair only" : "chain", med(pf), med(pm), med(pl),
-                        med(endv), pf.size());
+            const int P = K::kMidStampPts, CT = K::kMidStampCtas;
+            const int E_WAIT = 1, E_PAIR_REL = 9, E_PZ_REL = 11, E_PAIR_END = 13, E_REQ0 = 14,
+                      E_OFULL = 16, E_RPAIR = 17, E_RSTATE = 18, E_RTOK = 19, E_RPZ = 20, E_RREC = 21, E_OREC = 22, E_ODONE = 23;
+            unsigned long long* sd;
+            CK(cudaMalloc(&sd, (size_t) NL * CT * P * 8));
+            const int G = std::min(sms, CT), rec0 = G - std::min(G, HV);
+            std::printf("phase stamps [%s] (cold, %d layers, us after first CTA ST_WAIT; median over layers):\n", tname, NL);
+            std::printf("  T  pair-end f/m/l       C_PAIR  C_PZ   C_REC | rec: ->st ->tok ->PZ(wait) ->rec | out-last: req0 orec ofull odone | end\n");
+            auto med = [](std::vector<double> v) { if (v.empty()) return 0.0; std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
+            for (int T = 1; T <= TM; ++T) {
+                CK(cudaMemset(sd, 0, (size_t) NL * CT * P * 8));
+                for (int i = 0; i < NL; ++i) {
+                    K::PdlScope ps(true, i == 0);
+                    K::MidChainArgs a = margs(ls[i], T, i);
+                    a.stamps = sd;
+                    K::mid_chain(a, s);
+                }
+                CK(cudaStreamSynchronize(s));
+                std::vector<unsigned long long> h((size_t) NL * CT * P);
+                CK(cudaMemcpy(h.data(), sd, h.size() * 8, cudaMemcpyDeviceToHost));
+                std::vector<double> pef, pem, pel, cpv, cpzv, crecv, r_st, r_tok, r_pz, r_end, o_r0, o_rec, o_full, o_done, endv;
+                for (int l = 0; l < NL; ++l) {
+                    auto at = [&](int c, int pt) { return h[((size_t) l * CT + c) * P + pt]; };
+                    unsigned long long w0 = ~0ull, last = 0, lp = 0, lz = 0, lr = 0, ldone = 0;
+                    int lc = 0;
+                    for (int c = 0; c < G; ++c) {
+                        if (at(c, E_WAIT)) w0 = std::min(w0, at(c, E_WAIT));
+                        for (int k = 0; k < P; ++k) last = std::max(last, at(c, k));
+                        for (int gi = 0; gi < 2; ++gi) {
+                            lp = std::max(lp, at(c, E_PAIR_REL + gi));
+                            lz = std::max(lz, at(c, E_PZ_REL + gi));
+                        }
+                        if (c >= rec0) lr = std::max(lr, at(c, E_RREC));
+                        if (at(c, E_ODONE) > ldone) { ldone = at(c, E_ODONE); lc = c; }
+                    }
+                    if (w0 == ~0ull) continue;
+                    std::vector<double> pe, d_st, d_tok, d_pz, d_rec;
+                    for (int c = 0; c < G; ++c) if (at(c, E_PAIR_END)) pe.push_back((at(c, E_PAIR_END) - w0) / 1e3);
+                    for (int c = rec0; c < G; ++c) {
+                        if (at(c, E_RSTATE) && at(c, E_RPAIR)) d_st.push_back((at(c, E_RSTATE) - at(c, E_RPAIR)) / 1e3);
+                        if (at(c, E_RTOK) && at(c, E_RSTATE)) d_tok.push_back((at(c, E_RTOK) - at(c, E_RSTATE)) / 1e3);
+                        if (at(c, E_RPZ) && at(c, E_RTOK)) d_pz.push_back((at(c, E_RPZ) - at(c, E_RTOK)) / 1e3);
+                        if (at(c, E_RREC) && at(c, E_RPZ)) d_rec.push_back((at(c, E_RREC) - at(c, E_RPZ)) / 1e3);
+                    }
+                    if (pe.empty()) continue;
+                    std::sort(pe.begin(), pe.end());
+                    pef.push_back(pe.front()); pem.push_back(pe[pe.size() / 2]); pel.push_back(pe.back());
+                    cpv.push_back(lp ? (lp - w0) / 1e3 : 0.0);
+                    cpzv.push_back(lz ? (lz - w0) / 1e3 : 0.0);
+                    crecv.push_back(lr ? (lr - w0) / 1e3 : 0.0);
+                    r_st.push_back(med(d_st)); r_tok.push_back(med(d_tok)); r_pz.push_back(med(d_pz)); r_end.push_back(med(d_rec));
+                    o_r0.push_back(ldone && at(lc, E_REQ0) ? (at(lc, E_REQ0) - w0) / 1e3 : 0.0);
+                    o_rec.push_back(ldone && at(lc, E_OREC) ? (at(lc, E_OREC) - w0) / 1e3 : 0.0);
+                    o_full.push_back(ldone && at(lc, E_OFULL) ? (at(lc, E_OFULL) - w0) / 1e3 : 0.0);
+                    o_done.push_back(ldone ? (ldone - w0) / 1e3 : 0.0);
+                    endv.push_back((last - w0) / 1e3);
+                }
+                std::printf("  %d  %5.1f/%5.1f/%5.1f   %5.1f  %5.1f  %5.1f |  %5.1f %5.1f    %5.1f    %5.1f |     %5.1f %5.1f %5.1f %5.1f | %5.1f\n",
+                            T, med(pef), med(pem), med(pel), med(cpv), med(cpzv), med(crecv),
+                            med(r_st), med(r_tok), med(r_pz), med(r_end),
+                            med(o_r0), med(o_rec), med(o_full), med(o_done), med(endv));
+            }
+            CK(cudaFree(sd));
         }
-    }
+        for (auto& l : ls) {
+            cudaFree(l.wq); cudaFree(l.wz); cudaFree(l.wo);
+            cudaFree((void*) l.rec.state); cudaFree((void*) l.rec.conv_w);
+            cudaFree((void*) l.rec.dt); cudaFree((void*) l.rec.ssm_a); cudaFree((void*) l.rec.gamma);
+            cudaFree((void*) l.rec.w_alpha); cudaFree((void*) l.rec.w_beta);
+        }
+        return 0;
+    };
+    if (do_i8 && run_for_type(K::kNativeI8Row, "I8ROW") != 0) return 1;
+    if (do_q6 && run_for_type(14, "Q6_K") != 0) return 1;
     const cudaError_t e = cudaDeviceSynchronize();
     std::printf("a3b bench: %s\n", cudaGetErrorString(e));
     return e == cudaSuccess ? 0 : 1;
@@ -283,7 +373,7 @@ static int a3b_bench() {
 // round-robin, and fewer than the value heads put several heads on a CTA.  Each grid runs twice in a row (both counter
 // sets); the stamping build runs on the device's grid and the smallest, with its points checked to stay in their CTA's
 // record.  Random inputs; Q6_K and Q8_0 projections.
-static int a3b_parity() {
+static int a3b_parity(bool quick = false) {
     namespace Q = basalt::models::qwen4exp;
     Q::active_shape_index_ref() = Q::kA3bShape;
     const int N = 2048, HV = 32, HK = 16, S = 128, C = 2 * HK * S + HV * S, ZV = HV * S, NQ = C, NZ = ZV, NO = N, NB = N / 256;
@@ -307,11 +397,11 @@ static int a3b_parity() {
     }
     struct L3 { int ty; uint8_t *wq, *wz, *wo; K::DecRecArgs rec; };
     std::vector<L3> ls;
-    for (const int ty : {14, 8}) {
+    for (const int ty : {K::kNativeI8Row, 14, 8}) {
         L3 l{};
         l.ty = ty;
-        l.wq = upload(rand_type_host(ty, (size_t) NQ * NB, rng)); l.wz = upload(rand_type_host(ty, (size_t) NZ * NB, rng));
-        l.wo = upload(rand_type_host(ty, (size_t) NO * (ZV / 256), rng));
+        l.wq = upload(rand_type_host(ty, (size_t) NQ * NB, rng, NQ)); l.wz = upload(rand_type_host(ty, (size_t) NZ * NB, rng, NZ));
+        l.wo = upload(rand_type_host(ty, (size_t) NO * (ZV / 256), rng, NO));
         K::DecRecArgs& a = l.rec;
         a.state = upload(randn((size_t) S * HV * S + (size_t) C * 3, 0.1f, rng));
         a.conv_w = upload(randn((size_t) C * 4, 0.5f, rng));
@@ -346,6 +436,7 @@ static int a3b_parity() {
     unsigned long long* sd;
     CK(cudaMalloc(&sd, (size_t) K::kMidStampCtas * K::kMidStampPts * 8));
     for (const L3& l : ls) {
+        if (quick && l.ty != K::kNativeI8Row) continue;
         auto margs = [&](int T, int grid) {
             K::MidChainArgs a;
             a.ctas = grid; a.T = T; a.xq = xq; a.wq = l.wq; a.wz = l.wz; a.wo = l.wo; a.type_q = a.type_z = a.type_o = l.ty;
@@ -355,8 +446,10 @@ static int a3b_parity() {
         };
         const bool out = margs(1, 0).out;
         for (const int grid : {0, 2 * HV, 2 * HV - 1, 40, 24, 16}) {
+            if (quick && grid != 0 && grid != 16) continue;
             if (grid > sms || !K::mid_chain_supported(margs(1, grid))) { std::printf("  type %d grid %d: not supported\n", l.ty, grid); continue; }
             for (int T = 1; T <= TM; ++T) {
+                if (quick && T != 1 && T != 4 && T != TM) continue;
                 clear();
                 {
                     K::PdlScope ps(false);
@@ -427,9 +520,13 @@ static int a3b_parity() {
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--a3b-bench") == 0) return a3b_bench();
+        if (std::strcmp(argv[i], "--a3b-bench") == 0) return a3b_bench(argc, argv);
     for (int i = 1; i < argc; ++i)
-        if (std::strcmp(argv[i], "--a3b-parity") == 0) return a3b_parity();
+        if (std::strcmp(argv[i], "--a3b-parity") == 0) {
+            bool quick = false;
+            for (int j = 1; j < argc; ++j) if (std::strcmp(argv[j], "--quick") == 0) quick = true;
+            return a3b_parity(quick);
+        }
     int iters = 20;
     int hold_ms = -1;
     bool a3b = false;
@@ -814,7 +911,7 @@ int main(int argc, char** argv) {
                     for (size_t sg = 0, r0 = 0; sg < lens.size(); ++sg) {
                         const int n = lens[sg], sl = slots_perm[sg % 4];
                         for (int j = 0; j < n; ++j)
-                            h_segs[r0 + (size_t) j] = K::SegRow{slot_states[sl], (int32_t) r0, j, n, n, sl, (int32_t) (100 * sg + j)};
+                            h_segs[r0 + (size_t) j] = K::SegRow{slot_states[sl], (int32_t) r0, j, n, n, sl, (int32_t) (100 * sg + j), nullptr};
                         r0 += (size_t) n;
                     }
                     CK(cudaMemcpy(d_segs, h_segs.data(), (size_t) T * sizeof(K::SegRow), cudaMemcpyHostToDevice));

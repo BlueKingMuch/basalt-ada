@@ -17,6 +17,7 @@
 #include "basalt/kernels/global_ptr.cuh"
 #include "basalt/kernels/window_segs.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
+#include "basalt/kernels/silu_rn.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
@@ -175,7 +176,7 @@ __device__ __forceinline__ void norm_q8(const DecRecArgs& a, int t, int head, in
                                         float ss, float gam, float z) {
     const int value_dim = S * nvl, col = rank * 32 + lane;
     const float scale = rsqrtf(ss / (float) S + a.eps);
-    const float act = a.gate_act == GdnGate::Silu ? z / (1.0f + __expf(-z)) : 1.0f / (1.0f + __expf(-z));
+    const float act = a.gate_act == GdnGate::Silu ? silu_expf_rn(z) : sigmoid_expf_rn(z);
     const float yv = oc * scale * gam * act;
     if (a.y) a.y[(size_t) t * value_dim + head * S + col] = yv;
     if (a.y16) a.y16[(size_t) t * value_dim + head * S + col] = __bfloat16_as_ushort(__float2bfloat16_rn(yv));

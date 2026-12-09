@@ -11,9 +11,15 @@ static __device__ __forceinline__ unsigned int ptx_shfl_xor_sync(unsigned int ma
 #if defined(__CUDA_ARCH__)
     unsigned int ret;
     const unsigned int c = ((32u - static_cast<unsigned int>(width)) << 8) | 0x1fu;
-    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, %4;"
-                 : "=r"(ret)
-                 : "r"(var), "r"(static_cast<unsigned int>(lane_mask)), "r"(c), "r"(mask));
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, 0xffffffff;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(static_cast<unsigned int>(lane_mask)), "r"(c));
+    } else {
+        asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, %4;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(static_cast<unsigned int>(lane_mask)), "r"(c), "r"(mask));
+    }
     return ret;
 #else
     return __shfl_xor_sync(mask, var, lane_mask, width);
@@ -37,9 +43,15 @@ static __device__ __forceinline__ unsigned int ptx_shfl_up_sync(unsigned int mas
 #if defined(__CUDA_ARCH__)
     unsigned int ret;
     const unsigned int c = (32u - static_cast<unsigned int>(width)) << 8;
-    asm volatile("shfl.sync.up.b32 %0, %1, %2, %3, %4;"
-                 : "=r"(ret)
-                 : "r"(var), "r"(delta), "r"(c), "r"(mask));
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        asm volatile("shfl.sync.up.b32 %0, %1, %2, %3, 0xffffffff;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(delta), "r"(c));
+    } else {
+        asm volatile("shfl.sync.up.b32 %0, %1, %2, %3, %4;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(delta), "r"(c), "r"(mask));
+    }
     return ret;
 #else
     return __shfl_up_sync(mask, var, delta, width);
@@ -64,9 +76,15 @@ static __device__ __forceinline__ unsigned int ptx_shfl_down_sync(unsigned int m
 #if defined(__CUDA_ARCH__)
     unsigned int ret;
     const unsigned int c = ((32u - static_cast<unsigned int>(width)) << 8) | 0x1fu;
-    asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, %4;"
-                 : "=r"(ret)
-                 : "r"(var), "r"(delta), "r"(c), "r"(mask));
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, 0xffffffff;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(delta), "r"(c));
+    } else {
+        asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, %4;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(delta), "r"(c), "r"(mask));
+    }
     return ret;
 #else
     return __shfl_down_sync(mask, var, delta, width);
@@ -92,9 +110,15 @@ static __device__ __forceinline__ unsigned int ptx_shfl_sync(unsigned int mask, 
 #if defined(__CUDA_ARCH__)
     unsigned int ret;
     const unsigned int c = ((32u - static_cast<unsigned int>(width)) << 8) | 0x1fu;
-    asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, %4;"
-                 : "=r"(ret)
-                 : "r"(var), "r"(static_cast<unsigned int>(src_lane)), "r"(c), "r"(mask));
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, 0xffffffff;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(static_cast<unsigned int>(src_lane)), "r"(c));
+    } else {
+        asm volatile("shfl.sync.idx.b32 %0, %1, %2, %3, %4;"
+                     : "=r"(ret)
+                     : "r"(var), "r"(static_cast<unsigned int>(src_lane)), "r"(c), "r"(mask));
+    }
     return ret;
 #else
     return __shfl_sync(mask, var, src_lane, width);
@@ -116,15 +140,101 @@ static __device__ __forceinline__ float ptx_shfl_sync(unsigned int mask, float v
 static __device__ __forceinline__ unsigned int ptx_ballot_sync(unsigned int mask, int pred) {
 #if defined(__CUDA_ARCH__)
     unsigned int ret;
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        asm volatile("{\n\t"
+                     ".reg .pred %%p;\n\t"
+                     "setp.ne.b32 %%p, %1, 0;\n\t"
+                     "vote.sync.ballot.b32 %0, %%p, 0xffffffff;\n\t"
+                     "}"
+                     : "=r"(ret)
+                     : "r"(pred));
+    } else {
+        asm volatile("{\n\t"
+                     ".reg .pred %%p;\n\t"
+                     "setp.ne.b32 %%p, %1, 0;\n\t"
+                     "vote.sync.ballot.b32 %0, %%p, %2;\n\t"
+                     "}"
+                     : "=r"(ret)
+                     : "r"(pred), "r"(mask));
+    }
+    return ret;
+#else
+    return __ballot_sync(mask, pred);
+#endif
+}
+
+static __device__ __forceinline__ int ptx_all_sync(unsigned int mask, int pred) {
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 800
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        unsigned int ret;
+        const unsigned int b = pred != 0 ? 1u : 0u;
+        asm volatile("redux.sync.and.b32 %0, %1, 0xffffffff;" : "=r"(ret) : "r"(b));
+        return static_cast<int>(ret);
+    }
+#endif
+    int ret;
     asm volatile("{\n\t"
-                 ".reg .pred %%p;\n\t"
+                 ".reg .pred %%p, %%q;\n\t"
                  "setp.ne.b32 %%p, %1, 0;\n\t"
-                 "vote.sync.ballot.b32 %0, %%p, %2;\n\t"
+                 "vote.sync.all.pred %%q, %%p, %2;\n\t"
+                 "selp.b32 %0, 1, 0, %%q;\n\t"
                  "}"
                  : "=r"(ret)
                  : "r"(pred), "r"(mask));
     return ret;
 #else
-    return __ballot_sync(mask, pred);
+    return __all_sync(mask, pred);
 #endif
+}
+
+static __device__ __forceinline__ int ptx_any_sync(unsigned int mask, int pred) {
+#if defined(__CUDA_ARCH__)
+#if __CUDA_ARCH__ >= 800
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        unsigned int ret;
+        const unsigned int b = pred != 0 ? 1u : 0u;
+        asm volatile("redux.sync.or.b32 %0, %1, 0xffffffff;" : "=r"(ret) : "r"(b));
+        return static_cast<int>(ret);
+    }
+#endif
+    int ret;
+    asm volatile("{\n\t"
+                 ".reg .pred %%p, %%q;\n\t"
+                 "setp.ne.b32 %%p, %1, 0;\n\t"
+                 "vote.sync.any.pred %%q, %%p, %2;\n\t"
+                 "selp.b32 %0, 1, 0, %%q;\n\t"
+                 "}"
+                 : "=r"(ret)
+                 : "r"(pred), "r"(mask));
+    return ret;
+#else
+    return __any_sync(mask, pred);
+#endif
+}
+
+static __device__ __forceinline__ void ptx_syncwarp(unsigned int mask = 0xffffffffu) {
+#if defined(__CUDA_ARCH__)
+    if (__builtin_constant_p(mask) && mask == 0xffffffffu) {
+        asm volatile("bar.warp.sync 0xffffffff;" ::: "memory");
+    } else {
+        asm volatile("bar.warp.sync %0;" ::"r"(mask) : "memory");
+    }
+#else
+    __syncwarp(mask);
+#endif
+}
+
+static __device__ __forceinline__ unsigned int ptx_uniform_u32(unsigned int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    unsigned int u;
+    asm("redux.sync.or.b32 %0, %1, 0xffffffff;" : "=r"(u) : "r"(v));
+    return u;
+#else
+    return v;
+#endif
+}
+
+static __device__ __forceinline__ int ptx_uniform_i32(int v) {
+    return static_cast<int>(ptx_uniform_u32(static_cast<unsigned int>(v)));
 }

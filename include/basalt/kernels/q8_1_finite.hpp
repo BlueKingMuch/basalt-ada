@@ -14,6 +14,38 @@ namespace basalt::kernels {
 
 constexpr float kHalfMax = 65504.0f;
 
+/// Bit-exact IEEE-754 round-to-nearest-even reciprocal (1.0f / x) without emitting nvcc's out-of-line
+/// $__cuda_sm20_rcp_rn_f32_slowpath CALL.REL.NOINC subroutine in translation units compiled without fast-math.
+__device__ __forceinline__ float q8_1_frcp_rn(const float x) {
+#if defined(__CUDA_ARCH__)
+    const unsigned ax = __float_as_uint(x) & 0x7fffffffu;
+    if (ax >= 0x01800000u && ax < 0x7e800000u) {
+        float y;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        const float e1 = __fmaf_rn(-x, y, 1.0f);
+        const float q = __fmaf_rn(y, e1, y);
+        const float e2 = __fmaf_rn(-x, q, 1.0f);
+        return __fmaf_rn(y, e2, q);
+    }
+    if (ax == 0u || ax >= 0x7f800000u) {
+        float y;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
+    const float s = (ax < 0x01800000u) ? 16777216.0f : 5.9604644775390625e-8f;
+    const float xs = __fmul_rn(x, s);
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(xs));
+    const float e1 = __fmaf_rn(-xs, y, 1.0f);
+    float q = __fmaf_rn(y, e1, y);
+    const float e2 = __fmaf_rn(-xs, q, 1.0f);
+    q = __fmaf_rn(y, e2, q);
+    return __fmul_rn(q, s);
+#else
+    return 1.0f / x;
+#endif
+}
+
 /// Bit-exact IEEE-754 round-to-nearest-even float division (Karp-Markstein) without emitting nvcc's out-of-line
 /// $__cuda_sm3x_div_rn_noftz_f32_slowpath CALL.REL.NOINC subroutine in translation units compiled without fast-math.
 __device__ __forceinline__ float q8_1_fdiv_rn(const float a, const float b) {

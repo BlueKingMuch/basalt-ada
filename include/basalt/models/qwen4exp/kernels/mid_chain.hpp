@@ -51,6 +51,8 @@ bool mid_chain_supported(const MidChainArgs& a);
 int mid_chain_ring_slots(int type_q, int type_z, int type_o);
 /// Whether the chain's output projection has dense_tc's bits for this output weight on the current device.
 bool mid_chain_out_exact(int type_o, const void* wo);
+/// Whether running the output projection inside `mid_chain` is both bit-exact and faster than external `dense_tc` at width `T`.
+bool mid_chain_out_prefer(int type_o, const void* wo, int T);
 /// Enqueue the layer's middle on `stream`.  Aborts on invalid arguments.
 void mid_chain(const MidChainArgs& a, void* stream);
 

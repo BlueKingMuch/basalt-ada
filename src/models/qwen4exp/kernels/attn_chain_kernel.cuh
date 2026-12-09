@@ -1,3 +1,5 @@
+#include "basalt/kernels/silu_rn.cuh"
+
 namespace mkc {
 
 // the model's widths: MID_N the hidden size, MID_HV the GDN value heads (16 key heads of 128); MID_TUNED keeps the
@@ -197,7 +199,7 @@ __device__ __forceinline__ float ab_one_g(const DecRecArgs& a, int head, bool is
         v = fmaf(__uint_as_float(w.w << 16), xb[q].z, v); v = fmaf(__uint_as_float(w.w & 0xffff0000u), xb[q].w, v);
     }
     for (int o = 16; o > 0; o >>= 1) v += ptx_shfl_xor_sync(0xffffffffu, v, o);
-    if (is_beta) return 1.0f / (1.0f + __expf(-v));
+    if (is_beta) return basalt::kernels::sigmoid_expf_rn(v);
     const float u = v + a.dt[head];
     const float sp = u > 20.0f ? u : log1pf(__expf(u));
     return sp * a.ssm_a[head];
@@ -210,7 +212,7 @@ __device__ __forceinline__ float conv_silu_x(const float (&hist)[3], const float
 #pragma unroll
     for (int j = 0; j < 3; ++j) { const int src = t + j; win[j] = src < 3 ? hist[src] : xv[src - 3]; }
     const float sum = fmaf(xv[t], w[3], fmaf(win[2], w[2], fmaf(win[0], w[0], win[1] * w[1])));
-    return sum / (1.0f + __expf(-sum));
+    return basalt::kernels::silu_expf_rn(sum);
 }
 // ------------------------------------------------------------ pair (k_pair<2>: two 8-warp tile groups)
 struct PSplit {

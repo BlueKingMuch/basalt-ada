@@ -104,13 +104,26 @@ __device__ __forceinline__ void stamp_at(const MP& p, int b, int pt) {
     p.stamps[((size_t) p.lay * kMidStampCtas + b) * kMidStampPts + pt] = t;
 }
 
+__device__ __forceinline__ int mid_all_sync32(int pred) {
+    int ret;
+    asm volatile("{\n\t"
+                 ".reg .pred %%p, %%q;\n\t"
+                 "setp.ne.b32 %%p, %1, 0;\n\t"
+                 "vote.sync.all.pred %%q, %%p, 0xffffffff;\n\t"
+                 "selp.b32 %0, 1, 0, %%q;\n\t"
+                 "}"
+                 : "=r"(ret)
+                 : "r"(pred));
+    return ret;
+}
+
 template <int N>
 __device__ __forceinline__ float conv_silu_seg(const float (&hist)[3], const float (&w)[4], const float (&xv)[N], int t, int j) {
     const float v0 = j == 0 ? hist[0] : j == 1 ? hist[1] : j == 2 ? hist[2] : xv[t >= 3 ? t - 3 : 0];
     const float v1 = j == 0 ? hist[1] : j == 1 ? hist[2] : xv[t >= 2 ? t - 2 : 0];
     const float v2 = j == 0 ? hist[2] : xv[t >= 1 ? t - 1 : 0];
     const float sum = fmaf(xv[t], w[3], fmaf(v2, w[2], fmaf(v0, w[0], v1 * w[1])));
-    return sum / (1.0f + __expf(-sum));
+    return basalt::kernels::silu_expf_rn(sum);
 }
 
 // TM: the window's rows, or (TM > RXT) their bound, the rows then read from p.T
@@ -123,7 +136,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     char* sm = sm_dyn;
     MPerm& P = *reinterpret_cast<MPerm*>(sm + OFF_PERM);
     RecS& RS_ = *reinterpret_cast<RecS*>(sm + OFF_REC);
-    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, G = gridDim.x;
+    const int tid = threadIdx.x, wp = ST ? ptx_uniform_i32(tid >> 5) : (tid >> 5), lane = tid & 31, G = gridDim.x;
     unsigned tk = 0;
     if (tid == 0) tk = atomicInc(&p.cnt[2 * NCTR], (unsigned) (G - 1));   // arrival ticket; wraps, never cleared
 #if __CUDA_ARCH__ >= 900
@@ -203,7 +216,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             hc_cp_commit();
         }
     }
-    if (rec_role && p.segs == nullptr && wp == 3) {
+    if (rec_role && p.segs == nullptr && ptx_uniform_i32(tid >> 5) == 3) {
         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
         const float* st0 = p.rec.state;
         const float* hist = st0 + (size_t) S * R_HV * S;
@@ -228,11 +241,6 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 if (o < tail) asm volatile("prefetch.global.L2 [%0];" ::"l"(P.lwo + (size_t) (ot * 16 + r) * P.geo.orow + P.geo.orb + o) : "memory");
             }
         }
-        if (ot + G < O_TILES) {
-            const char* nxt = (const char*) (P.lwo + (size_t) ((ot + G) * 16) * P.geo.orow);
-            for (size_t o = 128 * (size_t) tid; o < (size_t) 16 * P.geo.orow; o += 128 * CT)
-                asm volatile("prefetch.global.L2 [%0];" ::"l"(nxt + o) : "memory");
-        }
         STP(tid == 0, ST_OUT_REQ1);
     };
 #endif
@@ -252,8 +260,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (mine > 0 && (lw >> 2) + 2 * j < nchunk) pair_xfrag_cg(xs[j], (lw >> 2) + 2 * j, hb, g, t, p.xq, nb32, T);
         // the rec heads' alpha/beta (job = head * 2T + 2t + beta), dealt over the CTAs of the second group
         auto ab_jobs = [&]() {
+            const int ulw = ptx_uniform_i32((tid >> 5) & 7);
             const int j0 = full ? (b - Q3_0) * 8 : b * 8, js = full ? 320 : G * 8;
-            for (int j = j0 + lw; j < R_HV * 2 * T; j += js) {
+            for (int j = j0 + ulw; j < R_HV * 2 * T; j += js) {
                 const int head = j / (2 * T), r = j % (2 * T);
                 const float v = ab_one_g(P.ra, head, r & 1, r >> 1, lane);
                 if (lane == 0) p.abv[head * 2 * XT + r] = v;
@@ -262,7 +271,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (p.rflag != 0 && ltid == 0 && j0 < R_HV * 2 * T) redrel(&flg[P_NTQ]);
         };
         const bool no_qkv = gi >= mine || ps.tile(gi) >= P_NTQ;   // no qkv tile in this group
-        if (!full && gi == 1 && no_qkv) ab_jobs();
+        if (!full && ptx_uniform_i32(tid >> 8) == 1 && no_qkv) ab_jobs();
         if (ltid == 0 && no_qkv) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
         for (int k = gi; k < mine; k += 2) {
             const int ns = P.geo.ns, slot = k % ns;
@@ -308,7 +317,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 }
             }
             barn(2 + gi, 256);
-            if (gi == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k == 1) : qrel)) ab_jobs();
+            if (ptx_uniform_i32(tid >> 8) == 1 && (full ? (b >= Q3_0 && b < Q3_0 + 40 && k < 2) : qrel)) ab_jobs();
             if (ltid == 0 && qrel) { STP(true, ST_PAIR_REL + gi); redrel(&c[C_PAIR]); }
             if (p.rflag != 0 && ltid == 0 && ps.tile(k) < P_NTQ) redrel(&flg[ps.tile(k)]);
 #if __CUDA_ARCH__ >= 900
@@ -344,7 +353,8 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     // ======== rec (the heads over the last CTAs; rec_rank's code with RecS)
     for (int hi = 0; hi < n_heads; ++hi) {
         const DecRecArgs& a = P.ra;
-        const int head = b - rec0 + hi * rec_n, rank = tid / 128, ltid = tid % 128, rg = ltid / 32, bid = 8 + rank, col = rank * 32 + lane;
+        const int rwp = ptx_uniform_i32(tid >> 5);
+        const int head = b - rec0 + hi * rec_n, rank = rwp >> 2, rg = rwp & 3, ltid = (rg << 5) | lane, bid = 8 + rank, col = (rank << 5) | lane;
         const int qh = head % a.h_k, qk = S * a.h_k, value_dim = S * a.h_v, Cc = a.C;
         const int cq = qh * S + ltid, ck = qk + qh * S + ltid, cv = 2 * qk + head * S + col;
         const float* const st0 = p.segs != nullptr ? global_ptr(P.seg_st[0]) : global_ptr(a.state);
@@ -365,15 +375,15 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         const float gam = __ldg(a.gamma + col);
         if (p.rflag != 0) {   // this head's 24 qkv tiles and the alpha/beta producers, polled by one warp
-            if (wp == 0) {
+            if (ptx_uniform_i32(tid >> 5) == 0) {
                 const int sec = lane >> 3;
                 const int tl = (sec == 0 ? qh * S : sec == 1 ? qk + qh * S : 2 * qk + head * S) / 16 + (lane & 7);
                 const unsigned* w = lane < 24 ? flg + tl : flg + P_NTQ;
                 const unsigned need = lane < 24 ? 1u : (unsigned) nab;
                 const bool act = lane <= 24;
-                if (!__all_sync(0xffffffffu, !act || ldacq(w) >= need)) {
+                if (!mid_all_sync32(!act || ldacq(w) >= need)) {
                     const unsigned long long t0_ = mkb_now();
-                    while (!__all_sync(0xffffffffu, !act || ldacq(w) >= need))
+                    while (!mid_all_sync32(!act || ldacq(w) >= need))
                         if (mkb_now() - t0_ > basalt::kernels::kWaitPollNs && mkb_give_up(t0_, 2, __LINE__)) break;
                 }
             }
@@ -585,7 +595,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if constexpr (FO == 8) {
             // Q8_0: the warp order of the one-kernel projection it replaces (dense_tc's 1024-value chunks over two warp
             // groups): warp 4 * ks + hb adds its half super-block of the 512-value chunks 2 j + ks in order
-            if (wp < 8) {
+            if (ptx_uniform_i32(tid >> 5) < 8) {
                 const int hb = wp & 3, ks = wp >> 2, sbi = hb >> 1, n = hb & 1;
                 const uint8_t* rowA = slot + g * ors + sbi * osb;
                 const uint8_t* rowB = slot + (g + 8) * ors + sbi * osb;
@@ -784,7 +794,7 @@ using MFn = void (*)(MP);
 bool type_ok(int t) { return t == 8 || t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
 // Q8_0 output has its own FO == 8 instances (not built for stamping); so has the int8-row form
 bool types_ok(const MidChainArgs& a) {
-    if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS && a.stamps == nullptr;
+    if (a.type_q == kNativeI8Row && a.type_z == kNativeI8Row && a.type_o == kNativeI8Row) return I8ROW_FITS;
     if (!type_ok(a.type_q) || !type_ok(a.type_z) || !type_ok(a.type_o)) return false;
     return a.type_o != 8 || a.stamps == nullptr;
 }
@@ -800,10 +810,14 @@ MFn mid_pick_t(int q, int z, int o) {
     if (o == 8) return k_mid<T, 0, 0, 8, false>;
     return k_mid<T, 0, 0, 0, false>;
 }
-// the stamping instances (bench only): (14, 14, 14) and the generic one
+// the stamping instances (bench only): (14, 14, 14), I8ROW where it fits, and the generic one
 template <int T>
 MFn mid_pick_st(int q, int z, int o) {
     if (q == 14 && z == 14 && o == 14) return k_mid<T, 14, 14, 14, true>;
+    if constexpr (I8ROW_FITS) {
+        if (q == kNativeI8Row && z == kNativeI8Row && o == kNativeI8Row)
+            return k_mid<T, kNativeI8Row, kNativeI8Row, kNativeI8Row, true>;
+    }
     return k_mid<T, 0, 0, 0, true>;
 }
 // a window of more than RXT rows: one instance per type triple, the rows at run time
@@ -853,6 +867,11 @@ void MID_FN(mid_chain_init)() {
         if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 8), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 0, 0, 0, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, 14, 14, 14, true), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+        if constexpr (I8ROW_FITS) {
+            if (ok)
+                ok = cudaFuncSetAttribute((const void*) mid_pick(t, kNativeI8Row, kNativeI8Row, kNativeI8Row, true),
+                                          cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
+        }
 #define X(a, b, c) if (ok) ok = cudaFuncSetAttribute((const void*) mid_pick(t, a, b, c), cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM_MAX) == cudaSuccess;
         MID_TRIPLES
 #undef X
@@ -878,7 +897,17 @@ int MID_FN(mid_chain_ring_slots)(int type_q, int type_z, int type_o) {
 bool mid_chain_out_exact(int type_o, const void* wo) {
     const bool a3b = basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape;
     const int nin = a3b ? 4096 : O_NIN, nout = a3b ? 2048 : O_NOUT;
+    if (type_o == kNativeI8Row)
+        return a3b && dense_sk_supported(nin, 1, nout, 0, wo, nullptr, nullptr);
     return dense_tc_layout(type_o, nin, nout, wo) == (type_o == 8 ? DenseTcLayout::split2 : DenseTcLayout::one);
+}
+
+bool mid_chain_out_prefer(int type_o, const void* wo, int T) {
+    if (!mid_chain_out_exact(type_o, wo)) return false;
+    MidDev& d = mid_dev();
+    if (!d.checked) mid_chain_init();
+    if (type_o == kNativeI8Row && d.major < 9 && T > RXT) return false;
+    return true;
 }
 #endif
 

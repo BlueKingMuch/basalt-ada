@@ -26,6 +26,8 @@ struct Verifier::WindowRecorder {
     bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
     bool qsa(int64_t l, const LayerView& v, bool read_q8);
     bool post(int64_t l);
+    bool pk_moe_layer(int64_t l) const;               // 100% VRAM-resident layer eligible for 1-launch pk_moe_experts
+    bool pk_moe_defers_combine(int64_t l) const;      // T == 1 deferred combine into the next layer's first hc read
     bool dense_ffn(int64_t l, const LayerView& v);   // a dense model's feed-forward in place of the router, the experts and the combine
     bool layer_tail(int64_t l);                       // after the layer's output: the last layer's write, a control vector
     bool head();

@@ -396,7 +396,13 @@ int main(int argc, char** argv) {
         if (!moe_only) hc_route(l, T, first_plain, cur_ids, cur_wts, cur_mx, cur_xq);
         shared_chain(l, T, cur_mx, true);
         K::PkMoeArgs a;
-        a.ids = cur_ids; a.weights = cur_wts; a.ptab = lay[l].ptab; a.n_tok = T; a.k = KT; a.n_expert = NE; a.xq = cur_xq;
+        a.ids = cur_ids; a.weights = cur_wts;
+        if (hot) {
+            a.ptab = lay[l].ptab;
+        } else {
+            a.res = lay[l].res; a.cache_base = lay[l].arena; a.slot_off = nullptr; a.blob = (long long) slot;
+        }
+        a.n_tok = T; a.k = KT; a.n_expert = NE; a.xq = cur_xq;
         a.shared = with_shared ? shared : nullptr; a.out = out_pk; a.parts = parts; a.sync = sync; a.shared_flag = with_shared;
         if (tracing) a.trace = d_trace;
         K::PdlScope ps(!moe_only || !first_plain);
@@ -413,7 +419,7 @@ int main(int argc, char** argv) {
 
     for (int T = tlo; T <= thi; ++T) {
         const bool glue_ok = K::dec_moe_glue_ok(L) && (T * KT <= K::kDmCap) && (T <= K::kVerifyDmMaxT);
-        const bool pk_ok = K::pk_moe_ok(L) && (T * KT <= K::kDmCap) && (T <= K::kVerifyDmMaxT);
+        const bool pk_ok = K::pk_moe_ok(L) && (T * KT <= K::kDmCap) && (T <= (a3b ? 16 : K::kVerifyDmMaxT));
 
         // Pre-populate per-layer routes & xq if --moe-only
         for (int l = 0; l < NL; ++l) {
@@ -463,6 +469,7 @@ int main(int argc, char** argv) {
                     uint32_t a, b;
                     std::memcpy(&a, &hr[i], 4); std::memcpy(&b, &hp[i], 4);
                     bad_pk += a != b;
+                    bad_pk += canon_zero_bits(hv1[i]) != canon_zero_bits(hp[i]);
                 }
             } else if (pk_ok) {
                 ck(cudaMemset(out_pk, 0xFF, (size_t) T * N * 4), "memset");
@@ -541,6 +548,7 @@ int main(int argc, char** argv) {
         }
 
         // ---- time: NL layers per graph, ar (0), glue/ref (1), pk (2) alternating
+        if (reps <= 0) continue;
         const bool en[3] = { true, glue_ok, pk_ok };
         cudaGraph_t g[3] = {};
         cudaGraphExec_t ge[3] = {};

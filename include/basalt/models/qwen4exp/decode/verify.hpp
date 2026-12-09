@@ -796,6 +796,7 @@ private:
     bool commit_in_window() const;   // the last window wrote its own commit (a one-row window, every GDN layer in place)
     int fin_blocks_ = 0;
     int mid_max_t_ = 4;
+    int ar_pk_max_t_ = 7;   // --exp ar_pk_max_t=N: max window rows using 1-launch pk_moe_experts under ar_on() (0: off)
     bool gdn_in_place_ = true;   // a one-row window's mid chain writes the GDN state in place (--exp gdn_in_place=0: the commit replays it)
     bool mid_rec_flags_ = false;   // --exp mid_rec_flags=1: the mid chain's rec heads wait on per-tile flags
     // Lazy GDN layers (lazy_on): the commit graph and the finisher take only the first GDN layer; the later ones are
@@ -856,6 +857,7 @@ private:
     bool tile_layer(int64_t l) const;
     float* hit_xs_ = nullptr;
     void* hit_scratch_ = nullptr;
+    unsigned int* pk_sync_ = nullptr;   // kPkSyncWords zeroed device words for pk_moe_experts under ar_on()
     float *head_mixed_ = nullptr, *head_inj_ = nullptr, *head_logits_ = nullptr;
     // head split: CUDA0 computes rows [0, hs_rows_), the peer the rest; hs_rows_ 0 means no split
     int hs_rows_ = 0, hs_dev_ = -1;

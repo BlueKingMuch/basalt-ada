@@ -16,6 +16,7 @@
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/quantize_act.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -25,6 +26,24 @@
 
 namespace basalt::core {
 using namespace verify_detail;
+
+bool Verifier::WindowRecorder::pk_moe_defers_combine(int64_t l) const {
+    return T == 1 && l + 1 < v_.le_ && !basalt::kernels::cvec().covers(l) && dec_hc && K <= 16;
+}
+
+bool Verifier::WindowRecorder::pk_moe_layer(int64_t l) const {
+    using namespace basalt::kernels;
+    if (g.dense() || dm || !v_.ar_on() || v_.tile_layer(l) || v_.prof_on_ || v_.pk_sync_ == nullptr) return false;
+    if (v_.hits_.d_res == nullptr || v_.hits_.cache_base == nullptr) return false;
+    if (T < 1 || T > v_.ar_pk_max_t_ || (int64_t) T * K > kDmCap) return false;
+    const auto& lay = cpu::expert_layout();
+    if (!lay.native || (size_t) l >= lay.fmt.size()) return false;
+    const auto& f = lay.fmt[(size_t) l];
+    if (f.gu_act == cpu::kNativeActF32) return false;
+    if (!((N == 2048 && f.n_ff == 512 && K == 8) || (N == 2560 && f.n_ff == 640 && K == 10))) return false;
+    const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+    return pk_moe_ok(L);
+}
 
 // post(l, group): experts, combine
 bool Verifier::WindowRecorder::post(int64_t l) {
@@ -45,6 +64,8 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    bool pk_ran = false;
+    bool sh_joined = false;
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
@@ -152,6 +173,38 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             PdlScope ps(pdl);   // after the plan's kernel; gate/up and down wait for their inputs (moe_tile.cu)
             basalt::kernels::moe::gate_up_tile(ex, tp, v_.mixed_, n, v_.xh16_, h16, cs);
             basalt::kernels::moe::down_tile(ex, tp, h16, parts_out, cs);
+        } else if (pk_moe_layer(l)) {
+            const auto& f = lay.fmt[(size_t) l];
+            const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
+            const bool sh_fork = !v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr;
+            const bool defer_comb = pk_moe_defers_combine(l);
+            const bool co_sh = sh_fork && !defer_comb && n < 8;
+            if (sh_fork && !defer_comb && !co_sh) {
+                cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+                sh_joined = true;
+            }
+            PkMoeArgs pa;
+            pa.ids = v_.ids_;
+            pa.weights = v_.w_;
+            pa.res = v_.hits_.d_res + l * g.n_expert;
+            pa.cache_base = v_.hits_.cache_base;
+            pa.slot_off = v_.slot_off_d_;
+            pa.blob = (long long) v_.hits_.blob;
+            pa.n_tok = n;
+            pa.k = (int) K;
+            pa.n_expert = (int) g.n_expert;
+            pa.xq = v_.nat_xq_;
+            pa.shared = v_.shared_;
+            pa.out = v_.bo_;
+            pa.parts = parts_out;
+            pa.sync = v_.pk_sync_;
+            pa.shared_flag = co_sh;
+            pa.combine_on = !defer_comb;
+            pa.plus_zero = false;
+            PdlScope ps(pdl && !sh_joined);
+            pk_moe_experts(L, pa, v_.hit_scratch_, cs);
+            pk_ran = true;
+            if (defer_comb) comb_def = true;
         } else {
             grouped(p_ptr, p_start, p_counts, 0, parts_out);
         }
@@ -197,10 +250,11 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
     if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
-        cudaStreamWaitEvent(cs, v_.ev_join_, 0);
+        if (!sh_joined) cudaStreamWaitEvent(cs, v_.ev_join_, 0);
         if (ring_fork) cudaStreamWaitEvent(cs, v_.ev_ring_join_, 0);   // the ring's launch
     }
-    if (dm) {
+    if (pk_ran) {
+    } else if (dm) {
         // the combine polls the peers' rows themselves (with further peers always: the wait counts one done word);
         // one peer's done word also ends the poll, but with further peers only a release does (word 60).  Without
         // --wait-stats it also waits for the CPU pool's word itself, with no wait launch before it.

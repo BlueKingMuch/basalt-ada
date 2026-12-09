@@ -21,6 +21,10 @@ struct PkMoeArgs {
     const int32_t* ids = nullptr;                ///< device: n_tok * k routed experts
     const float* weights = nullptr;              ///< device: n_tok * k router weights
     const unsigned long long* ptab = nullptr;    ///< device: this layer's [n_expert] blob address or 0
+    const int32_t* res = nullptr;                ///< optional (when ptab == nullptr): this layer's [n_expert] slot or -1
+    const uint8_t* cache_base = nullptr;         ///< optional (when ptab == nullptr): VRAM expert cache base
+    const unsigned long long* slot_off = nullptr;///< optional (when ptab == nullptr): per-slot byte offset (null: slot * blob)
+    long long blob = 0;                          ///< optional (when ptab == nullptr): slot stride in bytes
     int n_tok = 0, k = 0, n_expert = 0;
     const void* xq = nullptr;                    ///< device: n_tok q8_1 rows
     const float* shared = nullptr;               ///< device: n_tok * n_embd shared-expert rows added last, or null
@@ -29,6 +33,10 @@ struct PkMoeArgs {
     unsigned int* sync = nullptr;                ///< device: kPkSyncWords zeroed words
     /// the shared rows are final once sync[1] is nonzero (pk_moe_shared_done); false: they are final at launch
     bool shared_flag = false;
+    /// false: write `parts` only and leave the weighted combine to the caller (e.g. T == 1 deferred combine into next hc read)
+    bool combine_on = true;
+    /// true: canonicalize -0.0f part elements via +0.0f + p (dec_moe_combine contract); false: native_moe_combine_multi contract
+    bool plus_zero = true;
     unsigned long long* trace = nullptr;         ///< device: PK_T_SLOTS words of stage stamps, or null
 };
 

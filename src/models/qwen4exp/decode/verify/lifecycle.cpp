@@ -26,6 +26,7 @@
 #include "basalt/models/qwen4exp/kernels/q6k_head.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/kernels/wait_abort.hpp"
@@ -277,8 +278,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         }
         nat_xq_ = b.take<uint8_t>(T * nat_act);
         xh16_ = b.take<uint16_t>(T * N);
+        const uint64_t pk_scr = g.dense() ? 0 : (uint64_t) basalt::kernels::pk_moe_scratch_bytes((int) g.n_ff);
         hit_scratch_ = b.take<uint8_t>(std::max<uint64_t>(
-            basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff), nat_scratch));
+            std::max<uint64_t>(basalt::kernels::moe_hit_grouped_scratch_bytes((int64_t) (T * K), g.n_embd, g.n_ff), nat_scratch),
+            pk_scr));
+        pk_sync_ = b.take<unsigned int>(basalt::kernels::kPkSyncWords);
         head_mixed_ = b.take<float>(T * N); head_inj_ = b.take<float>(HC);
         sh_gate_ = b.take<float>(T * (uint64_t) g.ffn_width());
         sh_up_ = b.take<float>(T * (uint64_t) g.ffn_width()); sh_g_ = b.take<float>(T + 4);
@@ -364,6 +368,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
                          ? basalt::kernels::kMidChainMaxT : 4;
         gdn_in_place_ = basalt::core::exp_flag("gdn_in_place", 1) != 0;
         mid_rec_flags_ = basalt::core::exp_flag("mid_rec_flags", 0) != 0;
+        ar_pk_max_t_ = (int) basalt::core::exp_flag("ar_pk_max_t", 7);
     }
     if (!basalt::kernels::gdn_commit_lazy_none(commit_ctl_) ||
         cudaStreamCreateWithPriority(&lz_s_, cudaStreamNonBlocking, cs_prio) != cudaSuccess ||

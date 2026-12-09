@@ -31,6 +31,7 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/pk_moe.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -377,10 +378,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         cudaStreamWaitEvent(sh_stream, v_.ev_fork_, 0);
         if (sh_read) cudaStreamWaitEvent(v_.sh_hi2_, v_.ev_fork_, 0);
     }
+    const bool pk_on = pk_moe_layer(l);
     // the window's rows routed in 2 launches (one router GEMV reading the weight once, one top-10) instead of 2
     // per token; every row's arithmetic is the single-token call's
     // the zero-doorbell graph's plan written by the router's own launch
-    const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && n * (int) K <= kRoutePlanMax;
+    const bool route_planned = !routed && router_multi && !dm && v_.ar_on() && !pk_on && n * (int) K <= kRoutePlanMax;
     // the shared expert's gate input as one more row of the router's launch (the same input, each output's own bits);
     // not where the shared expert's fused one-token kernel dots it
     const WeightRef* w_sg = v.get("ffn_gate_shexp.weight");
@@ -486,7 +488,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
                           (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
             cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
         }
-    } else if (route_planned) {
+    } else if (route_planned || pk_on) {
     } else if (v_.ar_on()) {
         resident_plan(v_.ids_, n * (int) K, (int) K, v_.hits_.d_res + l * g.n_expert, (int) g.n_expert,
                       v_.hits_.cache_base, v_.slot_off_d_, (long long) v_.hits_.blob,
@@ -531,6 +533,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             err = std::string("verify shared expert: ") + e.what();
             return false;
         }
+        if (pk_on && sh_fork && !pk_moe_defers_combine(l) && n < 8)
+            pk_moe_shared_done(v_.pk_sync_, sh_stream);
         if (sh_fork) cudaEventRecord(v_.ev_join_, sh_stream);
         }
     }

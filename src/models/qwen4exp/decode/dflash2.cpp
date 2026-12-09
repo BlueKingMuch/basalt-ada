@@ -1011,18 +1011,27 @@ void Dflash2Drafter::gemm(const Mat* const* w, const int64_t* rows, float* const
 int Dflash2Drafter::kv_layers(int T) const { return std::max(1, std::min(c_.layers, kTapRows / std::max(T, 1))); }
 void Dflash2Drafter::kv_project(Lane& ln, int T, int l0, int l1, cudaStream_t s) const {
     const int64_t KV = (int64_t) c_.n_kv * c_.head_dim;
+    constexpr size_t kMaxKvMats = 2 * (size_t) models::qwen4exp::kDf2MaxLayers;
     const size_t m = 2 * (size_t) (l1 - l0);
-    std::vector<const Mat*> w(m);
-    std::vector<int64_t> r(m, KV);
-    std::vector<float*> y(m);
+    const Mat* w_stack[kMaxKvMats];
+    int64_t r_stack[kMaxKvMats];
+    float* y_stack[kMaxKvMats];
+    std::vector<const Mat*> w_heap;
+    std::vector<int64_t> r_heap;
+    std::vector<float*> y_heap;
+    const Mat** w = m <= kMaxKvMats ? w_stack : (w_heap.resize(m), w_heap.data());
+    int64_t* r = m <= kMaxKvMats ? r_stack : (r_heap.resize(m), r_heap.data());
+    float** y = m <= kMaxKvMats ? y_stack : (y_heap.resize(m), y_heap.data());
     for (int l = l0; l < l1; ++l) {
         const size_t i = 2 * (size_t) (l - l0);
         w[i] = &L_[(size_t) l].k;
         w[i + 1] = &L_[(size_t) l].v;
+        r[i] = KV;
+        r[i + 1] = KV;
         y[i] = ln.kb + (size_t) (l - l0) * T * KV;
         y[i + 1] = ln.vb + (size_t) (l - l0) * T * KV;
     }
-    gemm(w.data(), r.data(), y.data(), (int) m, n_embd_, ln.act, T, ln.ws, s);
+    gemm(w, r, y, (int) m, n_embd_, ln.act, T, ln.ws, s);
 }
 
 uint64_t Dflash2Drafter::ring_set_bytes() const {
@@ -1209,28 +1218,6 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
     if (T == 0) return true;
     Lane& ln = lane_[0];
     const int64_t N = n_embd_, KV = (int64_t) c_.n_kv * c_.head_dim, K = tap_ld();
-    if (ln.at + T > (int64_t) kStages * kTapRows) ln.at = 0;
-    int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
-    ln.at += T;
-    for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;   // rows no slot keeps: projected, not stored
-    for (int i = 0; i < count; ++i)
-        for (int t = 0; t < n[i]; ++t) {
-            int32_t* h = hp + (size_t) (row0[i] + t) * 3;
-            h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
-        }
-    cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
-    const kernels::PdlScope pdl(true, true);
-    wg::pack(ln.taps, K, K, T, ln.act, s);
-    {
-        const Mat* w[1] = {&fc_};
-        const int64_t r[1] = {N};
-        float* y[1] = {ln.ctx};
-        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s, kernels::q8mma::Table::Fc);
-    }
-    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
-    kernels::RopeSpec rope;
-    rope.rot = c_.head_dim;
-    rope.theta = c_.theta;
     int n_act = 0, max_n = 0;
     for (int i = 0; i < count; ++i)
         if (n[i] > 0) {
@@ -1238,7 +1225,18 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
             max_n = std::max(max_n, n[i]);
         }
     const bool use_slots = n_act > 0 && n_act <= kBatchSlots && d_cslots_ != nullptr && h_cslots_ != nullptr;
-    if (use_slots) {
+    if (!use_slots) {
+        if (ln.at + T > (int64_t) kStages * kTapRows) ln.at = 0;
+        int32_t* hp = ln.h_pos + (size_t) ln.at * 3;
+        ln.at += T;
+        for (int t = 0; t < T; ++t) hp[t * 3] = hp[t * 3 + 1] = hp[t * 3 + 2] = 0;   // rows no slot keeps: projected, not stored
+        for (int i = 0; i < count; ++i)
+            for (int t = 0; t < n[i]; ++t) {
+                int32_t* h = hp + (size_t) (row0[i] + t) * 3;
+                h[0] = h[1] = h[2] = (int32_t) (pos[i] + t);
+            }
+        cudaMemcpyAsync(ln.pos3, hp, (size_t) T * 3 * 4, cudaMemcpyHostToDevice, s);
+    } else {
         models::qwen4exp::Df2CommitSlot* hc = h_cslots_ + (size_t) cslots_stage_ * c_.layers * kBatchSlots;
         cslots_stage_ = (cslots_stage_ + 1) % kStages;
         for (int l = 0; l < c_.layers; ++l) {
@@ -1252,23 +1250,45 @@ bool Dflash2Drafter::commit_window(const int* sess, const int* row0, const int* 
         cudaMemcpyAsync(d_cslots_, hc, (size_t) c_.layers * n_act * sizeof(models::qwen4exp::Df2CommitSlot),
                         cudaMemcpyHostToDevice, s);
     }
+    const kernels::PdlScope pdl(true, true);
+    wg::pack(ln.taps, K, K, T, ln.act, s);
+    {
+        const Mat* w[1] = {&fc_};
+        const int64_t r[1] = {N};
+        float* y[1] = {ln.ctx};
+        gemm(w, r, y, 1, K, ln.act, T, ln.ws, s, kernels::q8mma::Table::Fc);
+    }
+    wg::norm_pack(ln.ctx, hidden_norm_, c_.eps, N, T, ln.act, nullptr, s);
+    kernels::RopeSpec rope;
+    rope.rot = c_.head_dim;
+    rope.theta = c_.theta;
     const int per = kv_layers(T);
-    for (int l = 0; l < c_.layers; ++l) {
-        const Layer& D = L_[(size_t) l];
-        const int l0 = l - l % per;
-        if (l == l0) kv_project(ln, T, l0, std::min(c_.layers, l0 + per), s);
-        const float* kb = ln.kb + (size_t) (l - l0) * T * KV;
-        const float* vb = ln.vb + (size_t) (l - l0) * T * KV;
-        if (use_slots) {
-            models::qwen4exp::dflash2_kv_commit_slots(kb, vb, D.k_norm, c_.eps, c_.theta,
-                                                     d_cslots_ + (size_t) l * n_act, n_act, max_n, cap_, s, c_.n_kv);
+    for (int l0 = 0; l0 < c_.layers; l0 += per) {
+        const int l1 = std::min(c_.layers, l0 + per);
+        kv_project(ln, T, l0, l1, s);
+        if (use_slots && l1 - l0 <= models::qwen4exp::kDf2MaxLayers) {
+            models::qwen4exp::Df2CommitNorms norms{};
+            for (int l = l0; l < l1; ++l) norms.k_norm[l - l0] = L_[(size_t) l].k_norm;
+            models::qwen4exp::dflash2_kv_commit_slots_layers(
+                ln.kb, ln.vb, norms, l1 - l0, T, c_.eps, c_.theta, d_cslots_ + (size_t) l0 * n_act, n_act, max_n, cap_,
+                s, c_.n_kv);
         } else {
-            for (int i = 0; i < count; ++i) {
-                if (n[i] <= 0) continue;
-                const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
-                kernels::attn_qk_prepare(nullptr, kb + (size_t) row0[i] * KV, vb + (size_t) row0[i] * KV, nullptr,
-                                         D.k_norm, c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, c_.n_kv, nullptr,
-                                         rg.k, rg.v, pos[i], s, c_.head_dim, false, cap_);
+            for (int l = l0; l < l1; ++l) {
+                const Layer& D = L_[(size_t) l];
+                const float* kb = ln.kb + (size_t) (l - l0) * T * KV;
+                const float* vb = ln.vb + (size_t) (l - l0) * T * KV;
+                if (use_slots) {
+                    models::qwen4exp::dflash2_kv_commit_slots(kb, vb, D.k_norm, c_.eps, c_.theta,
+                                                             d_cslots_ + (size_t) l * n_act, n_act, max_n, cap_, s, c_.n_kv);
+                } else {
+                    for (int i = 0; i < count; ++i) {
+                        if (n[i] <= 0) continue;
+                        const Ring& rg = rings_[(size_t) sess[i]][(size_t) l];
+                        kernels::attn_qk_prepare(nullptr, kb + (size_t) row0[i] * KV, vb + (size_t) row0[i] * KV, nullptr,
+                                                 D.k_norm, c_.eps, rope, ln.pos3 + (size_t) row0[i] * 3, n[i], 0, c_.n_kv,
+                                                 nullptr, rg.k, rg.v, pos[i], s, c_.head_dim, false, cap_);
+                    }
+                }
             }
         }
     }

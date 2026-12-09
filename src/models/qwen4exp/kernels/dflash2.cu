@@ -454,6 +454,39 @@ __global__ void __launch_bounds__(kDf2HeadDim) kv_commit_slots_kernel(
     pdl_launch_dependents();
 }
 
+__global__ void __launch_bounds__(kDf2HeadDim) kv_commit_slots_layers_kernel(
+    const float* __restrict__ kb, const float* __restrict__ vb, const __grid_constant__ Df2CommitNorms norms,
+    int rows_stride, int count, float eps, const __grid_constant__ Df2RopeFreq rope,
+    const Df2CommitSlot* __restrict__ slots, int64_t cap) {
+    pdl_wait();
+    __shared__ float red[kDf2HeadDim / 32];
+    __shared__ float xs[kDf2HeadDim];
+    const int bz = (int) blockIdx.z;
+    const int l = bz / count;
+    const Df2CommitSlot sl = slots[bz];
+    const int t = (int) blockIdx.x;
+    if (t >= sl.n) return;
+    const int head = (int) blockIdx.y, d = (int) threadIdx.x, n_kv = (int) gridDim.y;
+    const int row = sl.row0 + t;
+    const int64_t idx = (((int64_t) l * rows_stride + row) * n_kv + head) * kDf2HeadDim + d;
+    const float x = kb[idx];
+    const float inv = rsqrtf(block_sum128(x * x, red) / (float) kDf2HeadDim + eps);
+    float y = x * inv * norms.k_norm[l][d];
+    xs[d] = y;
+    __syncthreads();
+    constexpr int half = kDf2HeadDim / 2;
+    const int i = d < half ? d : d - half;
+    const int64_t p = sl.pos0 + t;
+    float sn = 0.f, cs = 1.f;
+    __sincosf((float) p * rope.inv[i], &sn, &cs);
+    y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
+    const int64_t cell = cap > 0 ? p % cap : p;
+    const int64_t at = (cell * n_kv + head) * kDf2HeadDim + d;
+    reinterpret_cast<__half*>(sl.k)[at] = __float2half_rn(y);
+    reinterpret_cast<__half*>(sl.v)[at] = __float2half_rn(vb[idx]);
+    pdl_launch_dependents();
+}
+
 // ---- fused draft-row RMSNorm + BF16 & Q8_1 packing -------------------------------------------------------------------
 
 template <int W>
@@ -1108,6 +1141,18 @@ void dflash2_kv_commit_slots(const float* kb, const float* vb, const float* k_no
                cap);
     if (!stream) cudaDeviceSynchronize();
     check("kv_commit_slots");
+}
+
+void dflash2_kv_commit_slots_layers(const float* kb, const float* vb, const Df2CommitNorms& norms, int n_layers,
+                                    int rows_stride, float eps, float rope_base, const Df2CommitSlot* slots_dev,
+                                    int count, int max_n, int64_t cap, void* stream, int n_head_kv) {
+    if (n_layers <= 0 || count <= 0 || max_n <= 0 || n_head_kv <= 0 || rows_stride <= 0) return;
+    if (n_layers > kDf2MaxLayers) throw std::runtime_error("dflash2_kv_commit_slots_layers: n_layers exceeds max");
+    launch_pdl(kv_commit_slots_layers_kernel,
+               dim3((unsigned) max_n, (unsigned) n_head_kv, (unsigned) (n_layers * count)), dim3(kDf2HeadDim), 0,
+               (cudaStream_t) stream, kb, vb, norms, rows_stride, count, eps, make_df2_rope(rope_base), slots_dev, cap);
+    if (!stream) cudaDeviceSynchronize();
+    check("kv_commit_slots_layers");
 }
 
 size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab) {

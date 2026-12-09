@@ -373,6 +373,70 @@ bool test_qk_and_kv_commit(std::mt19937& rng, int H, int KVH) {
     }
     if (!check_close("block_qk_prep_and_kv_commit" + tag, q_got, q_ref, 2e-5f)) return false;
 
+    // Verify 5-layer fused dflash2_kv_commit_slots_layers matches 5 separate dflash2_kv_commit_slots launches bitwise!
+    {
+        constexpr int kL = 5, kSlots = 2;
+        std::vector<float> kbL((size_t) kL * rows * KV), vbL((size_t) kL * rows * KV), knL((size_t) kL * kDf2HeadDim);
+        for (float& v : kbL) v = dist(rng);
+        for (float& v : vbL) v = dist(rng);
+        for (float& v : knL) v = 0.5f + std::abs(dist(rng));
+        float* d_kbL = (float*) dmalloc(kbL.size() * 4);
+        float* d_vbL = (float*) dmalloc(vbL.size() * 4);
+        float* d_knL = (float*) dmalloc(knL.size() * 4);
+        upload(d_kbL, kbL);
+        upload(d_vbL, vbL);
+        upload(d_knL, knL);
+
+        const size_t ring_elems = (size_t) kL * kSlots * cap * KV;
+        uint16_t* d_rk_ref = (uint16_t*) dmalloc(ring_elems * 2);
+        uint16_t* d_rv_ref = (uint16_t*) dmalloc(ring_elems * 2);
+        uint16_t* d_rk_fus = (uint16_t*) dmalloc(ring_elems * 2);
+        uint16_t* d_rv_fus = (uint16_t*) dmalloc(ring_elems * 2);
+
+        std::vector<Df2CommitSlot> h_ref(kL * kSlots), h_fus(kL * kSlots);
+        Df2CommitNorms norms{};
+        for (int l = 0; l < kL; ++l) {
+            norms.k_norm[l] = d_knL + (size_t) l * kDf2HeadDim;
+            for (int si = 0; si < kSlots; ++si) {
+                const size_t off = ((size_t) (l * kSlots + si)) * cap * KV;
+                const int64_t p0 = si == 0 ? 11 : 47;
+                const int32_t r0 = si == 0 ? 0 : block;
+                const int32_t n_s = si == 0 ? 5 : 7;
+                h_ref[l * kSlots + si] = {d_rk_ref + off, d_rv_ref + off, p0, r0, n_s};
+                h_fus[l * kSlots + si] = {d_rk_fus + off, d_rv_fus + off, p0, r0, n_s};
+            }
+        }
+        Df2CommitSlot* d_sref = (Df2CommitSlot*) dmalloc(h_ref.size() * sizeof(Df2CommitSlot));
+        Df2CommitSlot* d_sfus = (Df2CommitSlot*) dmalloc(h_fus.size() * sizeof(Df2CommitSlot));
+        upload(d_sref, h_ref);
+        upload(d_sfus, h_fus);
+
+        for (int l = 0; l < kL; ++l) {
+            dflash2_kv_commit_slots(d_kbL + (size_t) l * rows * KV, d_vbL + (size_t) l * rows * KV, norms.k_norm[l],
+                                    eps, rope_base, d_sref + l * kSlots, kSlots, 7, cap, nullptr, KVH);
+        }
+        dflash2_kv_commit_slots_layers(d_kbL, d_vbL, norms, kL, rows, eps, rope_base, d_sfus, kSlots, 7, cap, nullptr,
+                                       KVH);
+
+        auto rk_ref_h = download(d_rk_ref, ring_elems);
+        auto rv_ref_h = download(d_rv_ref, ring_elems);
+        auto rk_fus_h = download(d_rk_fus, ring_elems);
+        auto rv_fus_h = download(d_rv_fus, ring_elems);
+        cudaFree(d_kbL);
+        cudaFree(d_vbL);
+        cudaFree(d_knL);
+        cudaFree(d_rk_ref);
+        cudaFree(d_rv_ref);
+        cudaFree(d_rk_fus);
+        cudaFree(d_rv_fus);
+        cudaFree(d_sref);
+        cudaFree(d_sfus);
+        if (rk_ref_h != rk_fus_h || rv_ref_h != rv_fus_h) {
+            std::fprintf(stderr, "FAIL kv_commit_slots_layers vs 5x kv_commit_slots%s mismatch\n", tag.c_str());
+            return false;
+        }
+    }
+
     cudaFree(d_q);
     cudaFree(d_kb);
     cudaFree(d_vb);

@@ -52,6 +52,10 @@ struct Df2CommitSlot {
     int32_t n = 0;
 };
 
+struct Df2CommitNorms {
+    const float* k_norm[kDf2MaxLayers] = {};
+};
+
 /// Gathers the five slot-major target feature taps (tap + slot * tap_stride + r * width, slot = 0..4)
 /// of `rows` rows into BF16 [rows][5 * width] activations for Tensor Core wgemm.
 void dflash2_pack_tap_bf16(const float* tap, int64_t tap_stride, int rows, void* act_bf16, void* stream,
@@ -110,6 +114,12 @@ void dflash2_kv_commit_batch(const float* kb, const float* vb, const float* k_no
 void dflash2_kv_commit_slots(const float* kb, const float* vb, const float* k_norm, float eps, float rope_base,
                              const Df2CommitSlot* slots_dev, int count, int max_n, int64_t cap, void* stream,
                              int n_head_kv = kDf2KvHeads);
+
+/// Commits K/V rows (`[n_layers][rows_stride][n_head_kv * 128]`) across `n_layers` (`<= kDf2MaxLayers`) and `count`
+/// session slots (`slots_dev[l * count + s]`) in a single launch.
+void dflash2_kv_commit_slots_layers(const float* kb, const float* vb, const Df2CommitNorms& norms, int n_layers,
+                                    int rows_stride, float eps, float rope_base, const Df2CommitSlot* slots_dev,
+                                    int count, int max_n, int64_t cap, void* stream, int n_head_kv = kDf2KvHeads);
 
 size_t dflash2_top16_scratch_bytes(int max_rows, int n_vocab);
 

@@ -3378,35 +3378,39 @@ __global__ void __launch_bounds__(128) native_i8row_gemv_kernel(I8Mats m, const 
 }
 
 // High-occupancy register-prefetched INT8 MMA kernel for Q8_0 planes at small/medium batches (4..32 columns) on sm_80+.
-// Uses 32 rows/CTA (2 row tiles x 4 chain-warps = 256 threads) and only ~3..12 KB static smem for epilogue chain reduction,
-// matching the exact (c0 + c1) + (c2 + c3) tree order of native_q8p_chain_kernel bit for bit.
-template<int CT>
-__global__ void __launch_bounds__(256, 4) native_q8p_chain_mma_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
+// Uses 16 or 32 rows/CTA (1 or 2 row tiles x 4 chain-warps = 128 or 256 threads) and ~1.5..12 KB static smem for epilogue
+// chain reduction, matching the exact (c0 + c1) + (c2 + c3) tree order of native_q8p_chain_kernel bit for bit.
+template<int CT, bool RowScale = false, int Tiles = 2>
+__global__ void __launch_bounds__(128 * Tiles, CT == 1 ? (8 / Tiles) : CT == 2 ? (6 / Tiles) : (4 / Tiles))
+native_q8p_chain_mma_kernel(Q8Planes w, SegArgs a, int n_in, int ncols, float softcap) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NPRE = 2;
     const SegPick p = seg_pick(a, int(blockIdx.x));
-    const int tid = int(threadIdx.x), wp = tid >> 5, tile = wp >> 2, chain = wp & 3;
+    const int tid = int(threadIdx.x), wp = tid >> 5, tile = Tiles == 1 ? 0 : (wp >> 2), chain = wp & 3;
     const int lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int row0 = p.bx * 32 + 16 * tile, nb = n_in / 32;
+    const int row0 = p.bx * (16 * Tiles) + 16 * tile, nb = n_in / 32;
     const int ra = p.row0 + min(row0 + g, p.n_out - 1), rb = p.row0 + min(row0 + g + 8, p.n_out - 1);
     const int8_t* ca = w.codes + (size_t) ra * n_in;
     const int8_t* cb = w.codes + (size_t) rb * n_in;
-    const half* sa = w.scales + (w.row_scales != nullptr ? 0 : (size_t) ra * nb);
-    const half* sb = w.scales + (w.row_scales != nullptr ? 0 : (size_t) rb * nb);
+    const half* sa = RowScale ? nullptr : (w.scales + (size_t) ra * nb);
+    const half* sb = RowScale ? nullptr : (w.scales + (size_t) rb * nb);
     uint32_t pa0[NPRE], pa1[NPRE], pa2[NPRE], pa3[NPRE];
     float pda[NPRE], pdb[NPRE];
 #pragma unroll
     for (int j = 0; j < NPRE; ++j) {
         const int kbx = chain + 4 * j;
-        if (kbx < nb) {
-            const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) kbx * 32);
-            const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) kbx * 32);
-            pa0[j] = __ldg(qa + t);
-            pa2[j] = __ldg(qa + 4 + t);
-            pa1[j] = __ldg(qb + t);
-            pa3[j] = __ldg(qb + 4 + t);
-            pda[j] = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(sa + kbx));
-            pdb[j] = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(sb + kbx));
+        const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) kbx * 32);
+        const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) kbx * 32);
+        pa0[j] = __ldg(qa + t);
+        pa2[j] = __ldg(qa + 4 + t);
+        pa1[j] = __ldg(qb + t);
+        pa3[j] = __ldg(qb + 4 + t);
+        if constexpr (!RowScale) {
+            pda[j] = __half2float(__ldg(sa + kbx));
+            pdb[j] = __half2float(__ldg(sb + kbx));
+        } else {
+            pda[j] = 1.0f;
+            pdb[j] = 1.0f;
         }
     }
     pdl_launch_dependents();
@@ -3417,35 +3421,78 @@ __global__ void __launch_bounds__(256, 4) native_q8p_chain_mma_kernel(Q8Planes w
         for (int ct = 0; ct < CT; ++ct) {
             const int c0 = 8 * ct;
             const int cg = c0 + g, cc0 = c0 + 2 * t, cc1 = cc0 + 1;
-            const uint32_t b0 = cg < ncols ? reinterpret_cast<const uint32_t*>(p.x[(size_t) cg * nb + kbx].qs)[t] : 0u;
-            const uint32_t b1 = cg < ncols ? reinterpret_cast<const uint32_t*>(p.x[(size_t) cg * nb + kbx].qs)[4 + t] : 0u;
-            const float dx0 = cc0 < ncols ? __low2float(p.x[(size_t) cc0 * nb + kbx].ds) : 0.0f;
-            const float dx1 = cc1 < ncols ? __low2float(p.x[(size_t) cc1 * nb + kbx].ds) : 0.0f;
+            const uint32_t* xqs = cg < ncols ? reinterpret_cast<const uint32_t*>(p.x[(size_t) cg * nb + kbx].qs) : nullptr;
+            const uint32_t b0 = cg < ncols ? __ldg(xqs + t) : 0u;
+            const uint32_t b1 = cg < ncols ? __ldg(xqs + 4 + t) : 0u;
+            const float dx0 = cc0 < ncols ? __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint32_t*>(&p.x[(size_t) cc0 * nb + kbx].ds)))) : 0.0f;
+            const float dx1 = cc1 < ncols ? __half2float(__ushort_as_half((uint16_t) __ldg(reinterpret_cast<const uint32_t*>(&p.x[(size_t) cc1 * nb + kbx].ds)))) : 0.0f;
             int d[4];
             qc_mma(d, a0, a1, a2, a3, b0, b1);
-            acc[ct][0] = fmaf(__fmul_rn(da, dx0), float(d[0]), acc[ct][0]);
-            acc[ct][1] = fmaf(__fmul_rn(da, dx1), float(d[1]), acc[ct][1]);
-            acc[ct][2] = fmaf(__fmul_rn(db, dx0), float(d[2]), acc[ct][2]);
-            acc[ct][3] = fmaf(__fmul_rn(db, dx1), float(d[3]), acc[ct][3]);
+            if constexpr (RowScale) {
+                (void) da;
+                (void) db;
+                acc[ct][0] = fmaf(dx0, float(d[0]), acc[ct][0]);
+                acc[ct][1] = fmaf(dx1, float(d[1]), acc[ct][1]);
+                acc[ct][2] = fmaf(dx0, float(d[2]), acc[ct][2]);
+                acc[ct][3] = fmaf(dx1, float(d[3]), acc[ct][3]);
+            } else {
+                acc[ct][0] = fmaf(__fmul_rn(da, dx0), float(d[0]), acc[ct][0]);
+                acc[ct][1] = fmaf(__fmul_rn(da, dx1), float(d[1]), acc[ct][1]);
+                acc[ct][2] = fmaf(__fmul_rn(db, dx0), float(d[2]), acc[ct][2]);
+                acc[ct][3] = fmaf(__fmul_rn(db, dx1), float(d[3]), acc[ct][3]);
+            }
         }
     };
-#pragma unroll
-    for (int j = 0; j < NPRE; ++j) {
-        const int kbx = chain + 4 * j;
-        if (kbx < nb) step_mma(pa0[j], pa1[j], pa2[j], pa3[j], pda[j], pdb[j], kbx);
+    for (int kbase = 0; kbase < nb; kbase += 8) {
+        const bool has_next = (kbase + 8) < nb;
+        uint32_t na0 = 0, na1 = 0, na2 = 0, na3 = 0;
+        float nda = 1.0f, ndb = 1.0f;
+        if (has_next) {
+            const int nk0 = kbase + 8 + chain;
+            const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) nk0 * 32);
+            const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) nk0 * 32);
+            na0 = __ldg(qa + t);
+            na2 = __ldg(qa + 4 + t);
+            na1 = __ldg(qb + t);
+            na3 = __ldg(qb + 4 + t);
+            if constexpr (!RowScale) {
+                nda = __half2float(__ldg(sa + nk0));
+                ndb = __half2float(__ldg(sb + nk0));
+            }
+        }
+        step_mma(pa0[0], pa1[0], pa2[0], pa3[0], pda[0], pdb[0], kbase + chain);
+        pa0[0] = na0;
+        pa1[0] = na1;
+        pa2[0] = na2;
+        pa3[0] = na3;
+        if constexpr (!RowScale) {
+            pda[0] = nda;
+            pdb[0] = ndb;
+        }
+        if (has_next) {
+            const int nk1 = kbase + 12 + chain;
+            const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) nk1 * 32);
+            const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) nk1 * 32);
+            na0 = __ldg(qa + t);
+            na2 = __ldg(qa + 4 + t);
+            na1 = __ldg(qb + t);
+            na3 = __ldg(qb + 4 + t);
+            if constexpr (!RowScale) {
+                nda = __half2float(__ldg(sa + nk1));
+                ndb = __half2float(__ldg(sb + nk1));
+            }
+        }
+        step_mma(pa0[1], pa1[1], pa2[1], pa3[1], pda[1], pdb[1], kbase + 4 + chain);
+        pa0[1] = na0;
+        pa1[1] = na1;
+        pa2[1] = na2;
+        pa3[1] = na3;
+        if constexpr (!RowScale) {
+            pda[1] = nda;
+            pdb[1] = ndb;
+        }
     }
-    for (int kbx = chain + 4 * NPRE; kbx < nb; kbx += 4) {
-        const uint32_t* qa = reinterpret_cast<const uint32_t*>(ca + (size_t) kbx * 32);
-        const uint32_t* qb = reinterpret_cast<const uint32_t*>(cb + (size_t) kbx * 32);
-        const uint32_t a0 = __ldg(qa + t);
-        const uint32_t a2 = __ldg(qa + 4 + t);
-        const uint32_t a1 = __ldg(qb + t);
-        const uint32_t a3 = __ldg(qb + 4 + t);
-        const float da = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(sa + kbx));
-        const float db = w.row_scales != nullptr ? 1.0f : __half2float(__ldg(sb + kbx));
-        step_mma(a0, a1, a2, a3, da, db, kbx);
-    }
-    __shared__ float s_chain[2][3][32][CT][4];
+    __shared__ float s_chain[Tiles][3][32][CT][4];
     if (chain > 0) {
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct)
@@ -3466,7 +3513,7 @@ __global__ void __launch_bounds__(256, 4) native_q8p_chain_mma_kernel(Q8Planes w
                     const float c3 = s_chain[tile][2][lane][ct][q];
                     const float v = __fadd_rn(__fadd_rn(acc[ct][q], c1), __fadd_rn(c2, c3));
                     p.y[(size_t) col * p.n_out + row] =
-                        w.row_scales != nullptr ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
+                        RowScale ? __fmul_rn(v, w.row_scales[p.row0 + row]) : qc_out(v, softcap);
                 }
             }
     }
@@ -3525,7 +3572,11 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
             if (blocks * ((ncols + sc[c] - 1) / sc[c]) >= sm_count()) shape = c;
         }
     }
-    const int rows = ncols <= 3 ? 4 : (small_mma || ncols <= 16) ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
+    int tiles32 = 0;
+    for (int i = 0; i < n_seg; ++i) tiles32 += (n_out[i] + 31) / 32;
+    const int sms = sm_count();
+    const bool mma_1tile = small_mma && tiles32 > sms && tiles32 < 2 * sms;
+    const int rows = ncols <= 3 ? 4 : small_mma ? (mma_1tile ? 16 : 32) : ncols <= 16 ? 32 : shape == 0 ? 128 : shape == 3 ? 32 : 64;
     SegArgs a{};
     int end = 0;
     for (int i = 0; i < 3; ++i) {
@@ -3545,12 +3596,26 @@ void launch_q8p_chain(Q8Planes w, const int* row0, const int* n_out, const Q81Bl
         default: launch_pdl(native_q8p_chain_gemv_kernel<3>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, softcap); break;
         }
     } else if (small_mma) {
+        const bool rs = w.row_scales != nullptr;
+        auto dispatch_ct = [&]<int CT>() {
+            if (mma_1tile) {
+                if (rs)
+                    launch_pdl(native_q8p_chain_mma_kernel<CT, true, 1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, ncols, softcap);
+                else
+                    launch_pdl(native_q8p_chain_mma_kernel<CT, false, 1>, dim3(unsigned(end)), dim3(128), 0, s, w, a, n_in, ncols, softcap);
+            } else {
+                if (rs)
+                    launch_pdl(native_q8p_chain_mma_kernel<CT, true, 2>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+                else
+                    launch_pdl(native_q8p_chain_mma_kernel<CT, false, 2>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+            }
+        };
         if (ncols <= 8)
-            launch_pdl(native_q8p_chain_mma_kernel<1>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+            dispatch_ct.template operator()<1>();
         else if (ncols <= 16)
-            launch_pdl(native_q8p_chain_mma_kernel<2>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+            dispatch_ct.template operator()<2>();
         else
-            launch_pdl(native_q8p_chain_mma_kernel<4>, dim3(unsigned(end)), dim3(256), 0, s, w, a, n_in, ncols, softcap);
+            dispatch_ct.template operator()<4>();
     } else if (ncols <= 8) {
         launch_q8p_chain_as<1, 1, 2, 1>(w, a, end, n_in, ncols, s, softcap);
     } else if (ncols <= 16) {

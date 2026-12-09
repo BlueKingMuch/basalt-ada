@@ -2384,17 +2384,18 @@ __device__ __forceinline__ void wide_phase_lo(const HcFusedArgs& a, const WideAr
     const float* const cnp = W.cnp + (size_t) k * CN_HS * CN_ROWS;
     if (tid < HC) {
         const float s = W.cns[(size_t) k * CN_HS + 2 * tid] + W.cns[(size_t) k * CN_HS + 2 * tid + 1];
-        rs_s[tid] = rsqrtf(hc_divN_rn_noabi(s) + a.eps);
-        a.rs[(size_t) k * HC + tid] = rs_s[tid];
-        if (a.inject_out != nullptr && a.q_inject != nullptr) {
-            float u = 0.0f;
-#pragma unroll
-            for (int c = 0; c < HC; ++c)
-                u = fmaf(rs_s[c], cnp[(2 * c) * CN_ROWS + LR + tid] + cnp[(2 * c + 1) * CN_ROWS + LR + tid], u);
-            a.inject_out[(size_t) k * HC + tid] = u;
-        }
+        const float rsv = rsqrtf(hc_divN_rn_noabi(s) + a.eps);
+        rs_s[tid] = rsv;
+        a.rs[(size_t) k * HC + tid] = rsv;
     }
     __syncthreads();
+    if (tid < HC && a.inject_out != nullptr && a.q_inject != nullptr) {
+        float u = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c)
+            u = fmaf(rs_s[c], cnp[(2 * c) * CN_ROWS + LR + tid] + cnp[(2 * c + 1) * CN_ROWS + LR + tid], u);
+        a.inject_out[(size_t) k * HC + tid] = u;
+    }
     const int lane = tid & 31, warp = uwarp;
     for (int wb = warp; wb < LR / 32; wb += WARPS) {
         const int row = wb * 32 + lane;

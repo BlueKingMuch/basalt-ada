@@ -57,9 +57,74 @@ struct Hc8Gr {
 __device__ __forceinline__ float s8(uint32_t w, int j) { return (float) (int) (int8_t) (w >> (8 * j)); }
 __device__ __forceinline__ float f16f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 
+__device__ __forceinline__ float hc8_rcp_rn_noabi(float x) {
+#if defined(__CUDA_ARCH__)
+    const unsigned ax = __float_as_uint(x) & 0x7fffffffu;
+    if (ax >= 0x01800000u && ax < 0x7e800000u) {
+        float y;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        const float e1 = __fmaf_rn(-x, y, 1.0f);
+        const float q = __fmaf_rn(y, e1, y);
+        const float e2 = __fmaf_rn(-x, q, 1.0f);
+        return __fmaf_rn(y, e2, q);
+    }
+    if (ax == 0u || ax >= 0x7f800000u) {
+        float y;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+        return y;
+    }
+    const float s = (ax < 0x01800000u) ? 16777216.0f : 5.9604644775390625e-8f;
+    const float xs = __fmul_rn(x, s);
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(xs));
+    const float e1 = __fmaf_rn(-xs, y, 1.0f);
+    float q = __fmaf_rn(y, e1, y);
+    const float e2 = __fmaf_rn(-xs, q, 1.0f);
+    q = __fmaf_rn(y, e2, q);
+    return __fmul_rn(q, s);
+#else
+    return 1.0f / x;
+#endif
+}
+
+__device__ __forceinline__ float hc8_div_rn_noabi(float a, float b) {
+#if defined(__CUDA_ARCH__)
+    const unsigned ua = __float_as_uint(a) & 0x7fffffffu;
+    const unsigned ub = __float_as_uint(b) & 0x7fffffffu;
+    if (ua >= 0x01800000u && ua < 0x7e000000u && ub >= 0x01800000u && ub < 0x7d800000u) {
+        float y;
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(b));
+        const float e = __fmaf_rn(-b, y, 1.0f);
+        y = __fmaf_rn(e, y, y);
+        const float q = __fmul_rn(a, y);
+        const float rem = __fmaf_rn(-b, q, a);
+        return __fmaf_rn(y, rem, q);
+    }
+    if (ua == 0u || ub == 0u || ua >= 0x7f800000u || ub >= 0x7f800000u) {
+        float r;
+        asm("div.full.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+        return r;
+    }
+    const float sa = (ua < 0x01800000u) ? 16777216.0f : (ua > 0x7d800000u ? 0.00390625f : 1.0f);
+    const float sa_inv = (ua < 0x01800000u) ? 5.9604644775390625e-8f : (ua > 0x7d800000u ? 256.0f : 1.0f);
+    const float sb = (ub < 0x01800000u) ? 16777216.0f : (ub > 0x7d000000u ? 0.00390625f : 1.0f);
+    const float as = __fmul_rn(a, sa), bs = __fmul_rn(b, sb);
+    float y;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(bs));
+    const float e = __fmaf_rn(-bs, y, 1.0f);
+    y = __fmaf_rn(e, y, y);
+    float q = __fmul_rn(as, y);
+    const float rem = __fmaf_rn(-bs, q, as);
+    q = __fmaf_rn(y, rem, q);
+    return __fmul_rn(q, __fmul_rn(sa_inv, sb));
+#else
+    return a / b;
+#endif
+}
+
 // The pending write's weight for stream c of token t: R' = R + bo * w.
 __device__ __forceinline__ float pend_w(const Hc8Gr& p, int t, int c) {
-    return 2.0f / (1.0f + expf(-p.inj_prev[t][c] / (float) p.hc));
+    return hc8_div_rn_noabi(2.0f, 1.0f + expf(-hc8_div_rn_noabi(p.inj_prev[t][c], (float) p.hc)));
 }
 
 // A warp's P values summed over its 32 lanes as a reduce-scatter: lane l ends with the total of value index (l >> (5 -
@@ -184,17 +249,17 @@ __device__ __forceinline__ void hc8_down(const Hc8Gr& p, int c, int grp) {
         float v = 0.0f;
         for (int cc = 0; cc < p.hc; ++cc) {
             const float* rp = cl.map_shared_rank(&part[0][0], cc);
-            v = fmaf(rsqrtf(rp[DOWN_ROWS * TT + t] / (float) p.n + p.eps), rp[r * TT + t], v);
+            v = fmaf(rsqrtf(hc8_div_rn_noabi(rp[DOWN_ROWS * TT + t], (float) p.n) + p.eps), rp[r * TT + t], v);
         }
         if (k < p.lr) {
-            const float x = v / (float) p.hc;
-            p.lo[t0 + t][k] = x / (1.0f + expf(-x));
+            const float x = hc8_div_rn_noabi(v, (float) p.hc);
+            p.lo[t0 + t][k] = hc8_div_rn_noabi(x, 1.0f + expf(-x));
         } else {
             p.inj_out[t0 + t][k - p.lr] = v;
         }
     }
     if (grp == 0 && c < p.hc && threadIdx.x < TT)
-        p.rs[t0 + threadIdx.x][c] = rsqrtf(part[DOWN_ROWS][threadIdx.x] / (float) p.n + p.eps);
+        p.rs[t0 + threadIdx.x][c] = rsqrtf(hc8_div_rn_noabi(part[DOWN_ROWS][threadIdx.x], (float) p.n) + p.eps);
     cl.sync();   // the other CTAs have read this one's partials
 #else
     (void) p; (void) c; (void) grp;
@@ -245,7 +310,7 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc8_norm_plain_kernel(Hc8Gr p) {
     if (threadIdx.x < TT) {
         float v = 0.0f;
         for (int w = 0; w < NW; ++w) v += red[w][threadIdx.x];
-        p.rs[t0 + threadIdx.x][c] = rsqrtf(v / (float) p.n + p.eps);
+        p.rs[t0 + threadIdx.x][c] = rsqrtf(hc8_div_rn_noabi(v, (float) p.n) + p.eps);
     }
 }
 
@@ -320,8 +385,8 @@ __global__ void __launch_bounds__(DOWN_THREADS) hc8_down_plain_kernel(Hc8Gr p) {
         const int r = threadIdx.x / TT, t = threadIdx.x % TT, k = grp * DOWN_ROWS + r;
         if (k < nrows) {
             if (k < p.lr) {
-                const float x = my_tot / (float) p.hc;
-                p.lo[t0 + t][k] = x / (1.0f + expf(-x));
+                const float x = hc8_div_rn_noabi(my_tot, (float) p.hc);
+                p.lo[t0 + t][k] = hc8_div_rn_noabi(x, 1.0f + expf(-x));
             } else {
                 p.inj_out[t0 + t][k - p.lr] = my_tot;
             }
@@ -429,13 +494,13 @@ __device__ __forceinline__ void hc8_up(const Hc8Gr& p, int blk) {
                     p.R_out[t0 + t][(size_t) c * p.n + d] = v;
                 }
                 const float xn = v * xw[c] * xs[c];
-                m = fmaf(xn, 1.0f / (1.0f + expf(-g[c])), m);
+                m = fmaf(xn, hc8_rcp_rn_noabi(1.0f + expf(-g[c])), m);
             }
         }
         float* mixed = p.mixed[t0];
 #pragma unroll
         for (int tt = 1; tt < TT; ++tt) if (tt == t) mixed = p.mixed[t0 + tt];
-        mixed[d] = m / (float) p.hc;
+        mixed[d] = hc8_div_rn_noabi(m, (float) p.hc);
     }
 }
 template <int TT>

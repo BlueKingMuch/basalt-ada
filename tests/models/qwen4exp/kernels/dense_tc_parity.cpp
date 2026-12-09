@@ -71,7 +71,11 @@ const Case CASES[] = {
     {"tail Q8_0", 8, 1024, 1000, 34, {0, -1}},
     {"tail2 Q8_0", 8, 1536, 999, 34, {0, -1}},
     {"kv IQ3_S", 21, 6144, 512, 110, {0, -1}},
-    // the int8-row form (codes, then a float scale a row): Qwen4-35B-A3B's attention q, k/v and output, GDN qkv / z
+    // the int8-row form (codes, then a float scale a row): Qwen4-35B-A3B's attention q, k/v and output, GDN qkv / z, and smaller projections
+    {"i8 128", 1001, 2048, 128, 32, {-1, -1}},
+    {"i8 256", 1001, 2048, 256, 32, {-1, -1}},
+    {"i8 640", 1001, 2048, 640, 32, {-1, -1}},
+    {"i8 1024", 1001, 2048, 1024, 32, {-1, -1}},
     {"q I8ROW", 1001, 2048, 8192, 32, {-1, -1}},
     {"kv I8ROW", 1001, 2048, 512, 32, {-1, -1}},
     {"out I8ROW", 1001, 4096, 2048, 32, {-1, -1}},
@@ -447,6 +451,74 @@ void bench_pair(cudaStream_t s, bool warm) {
     }
 }
 
+// --bench-a3b: cold-L2 (> 256 MiB weight pool) sweep across all A3B I8ROW shapes (rows 128..12288, single & pair) and T=1..32
+void bench_a3b_i8(cudaStream_t s) {
+    struct Shape {
+        const char* name;
+        int n_in, n0, n1;
+    };
+    const Shape shapes[] = {
+        {"i8_128x2048",      2048,  128,    0},
+        {"i8_256x2048",      2048,  256,    0},
+        {"kv_512x2048",      2048,  512,    0},
+        {"i8_640x2048",      2048,  640,    0},
+        {"shexp_512+512",    2048,  512,  512},
+        {"out_2048x4096",    4096, 2048,    0},
+        {"z_4096x2048",      2048, 4096,    0},
+        {"wq_8192x2048",     2048, 8192,    0},
+        {"gdn_8192+4096",    2048, 8192, 4096},
+    };
+    const int widths[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 20, 24, 32};
+    std::printf("\n=== AD103 Cold-L2 dense_sk / dense_sk_mma sweep (>= 256 MiB rotating weights, PDL=1 graph, median of 11) ===\n");
+    for (const Shape& sh : shapes) {
+        const Case ca{sh.name, 1001, sh.n_in, sh.n0, 32, {-1, -1}};
+        const Case cb{sh.name, 1001, sh.n_in, sh.n1 > 0 ? sh.n1 : 128, 32, {-1, -1}};
+        const std::size_t wba = basalt::kernels::native_mmvq_weight_bytes(1001, sh.n_in, sh.n0);
+        const std::size_t wbb = sh.n1 > 0 ? basalt::kernels::native_mmvq_weight_bytes(1001, sh.n_in, sh.n1) : 0;
+        const std::size_t off1 = (wba + 255) & ~(std::size_t) 255;
+        const std::size_t wb_raw = wba + wbb;
+        const std::size_t stride = off1 + ((wbb + 255) & ~(std::size_t) 255);
+        const int NL = (int) std::max<std::size_t>(12, std::min<std::size_t>(256, (268435456ull + stride - 1) / stride));
+        std::mt19937 rng(1337u + (unsigned) sh.n0 + (unsigned) sh.n1);
+        const std::vector<uint8_t> w0 = make_weights(ca, rng);
+        const std::vector<uint8_t> w1 = sh.n1 > 0 ? make_weights(cb, rng) : std::vector<uint8_t>();
+        uint8_t* dw = nullptr;
+        void* xq = nullptr;
+        float *dx = nullptr, *y0 = nullptr, *y1 = nullptr;
+        cudaMalloc(&dw, stride * NL);
+        for (int l = 0; l < NL; ++l) {
+            cudaMemcpy(dw + stride * l, w0.data(), wba, cudaMemcpyHostToDevice);
+            if (sh.n1 > 0) cudaMemcpy(dw + stride * l + off1, w1.data(), wbb, cudaMemcpyHostToDevice);
+        }
+        constexpr int TB = 32;
+        cudaMalloc(&xq, basalt::kernels::native_q8_1_bytes(sh.n_in, TB));
+        cudaMalloc(&dx, (std::size_t) TB * sh.n_in * 4);
+        cudaMalloc(&y0, (std::size_t) TB * sh.n0 * 4);
+        if (sh.n1 > 0) cudaMalloc(&y1, (std::size_t) TB * sh.n1 * 4);
+        std::vector<float> x((std::size_t) TB * sh.n_in);
+        std::normal_distribution<float> nd(0.f, 1.f);
+        for (auto& v : x) v = nd(rng);
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaDeviceSynchronize();
+        basalt::kernels::native_quantize_q8_1(dx, xq, sh.n_in, TB, s);
+        std::printf("\n%-16s rows=%5d (n0=%d, n1=%d) n_in=%d  %.2f MB  NL=%d (%.0f MB pool)\n",
+                    sh.name, sh.n0 + sh.n1, sh.n0, sh.n1, sh.n_in, wb_raw / 1e6, NL, (stride * NL) / 1e6);
+        std::printf("  T     us/call    eff GB/s\n");
+        for (const int T : widths) {
+            const double us = time_graph([&](int l) {
+                if (sh.n1 > 0)
+                    basalt::kernels::dense_tc_pair(1001, dw + stride * l, y0, sh.n0, 1001, dw + stride * l + off1, y1, sh.n1,
+                                                   xq, sh.n_in, T, s);
+                else
+                    basalt::kernels::dense_tc(1001, dw + stride * l, xq, y0, sh.n_in, sh.n0, T, s);
+            }, NL, s, 11);
+            std::printf("  %2d   %8.2f    %8.1f\n", T, us, wb_raw / us / 1e3);
+        }
+        cudaFree(dw); cudaFree(xq); cudaFree(dx); cudaFree(y0);
+        if (y1) cudaFree(y1);
+    }
+}
+
 }  // namespace
 
 // The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) against the unfused
@@ -565,45 +637,55 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-    bool only_bench = false, run_bench = false, pair_only = false, bench_pair_on = false, warm = false;
+    bool only_bench = false, run_bench = false, pair_only = false, i8_quick = false, bench_pair_on = false, bench_a3b_on = false, warm = false;
     const char* pick = nullptr;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--bench-only") only_bench = run_bench = true;
         else if (a == "--bench") run_bench = true;
+        else if (a == "--bench-a3b") only_bench = run_bench = bench_a3b_on = true;
         else if (a == "--pair-only") pair_only = true;          // only the dense_tc_pair checks
+        else if (a == "--i8-quick") i8_quick = true;
         else if (a == "--bench-pair") bench_pair_on = true;
         else if (a == "--bench-warm") warm = true;
         else if (a == "--bench-cases" && i + 1 < argc) pick = argv[++i];
         else {
-            std::printf("usage: dense_tc_parity [--bench | --bench-only] [--bench-cases NAMES] [--bench-warm] "
-                        "[--bench-pair] [--pair-only]\n");
+            std::printf("usage: dense_tc_parity [--bench | --bench-only | --bench-a3b] [--bench-cases NAMES] [--bench-warm] "
+                        "[--bench-pair] [--pair-only] [--i8-quick]\n");
             return 2;
         }
     }
     bool ok = true;
     if (!only_bench) {
-        if (!pair_only)
+        if (i8_quick) {
             for (const Case& c : CASES)
-                if (c.type != 21 || c.n_in % 2048 == 0) ok = parity(c, s) && ok;
-        const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
-                                {20, 17}, {25, 26}, {25, 4}, {0, 26}, {36, 37}};
-        for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
-        ok = swiglu_down_identity(512, 2048, s) && ok;
-        ok = swiglu_down_identity(1024, 4096, s) && ok;
-        for (const Case& c : CASES)
-            if (c.type == 1001) ok = i8_wide_identity(c, nullptr, s) && ok;
-        const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
-        for (const Case& c : CASES) {
-            if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
-            if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
-            if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+                if (c.type == 1001 && (c.n_out == 512 || c.n_out == 2048 || c.n_out == 8192)) ok = parity(c, s) && ok;
+            ok = pair_parity(CASES[40], CASES[41], s) && ok;
+            ok = pair_parity(CASES[38], CASES[38], s) && ok;
+        } else {
+            if (!pair_only)
+                for (const Case& c : CASES)
+                    if (c.type != 21 || c.n_in % 2048 == 0) ok = parity(c, s) && ok;
+            const int pairs[][2] = {{0, 6}, {1, 5}, {2, 4}, {3, 6}, {0, 5}, {16, 17}, {3, 17}, {20, 21}, {16, 21}, {1, 17},
+                                    {20, 17}, {25, 26}, {25, 4}, {0, 26}, {40, 41}, {38, 38}};
+            for (const auto& pr : pairs) ok = pair_parity(CASES[pr[0]], CASES[pr[1]], s) && ok;
+            ok = swiglu_down_identity(512, 2048, s) && ok;
+            ok = swiglu_down_identity(1024, 4096, s) && ok;
+            for (const Case& c : CASES)
+                if (c.type == 1001) ok = i8_wide_identity(c, nullptr, s) && ok;
+            const Case* q = nullptr; const Case* z = nullptr; const Case* kv = nullptr;
+            for (const Case& c : CASES) {
+                if (std::strcmp(c.name, "qkv I8ROW") == 0) q = &c;
+                if (std::strcmp(c.name, "z I8ROW") == 0) z = &c;
+                if (std::strcmp(c.name, "kv I8ROW") == 0) kv = &c;
+            }
+            ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
+            ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
         }
-        ok = i8_wide_identity(*q, z, s) && ok;     // the GDN qkv and z pair
-        ok = i8_wide_identity(*kv, kv, s) && ok;   // the attention k and v pair
     }
     if (run_bench) {
-        if (bench_pair_on) bench_pair(s, warm);
+        if (bench_a3b_on) bench_a3b_i8(s);
+        else if (bench_pair_on) bench_pair(s, warm);
         else bench(s, pick, warm);
     }
     std::printf("%s\n", ok ? "PASS" : "FAIL");

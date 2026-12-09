@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
 #include "basalt/log.hpp"
 
 #include <cuda_fp16.h>
@@ -57,7 +58,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     __shared__ __align__(16) int8_t codes[T][K];
     __shared__ float dsc[T][NB];
     __shared__ float part[kRowsPerCta][T][32];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tid = threadIdx.x, warp = ptx_uniform_i32(tid >> 5), lane = tid & 31;
     // blockIdx.y: the window's tile of T columns (a column's dots and sums are its own: its bits do not depend on the tile)
     x += (size_t) blockIdx.y * T * NB * kQ81B;
     const int g = blockIdx.x * kRowsPerCta + warp;
@@ -116,7 +117,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     for (int st = 0; st < C::kSteps; ++st) {
 #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const float in = __shfl_sync(0xffffffffu, acc[t], pred);
+            const float in = ptx_shfl_sync(0xffffffffu, acc[t], pred);
             if (my_step == st) {
                 float a = st == 0 ? 0.0f : in;
 #pragma unroll
@@ -127,7 +128,7 @@ __global__ void __launch_bounds__(kRowsPerCta * 32) dense_sk_kernel(const uint8_
     }
 #pragma unroll
     for (int t = 0; t < T; ++t) part[warp][t][lane] = acc[t];
-    __syncwarp();
+    ptx_syncwarp();
     if (lane < T) {   // the logical warps' sums: h = w(0, h) + w(1, h) + .., then (h0 + h1) + (h2 + h3)
         const float* pw = part[warp][lane];
         float h[4];
@@ -361,31 +362,63 @@ void launch_sk(int tiles, const void* w0, float* y0, int n0, const void* w1, flo
                s, (const uint8_t*) w0, y0, n0, (const uint8_t*) w1, y1, n1, (const uint8_t*) x);
 }
 
+int device_sms() {
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    static std::atomic<int> cached[16];
+    if (dev >= 0 && dev < 16) {
+        const int c = cached[dev].load(std::memory_order_relaxed);
+        if (c > 0) return c;
+    }
+    int sms = 80;
+    (void) cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    if (dev >= 0 && dev < 16 && sms > 0) cached[dev].store(sms, std::memory_order_relaxed);
+    return sms > 0 ? sms : 80;
+}
+
 // tiles of eight columns in one launch, then the last tile of fewer (its own launch)
 template <int CH>
 void launch_ch(int ncols, const void* w0, float* y0, int n0, const void* w1, float* y1, int n1, const void* x, cudaStream_t s) {
     constexpr int NB = Chain<CH>::NB;
-    // the tensor-core form past eight columns, the same bits; a projection of few rows keeps the tiles of eight up to 32
-    // columns (its weights read in more CTAs).  The tile shapes are the fastest measured on the RTX 5090 at each width.
     const int rows = n0 + n1;
+    const int sms = device_sms();
     const bool by128 = n0 % 128 == 0 && n1 % 128 == 0;
+    const bool by64 = n0 % 64 == 0 && n1 % 64 == 0;
     const bool by32 = n0 % 32 == 0 && n1 % 32 == 0;
-    // On sm_89 (AD103), T=6..8 verify windows (spec=8) previously missed dense_sk_mma_kernel because kMmaWideFrom == 8,
-    // leaving 100% of dense_i8 verify projections on SIMT __dp4a with 40-45% MIO-throttle stalls.
-    // A bit-exact BN=8 tensor-core tile (BM=32, WN=1, ST=4) saturates 80 SMs for rows >= 2048 (-5.7% sm__cycles, 88.2% DRAM BW).
-    if (ncols >= 6 && ncols <= 8 && ((uintptr_t) x & 15) == 0 && by32 && rows >= 2048) {
-        launch_mma<CH, 32, 8, 2, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+    const bool by16 = n0 % 16 == 0 && n1 % 16 == 0;
+    const bool x16 = ((uintptr_t) x & 15) == 0;
+    if (ncols >= 3 && ncols <= 8 && x16) {
+        if (rows >= 2048 && by32) {
+            launch_mma<CH, 32, 8, 2, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            return;
+        }
+        if (ncols >= 6 && rows >= 1024 && by16) {
+            launch_mma<CH, 16, 32, 1, 4, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            return;
+        }
+    }
+    if (ncols > kMmaWideFrom && ncols <= 16 && x16 && by16 && rows >= 512) {
+        if (rows < 2048) launch_mma<CH, 16, 32, 1, 4, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        else if (rows < 32 * sms || !by32) launch_mma<CH, 16, 16, 1, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        else if (by128 && rows / 128 <= sms && rows / 128 >= (sms * 3) / 4) launch_mma<CH, 64, 16, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        else launch_mma<CH, 32, 16, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         return;
     }
-    if (ncols > kMmaWideFrom && ((uintptr_t) x & 15) == 0 && by32 && (rows >= 2048 || ncols > 32)) {
+    if (ncols > 16 && ncols <= 32 && x16 && by16 && rows >= 512) {
+        const bool fit_1wave_128 = by128 && (sms >= 128 || (rows / 128 <= sms && rows / 128 >= (sms * 3) / 4));
+        if (rows >= 4096 && fit_1wave_128) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        else if ((rows < 2048) || (rows < 32 * sms && ncols <= 24) || !by32) launch_mma<CH, 16, 32, 1, 4, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        else launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+        return;
+    }
+    if (ncols > 32 && x16 && by32) {
         if (rows >= 4096 && by128) {
-            if (ncols <= 32) launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-            else launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
+            launch_mma<CH, 128, 64, 4, 2, 2>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         } else if (ncols <= 128) {
             launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         } else if (rows >= 2048 && by128) {
             launch_mma<CH, 128, 32, 4, 1, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
-        } else if (n0 % 64 == 0 && n1 % 64 == 0) {
+        } else if (by64) {
             launch_mma<CH, 64, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);
         } else {
             launch_mma<CH, 32, 32, 2, 2, 4>(ncols, w0, y0, n0, w1, y1, n1, x, s);

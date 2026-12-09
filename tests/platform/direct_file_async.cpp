@@ -1,13 +1,17 @@
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/mapped_file.hpp"
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -16,10 +20,12 @@
 #if defined(_WIN32)
 #include "basalt/platform/win.hpp"
 #else
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 using basalt::platform::DirectFile;
 using basalt::platform::Completion;
+using basalt::platform::IoVec;
 
 static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
 struct FileCloser { void operator()(std::FILE* f) const { std::fclose(f); } };
@@ -449,6 +455,309 @@ static void test_buffered_fallback_on_tmpfs() {
 }
 #endif
 
+// ----------------------------------------------------------------------------------- vectored writes and reads
+
+/// The bytes a test expects at file page `page`: a fill that differs per page and per `seed`, with the page number
+/// in front so a page that landed at the wrong offset cannot pass for the right one.
+static void fill_page(char* dst, uint64_t page, unsigned seed) {
+    const uint32_t size = DirectFile::alignment();
+    std::memset(dst, (int) (1 + (page * 37 + seed) % 251), size);
+    std::memcpy(dst, &page, sizeof page);
+    std::memcpy(dst + sizeof page, &seed, sizeof seed);
+}
+
+static bool page_is(const char* src, uint64_t page, unsigned seed) {
+    std::vector<char> want(DirectFile::alignment());
+    fill_page(want.data(), page, seed);
+    return std::memcmp(src, want.data(), want.size()) == 0;
+}
+
+/// Wait until `n` completions (wakes aside) have arrived.
+static std::vector<Completion> collect(DirectFile& f, size_t n, const char* what) {
+    std::vector<Completion> got;
+    while (got.size() < n) {
+        Completion c[16];
+        const int k = f.wait(c, 16, 5000);
+        check(k > 0, what);
+        for (int i = 0; i < k; ++i)
+            if (c[i].tag != DirectFile::WAKE_TAG) got.push_back(c[i]);
+    }
+    return got;
+}
+
+/// The iovecs of one request: `n` buffers of 1..3 pages that are not contiguous in memory and appear in reverse
+/// memory order, so a backend that treated the list as one buffer or lost its order writes the wrong pages.
+struct Scatter {
+    std::vector<basalt::platform::IoVec> iov;
+    std::vector<uint64_t> first_page;   // file page of the start of each iovec, relative to the request
+    uint64_t pages = 0;
+};
+
+static Scatter make_scatter(char* arena, size_t arena_pages, size_t n, bool one_page_each) {
+    const uint32_t page = DirectFile::alignment();
+    Scatter s;
+    std::vector<size_t> lens(n);
+    size_t need = 0;
+    for (size_t k = 0; k < n; ++k) {
+        lens[k] = one_page_each ? 1 : 1 + k % 3;
+        need += lens[k] + 1;   // a page of gap after each buffer
+    }
+    check(need <= arena_pages, "scatter arena too small");
+    // memory: buffer k sits at a descending address; file: buffer k follows buffer k-1
+    size_t mem = need;
+    for (size_t k = 0; k < n; ++k) {
+        mem -= lens[k] + 1;
+        s.iov.push_back({arena + mem * page, lens[k] * page});
+        s.first_page.push_back(s.pages);
+        s.pages += lens[k];
+    }
+    return s;
+}
+
+/// Writes with 1, 5 and 64 iovecs at their own file ranges, read back by vectored reads split another way and by
+/// a plain read-only open; sizes, counters and write timing follow the requests.
+static void test_vectored_roundtrip() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    const size_t arena_pages = 512;
+    Fixture fx(1, 0);   // only for the name and the cleanup; the rw open recreates the file
+    std::remove(fx.name.c_str());
+    char* src = static_cast<char*>(DirectFile::alloc_aligned(arena_pages * page));
+    char* dst = static_cast<char*>(DirectFile::alloc_aligned(arena_pages * page));
+    struct Free { char* a; char* b; ~Free() { DirectFile::free_aligned(a); DirectFile::free_aligned(b); } } free_{src, dst};
+    check(src != nullptr && dst != nullptr, "vectored buffer allocation");
+
+    DirectFile f;
+    std::string error;
+    check(!f.open_rw(fx.name, error, 8, false) && !f.is_open(), "open_rw of a missing file without create accepted");
+    check(!f.open_rw(fx.name, error, 257, true) && !f.is_open(), "excessive qd accepted");
+    call_ok(f.open_rw(fx.name, error, 8, true), error, "open_rw with create");
+    check(f.is_open() && f.writable() && f.size() == 0, "a new rw file is not open, writable and empty");
+    std::cout << "direct_file_async: rw open bypasses_cache=" << f.bypasses_cache()
+              << " kernel_aio=" << f.uses_kernel_aio() << "\n";
+
+    const size_t counts[] = {1, 5, 64};
+    const uint64_t bases[] = {0, 8, 32};   // file page of each request
+    uint64_t written = 0, read = 0, end = 0;
+    for (int r = 0; r < 3; ++r) {
+        const unsigned seed = 10 + r;
+        Scatter w = make_scatter(src, arena_pages, counts[r], false);
+        for (size_t k = 0; k < w.iov.size(); ++k)
+            for (size_t j = 0; j < w.iov[k].len / page; ++j)
+                fill_page(static_cast<char*>(w.iov[k].base) + j * page, bases[r] + w.first_page[k] + j, seed);
+        call_ok(f.submit_writev(w.iov.data(), w.iov.size(), bases[r] * page, 100 + r, error), error, "submit_writev");
+        w.iov.clear();   // the array may go away once submit returns
+        const Completion c = collect(f, 1, "writev completion timed out")[0];
+        check(c.tag == (uint64_t) (100 + r) && c.ok && c.error == 0 && c.bytes == w.pages * page,
+              "writev completion is wrong");
+        written += w.pages * page;
+        end = std::max<uint64_t>(end, (bases[r] + w.pages) * page);
+        check(f.size() == end, "size did not follow the writes");
+
+        // read back with one page per iovec, in another memory layout
+        Scatter rd = make_scatter(dst, arena_pages, (size_t) w.pages, true);
+        std::memset(dst, 0, arena_pages * page);
+        call_ok(f.submit_readv(rd.iov.data(), rd.iov.size(), bases[r] * page, 200 + r, error), error, "submit_readv");
+        const Completion rc = collect(f, 1, "readv completion timed out")[0];
+        check(rc.tag == (uint64_t) (200 + r) && rc.ok && rc.bytes == w.pages * page, "readv completion is wrong");
+        read += w.pages * page;
+        for (size_t k = 0; k < rd.iov.size(); ++k)
+            check(page_is(static_cast<char*>(rd.iov[k].base), bases[r] + rd.first_page[k], seed), "readv data mismatch");
+    }
+    check(f.bytes_written() == written && f.bytes_read() == read, "byte counters do not match the requests");
+    const WriteTiming t = f.write_timing();
+    check(t.samples == 3 && t.window == 3 && t.submit_median_us >= 0 && t.complete_median_us > 0,
+          "write timing did not count the writes");
+    check(f.submit_latency_us() == t.submit_median_us, "submit_latency_us is not the median");
+    call_ok(f.sync(error), error, "sync");
+    f.close();   // Windows shares the rw handle for reading only, so the reader below needs it closed
+    check(!f.is_open() && !f.writable(), "close left the rw file open");
+
+    // the plain read path of another open sees the same bytes
+    DirectFile ro;
+    call_ok(ro.open(fx.name, error, 2), error, "read-only open of the written file");
+    check(ro.size() == end && !ro.writable(), "read-only open size or mode");
+    std::string why;
+    basalt::platform::IoVec one{dst, page};
+    check(!ro.submit_writev(&one, 1, 0, 1, why) && !why.empty(), "a read-only open accepted a write");
+    check(!ro.sync(why), "a read-only open accepted sync");
+    call_ok(ro.submit(40 * page, dst, page, 7, error), error, "plain read of a written page");
+    const Completion pc = collect(ro, 1, "plain read timed out")[0];
+    check(pc.ok && pc.bytes == page && page_is(dst, 40, 12), "plain read of a written page differs");
+    check(ro.bytes_read() == page && ro.bytes_written() == 0, "read-only counters");
+    ro.close();
+    // reopen without create: the file keeps its size and data, and the counters start over
+    call_ok(f.open_rw(fx.name, error, 0, false), error, "reopen rw");
+    check(f.size() == end && f.bytes_written() == 0 && f.bytes_read() == 0 && f.write_timing().samples == 0,
+          "reopen did not start fresh");
+    f.close();
+}
+
+/// Requests that break the alignment contract are refused with a message and queue nothing.
+static void test_vectored_contract() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(4, 'q');
+    DirectFile f;
+    std::string error;
+    IoVec good{fx.at(0), page};
+    check(!f.submit_writev(&good, 1, 0, 1, error) && !error.empty(), "a closed file accepted a write");
+    call_ok(f.open_rw(fx.name, error, 4), error, "open_rw");
+    struct Case { IoVec v; size_t n; uint64_t offset; const char* what; };
+    const Case cases[] = {
+        {{fx.at(0), page}, 1, 1, "unaligned offset"},
+        {{fx.at(0), page}, 1, 512, "sector- but not page-aligned offset"},
+        {{fx.at(0) + 8, page}, 1, 0, "unaligned address"},
+        {{fx.at(0), 100}, 1, 0, "unaligned length"},
+        {{fx.at(0), 0}, 1, 0, "empty iovec"},
+        {{nullptr, page}, 1, 0, "null buffer"},
+        {{fx.at(0), page}, 0, 0, "no iovecs"},
+        {{fx.at(0), page}, DirectFile::max_iovecs() + 1, 0, "too many iovecs"},
+    };
+    std::vector<IoVec> many(DirectFile::max_iovecs() + 1);
+    for (const Case& c : cases) {
+        for (IoVec& v : many) v = c.v;
+        for (bool write : {true, false}) {
+            error.clear();
+            const bool queued = write ? f.submit_writev(many.data(), c.n, c.offset, 1, error)
+                                      : f.submit_readv(many.data(), c.n, c.offset, 1, error);
+            if (queued || error.empty()) throw std::runtime_error(std::string("accepted: ") + c.what);
+        }
+    }
+    check(!f.submit_writev(nullptr, 1, 0, 1, error), "a null iovec array was accepted");
+    Completion c;
+    check(f.wait(&c, 1, 50) == 0, "a refused request produced a completion");
+    check(f.bytes_written() == 0 && f.write_timing().samples == 0, "a refused request was counted");
+    f.close();
+}
+
+/// Reads stop at end of file; a write cut short by a file size limit is continued and fails with what reached the
+/// file (Linux, where RLIMIT_FSIZE makes the kernel return a short count).
+static void test_vectored_eof_and_short_write() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    Fixture fx(1, 0);
+    std::remove(fx.name.c_str());
+    char* buf = static_cast<char*>(DirectFile::alloc_aligned(16 * page));
+    struct Free { char* p; ~Free() { DirectFile::free_aligned(p); } } free_{buf};
+    check(buf != nullptr, "eof buffer allocation");
+    DirectFile f;
+    std::string error;
+    call_ok(f.open_rw(fx.name, error, 2, true), error, "open_rw");
+    for (uint64_t i = 0; i < 5; ++i) fill_page(buf + i * page, i, 3);
+    IoVec w[2] = {{buf, 2 * (size_t) page}, {buf + 2 * page, 3 * (size_t) page}};
+    call_ok(f.submit_writev(w, 2, 0, 1, error), error, "writev of five pages");
+    Completion c = collect(f, 1, "writev timed out")[0];
+    check(c.ok && c.bytes == 5 * page && f.size() == 5 * page, "five-page write");
+
+    // four pages from page 3: two exist; from page 5 and page 9: none
+    std::memset(buf, 0, 16 * page);
+    IoVec r[4] = {{buf, page}, {buf + 1 * page, page}, {buf + 2 * page, page}, {buf + 3 * page, page}};
+    call_ok(f.submit_readv(r, 4, 3 * page, 2, error), error, "readv across the end");
+    c = collect(f, 1, "readv across the end timed out")[0];
+    check(c.ok && c.bytes == 2 * page && page_is(buf, 3, 3) && page_is(buf + page, 4, 3), "readv across the end");
+    for (uint64_t at : {5u, 9u}) {
+        call_ok(f.submit_readv(r, 4, at * page, 3, error), error, "readv past the end");
+        c = collect(f, 1, "readv past the end timed out")[0];
+        check(c.ok && c.bytes == 0, "readv past the end returned bytes");
+    }
+#if !defined(_WIN32)
+    // A limit of 7 pages and a write of pages 5..8: the kernel takes two pages, the rest fails with EFBIG.
+    std::signal(SIGXFSZ, SIG_IGN);
+    rlimit old{};
+    check(getrlimit(RLIMIT_FSIZE, &old) == 0, "getrlimit");
+    if (old.rlim_max == RLIM_INFINITY || old.rlim_max >= 7 * page) {
+        for (uint64_t i = 0; i < 4; ++i) fill_page(buf + i * page, 5 + i, 4);
+        IoVec sw{buf, 4 * (size_t) page};
+        rlimit lim = old;
+        lim.rlim_cur = 7 * page;
+        check(setrlimit(RLIMIT_FSIZE, &lim) == 0, "setrlimit");
+        const bool queued = f.submit_writev(&sw, 1, 5 * page, 4, error);
+        std::vector<Completion> got;
+        if (queued) got = collect(f, 1, "short write timed out");
+        check(setrlimit(RLIMIT_FSIZE, &old) == 0, "restore rlimit");
+        call_ok(queued, error, "submit short write");
+        c = got[0];
+        check(!c.ok && c.error == EFBIG && c.bytes == 2 * page, "a short write did not fail with the bytes written");
+        check(f.size() == 7 * page, "the size does not include the part of the failed write that was taken");
+        std::memset(buf, 0, 4 * page);
+        IoVec rr{buf, 2 * (size_t) page};
+        call_ok(f.submit_readv(&rr, 1, 5 * page, 5, error), error, "read the short write back");
+        c = collect(f, 1, "read of the short write timed out")[0];
+        check(c.ok && c.bytes == 2 * page && page_is(buf, 5, 4) && page_is(buf + page, 6, 4),
+              "the part of the short write that was taken is not in the file");
+        check(f.bytes_written() == 7 * page, "bytes_written does not count the part of the short write");
+        std::cout << "direct_file_async: short write continued and failed with EFBIG after 2 pages\n";
+    }
+    std::signal(SIGXFSZ, SIG_DFL);
+#endif
+    f.close();
+}
+
+/// Several threads in `wait` at once: every completion of many writes and reads reaches exactly one of them.
+static void test_vectored_multithread_wait() {
+    using namespace basalt::platform;
+    const uint32_t page = DirectFile::alignment();
+    const unsigned requests = 96, waiters = 4;
+    Fixture fx(1, 0);
+    std::remove(fx.name.c_str());
+    char* buf = static_cast<char*>(DirectFile::alloc_aligned((size_t) requests * 2 * page));
+    struct Free { char* p; ~Free() { DirectFile::free_aligned(p); } } free_{buf};
+    check(buf != nullptr, "multithread buffer allocation");
+    DirectFile f;
+    std::string error;
+    call_ok(f.open_rw(fx.name, error, 16, true), error, "open_rw");
+    for (bool write : {true, false}) {
+        if (write) {
+            for (uint64_t i = 0; i < 2ull * requests; ++i) fill_page(buf + i * page, i, 9);
+        } else {
+            std::memset(buf, 0, (size_t) requests * 2 * page);
+        }
+        std::mutex mu;
+        std::vector<int> seen(requests, 0);
+        std::atomic<unsigned> received{0}, failed{0};
+        std::vector<std::thread> threads;
+        for (unsigned t = 0; t < waiters; ++t) threads.emplace_back([&] {
+            while (received.load() < requests) {
+                Completion c[3];   // a small max leaves completions behind for the other waiters
+                const int n = f.wait(c, 3, 50);
+                for (int i = 0; i < n; ++i) {
+                    if (c[i].tag >= requests || !c[i].ok || c[i].bytes != 2 * page) { ++failed; continue; }
+                    std::lock_guard<std::mutex> lk(mu);
+                    ++seen[c[i].tag];
+                    ++received;
+                }
+            }
+        });
+        for (unsigned i = 0; i < requests; ++i) {
+            // request i: file pages 2i and 2i+1, from buffer pages 2i+1 and 2i (swapped)
+            IoVec v[2] = {{buf + (2 * i + 1) * (size_t) page, page}, {buf + 2 * i * (size_t) page, page}};
+            const bool ok = write ? f.submit_writev(v, 2, 2ull * i * page, i, error)
+                                  : f.submit_readv(v, 2, 2ull * i * page, i, error);
+            if (!ok) { ++failed; ++received; }
+        }
+        const auto start = std::chrono::steady_clock::now();
+        while (received.load() < requests && std::chrono::steady_clock::now() - start < std::chrono::seconds(20))
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const bool finished = received.load() >= requests;
+        if (!finished) received = requests;   // let the waiters leave before reporting the failure
+        for (auto& t : threads) t.join();
+        check(finished, "multithread wait did not receive every completion");
+        check(failed.load() == 0, "a multithread request failed or completed wrongly");
+        for (unsigned i = 0; i < requests; ++i) check(seen[i] == 1, "a completion reached no waiter or two");
+        if (!write)
+            for (unsigned i = 0; i < requests; ++i)
+                // file page 2i holds buffer page 2i+1 and back, so the read restores the buffer as it was written
+                check(page_is(buf + (2 * i + 1) * (size_t) page, 2 * i + 1, 9) &&
+                      page_is(buf + 2 * i * (size_t) page, 2 * i, 9), "multithread readv data mismatch");
+    }
+    check(f.bytes_written() == 2ull * requests * page && f.bytes_read() == 2ull * requests * page,
+          "multithread byte counters");
+    Completion extra;
+    check(f.wait(&extra, 1, 0) == 0, "extra completion after the multithread run");
+    f.close();
+}
+
 int main() {
     const std::string name = temp_path();
     void* memory = DirectFile::alloc_aligned(4096 * 18);
@@ -463,6 +772,11 @@ int main() {
         DirectFile f;
         std::string error;
         call_ok(f.open(name, error), error, "open");
+        const char* no_aio = std::getenv("BASALT_DIRECTFILE_NO_AIO");
+        const bool want_pool = no_aio != nullptr && std::string(no_aio) == "1";
+        check(!want_pool || !f.uses_kernel_aio(), "BASALT_DIRECTFILE_NO_AIO=1 left kernel AIO on");
+        std::cout << "direct_file_async: backend " << (f.uses_kernel_aio() ? "kernel AIO" : "issuing threads")
+                  << (want_pool ? " (BASALT_DIRECTFILE_NO_AIO=1)" : "") << "\n";
         check(!f.submit(1, memory, 4096, 0, error), "unaligned request accepted");
         for (unsigned i = 0; i < 17; ++i)
             call_ok(f.submit(i * 4096, static_cast<char*>(memory) + i * 4096, 4096, i, error), error, "submit");
@@ -491,6 +805,12 @@ int main() {
         f.close();
         test_bounded_opens();
         test_mapped_elsewhere();
+        test_vectored_roundtrip();
+        test_vectored_contract();
+        test_vectored_eof_and_short_write();
+        test_vectored_multithread_wait();
+        std::cout << "direct_file_async: passed vectored writes/reads (1/5/64 iovecs), contract, EOF, short write, "
+                     "multithread wait, counters\n";
 #if defined(_WIN32)
         test_unbuffered_descriptor();
         test_close_with_reads_in_flight();

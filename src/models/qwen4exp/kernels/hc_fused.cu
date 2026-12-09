@@ -3254,7 +3254,12 @@ __global__ void hold_sms_kernel(volatile int* go, int* started) {
 }
 }  // namespace
 void hc_test_hold_sms(int k, int* go, int* started, void* stream) {
-    constexpr int bytes = 64 * 1024;
+    int dev = 0, optin = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    cudaFuncAttributes attr{};
+    cudaFuncGetAttributes(&attr, hold_sms_kernel);
+    const int bytes = optin > (int) attr.sharedSizeBytes ? optin - (int) attr.sharedSizeBytes : 64 * 1024;
     cudaFuncSetAttribute(hold_sms_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     hold_sms_kernel<<<k, 32, bytes, (cudaStream_t) stream>>>(go, started);
 }

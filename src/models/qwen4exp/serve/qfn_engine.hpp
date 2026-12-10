@@ -622,6 +622,22 @@ private:
     size_t slot_cells_bytes(int b, int64_t positions);
     bool slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
     bool slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e);
+    // Per-slot Tier-3 NVMe clean_on_nvme extent keys [0..n_clean): invariant I3.
+    std::vector<std::vector<uint64_t>> slot_nvme_clean_{};
+    int64_t slot_nvme_extent_cells_ = 0;
+    void nvme_clean_clear(int b);
+    void nvme_clean_invalidate_from(int b, int64_t pos);
+    void nvme_clean_mark(int b, int64_t extent_cells, const std::vector<uint64_t>& ekeys);
+    bool slot_direct_arena_kv_capable(int b) const;
+    bool slot_park_direct_arena(int b, basalt::core::ConversationStore& store,
+                                const basalt::core::ConversationCheckpoint& live,
+                                const std::vector<basalt::core::ConversationCheckpoint>& checkpoints, bool cvec,
+                                bool& parked, std::string& e);
+    bool slot_restore_direct_arena(int b, basalt::core::ConversationStore& store,
+                                   const basalt::core::ConversationStore::Match& match,
+                                   basalt::core::ConversationCheckpoint& live_out,
+                                   std::vector<basalt::core::ConversationCheckpoint>& checkpoints_out, bool& cvec_out,
+                                   std::string& e);
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);

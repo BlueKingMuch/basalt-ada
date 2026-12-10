@@ -90,6 +90,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     ver.set_post_accept_hook(nullptr);
     if (!df2_flush(e)) return {Status::Error, e};
     if (r.pos == 0 && (!commit_settle(e) || !ver.wait_commit(e) || !zero_slot(b, e))) return {Status::Error, e};
+    nvme_clean_invalidate_from(b, r.pos);
     if (r.pos == 0 && solo_bound_ != nullptr && solo_bound_ != &ss) make_view(*solo_bound_, b);   // (zeroed: the view's PLE window too)
     if (bslot_ss.empty()) {   // a start without slots has no round to run these
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
@@ -333,8 +334,7 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
 }
 
 Result QfnEngine::rollback_speculative_window(int b, int64_t target_pos, int64_t target_ids_len) {
-    (void) b;
-    (void) target_pos;
+    nvme_clean_invalidate_from(b, target_pos);
     (void) target_ids_len;
     drain_auto_draft();
     std::string e;

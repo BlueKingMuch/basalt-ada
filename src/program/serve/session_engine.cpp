@@ -304,8 +304,17 @@ public:
         const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
-            if (!disk.fits(session().running_bytes() + session().cells_bytes(positions))) return;   // no copy the writer drops
             const uint64_t snapshot = session().running_bytes() + session().cells_bytes(positions);
+            if (!disk.fits(snapshot)) return;   // no copy the writer drops
+            if (disk.is_arena() && session().direct_arena_kv_capable()) {
+                std::string se;
+                if (!direct_park_active(ids, imgs, cks, cvec, se)) {
+                    basalt::log::warn("basalt serve", "conversation cache: direct spill to disk failed (%s)", se.c_str());
+                    return;
+                }
+                ++written;
+                return;
+            }
             if (!admit_parking(snapshot, floor, "disk write", ids.size(), snapshot)) return;
             basalt::core::SavedConversation image;
             std::string se;
@@ -317,14 +326,17 @@ public:
         };
         const int active = active_;
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-        if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
+        if (live_ok && !live.empty() && !slot0_cached) {
             set_active(0);
-            spill(live, live_imgs, checks, cvec_cached);
+            const bool exact = at_exit && disk.is_arena() && session().direct_arena_kv_capable();
+            if (!disk_has(live, live_imgs, checks, cvec_cached, exact)) spill(live, live_imgs, checks, cvec_cached);
         }
         for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
             BSlot& sl = bs[(size_t) b];
-            if (!sl.cached || sl.active || sl.partial || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+            if (!sl.cached || sl.active || sl.partial) continue;
             set_active(b);
+            const bool exact = at_exit && disk.is_arena() && session().direct_arena_kv_capable();
+            if (disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec, exact)) continue;
             spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
         }
         set_active(active);
@@ -381,9 +393,31 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20,
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
+        const bool direct_arena = disk.is_arena() && session().direct_arena_kv_capable();
         const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
-        const bool on_disk = keep && !to_ram && disk.enabled() && positions >= effective_disk_min_tokens() &&
-                             disk_has(ids, imgs, cks, cvec);
+        bool on_disk = keep && !to_ram && disk.enabled() && positions >= effective_disk_min_tokens() &&
+                       disk_has(ids, imgs, cks, cvec, /*exact=*/direct_arena);
+        bool parked_direct = false;
+        if (keep && !to_ram && !on_disk && direct_arena && positions >= effective_disk_min_tokens() &&
+            disk.fits(cell_est)) {
+            std::vector<ConvCheckpoint> park_cks = cks;
+            if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+                merge_prefix_checkpoints(
+                    solo_checks(), park_cks, ids, imgs,
+                    [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                    [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                        return basalt::core::conversation_ids_equal(a, n_ids, d);
+                    });
+            }
+            std::string de;
+            if (direct_park_active(ids, imgs, park_cks, cvec, de)) {
+                on_disk = true;
+                parked_direct = true;
+            } else {
+                basalt::log::warn("basalt serve", "%s's idle conversation direct park to disk skipped (%s)",
+                                  who.c_str(), de.c_str());
+            }
+        }
         if (!to_ram && !on_disk && keep) {
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
             const double since = b >= 0 ? bs[(size_t) b].idle_busy : solo_idle_busy;
@@ -440,6 +474,7 @@ public:
         char where[64];
         if (!has_conv) std::snprintf(where, sizeof where, "uncached");
         else if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (parked_direct) std::snprintf(where, sizeof where, "direct-parked to disk (kv_ssd)");
         else if (on_disk) std::snprintf(where, sizeof where, "kept on disk only");
         else std::snprintf(where, sizeof where, "dropped, below the %d token minimum", o.conversation_cache_min_tokens);
         basalt::log::info("basalt serve", "%s's idle conversation, %lld tokens, %s in %.0f ms: %lld KV cells back",
@@ -545,6 +580,40 @@ public:
         if (!out.empty()) out[0].kv_bytes = kv;
         return out;
     }
+    /// Zero-copy Tier-2 -> Tier-3 park directly from the active session's host KV buffers into KvSsdArena.
+    bool direct_park_active(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
+        const int64_t positions = (int64_t) ids.size();
+        if (positions <= 0) return false;
+        ConvCheckpoint live_ck;
+        live_ck.ids = ids;
+        live_ck.imgs = imgs;
+        state_refused = false;
+        size_t deepest_kept = 0;
+        for (const ConvCheckpoint& c : cks) {
+            if (c.source == ConvCheckpoint::kRoot || c.source == ConvCheckpoint::kTurnEnd)
+                deepest_kept = std::max(deepest_kept, c.ids.size());
+        }
+        const bool skip_live_state =
+            deepest_kept >= 2 && deepest_kept <= ids.size() && (ids.size() - deepest_kept) <= 4096u;
+        if (!skip_live_state) {
+            const basalt::model::Result sr = save_running_now(live_ck.state_a, positions);
+            if (!sr.ok()) {
+                state_refused = true;
+                e = sr.message;
+                return false;
+            }
+        }
+        bool parked = false;
+        const basalt::model::Result pr = session().park_direct_arena(disk, live_ck, cks, cvec, parked);
+        if (!pr.ok()) {
+            if (pr.status == basalt::model::Status::NotImplemented) state_refused = true;
+            e = pr.message;
+            return false;
+        }
+        if (parked) report_kv_ssd(false);
+        return parked;
+    }
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(basalt::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
                  const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
@@ -569,7 +638,9 @@ public:
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
         int64_t deepest = 0;
         for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
+        const bool direct_arena = disk.is_arena() && session().direct_arena_kv_capable();
+        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) &&
+                                !disk_has(live, live_imgs, checks, cvec_cached, /*exact=*/direct_arena);
         bool to_disk = !conversations->enabled();
         if (to_disk && !disk_wants) return true;
         if (!to_disk)
@@ -583,6 +654,19 @@ public:
         const bool ram_room = !to_disk && conversations->make_room(estimate, held);
         if (!to_disk && !ram_room && disk_wants) to_disk = true;
         if (to_disk && !disk.fits(estimate)) return true;   // a full disk: no copy off the card that the writer drops
+        if (to_disk && direct_arena) {
+            const auto t0 = Clock::now();
+            std::string de;
+            if (!direct_park_active(live, live_imgs, checks, cvec_cached, de)) {
+                if (state_refused) note_state_refused("parking a conversation", de);
+                else basalt::log::warn("basalt serve", "conversation cache: direct park to disk skipped (%s)", de.c_str());
+                return true;
+            }
+            basalt::log::info("basalt serve", "conversation cache: direct-parked %zu tokens to disk (kv_ssd) in %.1f ms",
+                              live.size(), std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+            report_conversations();
+            return true;
+        }
         if (to_disk ? disk.queued_bytes() + estimate > kDiskQueueCap : !ram_room) return true;
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0);
         if (!admit_parking(estimate, floor, "parking", live.size(), estimate)) return true;
@@ -797,7 +881,9 @@ public:
         const uint64_t floor = std::max({(uint64_t) o.conversation_cache_min_free_mib << 20, disk.enabled() ? disk_floor : 0,
                                          basalt::platform::ram_reserve()});
         const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
-        bool to_ram = keep && capture_admit_shedding(est, floor);
+        const bool direct_arena = disk.is_arena() && session().direct_arena_kv_capable();
+        const bool prefer_direct_disk = direct_arena && !conversations->enabled() && tokens >= effective_disk_min_tokens();
+        bool to_ram = keep && !prefer_direct_disk && capture_admit_shedding(est, floor);
         size_t bytes = 0;
         if (to_ram) {
             basalt::core::SavedConversation image;
@@ -821,7 +907,27 @@ public:
                 to_ram = false;
             }
         }
-        const bool on_disk = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec);
+        bool on_disk = !to_ram && keep && disk.enabled() && disk_has(ids, imgs, cks, cvec, /*exact=*/direct_arena);
+        bool parked_direct = false;
+        if (!to_ram && !on_disk && keep && direct_arena && tokens >= effective_disk_min_tokens() && disk.fits(est)) {
+            std::vector<ConvCheckpoint> park_cks = cks;
+            if (b == 0 && slot0_solo() && solo_cvec() == cvec) {
+                merge_prefix_checkpoints(
+                    solo_checks(), park_cks, ids, imgs,
+                    [this](const std::vector<ImgKey>& m, int64_t l) { return imgs_below(m, l); },
+                    [](const int32_t* a, size_t n_ids, const int32_t* d) {
+                        return basalt::core::conversation_ids_equal(a, n_ids, d);
+                    });
+            }
+            std::string de;
+            if (direct_park_active(ids, imgs, park_cks, cvec, de)) {
+                on_disk = true;
+                parked_direct = true;
+            } else {
+                basalt::log::warn("basalt serve", "KV pool: %s's idle conversation direct park to disk skipped (%s)",
+                                  who.c_str(), de.c_str());
+            }
+        }
         if (yield && keep && !to_ram && !on_disk) {
             set_active(active);
             double& noted = b >= 0 ? bs[(size_t) b].park_noted : solo_park_noted;
@@ -843,6 +949,7 @@ public:
         if (b == 0 && slot0_solo()) clear_solo_book();
         char where[64];
         if (to_ram) std::snprintf(where, sizeof where, "to RAM (%.0f MiB)", (double) bytes / 1048576.0);
+        else if (parked_direct) std::snprintf(where, sizeof where, "direct-parked to disk (kv_ssd)");
         else std::snprintf(where, sizeof where, "%s", on_disk ? "kept on disk only" : keep ? "dropped (RAM below its floor)" : "dropped (below the token minimum)");
         basalt::log::info("basalt serve", "KV pool: %s's idle conversation of %lld tokens left VRAM %s in %.0f ms; %s", who.c_str(),
                           (long long) tokens, where, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
@@ -1301,7 +1408,8 @@ private:
     }
     Flow decode() override { return decode_loop(*this); }
     Flow make_room() override {
-        const int64_t kv_need = std::max<int64_t>(n, incoming ? (int64_t) incoming->live.ids.size() : 0);
+        const int64_t kv_need = std::max<int64_t>(
+            {n, incoming ? (int64_t) incoming->live.ids.size() : 0, direct_disk ? on_disk.tokens : 0});
         runtime_.park_keep = slot_source;
         rt_.park_idle_for(rt_.active_slot(), kv_need);
         return Flow::proceed;
@@ -1362,6 +1470,31 @@ private:
             from_live = false;
         }
         return Flow::proceed;
+    }
+    bool can_direct_arena_restore() const override { return rt_.session().direct_arena_kv_capable(); }
+    bool restore_direct_disk(const basalt::core::ConversationStore::Match& m) override {
+        ConvCheckpoint live_ck;
+        std::vector<ConvCheckpoint> cks;
+        bool cvec_out = true;
+        basalt::model::Result r = rt_.session().restore_direct_arena(runtime_.disk, m, live_ck, cks, cvec_out);
+        const int64_t positions = (int64_t) live_ck.ids.size();
+        if (r.ok()) r = rt_.restore_running_from(live_ck.state_a, positions);
+        if (r.ok()) r = rt_.session().set_history(live_ck.ids.data(), positions);
+        if (!r.ok()) {
+            basalt::log::warn("basalt serve",
+                              "conversation cache: direct-restoring %lld tokens from disk (kv_ssd) failed (%s); "
+                              "reading the prompt from the start",
+                              (long long) m.tokens, r.message.c_str());
+            return false;
+        }
+        runtime_.conversations->limit_reuse(0);
+        runtime_.live = std::move(live_ck.ids);
+        runtime_.live_imgs = std::move(live_ck.imgs);
+        runtime_.checks = std::move(cks);
+        runtime_.cvec_cached = cvec_out;
+        resume = positions;
+        from_live = true;
+        return true;
     }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }

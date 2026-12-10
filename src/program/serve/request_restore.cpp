@@ -308,7 +308,8 @@ Flow Request::restore() {
             basalt::core::progress_at("request");
         }
     }
-    if (from_disk) {
+    direct_disk = from_disk && runtime_.disk.is_arena() && can_direct_arena_restore();
+    if (from_disk && !direct_disk) {
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);
         const auto t0 = Clock::now();
@@ -354,10 +355,13 @@ Flow Request::restore() {
                 in_live = again.live;
             }
         }
+    } else if (direct_disk) {
+        in_tokens = on_disk.tokens;
+        in_live = true;
     }
-    if (incoming) slot_source = -1;
+    if (incoming || direct_disk) slot_source = -1;
     // a read that gave way in this slot, the same request again: on with it as if it had not stopped
-    if (own_partial && from_live && !incoming && slot_source < 0) {
+    if (own_partial && from_live && !incoming && !direct_disk && slot_source < 0) {
         resumed_partial = true;
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
@@ -369,8 +373,8 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     // slot_ck stays valid: the ckd_finish at the read's start drained every save, none starts before here, a failed one leaves every chain
-    if ((!from_live || incoming || slot_source >= 0) &&
-        !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
+    if ((!from_live || incoming || direct_disk || slot_source >= 0) &&
+        !runtime_.park_current(incoming ? incoming->bytes() : 0, (incoming || direct_disk || slot_source >= 0) ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
         return Flow::error;
     }
@@ -432,6 +436,22 @@ Flow Request::restore() {
     }
     runtime_.park_keep = -1;
     restore_t0 = Clock::now();
+    if (direct_disk) {
+        if (restore_direct_disk(on_disk)) {
+            const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
+            basalt::log::info("basalt serve",
+                              "conversation cache: direct-restored %lld tokens from disk (kv_ssd) in %.1f ms",
+                              (long long) resume, restore_ms);
+            runtime_.report_kv_ssd(false);
+            runtime_.report_conversations((long long) resume, restore_ms);
+        } else {
+            runtime_.live.clear();
+            runtime_.live_imgs.clear();
+            runtime_.checks.clear();
+            resume = 0;
+            from_live = false;
+        }
+    }
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;
     }

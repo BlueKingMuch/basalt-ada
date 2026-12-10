@@ -456,6 +456,30 @@ Result QfnSession::restore_cells(const std::vector<basalt::core::ConversationKv>
     return {};
 }
 
+bool QfnSession::direct_arena_kv_capable() const { return e_.slot_direct_arena_kv_capable(b_); }
+
+Result QfnSession::park_direct_arena(basalt::core::ConversationStore& store,
+                                     const basalt::core::ConversationCheckpoint& live,
+                                     const std::vector<basalt::core::ConversationCheckpoint>& checkpoints, bool cvec,
+                                     bool& parked) {
+    e_.drain_auto_draft();
+    std::string err;
+    if (!e_.slot_park_direct_arena(b_, store, live, checkpoints, cvec, parked, err)) return {Status::Error, err};
+    return {};
+}
+
+Result QfnSession::restore_direct_arena(basalt::core::ConversationStore& store,
+                                        const basalt::core::ConversationStore::Match& match,
+                                        basalt::core::ConversationCheckpoint& live_out,
+                                        std::vector<basalt::core::ConversationCheckpoint>& checkpoints_out,
+                                        bool& cvec_out) {
+    e_.drain_auto_draft();
+    std::string err;
+    if (!e_.slot_restore_direct_arena(b_, store, match, live_out, checkpoints_out, cvec_out, err))
+        return {Status::Error, err};
+    return {};
+}
+
 Result QfnSession::set_history(const int32_t* tokens, int64_t n) {
     e_.slot_set_history(b_, tokens, n);
     return {};

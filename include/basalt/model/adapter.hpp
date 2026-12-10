@@ -6,6 +6,7 @@
 #pragma once
 
 #include "basalt/core/checkpoint_regions.hpp"
+#include "basalt/core/conversation_store.hpp"
 #include "basalt/core/window_clock.hpp"
 #include "basalt/core/window_parts.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
@@ -364,6 +365,22 @@ public:
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// Whether this session supports zero-copy Tier-2 (host KV) <-> Tier-3 (KvSsdArena) direct park and resume.
+    virtual bool direct_arena_kv_capable() const { return false; }
+    /// Zero-copy Tier-2 -> Tier-3 park directly from host KV buffers into `store` (no SavedConversation copy).
+    virtual Result park_direct_arena(core::ConversationStore& store, const core::ConversationCheckpoint& live,
+                                     const std::vector<core::ConversationCheckpoint>& checkpoints, bool cvec,
+                                     bool& parked) {
+        (void) store; (void) live; (void) checkpoints; (void) cvec; parked = false;
+        return {Status::NotImplemented, "this model has no direct arena park"};
+    }
+    /// Zero-copy Tier-3 -> Tier-2 resume directly from `store` into host KV buffers (PREADV).
+    virtual Result restore_direct_arena(core::ConversationStore& store, const core::ConversationStore::Match& match,
+                                        core::ConversationCheckpoint& live_out,
+                                        std::vector<core::ConversationCheckpoint>& checkpoints_out, bool& cvec_out) {
+        (void) store; (void) match; (void) live_out; (void) checkpoints_out; (void) cvec_out;
+        return {Status::NotImplemented, "this model has no direct arena resume"};
+    }
     /// The tokens the session holds from now on, position by position (a restored conversation's).
     virtual Result set_history(const int32_t* tokens, int64_t n) { (void) tokens; (void) n; return {}; }
     /// Whether this session supports GPU-side circular penalty-history materialization, update, and rollback.

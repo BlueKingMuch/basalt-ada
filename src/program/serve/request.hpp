@@ -100,6 +100,7 @@ protected:
     bool in_live{};
     basalt::core::ConversationStore::Match on_disk{};
     bool from_disk{};
+    bool direct_disk{};
     Clock::time_point restore_t0{};
     int64_t read_from{};
 
@@ -204,6 +205,8 @@ protected:
     virtual void validate_incoming() {}
     virtual Flow make_room() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }
+    virtual bool can_direct_arena_restore() const { return false; }
+    virtual bool restore_direct_disk(const basalt::core::ConversationStore::Match&) { return false; }
     virtual void adopt_checkpoints() {}
     virtual void retain_image() {}
     virtual bool session_reset() { return true; }

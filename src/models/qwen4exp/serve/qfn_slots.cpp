@@ -3,6 +3,10 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include "qfn_session.hpp"
@@ -12,6 +16,82 @@ namespace basalt::models::qwen4exp::serve {
 
 using basalt::model::Result;
 using basalt::model::Status;
+
+namespace {
+
+bool describe_direct_qsa_layer(const basalt::core::QsaState& st, const basalt::core::ModelGeometry& g, int64_t upto,
+                               basalt::core::ConversationStore::DirectKvLayer& out, std::string& e) {
+    if (st.kv_mode != 1 || st.kv_hybrid || !st.host.present()) {
+        e = "direct arena KV requires streamed kv_mode == 1 with authoritative host pools";
+        return false;
+    }
+    const auto s = basalt::kernels::qsa_real_shapes();
+    if (upto < 0 || upto > st.max_cells || g.n_head_kv <= 0 || g.head_dim <= 0 || g.idx_key_dim <= 0) {
+        e = "direct arena KV: invalid extent or geometry";
+        return false;
+    }
+    const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
+    const int64_t pooled = upto > 0 ? upto / s.idx_block + 1 : 0;
+    const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
+
+    out = {};
+    out.format = (st.kv_k8v5 ? 5 : st.kv_fp4 ? 4 : basalt::core::qsa_kv_format(st)) + rotated;
+    out.cells = cells;
+    out.heads = g.n_head_kv;
+    out.head_dim = g.head_dim;
+    out.page_size = s.page_size;
+    out.pooled_rows = pooled;
+    out.idx_dim = g.idx_key_dim;
+    out.rate_row = (uint64_t) g.idx_key_dim * sizeof(float);
+
+    if (st.kv_k8v5) {
+        out.rate_cell[0] = (uint64_t) g.n_head_kv * (uint64_t) basalt::kernels::kv_k8v5_key_bytes_per_head(g.head_dim);
+        out.rate_cell[1] = (uint64_t) g.n_head_kv * (uint64_t) basalt::kernels::kv_k8v5_value_bytes_per_head(g.head_dim);
+        out.host_ptr[0] = st.host.k_q80;
+        out.host_ptr[1] = st.host.v_q51;
+    } else if (st.kv_q4) {
+        const uint64_t per = (uint64_t) basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim);
+        out.rate_cell[0] = (uint64_t) g.n_head_kv * per;
+        out.rate_cell[1] = (uint64_t) g.n_head_kv * per;
+        out.host_ptr[0] = st.host.k_q4;
+        out.host_ptr[1] = st.host.v_q4;
+    } else if (st.kv_int8) {
+        out.rate_cell[0] = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim;
+        out.rate_cell[1] = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim;
+        out.rate_cell[2] = (uint64_t) g.n_head_kv * (uint64_t) (g.head_dim / 64) * 2u;
+        out.rate_cell[3] = (uint64_t) g.n_head_kv * (uint64_t) (g.head_dim / 64) * 2u;
+        out.host_ptr[0] = st.host.k_q;
+        out.host_ptr[1] = st.host.v_q;
+        out.host_ptr[2] = st.host.k_scale;
+        out.host_ptr[3] = st.host.v_scale;
+    } else {
+        out.rate_cell[0] = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2u;
+        out.rate_cell[1] = (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2u;
+        out.host_ptr[0] = st.host.k_pool;
+        out.host_ptr[1] = st.host.v_pool;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (out.rate_cell[k] > 0 && out.host_ptr[k] == nullptr) {
+            e = "direct arena KV: missing authoritative host pool buffer";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool direct_qsa_backed(const basalt::core::QsaState& st, int64_t cells, int64_t pooled_rows, std::string& e) {
+    int64_t have = st.kv_arena ? st.kv_arena->cells() : st.max_cells;
+    if (st.kv_group) have = std::min(have, st.kv_group->cells());
+    if (st.host_arena) have = std::min(have, st.host_arena->cells());
+    if (have < cells || pooled_rows > st.idx_pooled_rows) {
+        e = "direct arena KV: " + std::to_string((long long) cells) + " cells needed, " +
+            std::to_string((long long) have) + " backed";
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
 
 // slot b's state on stage k of a layer split (0: the main card); a start without slots (a KV format whose windows cannot
 // batch) has one conversation: each card's own session
@@ -43,6 +123,7 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
+    nvme_clean_clear(b);
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
@@ -103,6 +184,8 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
+    if (positions <= 0) nvme_clean_clear(b);
+    else nvme_clean_invalidate_from(b, positions);
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (positions <= 0 && df_on) dflash2.zero_session(b);
@@ -266,6 +349,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
     solo_leave(e);
+    nvme_clean_invalidate_from(b, pos);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
@@ -331,6 +415,7 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
 
 bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
     solo_leave(e);
+    nvme_clean_clear(b);
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
     if (kv.size() != layers + (draft_cells() ? 1 : 0)) { e = "cells of another layout"; return false; }
@@ -355,6 +440,216 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
     return cards_idle("restoring cells", e);
 }
 
+void QfnEngine::nvme_clean_clear(int b) {
+    if (b >= 0 && (size_t) b < slot_nvme_clean_.size()) slot_nvme_clean_[(size_t) b].clear();
+}
+
+void QfnEngine::nvme_clean_invalidate_from(int b, int64_t pos) {
+    if (b < 0 || (size_t) b >= slot_nvme_clean_.size() || slot_nvme_clean_[(size_t) b].empty()) return;
+    if (pos <= 0 || slot_nvme_extent_cells_ <= 0) {
+        slot_nvme_clean_[(size_t) b].clear();
+        return;
+    }
+    const size_t keep = (size_t) (pos / slot_nvme_extent_cells_);
+    if (slot_nvme_clean_[(size_t) b].size() > keep) slot_nvme_clean_[(size_t) b].resize(keep);
+}
+
+void QfnEngine::nvme_clean_mark(int b, int64_t extent_cells, const std::vector<uint64_t>& ekeys) {
+    if (b < 0 || extent_cells <= 0) return;
+    if (slot_nvme_extent_cells_ != extent_cells) {
+        for (auto& v : slot_nvme_clean_) v.clear();
+        slot_nvme_extent_cells_ = extent_cells;
+    }
+    if ((size_t) b >= slot_nvme_clean_.size()) slot_nvme_clean_.resize((size_t) b + 1);
+    slot_nvme_clean_[(size_t) b] = ekeys;
+}
+
+bool QfnEngine::slot_direct_arena_kv_capable(int b) const {
+    if (!stages.empty() || draft_cells()) return false;
+    if (!bslot_ss.empty() && (b < 0 || (size_t) b >= bslot_ss[0].size())) return false;
+    const basalt::core::SessionState& u = bslot_ss.empty() ? ss : *bslot_ss[0][(size_t) b];
+    if (u.qsa_states == nullptr || u.qsa_alloc <= 0) return false;
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        if (st.kv_mode != 1 || st.kv_hybrid || !st.host.present()) return false;
+    }
+    return true;
+}
+
+bool QfnEngine::slot_park_direct_arena(int b, basalt::core::ConversationStore& store,
+                                       const basalt::core::ConversationCheckpoint& live,
+                                       const std::vector<basalt::core::ConversationCheckpoint>& checkpoints,
+                                       bool cvec, bool& parked, std::string& e) {
+    parked = false;
+    if (!store.is_arena() || !slot_direct_arena_kv_capable(b)) {
+        e = "direct arena park unavailable for this session";
+        return false;
+    }
+    solo_leave(e);
+    if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("direct arena park", e)) return false;
+
+    basalt::core::SessionState& u = slot_state(b);
+    const int64_t positions = (int64_t) live.ids.size();
+    basalt::core::ConversationStore::DirectArenaPark req;
+    req.cvec = cvec;
+    req.live = live;
+    req.checkpoints = checkpoints;
+    req.layers.resize((size_t) u.qsa_alloc);
+    for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+        if (!describe_direct_qsa_layer(st, g, positions, req.layers[(size_t) j], e)) return false;
+        if (!direct_qsa_backed(st, req.layers[(size_t) j].cells, req.layers[(size_t) j].pooled_rows, e)) return false;
+    }
+    if (slot_nvme_extent_cells_ == (int64_t) store.extent_cells() && b >= 0 &&
+        (size_t) b < slot_nvme_clean_.size() && !slot_nvme_clean_[(size_t) b].empty()) {
+        req.clean_ekeys = &slot_nvme_clean_[(size_t) b];
+    }
+    req.read_pooled = [this, &u](size_t li, int64_t row0, int64_t row_count, uint8_t* dst, std::string& ce) -> bool {
+        if (row_count <= 0) return true;
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + (int64_t) li];
+        if (st.idx_pooled == nullptr || row0 < 0 || row0 + row_count > st.idx_pooled_rows) {
+            ce = "direct arena park: pooled indexer out of range";
+            return false;
+        }
+        const basalt::core::OnDevice on0(0);
+        const size_t row_bytes = (size_t) g.idx_key_dim * sizeof(float);
+        const size_t stride_bytes = (size_t) st.idx_pooled_stride * sizeof(float);
+        const float* src = st.idx_pooled + (size_t) row0 * (size_t) st.idx_pooled_stride;
+        const cudaError_t err_c =
+            stride_bytes == row_bytes
+                ? basalt::core::device_copy(dst, src, (size_t) row_count * row_bytes, cudaMemcpyDeviceToHost)
+                : cudaMemcpy2D(dst, row_bytes, src, stride_bytes, row_bytes, (size_t) row_count,
+                               cudaMemcpyDeviceToHost);
+        if (err_c != cudaSuccess) {
+            ce = std::string("direct arena park pooled D2H: ") + cudaGetErrorString(err_c);
+            return false;
+        }
+        return true;
+    };
+
+    std::vector<uint64_t> sealed_ekeys;
+    if (!store.put_arena_direct(std::move(req), &sealed_ekeys, e)) return false;
+    nvme_clean_mark(b, (int64_t) store.extent_cells(), sealed_ekeys);
+    parked = true;
+    return true;
+}
+
+bool QfnEngine::slot_restore_direct_arena(int b, basalt::core::ConversationStore& store,
+                                          const basalt::core::ConversationStore::Match& match,
+                                          basalt::core::ConversationCheckpoint& live_out,
+                                          std::vector<basalt::core::ConversationCheckpoint>& checkpoints_out,
+                                          bool& cvec_out, std::string& e) {
+    if (!store.is_arena() || !slot_direct_arena_kv_capable(b)) {
+        e = "direct arena resume unavailable for this session";
+        return false;
+    }
+    solo_leave(e);
+    if (!commit_settle(e) || !ver.wait_commit(e)) return false;
+
+    basalt::core::SessionState& u = slot_state(b);
+    basalt::core::ConversationStore::DirectArenaResume req;
+    req.prepare = [this, b, &u](int64_t positions, const basalt::core::ConversationCheckpoint& live_ck,
+                                const basalt::core::ConversationCheckpoint* root_ck,
+                                const std::vector<basalt::core::ConversationStore::DirectKvLayer>& meta,
+                                std::vector<basalt::core::ConversationStore::DirectKvLayer>& targets,
+                                std::string& pe) -> bool {
+        if (meta.size() != (size_t) u.qsa_alloc) {
+            pe = "direct arena resume: layer count mismatch";
+            return false;
+        }
+        basalt::core::RunningState rs;
+        if (!slot_running_state(b, positions, false, rs, pe)) return false;
+        if (live_ck.state_a.size() != rs.bytes()) {
+            pe = "direct arena resume: running state has another size";
+            return false;
+        }
+        if (root_ck != nullptr) {
+            basalt::core::RunningState rs_root;
+            if (!slot_running_state(b, (int64_t) root_ck->ids.size(), false, rs_root, pe)) return false;
+            if (root_ck->state_a.size() != rs_root.bytes()) {
+                pe = "direct arena resume: root checkpoint state has another size";
+                return false;
+            }
+        }
+        targets.resize((size_t) u.qsa_alloc);
+        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+            const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+            if (!describe_direct_qsa_layer(st, g, positions, targets[(size_t) j], pe)) return false;
+            const auto& m = meta[(size_t) j];
+            const auto& t = targets[(size_t) j];
+            if (m.format != t.format || m.cells != t.cells || m.heads != t.heads || m.head_dim != t.head_dim ||
+                m.page_size != t.page_size || m.pooled_rows != t.pooled_rows || m.idx_dim != t.idx_dim ||
+                m.rate_row != t.rate_row || m.rate_cell[0] != t.rate_cell[0] || m.rate_cell[1] != t.rate_cell[1] ||
+                m.rate_cell[2] != t.rate_cell[2] || m.rate_cell[3] != t.rate_cell[3]) {
+                pe = "direct arena resume: incompatible K/V layer geometry";
+                return false;
+            }
+        }
+        if (const Result r = slot_kv_back(b, positions); !r.ok()) {
+            pe = r.message;
+            return false;
+        }
+        if (!cards_idle("direct arena resume", pe)) return false;
+        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+            const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+            if (!direct_qsa_backed(st, targets[(size_t) j].cells, targets[(size_t) j].pooled_rows, pe)) return false;
+        }
+        return true;
+    };
+    req.write_pooled = [this, &u](size_t li, int64_t row0, int64_t row_count, const uint8_t* src,
+                                  std::string& ce) -> bool {
+        if (row_count <= 0) return true;
+        const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + (int64_t) li];
+        if (st.idx_pooled == nullptr || row0 < 0 || row0 + row_count > st.idx_pooled_rows) {
+            ce = "direct arena resume: pooled indexer out of range";
+            return false;
+        }
+        const basalt::core::OnDevice on0(0);
+        const size_t row_bytes = (size_t) g.idx_key_dim * sizeof(float);
+        const size_t stride_bytes = (size_t) st.idx_pooled_stride * sizeof(float);
+        float* dst = st.idx_pooled + (size_t) row0 * (size_t) st.idx_pooled_stride;
+        const cudaError_t err_c =
+            stride_bytes == row_bytes
+                ? basalt::core::device_copy(dst, src, (size_t) row_count * row_bytes, cudaMemcpyHostToDevice)
+                : cudaMemcpy2D(dst, stride_bytes, src, row_bytes, row_bytes, (size_t) row_count,
+                               cudaMemcpyHostToDevice);
+        if (err_c != cudaSuccess) {
+            ce = std::string("direct arena resume pooled H2D: ") + cudaGetErrorString(err_c);
+            return false;
+        }
+        return true;
+    };
+
+    nvme_clean_clear(b);
+    if (!store.load_arena_direct(match, req, e)) {
+        nvme_clean_clear(b);
+        return false;
+    }
+
+    // Reset only this owner's pages in the shared Tier-1 VRAM CLOCK pool so subsequent resolves fetch from st.host.
+    {
+        const basalt::core::OnDevice on0(0);
+        bool any = false;
+        for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+            const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+            if (st.kv_mode == 1 && st.map.ctl != nullptr) {
+                basalt::kernels::kv_stream_reset_owner(st.map, (void*) main_stream);
+                any = true;
+            }
+        }
+        if (any && cudaStreamSynchronize(main_stream) != cudaSuccess) {
+            e = std::string("direct arena resume residency reset: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+    }
+    if (df_on) dflash2.restore_session(b, (int64_t) req.live.ids.size());
+    nvme_clean_mark(b, (int64_t) store.extent_cells(), req.loaded_ekeys);
+    live_out = std::move(req.live);
+    checkpoints_out = std::move(req.checkpoints);
+    cvec_out = req.cvec;
+    return cards_idle("direct arena resume", e);
+}
+
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
     { std::string e; solo_leave(e); }
     basalt::core::SessionState& u = slot_state(b);
@@ -369,6 +664,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     solo_leave(e);
+    nvme_clean_invalidate_from(b, r.pos);
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};
     if (!commit_settle(e) || !ver.wait_commit(e)) return 1;

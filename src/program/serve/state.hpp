@@ -484,6 +484,8 @@ public:
     void release_unheld_slots();
     /// The decode expert cache hit rate line of a request's summary.
     static void log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded);
+    /// Logs and emits INFO kv_stream_* counters for slot `b` at request end when KV streaming (kv_mode == 1) is active.
+    void report_kv_stream(int b);
     // ---- idle conversations out of VRAM.  An idle conversation (a cached batch slot's, or the solo session's while
     // no request works there) keeps its KV in VRAM until the work beside it has run kParkAfterBusy seconds: the
     // expert-cache slots its cells hold have then cost that work about what moving it out and back costs, both

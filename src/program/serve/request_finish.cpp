@@ -1,6 +1,7 @@
 // src/program/serve/request_finish.cpp - request complete operations.
 #include "prompt_parts.hpp"
 #include "request.hpp"
+#include "basalt/protocol.hpp"
 
 namespace basalt::program::serve {
 
@@ -18,6 +19,21 @@ void Runtime::log_expert_counts(int64_t hits, int64_t lookups, int64_t offloaded
 }
 
 void Request::report_expert_counts(const DoneCounts& dc) const { Runtime::log_expert_counts(dc.hits, dc.lookups, dc.offloaded); }
+
+void Runtime::report_kv_stream(int b) {
+    const int idx = b < 0 ? 0 : b;
+    const basalt::model::ModelSession::KvStreamCounts c = slot_session(idx).kv_stream_counts();
+    if (!c.active) return;
+    const uint64_t hits = c.lookups >= c.misses ? c.lookups - c.misses : 0;
+    const double hit_pct = c.lookups > 0 ? 100.0 * (double) hits / (double) c.lookups : 0.0;
+    basalt::log::info("basalt serve", "kv_stream: lookups=%llu misses=%llu hit=%.2f%% calls=%llu overflow=%d",
+                      (unsigned long long) c.lookups, (unsigned long long) c.misses, hit_pct,
+                      (unsigned long long) c.calls, c.overflow ? 1 : 0);
+    basalt::protocol::emit("INFO kv_stream_lookups=%llu kv_stream_misses=%llu kv_stream_hit_pct=%.2f "
+                           "kv_stream_calls=%llu kv_stream_overflow=%d\n",
+                           (unsigned long long) c.lookups, (unsigned long long) c.misses, hit_pct,
+                           (unsigned long long) c.calls, c.overflow ? 1 : 0);
+}
 
 bool Request::leave_in_slot() {
     if (!slot_swapped && !slot_bound) return true;
@@ -240,6 +256,7 @@ Flow Request::complete() {
                           (long long) draft_accepted, (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
         report_request(dc);
         runtime_.report_kv_ssd(true);
+        runtime_.report_kv_stream(slot_b);
     }
 
     return Flow::next;

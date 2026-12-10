@@ -479,6 +479,7 @@ void Runtime::end_slot(int b, const char* fin) {
                           sl.checks.size(), std::strcmp(fin, "cancel") == 0 ? " (cancelled)" : "");
         log_expert_counts(sl.sum_hits + lc.hits, sl.sum_lookups + lc.lookups, sl.sum_offloaded + lc.offloaded);
         report_kv_ssd(true);
+        report_kv_stream(b);
     }
     const bool was_swapped = sl.swapped;
     sl.swapped = false;

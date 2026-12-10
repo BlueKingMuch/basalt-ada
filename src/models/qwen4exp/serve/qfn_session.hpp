@@ -90,6 +90,25 @@ public:
     basalt::model::Result set_low_memory(bool low, int64_t& expert_slots) override;
     basalt::model::Result set_vram_reserve(int64_t mib, int64_t& expert_slots) override;
     ExpertCounts expert_counts() const override;
+    KvStreamCounts kv_stream_counts() const override {
+        KvStreamCounts out;
+        for (size_t k = 0; k <= e_.stages.size(); ++k) {
+            const basalt::core::SessionState& u = e_.stage_state(k, b_);
+            if (u.qsa_states == nullptr || u.qsa_alloc <= 0) continue;
+            const basalt::core::OnDevice on(k == 0 ? 0 : e_.stages[k - 1]->dev);
+            for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+                const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+                if (st.kv_mode != 1 || st.map.ctl == nullptr) continue;
+                const basalt::kernels::KvStreamCounters c = basalt::kernels::kv_stream_counters(st.map);
+                out.active = true;
+                out.lookups += c.lookups;
+                out.misses += c.misses;
+                out.calls += c.calls;
+                out.overflow = out.overflow || c.overflow;
+            }
+        }
+        return out;
+    }
     std::vector<CardExperts> experts_by_card() const override;
     bool expert_map(int64_t& total, std::vector<uint8_t>& homes, std::vector<uint32_t>& routed) override;
     std::string info_words() const override;

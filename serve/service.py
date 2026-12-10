@@ -108,6 +108,34 @@ def _kv_ssd_status(info: dict) -> dict | None:
     }
 
 
+def _kv_stream_status(info: dict) -> dict | None:
+    """KV-streaming residency telemetry parsed from the engine's INFO kv_stream_* facts, or None when inactive."""
+    if not info or not any(k.startswith("kv_stream_") for k in info):
+        return None
+
+    def _int(k: str) -> int:
+        try:
+            return int(info.get(k, 0))
+        except (TypeError, ValueError):
+            return 0
+
+    lookups = _int("kv_stream_lookups")
+    misses = _int("kv_stream_misses")
+    hit_pct = round(100.0 * max(0, lookups - misses) / lookups, 2) if lookups > 0 else 0.0
+    if "kv_stream_hit_pct" in info:
+        try:
+            hit_pct = float(info["kv_stream_hit_pct"])
+        except (TypeError, ValueError):
+            pass
+    return {
+        "lookups": lookups,
+        "misses": misses,
+        "hit_pct": hit_pct,
+        "calls": _int("kv_stream_calls"),
+        "overflow": bool(_int("kv_stream_overflow")),
+    }
+
+
 # trailing effort turn (effort_end): sentences for the non-default efforts
 EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
                       "conclusion without unnecessary elaboration.",
@@ -1327,7 +1355,8 @@ class Service:
             # the cells of K/V all sessions together can hold before a request is refused (None: no elastic KV)
             "context": {"native": ctx, "max_positions": ctx,
                         "elastic_kv_ceiling": (getattr(self.engine, "info", {}) or {}).get("elastic_kv_ceiling"),
-                        "kv_ssd": _kv_ssd_status(getattr(self.engine, "info", {}) or {})},
+                        "kv_ssd": _kv_ssd_status(getattr(self.engine, "info", {}) or {}),
+                        "kv_stream": _kv_stream_status(getattr(self.engine, "info", {}) or {})},
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             **self.scheduler()},

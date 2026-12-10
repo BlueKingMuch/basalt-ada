@@ -302,6 +302,13 @@ class Precedence(unittest.TestCase):
         self.assertEqual(file_words, ["--spec", "7", "--max-context", "32768", "--kv", "int8"])
         self.assertEqual(cli_words, ["--spec", "5", "--kv", "fp16", "--resident-experts"])
 
+    def test_short_read_accepts_old_numeric_config_and_auto(self):
+        for value in (0, 64, "auto"):
+            with self.subTest(value=value):
+                _, _, file_words, cli_words = parse(["--short-read", "auto"], {"engine": {"short-read": value}})
+                self.assertEqual(file_words, ["--short-read", str(value)])
+                self.assertEqual(cli_words, ["--short-read", "auto"])
+
     def test_route_tail_skip_config_words(self):
         # the optional-value flag: a number is its value, true is the bare flag, false leaves it off
         for value, words in ((7, ["--route-tail-skip", "7"]), (True, ["--route-tail-skip"]), (False, [])):

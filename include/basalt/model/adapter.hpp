@@ -167,6 +167,7 @@ struct PrefillRequest {
     std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
+    int64_t text_remaining = 0;         ///< rows remaining in the scheduler's contiguous text span
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
@@ -193,6 +194,9 @@ public:
     /// positions) or at the read's end, each on a worker thread beside the other sessions' decode windows, so the model's
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
+    /// Choose a grid for the remaining contiguous text when there is active decode work.
+    virtual int prefill_window_rows(int64_t, int64_t) const { return prefill_window_rows(); }
+    virtual bool prefill_window_absolute() const { return true; }
     /// Chunk grid of a batch admission while no other slot is actively decoding (still bounded for BYIELD). Defaults to
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not
     /// stream their RAM expert tier twice as often.

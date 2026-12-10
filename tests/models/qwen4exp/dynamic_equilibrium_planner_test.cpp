@@ -24,6 +24,26 @@ int main() {
         !gdn_promotion_pays(4, 1, 24, 9) || gdn_promotion_pays(4, 3, 1, 9) ||
         !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
 
+    const PrefillCost resident{6.0, 0.105}, offload{820.0, 0.36};
+    if (!verify_read_pays(8, 8, 5.0, resident) || verify_read_pays(32, 8, 5.0, resident) ||
+        !verify_read_pays(448, 8, 17.0, offload) || verify_read_pays(480, 8, 17.0, offload) ||
+        !verify_read_pays(8, 8, 5.0, {5.0, 0.0}) || verify_read_pays(9, 8, 5.0, {5.0, 0.0}) ||
+        verify_read_pays(8, 1, 5.0, {5.0, 0.0})) return 1;
+    const auto chunk = [](PrefillCost cost, double decode_ms, int64_t cap) {
+        return interleaved_prefill_rows(32768, cap, [&](int64_t rows) {
+            return interleaved_prefill_price(rows, 4, decode_ms, cost);
+        });
+    };
+    if (chunk(resident, 25.0, 4096) != 256 || chunk(offload, 70.0, 4096) != 2304 ||
+        chunk(offload, 70.0, 1024) != 1024) return 1;
+    PrefillTiming timing;
+    for (int j = 0; j < 80; ++j) {
+        const int rows = j % 2 == 0 ? 256 : 4096;
+        timing.observe(rows, offload.ms(rows));
+    }
+    const auto fit = timing.estimate({1000.0, 0.1});
+    if (std::abs(fit.fixed_ms - offload.fixed_ms) > 20 || std::abs(fit.token_ms - offload.token_ms) > 0.01) return 1;
+
     const auto fast_bus = decode_quantum(32, 16, 512, 64.0, 40.0, 100.0);
     const auto slow_bus = decode_quantum(64, 16, 768, 900.0, 40.0, 260.0);
     if (fast_bus.windows != 0 || slow_bus.windows <= 1 || slow_bus.quantum_tps <= slow_bus.ring_tps) return 1;

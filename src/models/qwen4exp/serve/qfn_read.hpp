@@ -41,6 +41,8 @@ private:
     const int64_t* ids;
     int64_t last;
     std::function<void(int64_t)> progress_;
+    double loan_layout_ms = 0.0;
+    double refill_ms = 0.0;
     bool ov_copied = false;
     bool beside_ = false;
     int64_t resumed_chunk = 0;

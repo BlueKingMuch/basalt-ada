@@ -67,9 +67,17 @@ void QfnRead::free_own(PfPart& p) {
 // with several stages every stage's copies go out first (each card on its own link), then each is waited
 // for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool QfnRead::refill(std::string& e) {
+    const auto start = Clock::now();
+    const bool copied = ov_copied;
+    uint64_t bytes = 0;
     int64_t n_lent = 0, n_parts = 0;
     for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
+        if (!p.lent.empty()) {
+            n_lent += (int64_t) p.lent.size();
+            ++n_parts;
+            for (const auto& entry : p.lent)
+                bytes += basalt::kernels::cpu::expert_layout().blob_bytes(entry.first / rt_.g.n_expert);
+        }
     if (n_parts > 1) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_issue(p, e)) return false;
@@ -79,28 +87,108 @@ bool QfnRead::refill(std::string& e) {
         for (PfPart& p : rt_.pf_parts)
             if (!p.lent.empty() && !refill_one(p, e)) return false;
     }
-    if (n_parts > 0) rt_.res_upload();
+    if (n_parts > 0) {
+        rt_.res_upload();
+        refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (bytes > 0 && !copied) {
+            const double rate = refill_ms / bytes;
+            rt_.refill_ms_per_byte_ = rt_.refill_ms_per_byte_ > 0.0 ? (rt_.refill_ms_per_byte_ + rate) / 2.0 : rate;
+        }
+        basalt::log::info("basalt resource", "prefill refill experts=%lld bytes=%llu ms=%.3f",
+                          (long long) n_lent, (unsigned long long) (copied ? 0 : bytes), refill_ms);
+    }
     ov_copied = false;
     return true;
 }
 
+double QfnEngine::prefill_copy_ms(int64_t rows, int64_t end) {
+    auto& p = pf_parts[0];
+    const basalt::core::OnDevice on(p.dev);
+    const int64_t chunk = serve_loans::request_chunk(rows, read_cap());
+    const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk, end, 1);
+    size_t free = 0, total = 0;
+    if (p.own_bytes >= need) return 0.0;
+    if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0.0;
+    }
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
+    const auto clock = prefill_clock_floor();
+    if (own_buffers_fit(free + p.own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0), floor, need)) return 0.0;
+    return prefill_refill_ms(need);
+}
+
+int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved) {
+    const int64_t cap = read_cap();
+    if (!interleaved) return cap;
+    if (basalt::core::exp_flag("b7b_legacy_prefill", 0) != 0) return std::min<int64_t>(cap, 1024);
+    if (!online_prefill()) return cap;
+    prepare_prefill_rates();
+    const auto cost = prefill_cost(pos != 0);
+    const int active = std::clamp(slots_running_, 1, (int) decode_step_ms_.size() - 1);
+    const double decode_ms = std::max(step_ms(active), verify_read_ms(false) / S);
+    if (pf_parts.size() != 1 || pf_parts[0].first < 0)
+        return interleaved_prefill_rows(rows, cap, [&](int64_t chunk) {
+            return interleaved_prefill_price(chunk, active, decode_ms, cost);
+        });
+
+    auto& p = pf_parts[0];
+    const basalt::core::OnDevice on(p.dev);
+    size_t free = 0, total = 0;
+    if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) (void) cudaGetLastError();
+    const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
+    const auto clock = prefill_clock_floor();
+    const uint64_t free_room = free + p.own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0);
+    int64_t first = p.first;
+    if (src.complement_ready())
+        first = std::max(first, xcache.full_slots() - src.resident_lent_slots());
+    const uint64_t loan_room = first < p.cache->slots() ? part_bytes(p, (int32_t) first) : 0;
+    basalt::prefill::Prefill::set_ring_depth(kRingDecoding);
+    const auto chunk = interleaved_prefill_rows(rows, cap, [&](int64_t chunk_rows) {
+        const auto padded = serve_loans::request_chunk(chunk_rows, cap);
+        const auto need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, padded,
+                                                                 pos < 0 ? 0 : pos + chunk_rows, 1);
+        auto priced = cost;
+        if (p.own_bytes < need && !own_buffers_fit(free_room, floor, need)) {
+            if (need > loan_room) return INFINITY * 1.0;
+            // A transient loan is restored before the next decode round. Charge its refill and
+            // price recently routed experts in the loan tail at the measured cost of a miss.
+            const auto first_loan = p.cache->slots() - serve_loans::cache_slots_for(*p.cache, need);
+            double hits = 0.0;
+            for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
+                if (host_res[j] >= first_loan) hits += decode_usage_[j];
+            priced.fixed_ms += prefill_refill_ms(need) + hits * miss_ms_;
+        }
+        // With no stream setup, protect the other requests' cadence if the minimum tile allows it.
+        if (every_expert_vram() && padded > 256 && priced.ms(chunk_rows) > 100.0)
+            return INFINITY * 1.0;
+        return interleaved_prefill_price(chunk_rows, active, decode_ms, priced);
+    });
+    basalt::prefill::Prefill::set_ring_depth(kFullRing);
+    basalt::log::info("basalt resource", "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld fixed_ms=%.3f token_ms=%.6f verify_ms=%.3f",
+                      (long long) pos, (long long) rows, active, (long long) chunk,
+                      cost.fixed_ms, cost.token_ms, verify_read_ms(false));
+    return chunk;
+}
+
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
 // full ring depth): the free memory it wants beyond what the card has.  0 where lend would not take memory of its own.
-uint64_t QfnEngine::read_room_wanted(int64_t tokens, bool window_eligible, uint64_t* loan_cost_bytes) {
+uint64_t QfnEngine::read_room_wanted(int slot, int64_t tokens, bool window_eligible, uint64_t* loan_cost_bytes) {
     if (loan_cost_bytes != nullptr) *loan_cost_bytes = (std::numeric_limits<uint64_t>::max)();
     if (tokens <= 0 || pf_parts.size() != 1 || !stages.empty() || pf_parts[0].first < 0) return 0;
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
     if (keep_loan) return 0;
     PfPart& p = pf_parts[0];
+    if (window_eligible && o.short_read < 0 && auto_short_read(-1, tokens, slot_state(slot).gdn_tier2)) return 0;
     if (window_eligible && o.short_read > 0) {
         if (tokens <= o.short_read) return 0;
         if (tokens <= 512 && p.own == nullptr && !ss.ple.ready() && !src.complement_ready()) return 0;
     }
+    const int64_t cap = prefill_read_cap(tokens, -1, slots_running_ > 0);
     const basalt::core::OnDevice on(p.dev);
     const bool thin_ring = slots_running_ > 0 || (xcache.full_slots() > 0 && xcache.slots() == xcache.full_slots());
     basalt::prefill::Prefill::set_ring_depth(thin_ring ? kRingDecoding : kFullRing);
     struct RingReset { ~RingReset() { basalt::prefill::Prefill::set_ring_depth(kFullRing); } } ring_reset;
-    const int64_t cap = slots_running_ > 0 ? std::min<int64_t>(read_cap(), 1024) : read_cap();
     const int64_t want = serve_loans::one_card_chunks(tokens, cap, true, o.prefill_auto_fit).first;
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::bytes_needed(g, *p.ses, want) : 0;
     if (need == 0 || p.own_bytes >= need) return 0;
@@ -149,7 +237,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
     // `auto:N` and a fixed N keep the operator's number.  (Chunking changes the GEMM tiles and so the rounding of
     // a prompt's K/V; the answers can differ from another chunking by greedy near-ties.)
     int64_t cap = rt_.read_cap();
-    if (rt_.read_others_) cap = std::min<int64_t>(cap, 1024);
+    if (rt_.read_others_ && basalt::core::exp_flag("b7b_legacy_prefill", 0) != 0) cap = std::min<int64_t>(cap, 1024);
     // Loan limits beside decoding slots: the loan stays within kLendCapDecoding slots (they keep their experts in
     // the cache) and takes only slots whose expert has a RAM copy (a lent slot is refilled from RAM, never read
     // from the file, while the slots decode).  A read that runs alone, on an idle engine or while the slots wait
@@ -260,11 +348,18 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
             const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want, kv_cells_end, want_kv_st);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
-            const bool mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+            bool mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
             if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
             const uint64_t own_floor = reserve + (beside_ ? (256ull << 20) : (128ull << 20));
+            if (rt_.read_others_ && rt_.online_prefill() && mem_read && p.lent.empty() && p.own_bytes < need &&
+                !own_buffers_fit(free_b + p.own_bytes, own_floor, need)) {
+                const uint64_t shortfall = own_floor + need - (free_b + p.own_bytes);
+                if (!rt_.reclaim_prefill_clock(shortfall, e)) return false;
+                mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
+                if (!mem_read) (void) cudaGetLastError();
+            }
             // Check `want` first; if it does not fit, try 1 KV stage before halving down to >= 512 (rounded to 256)
             // so the read stays in memory of its own rather than borrowing/evicting resident expert cache slots (`p.lent`).
             int64_t try_want = want;
@@ -416,16 +511,22 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             free_own(p);   // the layout has left its own memory
             p.first_now = first;
         }
+        size_t count = 0;
+        uint64_t bytes = 0;
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
             for (int64_t ex = 0; ex < rt_.g.n_expert; ++ex) {
                 const size_t i = (size_t) (l * rt_.g.n_expert + ex);
                 if (rt_.host_res[i] >= first) {
                     p.lent.emplace_back((int32_t) i, rt_.host_res[i]);
+                    bytes += basalt::kernels::cpu::expert_layout().blob_bytes(l);
+                    ++count;
                     rt_.host_res[i] = basalt::core::kNotResident;
                     any = true;
                 }
             }
         p.lent_chunk = want;
+        if (count > 0)
+            basalt::log::info("basalt resource", "prefill loan experts=%zu bytes=%llu", count, (unsigned long long) bytes);
     }
     if (any) rt_.res_upload();
     return true;
@@ -453,7 +554,12 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
+    const auto start = Clock::now();
     bool ok = lend(b0 - a0, e, split.chunk, split.head, a0, b0);
+    if (ok && rt_.pf_parts.size() == 1 && !rt_.pf_parts[0].lent.empty()) {
+        loan_layout_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        rt_.loan_layout_ms_ = rt_.loan_layout_ms_ > 0.0 ? (rt_.loan_layout_ms_ + loan_layout_ms) / 2.0 : loan_layout_ms;
+    }
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);

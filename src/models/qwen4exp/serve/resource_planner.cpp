@@ -1,6 +1,7 @@
 // Allocate memory at decode boundaries from the time each allocation saves on subsequent windows.
 #include "resource_planner.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -20,6 +21,120 @@ void observe(double& mean, double sample) {
     mean = mean > 0.0 ? (mean + sample) / 2.0 : sample;
 }
 }  // namespace
+
+bool QfnEngine::every_expert_vram() const {
+    return g.dense() || xcache.slots() >= g.n_layers * g.n_expert;
+}
+
+bool QfnEngine::online_prefill() const {
+    return o.prefill_auto_fit && basalt::core::exp_flag("b7b_legacy_prefill", 0) == 0;
+}
+
+PrefillCost QfnEngine::prefill_cost(bool history) const {
+    const bool resident = every_expert_vram();
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    uint64_t all_bytes = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) all_bytes += layout.blob_bytes(l) * g.n_expert;
+    const double missing = resident ? 0.0 : 1.0 - (double) xcache.slots() / (g.n_layers * g.n_expert);
+    // Initial placement geometry: the fixed cost streams the nonresident fraction once. The
+    // worker share can overlap with DMA; measured chunk times replace both estimates.
+    const double link = decode_link_gbps();
+    const double cpu_share = !o.no_pool && pool.active_workers() > 0 ? o.prefill_cpu_share : 0.0;
+    const double streamed_ms = transfer_ms((uint64_t) (all_bytes * missing * (1.0 - cpu_share)), link);
+    const double cpu_ms = cpu_miss_ms_ * missing * g.n_expert * g.n_layers * cpu_share;
+    const double verify = step_ms(1);
+    // Until a decode sample exists, use the layer geometry and device work rate. Each row applies
+    // three FFN projections per picked expert plus the shared FFN and the dense projections.
+    const double work = g.n_layers * g.n_embd * (3.0 * g.n_ff * (1 + (g.dense() ? 0 : g.n_expert_used)) +
+                                                  4.0 * g.n_embd);
+    const double token_ms = work / (std::max(1.0, prefill_sm_hz_) * 64e-3);
+    const double prior_ms = verify > 0.0 ? std::min(token_ms, verify) : token_ms;
+    const auto& local = prefill_timing_[!resident][history];
+    const auto& fallback = prefill_timing_[!resident][!history];
+    return (local.rows > 0.0 ? local : fallback).estimate({std::max(streamed_ms, cpu_ms), prior_ms});
+}
+
+double QfnEngine::verify_read_ms(bool tier2) const {
+    if (verify_read_ms_[tier2] > 0.0) return verify_read_ms_[tier2];
+    const int segment = tier2 ? 1 : S;
+    const double decode = step_ms(1);
+    if (decode > 0.0) return decode * segment;
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    uint64_t weights = g.n_layers * 4 * g.n_embd * g.n_embd;
+    for (int64_t l = 0; l < g.n_layers; ++l) weights += layout.blob_bytes(l) * g.n_expert_used;
+    const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
+                                           decode_link_gbps()) : 0.0;
+    const double routed_fraction = g.dense() ? 0.0 : (double) g.n_expert_used / g.n_expert;
+    const auto prior = prefill_cost(false);
+    const double routed = prior.fixed_ms * std::min(1.0, segment * routed_fraction);
+    return std::max(prior.token_ms * segment, transfer_ms(weights, prefill_vram_gbps_)) + routed + gdn;
+}
+
+bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2) {
+    prepare_prefill_rates();
+    auto cost = prefill_cost(pos != 0);
+    if (!pf_parts.empty() && pf_parts[0].first >= 0)
+        cost.fixed_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
+    return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost);
+}
+
+double QfnEngine::prefill_refill_ms(uint64_t bytes) const {
+    return loan_layout_ms_ + (refill_ms_per_byte_ > 0.0 ? bytes * refill_ms_per_byte_
+                                                       : transfer_ms(bytes, decode_link_gbps()));
+}
+
+void QfnEngine::observe_verify_read(bool tier2, int rows, double ms) {
+    if (rows == (tier2 ? 1 : S)) observe(verify_read_ms_[tier2], ms);
+}
+
+void QfnEngine::prepare_prefill_rates() {
+    if (prefill_sm_hz_ > 0.0) return;
+    int dev = 0, clock = 0, bus = 0;
+    (void) cudaGetDevice(&dev);
+    prefill_sm_hz_ = std::max(1.0, basalt::core::device_rates(dev).sm_hz);
+    if (cudaDeviceGetAttribute(&clock, cudaDevAttrMemoryClockRate, dev) == cudaSuccess &&
+        cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, dev) == cudaSuccess)
+        prefill_vram_gbps_ = 2.0 * clock * (bus / 8.0) / 1e6;
+}
+
+int64_t QfnEngine::prefill_clock_floor() const {
+    if (!o.kv_resident_auto || o.reproducible || ss.qsa_states == nullptr || ss.qsa_alloc == 0) return 0;
+    const auto& main = ss.qsa_states[ss.qsa_primary()];
+    if (main.clock_arena == nullptr || main.clock_min_slots <= 0) return 0;
+    return std::clamp<int64_t>(qsa_working_pages_, main.clock_min_slots, main.clock_arena->cells());
+}
+
+uint64_t QfnEngine::prefill_clock_bytes(int64_t cells) const {
+    uint64_t bytes = 0;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const auto& arena = *ss.qsa_states[ss.qsa_ord0 + j].clock_arena;
+        const auto keep = arena.bytes_for(cells);
+        if (arena.mapped_bytes() > keep) bytes += arena.mapped_bytes() - keep;
+    }
+    return bytes;
+}
+
+bool QfnEngine::reclaim_prefill_clock(uint64_t bytes, std::string& err) {
+    int64_t lo = prefill_clock_floor();
+    if (bytes == 0 || lo == 0 || prefill_clock_bytes(lo) < bytes) return true;
+    const auto live = ss.qsa_states[ss.qsa_primary()].clock_arena->cells();
+    int64_t hi = live;
+    while (lo < hi) {
+        const int64_t mid = lo + (hi - lo + 1) / 2;
+        if (prefill_clock_bytes(mid) >= bytes) lo = mid;
+        else hi = mid - 1;
+    }
+    if (!commit_settle(err) || !kv_drain(err)) return false;
+    const auto reclaimed = prefill_clock_bytes(lo);
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+        if (!basalt::core::qsa_resize_clock(ss.qsa_states[ss.qsa_ord0 + j], (int32_t) lo, err)) return false;
+    clock_trial_from_ = 0;
+    clock_warming_ = false;
+    regrow_due_ = true;
+    basalt::log::info("basalt resource", "prefill CLOCK %lld -> %lld slots, reclaimed %llu bytes",
+                      (long long) live, (long long) lo, (unsigned long long) reclaimed);
+    return true;
+}
 
 void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms) {
     auto& d = drive.d;
@@ -167,7 +282,16 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
 
 bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& err) {
     auto& d = drive.d;
-    if (d.live_pcie_fraction < 0.0 || bslot_ss.empty()) return true;
+    if (bslot_ss.empty()) return true;
+    qsa_working_pages_ = 0;
+    uint64_t gdn_bus_bytes = 0;
+    const size_t page = basalt::kernels::qsa_real_shapes().page_size;
+    for (int b : slots) {
+        const auto& s = slot_state(b);
+        qsa_working_pages_ += (std::max<int64_t>(0, basalt::core::session_kv_cells(s)) + page - 1) / page;
+        if (s.gdn_tier2) gdn_bus_bytes += s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
+    }
+    if (d.live_pcie_fraction < 0.0) return true;
     if (!df2_flush(err) || !commit_settle(err)) return false;
 
     const bool changed = planned_slots_ != slots;
@@ -191,14 +315,6 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     }
     if (decode_usage_.size() != d.usage.size()) decode_usage_.assign(d.usage.size(), 0.0f);
     prior_usage_ = d.usage;
-    int64_t working_pages = 0;
-    uint64_t gdn_bus_bytes = 0;
-    const size_t page = basalt::kernels::qsa_real_shapes().page_size;
-    for (int b : slots) {
-        const auto& s = slot_state(b);
-        working_pages += (std::max<int64_t>(0, basalt::core::session_kv_cells(s)) + page - 1) / page;
-        if (s.gdn_tier2) gdn_bus_bytes += s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
-    }
 
     uint64_t misses = 0;
     double miss_bytes = 0.0;
@@ -233,7 +349,7 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         o.pcie_frac = d.live_pcie_fraction;
     }
 
-    if (!plan_clock(working_pages, qsa_ms, changed, err)) return false;
+    if (!plan_clock(qsa_working_pages_, qsa_ms, changed, err)) return false;
     if (h2d <= 0.0 || d2h <= 0.0 || measured_windows_ == 0) return true;
     if (quantum_width_ > 0) {
         if (!plan_quantum(slots, remaining, err)) return false;

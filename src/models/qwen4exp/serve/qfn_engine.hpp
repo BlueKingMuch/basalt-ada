@@ -1,6 +1,8 @@
 // src/models/qwen4exp/serve/qfn_engine.hpp - Flash-Next's serving state, ordered by resource lifetime.
 #pragma once
 
+#include "resource_planner.hpp"
+
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "../../../program/serve/state.hpp"
 #include "qfn_runtime.hpp"
@@ -631,7 +633,7 @@ private:
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
-    uint64_t read_room_wanted(int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
+    uint64_t read_room_wanted(int slot, int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve() const;   ///< free device memory past the reserve and the window graphs' room
     int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);
@@ -669,6 +671,26 @@ private:
     bool plan_quantum(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& e);
     bool migrate_gdn(int b, bool tier2, std::string& e);
     double step_ms(int slots) const;
+    bool every_expert_vram() const;
+    bool online_prefill() const;
+    double prefill_copy_ms(int64_t rows, int64_t end);
+    bool auto_short_read(int64_t pos, int64_t rows, bool tier2);
+    int64_t prefill_read_cap(int64_t rows, int64_t pos, bool interleaved);
+    PrefillCost prefill_cost(bool history) const;
+    double prefill_refill_ms(uint64_t bytes) const;
+    double refill_ms_per_byte_ = 0.0;
+    double loan_layout_ms_ = 0.0;
+    double verify_read_ms(bool tier2) const;
+    void observe_verify_read(bool tier2, int rows, double ms);
+    bool reclaim_prefill_clock(uint64_t bytes, std::string& err);
+    uint64_t prefill_clock_bytes(int64_t cells) const;
+    int64_t prefill_clock_floor() const;
+    void prepare_prefill_rates();
+    double prefill_sm_hz_ = 0.0;
+    double prefill_vram_gbps_ = 0.0;
+    double verify_read_ms_[2]{};
+    PrefillTiming prefill_timing_[2][2];  ///< expert residency, historical KV
+    int64_t qsa_working_pages_ = 0;
     std::array<double, basalt::kernels::kMaxBatchSlots + 1> decode_step_ms_{};
     std::vector<int> quantum_fifo_;
     std::vector<int> quantum_group_;

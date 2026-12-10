@@ -1866,8 +1866,8 @@ Flow SessionRequest::read_to(int64_t to) {
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
             const PromptGridSlice gs = plan_prompt_grid(
                 at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
-                rt_.session().prefill_window_rows(), rt_.session().prefill_alone_rows(),
-                rt_.session().prefill_beside_rows());
+                rt_.session().prefill_window_rows(at, text_end - at), rt_.session().prefill_alone_rows(),
+                rt_.session().prefill_beside_rows(), rt_.session().prefill_window_absolute());
             const int grid = gs.grid;
             const int64_t end = gs.end;
             basalt::model::PrefillRequest pr;
@@ -1876,6 +1876,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
+            pr.text_remaining = text_end - at;
             pr.more = end < n - 1;
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;

@@ -8,6 +8,12 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+int QfnSession::prefill_window_rows(int64_t pos, int64_t rows) const {
+    if (e_.solo() || e_.turns || !e_.stages.empty()) return 0;
+    if (e_.o.short_read < 0 && e_.auto_short_read(pos, rows, e_.slot_state(b_).gdn_tier2)) return 0;
+    return (int) e_.prefill_read_cap(rows, pos, true);
+}
+
 using basalt::model::Result;
 using basalt::model::Status;
 
@@ -443,7 +449,7 @@ int64_t QfnSession::kv_bytes() const { return e_.slot_kv_bytes(b_); }
 uint64_t QfnSession::kv_room_wanted(int64_t positions) { return e_.slot_room_wanted(b_, positions); }
 
 uint64_t QfnSession::prompt_room_wanted(int64_t tokens, bool window_eligible, uint64_t* loan_cost_bytes) {
-    return e_.read_room_wanted(tokens, window_eligible, loan_cost_bytes);
+    return e_.read_room_wanted(b_, tokens, window_eligible, loan_cost_bytes);
 }
 
 void QfnSession::kv_room_take() { e_.room_take(); }

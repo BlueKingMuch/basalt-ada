@@ -788,17 +788,32 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
             (void) cudaGetLastError();
     }
     const int64_t eff_short = slot.gdn_tier2 ? std::min<int64_t>(short_cap, 4) : short_cap;
-    const bool window = self != nullptr && r.n_tokens <= eff_short && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const bool use_window = o.short_read < 0
+                                ? auto_short_read(r.pos, std::max<int64_t>(r.n_tokens, r.text_remaining), slot.gdn_tier2)
+                                : r.n_tokens <= eff_short;
+    const bool window = self != nullptr && use_window && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
         // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
         QfnRead back(*this, nullptr, nullptr, 0);
+        basalt::log::info("basalt resource", "verify read pos=%lld rows=%d", (long long) r.pos, r.n_tokens);
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
+        const auto start = Clock::now();
+        const auto chunks = sp.stats().chunks;
+        const bool resident = every_expert_vram();
         QfnRead rd(*this, &view, ids, last);
         bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
         if (ok) ok = rd.refill(e);
+        const auto count = sp.stats().chunks - chunks;
+        if (ok && count > 0 && !multi_gpu) {
+            const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+            prefill_timing_[!resident][r.pos > 0].observe((double) r.n_tokens / count,
+                                                         (wall - rd.loan_layout_ms - rd.refill_ms) / count);
+            basalt::log::info("basalt resource", "batched read pos=%lld rows=%d chunks=%lld ms=%.3f",
+                              (long long) r.pos, r.n_tokens, (long long) count, wall);
+        }
         // the read advanced the PLE hash's token window on the view: it is the slot's
         slot.ple_prev[0] = view.ple_prev[0];
         slot.ple_prev[1] = view.ple_prev[1];
@@ -829,6 +844,7 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
     const int step_cap = slot_state(self.slot()).gdn_tier2 ? 1 : S;
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
+        const auto start = Clock::now();
         const int T = (int) std::min<int64_t>(step_cap, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
@@ -852,6 +868,8 @@ bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, in
             if (!self.solo_now()) mtp.set_ple_session(&rviews[(size_t) self.slot()]);
             if (!ok) return false;
         }
+        observe_verify_read(step_cap == 1 && slot_state(self.slot()).gdn_tier2, T,
+                            std::chrono::duration<double, std::milli>(Clock::now() - start).count());
         q += T;
         if (r.progress) r.progress((int) (q - a));
     }

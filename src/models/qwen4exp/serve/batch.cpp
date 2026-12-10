@@ -26,6 +26,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     const Clock::time_point rb0 = Clock::now();
     if (running <= 0) {
         slots_running_ = 0;
+        qsa_working_pages_ = 0;
         kv_keep_routed = false;
         last_window_end_ = Clock::time_point{};
         round_rb0_ = Clock::time_point{};

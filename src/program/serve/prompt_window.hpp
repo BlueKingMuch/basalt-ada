@@ -83,14 +83,14 @@ struct PromptGridSlice {
 };
 
 inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridded, bool batch_running,
-                                        int window_rows, int alone_rows, int beside_rows) {
+                                        int window_rows, int alone_rows, int beside_rows, bool absolute = true) {
     PromptGridSlice s;
     s.grid = gridded ? (batch_running ? window_rows : alone_rows) : 0;
-    s.end = s.grid > 0 ? std::min(text_end, (at / s.grid + 1) * s.grid) : text_end;
+    s.end = s.grid > 0 ? std::min(text_end, (absolute ? at / s.grid * s.grid : at) + s.grid) : text_end;
     s.beside = s.grid > 0 && batch_running && s.end - at >= beside_rows;
     s.between = s.grid > 0 && batch_running && !s.beside;
     if (s.grid > 0 && s.end < text_end && !s.between && !s.beside) {
-        const int64_t next_end = std::min(text_end, (s.end / s.grid + 1) * s.grid);
+        const int64_t next_end = std::min(text_end, s.end + s.grid);
         s.next_n = (int) (next_end - s.end);
     }
     return s;

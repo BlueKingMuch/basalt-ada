@@ -1033,6 +1033,16 @@ bool Runtime::batch_round() {
         }
         return true;
     }
+    if (!any_reading) {
+        std::vector<int64_t> remaining;
+        remaining.reserve(act.size());
+        for (const int b : act) {
+            const BSlot& slot = bs[(size_t) b];
+            remaining.push_back(std::min<int64_t>(slot.max_new - slot.produced, slot_context(b) - 1 - slot.p));
+        }
+        const auto r = slot_session(act[0]).prepare_decode_round(act, remaining);
+        if (!r.ok()) return failed(r.message);
+    }
     const int n_act = (int) act.size();
     if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {
         std::printf("ERR %s\n", r.message.c_str());

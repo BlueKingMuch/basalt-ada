@@ -109,6 +109,7 @@ struct ExpertDispatch {
     /// missed experts (the last ones in routing order) are read by the GPU over PCIe.
     GpuPlanSink* plan = nullptr;
     int pcie_num = 0;
+    double live_pcie_fraction = -1.0;
     double bus_gbps = 0;           ///< the probed host-to-device speed (0: not probed)
     double cpu_us_expert = 80.0;   ///< what the pool takes a missed expert of a wide window, as measured (a running mean)
     bool fixed_costs = false;      ///< --reproducible: cpu_us_expert stays at its prior

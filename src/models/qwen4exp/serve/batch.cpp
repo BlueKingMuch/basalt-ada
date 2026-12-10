@@ -30,6 +30,9 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         last_window_end_ = Clock::time_point{};
         round_rb0_ = Clock::time_point{};
         cobatch_telemetry_note();
+        planned_slots_.clear();
+        live_draft_ = true;
+        if (o.kv_resident_auto && !o.reproducible && !plan_clock(0, 0.0, true, e)) return false;
         return true;
     }
     round_rb0_ = rb0;
@@ -72,13 +75,14 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     // Entering 1-row/slot co-batch mode (running >= dm under offloading): detach non-slot-0 DFlash2 rings back to the
     // free list and return unused ring VRAM to the expert cache before room_take() runs.
     if (df_on && df_cobatch_no_draft()) {
-        if (dflash2.active_rings() > 1) {
+        const int keep = live_draft_ ? 1 : 0;
+        if (dflash2.active_rings() > keep) {
             if (!df2_flush(e)) return false;
             const int n_b = bslot_ss.empty() ? 1 : (int) bslot_ss[0].size();
-            for (int b = 1; b < n_b; ++b)
+            for (int b = keep; b < n_b; ++b)
                 if (dflash2.has_rings(b) && !dflash2.detach_rings(b, e)) return false;
         }
-        if (dflash2.free_rings() > 0 && xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()) {
+        if (dflash2.free_rings() > 0 && (!live_draft_ || (xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()))) {
             const size_t freed = dflash2.trim_free_rings(0);
             if (freed > 0) {
                 basalt::log::info("basalt dflash2", "co-batch mode (%d running >= dm=%d): freed %zu pooled rings (%.0f MiB)",
@@ -284,7 +288,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     win_rows = R;
     win_segs = n;
     measure_link();
-    bt_run += std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
+    if (drive.d.live_pcie_fraction >= 0.0 && !observe_decode_window(R, ms, e)) return false;
+    bt_run += ms;
+    draft_round_ms_ += ms;
     ++bt_windows;
     bt_rows += R;
     last_window_end_ = Clock::now();
@@ -308,7 +315,7 @@ void QfnEngine::measure_link() {
     link_gbps_ = link_n_ == 0 ? rate : link_gbps_ + 0.05 * (rate - link_gbps_);
     ++link_n_;
     drive.d.bus_gbps = link_gbps_;
-    if (link_n_ % 64 == 0) ver.set_staged_link(link_gbps_);
+    if (drive.d.live_pcie_fraction < 0.0 && link_n_ % 64 == 0) ver.set_staged_link(link_gbps_);
 }
 
 // The last window's commit, when it ran beside the drafts, lands (once).

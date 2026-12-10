@@ -1,0 +1,66 @@
+#include "basalt/core/vmm.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
+#include "basalt/models/qwen4exp/decode/session.hpp"
+#include "models/qwen4exp/serve/resource_planner.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+using namespace basalt::models::qwen4exp::serve;
+using namespace basalt::core;
+
+int main() {
+    // All times are milliseconds per window or per miss. Fixed bus load moves the intersection toward the CPU.
+    for (double other_ms : {0.0, 10.0, 30.0}) {
+        const double f = equilibrium_pcie_fraction(20, 2.0, 3.0, other_ms);
+        if (std::abs((20.0 * f * 3.0 + other_ms) - 20.0 * (1.0 - f) * 2.0) > 1e-12) return 1;
+    }
+    if (equilibrium_pcie_fraction(0, 2, 3, 10) != 0 ||
+        equilibrium_pcie_fraction(20, 2, 3, 45) != 0 ||
+        !gdn_promotion_pays(4, 1, 24, 9) || gdn_promotion_pays(4, 3, 1, 9) ||
+        !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
+
+    if (!vmm::supported() || !kv_host_arena_supported()) return 77;
+    const auto baseline = kv_host_pinned_bytes();
+    const uint64_t layer_bytes = 128 * 128 * 48 * sizeof(float);
+    const int layers = 36;
+    const size_t bytes = layers * layer_bytes;
+    KvArena device;
+    KvHostArena host;
+    std::string err;
+    if (!device.open({layer_bytes}, layers, 1, err) ||
+        !host.open({layer_bytes}, layers, 1, 0, err, layers) || !host.map(layers, err)) {
+        std::fprintf(stderr, "%s\n", err.c_str());
+        return 1;
+    }
+    SessionState slot;
+    slot.gdn_device_arena = &device;
+    slot.gdn_host_arena = &host;
+    slot.gdn_tier2 = true;
+    slot.gdn_state = reinterpret_cast<float*>(host.array(0));
+    std::vector<uint32_t> expected(bytes / sizeof(uint32_t)), actual(expected.size());
+    std::mt19937 rng(375);
+    for (auto& sample : expected) sample = rng();
+    std::copy(expected.begin(), expected.end(), reinterpret_cast<uint32_t*>(host.array(0)));
+    cudaStream_t stream = nullptr;
+    if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) return 1;
+    for (int concurrency : {1, 24, 1}) {
+        const bool tier2 = concurrency == 24;
+        double copy_ms = 0.0;
+        if (!slot_gdn_migrate(slot, tier2, stream, copy_ms, err)) {
+            std::fprintf(stderr, "%s\n", err.c_str());
+            return 1;
+        }
+        if (tier2) std::copy_n(reinterpret_cast<const uint32_t*>(host.array(0)), actual.size(), actual.data());
+        else if (cudaMemcpy(actual.data(), device.array(0), bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+        if (actual != expected || slot.gdn_tier2 != tier2 ||
+            (tier2 ? device.mapped_bytes() != 0 : host.mapped_bytes() != 0)) return 1;
+        std::printf("c=%d Tier-%d copy=%.3f ms diff=0\n", concurrency, tier2 ? 2 : 1, copy_ms);
+    }
+    if (cudaStreamDestroy(stream) != cudaSuccess || !device.unmap(0, err) ||
+        kv_host_pinned_bytes() != baseline || device.mapped_bytes() != 0) return 1;
+    return 0;
+}

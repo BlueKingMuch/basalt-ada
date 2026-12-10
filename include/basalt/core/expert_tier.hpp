@@ -202,7 +202,7 @@ public:
     /// An expert of more rows than `group_rows` is several groups of one blob; `groups_cap` bounds the groups the bus
     /// takes (the staging blobs). Sets `to_bus[i]`; returns the groups used.
     static int bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,
-                           int group_rows, int groups_cap, uint8_t* to_bus);
+                           int group_rows, int groups_cap, uint8_t* to_bus, double fraction = -1.0);
 
     explicit ExpertTier(ExpertTierSpec spec);
     ~ExpertTier();
@@ -658,14 +658,14 @@ private:
 
 // (inline: the models that do not link the tier's other code call it too)
 inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int n, double cpu_us, double bus_us, bool all_bus,
-                            int group_rows, int groups_cap, uint8_t* to_bus) {
+                            int group_rows, int groups_cap, uint8_t* to_bus, double fraction) {
     std::vector<int> cand;
     for (int i = 0; i < n; ++i) {
         to_bus[i] = 0;
         if (copyable[i]) cand.push_back(i);
     }
     std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return rows[a] > rows[b]; });
-    const double share = all_bus ? 1.0 : cpu_us / (cpu_us + bus_us);
+    const double share = fraction >= 0.0 ? fraction : all_bus ? 1.0 : cpu_us / (cpu_us + bus_us);
     const int want = (int) ((double) n * share + 0.5);
     int used = 0;
     for (const int i : cand) {

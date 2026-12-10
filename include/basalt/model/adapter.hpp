@@ -270,6 +270,11 @@ public:
         (void) running;
         return {};
     }
+    /// Give the model the upcoming batch's slot indices and remaining token budgets.
+    virtual Result prepare_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining) {
+        (void) slots; (void) remaining;
+        return {};
+    }
     /// After the batch rounds' last decode_batch over sessions[0..n) (this one first; a lone decode_window, n = 1) and before
     /// any of them drafts: the rows each window keeps (its accepted drafts and the pick after them, fewer where its request
     /// ended). A model that settles a window's state at once (a verifier that rolls the rejected rows back) does it here;

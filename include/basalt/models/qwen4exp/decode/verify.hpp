@@ -456,6 +456,7 @@ public:
     int solo_set_count() const;
     /// The rate (GB/s) the staged copies reach while windows run: the device tail's staged share is planned for it.
     void set_staged_link(double gbps);
+    bool set_staged_fraction(double fraction);
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
     bool link_stamps(std::vector<unsigned long long>& out);
 

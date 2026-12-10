@@ -351,7 +351,7 @@ int sessions(Context& context) {
             const int min_vram = std::max(dm_est, 8);
             const int64_t exp_ov = basalt::core::exp_flag("gdn_vram_slots", -1);
             if (exp_ov >= 0) k_gdn_vram = (int) std::clamp<int64_t>(exp_ov, 1, o.batch);
-            else k_gdn_vram = std::min(o.batch, min_vram);
+            else k_gdn_vram = o.kv_resident_auto ? 1 : std::min(o.batch, min_vram);
         }
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -406,6 +406,16 @@ int sessions(Context& context) {
                 } else {
                     u.get_deleter().buf = buf;
                     basalt::core::slot_state_zero(*u, g, nullptr);
+                }
+                if (tier2 && o.kv_resident_auto) {
+                    const uint64_t bytes_per_layer = basalt::core::gdn_rec_bytes(g, u->gdn_bf16);
+                    std::string ae;
+                    auto arena = std::make_unique<basalt::core::KvArena>();
+                    if (!arena->open({bytes_per_layer}, u->gdn_alloc, 1, ae)) {
+                        basalt::log::error("basalt generate", "GDN Tier-1 reservation: %s", ae.c_str());
+                        return 1;
+                    }
+                    u->gdn_device_arena = arena.release();
                 }
                 bslot_ss[k].push_back(std::move(u));
                 total += bytes;

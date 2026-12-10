@@ -532,7 +532,9 @@ private:
     /// without refusing the request. Sets `*fresh_out = true` when a new/recycled ring was bound to `b`.
     bool df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out = nullptr);
     int df_dm_limit() const { return ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT; }
-    bool df_cobatch_no_draft() const { return !ver.zero_doorbell() && slots_running_ >= df_dm_limit(); }
+    bool df_cobatch_no_draft() const {
+        return !live_draft_ || (!ver.zero_doorbell() && slots_running_ >= df_dm_limit());
+    }
     int df_ring_cap_ = 0;
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
@@ -657,6 +659,37 @@ private:
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);
+    bool plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& e);
+    bool observe_decode_window(int rows, double ms, std::string& e);
+    bool plan_clock(int64_t working_pages, double qsa_ms, bool changed, std::string& e);
+    double expert_tail_ms(uint64_t bytes, bool more);
+    double decode_link_gbps() const { return link_gbps_ > 0.0 ? link_gbps_ : drive.d.bus_gbps; }
+    double miss_ms_ = 0.0;
+    double cpu_miss_ms_ = 0.0;
+    double pcie_miss_ms_ = 0.0;
+    double gdn_h2d_gbps_ = 0.0;
+    double gdn_d2h_gbps_ = 0.0;
+    double last_decode_ms_ = 0.0;
+    double last_ms_wait_ = 0.0;
+    double last_ms_run_ = 0.0;
+    int64_t last_cpu_misses_ = 0;
+    int64_t last_pcie_misses_ = 0;
+    int decode_rows_ = 0;
+    int measured_windows_ = 0;
+    std::vector<float> prior_usage_;
+    std::vector<float> decode_usage_;
+    std::vector<int> planned_slots_;
+    uint64_t last_qsa_misses_ = 0;
+    double clock_before_ms_ = 0.0;
+    double clock_price_ms_ = 0.0;
+    int32_t clock_trial_from_ = 0;
+    bool clock_retry_ = true;
+    bool clock_warming_ = false;
+    bool live_draft_ = true;
+    double nondraft_rate_ = 0.0;
+    double draft_round_ms_ = 0.0;
+    int64_t draft_round_kept_ = 0;
+    int64_t draft_round_offered_ = 0;
     /// The running totals behind a window's time (core/window_parts.hpp), over both verifier chains.
     bool window_parts(basalt::core::WindowParts& p) const;
     basalt::model::Result probe_env(basalt::program::ProbeEnv& env);

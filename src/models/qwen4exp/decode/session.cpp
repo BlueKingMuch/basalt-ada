@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include <algorithm>
+#include <chrono>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -239,6 +240,28 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     return used;
 }
 
+bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err) {
+    if (s.gdn_tier2 == tier2) return true;
+    auto& host = *s.gdn_host_arena;
+    auto& device = *s.gdn_device_arena;
+    if (tier2 ? !host.map(host.max_cells(), err) : !device.map(device.max_cells(), err)) return false;
+    auto* dst = tier2 ? host.array(0) : device.array(0);
+    const auto kind = tier2 ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+    const auto start = std::chrono::steady_clock::now();
+    const auto bytes = host.page_bytes(0) * host.pages();
+    const auto status = KvHostArena::copy_chunked_async(dst, s.gdn_state, 0, bytes, host.chunk_bytes(0), kind, stream);
+    const auto sync = cudaStreamSynchronize(stream);
+    if (status != cudaSuccess || sync != cudaSuccess) {
+        err = std::string("GDN state migration: ") + cudaGetErrorString(status != cudaSuccess ? status : sync);
+        return false;
+    }
+    copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    // Publish the populated backing before releasing the old one.
+    s.gdn_state = reinterpret_cast<float*>(dst);
+    s.gdn_tier2 = tier2;
+    return tier2 ? device.unmap(0, err) : host.unmap(0, err);
+}
+
 void slot_state_remap(SessionState& s) {
     // the state's ranges were backed again, zeroed (its page tables are the shared identity, outside them)
     s.ple_prev[0] = -1;
@@ -280,6 +303,8 @@ void session_release(SessionState& s) {
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
     delete s.kv_group;
     s.kv_group = nullptr;
+    delete s.gdn_device_arena;
+    s.gdn_device_arena = nullptr;
     delete s.gdn_host_arena;
     s.gdn_host_arena = nullptr;
 }
@@ -293,7 +318,7 @@ int64_t session_kv_cells(const SessionState& s) {
         if (st.host_arena != nullptr) c = c < 0 ? st.host_arena->cells() : std::min(c, st.host_arena->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
-    if (c >= 0 && s.gdn_host_arena != nullptr && s.gdn_host_arena->mapped_bytes() == 0) c = 0;
+    if (c >= 0 && s.gdn_tier2 && s.gdn_host_arena != nullptr && s.gdn_host_arena->mapped_bytes() == 0) c = 0;
     return c;
 }
 
@@ -310,6 +335,8 @@ uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->bytes_for(cells);
     for (const KvArena* a : s.kv_extra) b += a->bytes_for(cells);
+    if (s.gdn_device_arena != nullptr && !s.gdn_tier2 && cells > 0)
+        b += s.gdn_device_arena->mapped_bytes();
     return b;
 }
 
@@ -318,6 +345,7 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->mapped_bytes();
     for (const KvArena* a : s.kv_extra) b += a->mapped_bytes();
+    if (s.gdn_device_arena != nullptr) b += s.gdn_device_arena->mapped_bytes();
     return b;
 }
 
@@ -325,7 +353,7 @@ uint64_t session_kv_host_grow_bytes(const SessionState& s, int64_t cells) {
     uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->grow_bytes(cells);
-    if (s.gdn_host_arena != nullptr && cells > 0) b += s.gdn_host_arena->grow_bytes(s.gdn_host_arena->max_cells());
+    if (s.gdn_tier2 && s.gdn_host_arena != nullptr && cells > 0) b += s.gdn_host_arena->grow_bytes(s.gdn_host_arena->max_cells());
     return b;
 }
 
@@ -352,7 +380,7 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
         if (KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena)
             if (!h->map(cells, err)) return false;
     }
-    if (s.gdn_host_arena != nullptr && cells > 0)
+    if (s.gdn_tier2 && s.gdn_host_arena != nullptr && cells > 0)
         if (!s.gdn_host_arena->map(s.gdn_host_arena->max_cells(), err)) return false;
     for (KvArena* a : s.kv_extra)
         if (!a->map(cells, err)) return false;
@@ -366,8 +394,14 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
         if (KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena)
             if (!h->unmap(cells, err)) return false;
     }
-    if (s.gdn_host_arena != nullptr && cells <= 0)
-        if (!s.gdn_host_arena->unmap(0, err)) return false;
+    if (cells <= 0) {
+        if (s.gdn_host_arena != nullptr && !s.gdn_host_arena->unmap(0, err)) return false;
+        if (s.gdn_device_arena != nullptr) {
+            if (!s.gdn_device_arena->unmap(0, err)) return false;
+            s.gdn_tier2 = true;
+            s.gdn_state = reinterpret_cast<float*>(s.gdn_host_arena->array(0));
+        }
+    }
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
     return true;

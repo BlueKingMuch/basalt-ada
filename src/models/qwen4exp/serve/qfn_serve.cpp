@@ -68,6 +68,14 @@ int QfnEngine::init_slots() {
     // (the idle link; the windows measure what the copies reach beside the pool)
     drive.d.bus_gbps = main_link_gbps;   // the probe seeds it; the batch windows' own copies then set it (QfnEngine::measure_link)
     ver.set_staged_link(main_link_gbps > 0.0 ? main_link_gbps : basalt::kernels::kStagedLinkGBps);
+    if (o.kv_resident_auto && !o.reproducible && !o.diag_fixed_experts) {
+        if (drive.d.usage.empty()) drive.d.usage.resize((size_t) (g.n_layers * g.n_expert));
+        // Start with a CPU-only sample. The probed link seeds the transfer cost until a window measures it.
+        if (!ver.set_staged_fraction(0.0)) return 1;
+        o.pcie_frac = 0.0;
+        drive.d.pcie_num = 0;
+        drive.d.live_pcie_fraction = 0.0;
+    }
     return 0;
 }
 

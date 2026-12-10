@@ -65,7 +65,8 @@ struct SessionState {
     float* gdn_conv = nullptr;      ///< optional separate (gdn_alloc, gdn_conv_floats) FP32 conv histories in VRAM
     bool gdn_bf16 = false;          ///< true when gdn_state stores S in BF16 (gdn_conv stays FP32)
     bool gdn_tier2 = false;         ///< true when gdn_state lives in Tier-2 host RAM (gdn_conv stays in Tier-1 VRAM)
-    KvHostArena* gdn_host_arena = nullptr;   ///< owns Tier-2 host S arena when gdn_tier2 is true
+    KvHostArena* gdn_host_arena = nullptr;   ///< the Tier-2 reservation
+    KvArena* gdn_device_arena = nullptr;    ///< optional Tier-1 reservation for the same recurrence
 
     uint64_t gdn_layer_words(const ModelGeometry& g) const {
         return gdn_conv != nullptr ? gdn_rec_words(g, gdn_bf16) : (gdn_rec_elems(g) + gdn_conv_floats(g));
@@ -155,6 +156,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
                          bool gdn_tier2 = false);
 /// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
+bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope

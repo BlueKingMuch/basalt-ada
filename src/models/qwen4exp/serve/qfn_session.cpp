@@ -76,7 +76,7 @@ int QfnSession::batch_rows() const {
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
 int QfnSession::max_window() const {
-    if (!e_.solo() && e_.slot_state(b_).gdn_tier2) return 1;
+    if (!e_.solo() && (!e_.live_draft_ || e_.slot_state(b_).gdn_tier2)) return 1;
     return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1;
 }
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
@@ -140,6 +140,8 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
         rt.bt_slotwin += 1;
+        rt.draft_round_kept_ += kept[i];
+        rt.draft_round_offered_ += Tw - 1;
         rt.bt_tokens += kept[i];
         rt.bt_dr_off += Tw - 1;
         rt.bt_dr_acc += a;
@@ -292,7 +294,9 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                                       (long long) slots_differ, (long long) slots);
             }
         }
-        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+    rt.bt_draft += draft_ms;
+    rt.draft_round_ms_ += draft_ms;
         if (!deferred && !rt.commit_settle(err)) return {Status::Error, err};   // (deferred: the first draft_end settles it)
         return {};
     }
@@ -665,6 +669,12 @@ void QfnSession::end_prompt() {
         if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
             seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer);
     }
+}
+
+Result QfnSession::prepare_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining) {
+    std::string err;
+    if (!e_.plan_decode_round(slots, remaining, err)) return {Status::Error, err};
+    return {};
 }
 
 Result QfnSession::round_begin(int running) {

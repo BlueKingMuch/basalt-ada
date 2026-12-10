@@ -14,7 +14,7 @@ using basalt::model::Status;
 
 bool QfnEngine::solo_enter(int b, int64_t pos) {
     (void) pos;
-    if (solo_off_ || bslot_ss.empty() || !stages.empty() || slot_state(b).gdn_tier2 ||
+    if (!live_draft_ || solo_off_ || bslot_ss.empty() || !stages.empty() || slot_state(b).gdn_tier2 ||
         ((slots_running_ > 1 || read_others_) && !turns)) return false;
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;

@@ -34,6 +34,7 @@ public:
     bool full_draft_windows() const override { return true; }
     std::pair<int, int> routed_experts() const override;
     basalt::model::Result round_begin(int running) override;
+    basalt::model::Result prepare_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;
     int max_window() const override;
     int own_window(const float* chance, int n) const override;

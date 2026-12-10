@@ -2,6 +2,7 @@
 // src/models/qwen4exp/decode/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/diag.hpp"
+#include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -837,6 +838,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             : std::vector<uint64_t>{code, code, scale, scale};
         std::string err;
         auto* arena = new KvArena();
+        const uint64_t gran = basalt::core::vmm::granularity();
+        arena->set_extent_cells((int64_t) (gran / *std::max_element(bytes.begin(), bytes.end())));
         if (!arena->open(bytes, p.slots, 1, err) || !arena->map(p.clock_min, err)) {
             basalt::log::error("basalt generate", "KV streaming: %s", err.c_str());
             delete arena;
@@ -1320,7 +1323,7 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.map.n_slots = pages;
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
-    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(g_kv_resident > 0 ? 1 : 0);
+    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(g_kv_resident > 0 || g_kv_resident_auto ? 1 : 0);
     st.idx_pooled_rows = max_cells / s.idx_block + 2;
     st.idx_pooled = st.idx_pooled_bf16
                         ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) st.idx_pooled_rows * s.idx_dim))

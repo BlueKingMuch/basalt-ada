@@ -188,6 +188,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/load/prefill.cpp
   src/models/qwen4exp/load/decode.cpp
   src/models/qwen4exp/serve/batch.cpp
+  src/models/qwen4exp/serve/resource_planner.cpp
   src/models/qwen4exp/serve/qfn_commands.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
@@ -1964,6 +1965,11 @@ add_executable(gdn_cobatch_ring_test tests/models/qwen4exp/gdn_cobatch_ring_test
 target_include_directories(gdn_cobatch_ring_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(gdn_cobatch_ring_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
 basalt_gpu_test(NAME gdn_cobatch_ring_test COMMAND gdn_cobatch_ring_test)
+add_executable(dynamic_equilibrium_planner_test tests/models/qwen4exp/dynamic_equilibrium_planner_test.cpp)
+target_include_directories(dynamic_equilibrium_planner_test PRIVATE src)
+target_link_libraries(dynamic_equilibrium_planner_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})
+basalt_gpu_test(NAME dynamic_equilibrium_planner_test COMMAND dynamic_equilibrium_planner_test)
+set_tests_properties(dynamic_equilibrium_planner_test PROPERTIES SKIP_RETURN_CODE 77)
 add_executable(kv_host_arena_test tests/models/qwen4exp/kv_host_arena_test.cu)
 target_include_directories(kv_host_arena_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_host_arena_test PRIVATE model_qwen4exp_engine ${_gpu_runtime_target})

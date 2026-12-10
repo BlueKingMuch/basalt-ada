@@ -20,6 +20,8 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
 #include "basalt/log.hpp"
+
+#include <cmath>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -112,6 +114,20 @@ void Verifier::set_staged_link(double gbps) {
     d->stage_min = min_m;
     const OnDevice on_device(device_);
     (void) basalt::core::device_copy(d->stage_k, kt.data(), kt.size() * 4, cudaMemcpyHostToDevice);
+}
+
+bool Verifier::set_staged_fraction(double fraction) {
+    DecMoe* d = dm_;
+    if (d == nullptr || d->stage_k == nullptr) return true;
+    std::vector<int32_t> table((size_t) g_->n_layers * (basalt::kernels::kDmCap + 1));
+    for (int m = 1; m <= basalt::kernels::kDmCap; ++m)
+        table[(size_t) m] = std::min(d->stage_slots, (int) std::lround(m * fraction));
+    for (int64_t l = 1; l < g_->n_layers; ++l)
+        std::copy_n(table.data(), basalt::kernels::kDmCap + 1,
+                    table.data() + l * (basalt::kernels::kDmCap + 1));
+    const OnDevice on_device(device_);
+    return basalt::core::device_copy(d->stage_k, table.data(), table.size() * sizeof(int32_t),
+                                      cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
 // The staged copies of the last batch window, in ns: [layer * 2] the copy's start and [layer * 2 + 1] its end (0: none this window)

@@ -85,7 +85,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     round_rb0_ = Clock::time_point{};
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
-    if (!df_rings(b, e)) return {kv_short ? Status::Refused : Status::Error, e};
+    if (!df_rings_optional(b, r.pos, e)) return {kv_short ? Status::Refused : Status::Error, e};
     drain_auto_draft();
     ver.set_post_accept_hook(nullptr);
     if (!df2_flush(e)) return {Status::Error, e};
@@ -164,10 +164,12 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (df_on && ver.df_taps_event() != nullptr) {
         const int sess = solo_b_ >= 0 ? solo_b_ : 0, n = r.n_tokens;
         const int64_t pos = r.pos;
-        ver.set_taps_hook([this, sess, n, pos] {
-            solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
-            if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
-        });
+        if (dflash2.has_rings(sess)) {
+            ver.set_taps_hook([this, sess, n, pos] {
+                solo_early_ = dflash2.commit_after(ver.df_taps_event(), sess, n, pos, ver.stream(), solo_early_err_);
+                if (!solo_early_ && solo_early_err_.empty()) solo_early_err_ = "dflash2: the early commit failed";
+            });
+        }
     }
     if (r.fast_path && r.n_tokens <= basalt::kernels::kPipeMaxT) {
         basalt::kernels::GpuAcceptArgs aa{};
@@ -175,10 +177,10 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
         fill_accept_args(aa, &r, &row0, 1);
         ver.set_fast_accept(aa);
     }
+    const int df_sess = solo_b_ >= 0 ? solo_b_ : 0;
     const bool auto_draft = r.auto_draft && r.fast_path && !r.logits && overlap_window_capable() &&
-                            r.n_tokens <= basalt::kernels::kPipeMaxT;
+                            dflash2.has_rings(df_sess) && r.n_tokens <= basalt::kernels::kPipeMaxT;
     if (auto_draft) {
-        const int df_sess = solo_b_ >= 0 ? solo_b_ : 0;
         const uint32_t* hy = host_yield_d_;
         ver.set_post_accept_hook([this, df_sess, hy](std::string& he) {
             return dflash2.draft_cond_from_accept(df_sess, ver.accept_out(), hy, ver.stream(), he);
@@ -234,8 +236,9 @@ Result QfnEngine::solo_kept(int keep) {
         float lp[basalt::kernels::kLogprobStride];
         if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
     }
-    // the block drafter's context takes every window's kept rows, drafted after or not
-    if (df_on && !solo_early_ && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e))
+    // the block drafter's context takes every window's kept rows, drafted after or not (only when slot holds rings)
+    if (const int sess = solo_b_ >= 0 ? solo_b_ : 0;
+        df_on && !solo_early_ && dflash2.has_rings(sess) && !dflash2.commit(0, sess, 0, keep, solo_pos_, ver.stream(), e))
         return {Status::Error, e};
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
     return {};
@@ -305,6 +308,13 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     const int sess = solo_b_ >= 0 ? solo_b_ : 0;
     const cudaStream_t s = ver.stream();
+    if (!dflash2.has_rings(sess)) {
+        const bool flushed = ver.commit_flush(ce);
+        if (solo_hook_ != nullptr) (*solo_hook_)();
+        if (!flushed) return {Status::Error, ce};
+        solo_n_ = 0;
+        return {};
+    }
     if (solo_auto_draft_pending_) {
         solo_auto_draft_pending_ = false;
         const bool flushed = ver.commit_flush(ce);

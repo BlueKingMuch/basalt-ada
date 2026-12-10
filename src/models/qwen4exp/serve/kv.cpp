@@ -543,12 +543,41 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
 bool QfnEngine::df_rings(int b, std::string& e) {
     kv_short = false;
     if (!df_on || dflash2.has_rings(b)) return true;
+    if (dflash2.has_free_rings()) return dflash2.rings_for(b, e);
+    if (!dflash2.can_acquire_ring(b)) {
+        kv_short = true;
+        e = "a slot's drafter rings: bounded ring pool full";
+        return false;
+    }
     const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
     const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;
     if (graph_room(charge, e, "a slot's drafter rings", &slot_state(b)) && dflash2.rings_for(b, e)) return true;
     // the KV pool's answer to the request (wait or refusal) does not carry this reason
     if (kv_short) basalt::log::info("basalt serve", "slot %d's request: %s", b, e.c_str());
     return false;
+}
+
+bool QfnEngine::df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out) {
+    if (fresh_out != nullptr) *fresh_out = false;
+    kv_short = false;
+    if (!df_on || dflash2.has_rings(b)) return true;
+    if (df_cobatch_no_draft() || !dflash2.can_acquire_ring(b)) return true;
+    std::string re;
+    if (dflash2.has_free_rings()) {
+        if (!dflash2.rings_for(b, re)) { e = re; return false; }
+    } else {
+        const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
+        const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;
+        if (!graph_room(charge, re, "a slot's drafter rings", &slot_state(b))) {
+            if (kv_short) { kv_short = false; return true; }   // no VRAM headroom without evicting experts: run W=1 ringless
+            e = re;
+            return false;
+        }
+        if (!dflash2.rings_for(b, re)) { e = re; return false; }
+    }
+    if (pos > 0) dflash2.restore_session(b, pos);
+    if (fresh_out != nullptr) *fresh_out = true;
+    return true;
 }
 
 bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::string& e, bool regrow, bool to_zero) {

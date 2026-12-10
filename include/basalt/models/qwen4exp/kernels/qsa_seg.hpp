@@ -120,14 +120,16 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 /// into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot what
 /// kv_stream_resolve does over that slot's rows alone.  A segment with a negative slot or no rows, and a resident slot
 /// (null map), are skipped.  Capturable.  Every streamed slot holds at least kKvStreamMinSlots pages.
+/// When `n_rows > 0`, only window rows in `[row0, row0 + n_rows)` are resolved (sub-wave micro-slicing for large batches).
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
-                           const QsaShapes& s, void* stream);
+                           const QsaShapes& s, void* stream, int row0 = 0, int n_rows = -1);
 
 /// qsa_dec_attn over rows of different sequences (`kv_mode`: 0=FP16, 1=INT8, 3=K8V4, 5=Q4_0, 6=NVFP4, 7=K8V5; bool false/true -> 0/1).
+/// `row0` selects the starting row slice `[row0, row0 + n_q)` inside `q`/`t`/`ids`/`steps`/`scratch`/`attn`/`q_full`/`attn_gated`/`xq`.
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
                       const float* q_full = nullptr, float* attn_gated = nullptr, void* xq = nullptr,
-                      bool rot_out = false);
+                      bool rot_out = false, int row0 = 0);
 
 /// qsa_decode_attn_batch over rows of different sequences for K8V5 pools (bit-identical to solo K8V5).
 void qsa_decode_attn_seg_k8v5(const float* q, const QsaSegTable& t, const int32_t* ids, const int32_t* steps,

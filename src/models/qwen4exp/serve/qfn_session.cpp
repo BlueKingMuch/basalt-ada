@@ -169,14 +169,17 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         flush_up();
     }
     std::string err;
-    if (rt.df_on && !rt.batch_early_) {   // the block drafter's context takes every window's kept rows, all slots in one pass
+    if (rt.df_on && !rt.batch_early_ && !rt.df_cobatch_no_draft()) {   // the block drafter's context takes kept rows of ringed slots
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
         int64_t p0[basalt::kernels::kVerifyMaxT];
+        int dn = 0;
         for (int i = 0; i < n; ++i) {
             const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
-            sb[i] = s.b_; r0[i] = s.r0_; nn[i] = s.kept_; p0[i] = s.pos0_;
+            if (!rt.dflash2.has_rings(s.b_)) continue;
+            sb[dn] = s.b_; r0[dn] = s.r0_; nn[dn] = s.kept_; p0[dn] = s.pos0_;
+            ++dn;
         }
-        if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
+        if (dn > 0 && !rt.dflash2.commit_window(sb, r0, nn, p0, dn, rt.ver.stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
     if (rt.batch_spec) {
@@ -224,18 +227,31 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         int sb[MR];
         int32_t an[MR];
         int64_t ps[MR];
+        QfnSession* dss[MR];
         int nd = 0;
         bool deferred = false;
+        const bool no_draft = rt.df_cobatch_no_draft();
         for (int ci = 0; ci < count; ++ci) {
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;
             s.take_i_ = -1;
-            if (ci < nfull) {
-                sb[nd] = s.b_;
-                an[nd] = anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1];
-                ps[nd] = pos[ord[ci]];
-                ++nd;
-                s.since_draft_ = 0;
+            if (!no_draft && ci < nfull) {
+                bool fresh_ring = false;
+                if (!rt.dflash2.has_rings(s.b_)) {
+                    if (!rt.df_rings_optional(s.b_, pos[ord[ci]], err, &fresh_ring)) return {Status::Error, err};
+                }
+                // A slot that just re-acquired a ring mid-conversation (pos > 0) has 0 committed context in the ring:
+                // skip drafting on this first window (W=1) so the next window's commit seeds its context cleanly.
+                if (rt.dflash2.has_rings(s.b_) && !(fresh_ring && pos[ord[ci]] > 0)) {
+                    sb[nd] = s.b_;
+                    an[nd] = anchors != nullptr ? anchors[ord[ci]] : rt.win_out[s.r0_ + s.kept_ - 1];
+                    ps[nd] = pos[ord[ci]];
+                    dss[nd] = &s;
+                    ++nd;
+                    s.since_draft_ = 0;
+                } else {
+                    ++s.since_draft_;
+                }
             } else {
                 ++s.since_draft_;
             }
@@ -246,19 +262,19 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
-            for (int ci = 0; ci < nd; ++ci) {
-                QfnSession& s = *ss[ord[ci]];
-                if (check) s.n_dr_ = rt.dflash2.take_batch(ci, st, s.dr_, s.dp_, MR);
-                else s.take_i_ = ci;
+            for (int di = 0; di < nd; ++di) {
+                QfnSession& s = *dss[di];
+                if (check) s.n_dr_ = rt.dflash2.take_batch(di, st, s.dr_, s.dp_, MR);
+                else s.take_i_ = di;
             }
             deferred = !check;
             if (check && nd > 1) {
                 static int64_t seen = 0, differ = 0, slots = 0, slots_differ = 0;
-                for (int ci = 0; ci < nd; ++ci) {
-                    QfnSession& s = *ss[ord[ci]];
+                for (int di = 0; di < nd; ++di) {
+                    QfnSession& s = *dss[di];
                     int32_t ids[MR];
                     float conf[MR];
-                    if (!rt.dflash2.draft(sb[ci], an[ci], ps[ci], st, err)) return {Status::Error, err};
+                    if (!rt.dflash2.draft(sb[di], an[di], ps[di], st, err)) return {Status::Error, err};
                     const int n = rt.dflash2.take(st, ids, conf, MR);
                     int d = 0;
                     for (int k = 0; k < std::min(n, s.n_dr_); ++k) d += ids[k] != s.dr_[k];

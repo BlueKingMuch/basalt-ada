@@ -59,6 +59,24 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     slots_running_ = running;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
+    // Entering 1-row/slot co-batch mode (running >= dm under offloading): detach non-slot-0 DFlash2 rings back to the
+    // free list and return unused ring VRAM to the expert cache before room_take() runs.
+    if (df_on && df_cobatch_no_draft()) {
+        if (dflash2.active_rings() > 1) {
+            if (!df2_flush(e)) return false;
+            const int n_b = bslot_ss.empty() ? 1 : (int) bslot_ss[0].size();
+            for (int b = 1; b < n_b; ++b)
+                if (dflash2.has_rings(b) && !dflash2.detach_rings(b, e)) return false;
+        }
+        if (dflash2.free_rings() > 0 && xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()) {
+            const size_t freed = dflash2.trim_free_rings(0);
+            if (freed > 0) {
+                basalt::log::info("basalt dflash2", "co-batch mode (%d running >= dm=%d): freed %zu pooled rings (%.0f MiB)",
+                                  running, df_dm_limit(), freed, (double) (freed * dflash2.ring_set_bytes()) / 1048576.0);
+                regrow_due_ = true;
+            }
+        }
+    }
     room_take();
     apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
     if (batch_adapt) {
@@ -118,8 +136,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     int32_t tok[MR] = {};
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
-    for (int i = 0; i < n; ++i)
-        if (!df_rings(ss[i]->b_, e)) return false;
+    if (df_on && !df_cobatch_no_draft()) {
+        for (int i = 0; i < n; ++i)
+            if (!df_rings_optional(ss[i]->b_, reqs[i].pos, e)) return false;
+    }
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
         if (r.n_tokens < 1 || R + r.n_tokens > MR) { e = "a batch window of more than " + std::to_string(MR) + " rows"; return false; }
@@ -218,13 +238,27 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     round_rb0_ = Clock::time_point{};
     batch_early_ = false;
     batch_early_err_.clear();
-    if (df_on && ver.df_taps_event() != nullptr) {
-        ver.set_taps_hook([this, &slots, &lens, &pos, n] {
-            int r0[MR] = {};
-            for (int i = 0, acc = 0; i < n; ++i) { r0[i] = acc; acc += lens[i]; }
-            batch_early_ = dflash2.commit_window_after(ver.df_taps_event(), slots, r0, lens, pos, n, batch_early_err_);
-            if (!batch_early_ && batch_early_err_.empty()) batch_early_err_ = "dflash2: the early batch commit failed";
-        });
+    int df_slots[MR] = {}, df_r0[MR] = {}, df_lens[MR] = {};
+    int64_t df_pos[MR] = {};
+    int df_n = 0;
+    if (df_on && ver.df_taps_event() != nullptr && !df_cobatch_no_draft()) {
+        for (int i = 0, acc = 0; i < n; ++i) {
+            if (dflash2.has_rings(slots[i])) {
+                df_slots[df_n] = slots[i];
+                df_r0[df_n] = acc;
+                df_lens[df_n] = lens[i];
+                df_pos[df_n] = pos[i];
+                ++df_n;
+            }
+            acc += lens[i];
+        }
+        if (df_n > 0) {
+            ver.set_taps_hook([this, &df_slots, &df_r0, &df_lens, &df_pos, df_n] {
+                batch_early_ = dflash2.commit_window_after(ver.df_taps_event(), df_slots, df_r0, df_lens, df_pos, df_n,
+                                                           batch_early_err_);
+                if (!batch_early_ && batch_early_err_.empty()) batch_early_err_ = "dflash2: the early batch commit failed";
+            });
+        }
     }
     const Clock::time_point w0 = Clock::now();
     const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);

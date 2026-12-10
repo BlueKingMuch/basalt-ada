@@ -80,15 +80,30 @@ public:
                                uint64_t head_bytes);
     /// Reads the section's (or `BSLTDF2\x01` file's) weights to the current device and holds `sessions` sessions,
     /// session 0's ring set allocated (the others' on their first use, `rings_for`); `vocab`: the draft vocabulary (int32 ids), empty for none.
-    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions, std::string& err);
+    /// `max_pass_slots`: optional cap on per-pass draft scratch width (0: default `kPassRows / block`).
+    bool load(const FileRange& section, const FileRange& vocab, const Json& meta, const ModelGeometry& g, int sessions,
+              std::string& err, int max_pass_slots = 0);
     /// One session's ring set, in bytes as it is allocated (one allocation).
     uint64_t ring_set_bytes() const;
+    /// Cap the total number of ring sets allocated across all sessions (0: unlimited).
+    void set_max_rings(int n) { max_rings_ = n > 0 ? n : 0; }
+    int max_rings() const { return max_rings_; }
     /// Session `sess` holds its ring set.
-    bool has_rings(int sess) const { return sess >= 0 && (size_t) sess < rings_.size() && rings_[(size_t) sess][0].k != nullptr; }
-    /// Allocates session `sess`'s ring set, zeroed before it returns, unless it holds one; on failure nothing is held. The
-    /// caller makes room for it first (the server counts it against the expert cache); commit, commit_window, draft and
-    /// draft_batch refuse a session without one.
+    bool has_rings(int sess) const { return sess >= 0 && (size_t) sess < ring_buf_.size() && ring_buf_[(size_t) sess] != nullptr; }
+    /// Count of sessions currently holding an active ring set, pooled free ring sets, and total allocated ring sets.
+    int active_rings() const;
+    int free_rings() const { return (int) free_ring_bufs_.size(); }
+    int allocated_rings() const { return active_rings() + free_rings(); }
+    bool has_free_rings() const { return !free_ring_bufs_.empty(); }
+    /// Whether `rings_for(sess)` can succeed without exceeding `max_rings_` (already held, free-list hit, or under cap).
+    bool can_acquire_ring(int sess) const;
+    /// Allocates (or recycles from the free list) session `sess`'s ring set, zeroed before it returns, unless it holds one;
+    /// on failure nothing is held. The caller makes room for new allocations first (when `!has_free_rings()`).
     bool rings_for(int sess, std::string& err);
+    /// Detaches session `sess`'s ring set back to the free list (0 allocations on next reuse) and invalidates its graphs.
+    bool detach_rings(int sess, std::string& err);
+    /// Frees pooled rings in the free list down to `keep` buffers (synchronizes device first); returns count freed.
+    size_t trim_free_rings(int keep = 0);
     /// The target's head (int8 rows, Q8_0 bit planes, Q6_K vhead, or GGUF blocks the native MMVQ takes) and its vocabulary.
     bool bind(const NativeHead* head, int64_t n_vocab, std::string& err);
     uint64_t bind_bytes(const NativeHead* head, int64_t n_vocab) const;
@@ -149,7 +164,11 @@ public:
     static constexpr int kBatchSlots = 64;
     /// The slots one pass takes: the projections' activation quantize holds at most kPassRows rows (a block each).
     static constexpr int kPassRows = 320;
-    int pass_slots() const { return std::max(1, std::min(kBatchSlots, kPassRows / c_.block)); }
+    int pass_slots() const {
+        const int by_rows = (c_.block > 0 && rows_max_ > 0) ? (rows_max_ / c_.block) : kBatchSlots;
+        const int by_pass = c_.block > 0 ? (kPassRows / c_.block) : kBatchSlots;
+        return std::max(1, std::min({kBatchSlots, by_pass, by_rows}));
+    }
     bool draft_batch(const int* sess, const int32_t* anchor, const int64_t* pos, int count, cudaStream_t s, std::string& err);
     /// Session i's drafts of the last draft_batch (i its index in that call; block - 1 of them, at most max_n); the
     /// first call syncs `s`.
@@ -220,6 +239,9 @@ private:
     float *hidden_norm_ = nullptr, *norm_ = nullptr;
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
+    std::vector<void*> ring_buf_;            // [session] owned device buffer for that session's ring set, or null
+    std::vector<void*> free_ring_bufs_;      // pooled ring buffers returned by detach_rings()
+    int max_rings_ = 0;                      // cap on allocated ring sets (0: unlimited)
     std::vector<int64_t> min_pos_;           // [session] earliest valid position in ring after unparked restore
     const NativeHead* head_ = nullptr;
     // scratch: a lane's taps and commit buffers, lane 0's also the draft's

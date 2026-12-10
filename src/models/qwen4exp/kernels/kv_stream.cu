@@ -284,7 +284,7 @@ __global__ void copy_kernel(KvStreamMap m, const __grid_constant__ Runs r) { cop
 // and updating `owner_page_tables[old_owner][old_block] = -1` even when `old_owner` is not in the current window.
 __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const int32_t* __restrict__ ids,
                                                          const int32_t* __restrict__ steps, int cap, int page_size,
-                                                         int sink_blocks, int recent_blocks) {
+                                                         int sink_blocks, int recent_blocks, int row0, int n_rows) {
     __shared__ KvStreamMap s_map;
     __shared__ int s_found, s_first_seg, s_last_seg, s_active_owners;
     __shared__ int s_nmiss, s_lookups, s_cut;
@@ -292,6 +292,8 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     __shared__ int warp_sums[32];
 
     const uint32_t u_ps = (uint32_t) page_size;
+    const int slice_lo = n_rows > 0 ? row0 : 0;
+    const int slice_hi = n_rows > 0 ? (row0 + n_rows) : t.n_rows;
     for (int i = (int) threadIdx.x; i < kKvStreamMaxOwners; i += RT) s_owner_total_blocks[i] = -1;
     __syncthreads();
 
@@ -305,6 +307,9 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
         for (int j = 0; j < t.n_seg; ++j) {
             const QsaSeg sg = t.segs[j];
             if (sg.slot < 0 || sg.len <= 0) continue;
+            const int r_lo = sg.first > slice_lo ? sg.first : slice_lo;
+            const int r_hi = (sg.first + sg.len) < slice_hi ? (sg.first + sg.len) : slice_hi;
+            if (r_lo >= r_hi) continue;
             const KvStreamMap sm = t.slots[sg.slot].map;
             if (sm.ctl == nullptr) continue;
             if (!s_found) {
@@ -313,7 +318,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
             }
             if (j < s_first_seg) s_first_seg = j;
             if (j > s_last_seg) s_last_seg = j;
-            const int last_row = sg.first + sg.len - 1;
+            const int last_row = r_hi - 1;
             const int n_kv = steps[last_row * kStepCount + kStepNKv];
             const int tb = n_kv > 0 ? (int) (((uint32_t) n_kv + u_ps - 1u) / u_ps) : 0;
             if (sm.owner_id >= 0 && sm.owner_id < kKvStreamMaxOwners) {
@@ -344,11 +349,13 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     for (int j = s_first_seg; j <= s_last_seg; ++j) {
         const QsaSeg sg = t.segs[j];
         if (sg.slot < 0 || sg.len <= 0) continue;
+        const int r_lo = sg.first > slice_lo ? sg.first : slice_lo;
+        const int r_hi = (sg.first + sg.len) < slice_hi ? (sg.first + sg.len) : slice_hi;
+        if (r_lo >= r_hi) continue;
         const QsaSegSlot& slot_entry = t.slots[sg.slot];
         if (slot_entry.map.ctl == nullptr) continue;
         int32_t* const pt = global_ptr(slot_entry.page_table);
-        for (int q = 0; q < sg.len; ++q) {
-            const int row = sg.first + q;
+        for (int row = r_lo; row < r_hi; ++row) {
             const int width = steps[row * kStepCount + kStepWidth];
             const int32_t* qi = ids + (size_t) (uint32_t) row * (uint32_t) cap;
             for (int i = (int) threadIdx.x; i < width; i += RT) {
@@ -470,12 +477,14 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
 
 // Grid <<<96, 128>>>: copies all `placed = ctl[2]` misses of the window from each miss's owner host pools
 // (`t.slots[miss_owner[k]].host`) into the shared physical slot `miss_slot[k]` (0 stack spills, 0 ABI CALLs).
-__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
+__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s, int row0, int n_rows) {
     __shared__ int s_need, s_fallback_slot;
     __shared__ const int32_t* s_miss_block;
     __shared__ const int32_t* s_miss_slot;
     __shared__ const int32_t* s_miss_owner;
 
+    const int slice_lo = n_rows > 0 ? row0 : 0;
+    const int slice_hi = n_rows > 0 ? (row0 + n_rows) : t.n_rows;
     if (threadIdx.x == 0) {
         s_need = 0;
         s_fallback_slot = -1;
@@ -485,6 +494,9 @@ __global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
         for (int j = 0; j < t.n_seg; ++j) {
             const QsaSeg sg = t.segs[j];
             if (sg.slot < 0 || sg.len <= 0) continue;
+            const int r_lo = sg.first > slice_lo ? sg.first : slice_lo;
+            const int r_hi = (sg.first + sg.len) < slice_hi ? (sg.first + sg.len) : slice_hi;
+            if (r_lo >= r_hi) continue;
             const KvStreamMap sm = t.slots[sg.slot].map;
             if (sm.ctl == nullptr) continue;
             const int32_t* const ctl = global_ptr(sm.ctl);
@@ -622,9 +634,9 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 }
 
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
-                           const QsaShapes& s, void* stream) {
+                           const QsaShapes& s, void* stream, int row0, int n_rows) {
     static_assert(kKvStreamMinSlots == RT, "a streamed slot's pool holds at least one sweep step");
-    if (t.n_seg <= 0) return;
+    if (t.n_seg <= 0 || n_rows == 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
         std::exit(1);
@@ -634,9 +646,9 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
     // Single-CTA resolve over all active streamed segments sharing one Tier-1 CLOCK pool,
     // followed by a single 96-CTA copy pass distributing every miss from its owner's host pools.
     resolve_seg_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(t, ids, steps, (int) cap, (int) s.page_size,
-                                                            sink_blocks, recent_blocks);
+                                                            sink_blocks, recent_blocks, row0, n_rows);
     check("resolve seg");
-    copy_seg_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(t, s);
+    copy_seg_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(t, s, row0, n_rows);
     check("copy seg");
 }
 

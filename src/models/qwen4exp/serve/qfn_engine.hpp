@@ -522,6 +522,13 @@ private:
     /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
     /// cache's budget first, at the bytes the allocation takes on the device.
     bool df_rings(int b, std::string& e);
+    /// Bounded O(K_draft) ring acquisition: acquires or recycles a DFlash2 ring set only when drafting is active
+    /// (`!df_cobatch_no_draft()`) and the bounded pool has capacity / VRAM headroom; otherwise leaves slot `b` ringless
+    /// without refusing the request. Sets `*fresh_out = true` when a new/recycled ring was bound to `b`.
+    bool df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out = nullptr);
+    int df_dm_limit() const { return ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT; }
+    bool df_cobatch_no_draft() const { return !ver.zero_doorbell() && slots_running_ >= df_dm_limit(); }
+    int df_ring_cap_ = 0;
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
     /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.

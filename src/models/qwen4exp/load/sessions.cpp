@@ -486,7 +486,18 @@ int sessions(Context& context) {
             }
             df_src = basalt::core::FileRange(o.dflash2, 0, df_sz);
         }
-        if (!dflash2.load(df_src, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1), err)) {
+        // Bound DFlash2 per-pass scratch width under expert offloading (at most dm slots draft concurrently;
+        // draft_batch automatically splits any larger call across passes of pass_slots()).
+        size_t df_free_b = 0, df_total_b = 0;
+        basalt::core::gpu_mem_info(&df_free_b, &df_total_b);
+        const uint64_t exp_bytes = context.expert_total_bytes != nullptr ? *context.expert_total_bytes : 0;
+        const bool df_offload_likely = exp_bytes > 0 && exp_bytes > df_free_b;
+        const int dm_est = g.n_expert_used > 0
+                               ? std::clamp<int>(basalt::kernels::kDmCap / (int) g.n_expert_used,
+                                                 basalt::kernels::kVerifyDmMaxT, basalt::kernels::kVerifyDmMaxRows)
+                               : basalt::kernels::kVerifyDmMaxT;
+        const int df_pass_cap = df_offload_likely ? std::max(dm_est, 8) : 0;
+        if (!dflash2.load(df_src, srcs.mtp_draft_vocab, model_file.meta(), g, std::max(o.batch, 1), err, df_pass_cap)) {
             basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
             return 1;
         }

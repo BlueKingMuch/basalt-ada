@@ -320,15 +320,37 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             run_topk(cs);
         }
         stamp(l, 11);
-        // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
-        if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
-        stamp(l, 12);
+        // KV streaming: resolve and attend in bounded sub-waves whenever the batch's worst-case distinct
+        // top-k page demand exceeds the shared Tier-1 CLOCK pool (0 B extra VRAM, statically captured in graph).
         const int seg_kv_mode = st.kv_k8v5 ? 7 : st.kv_hybrid ? 3 : st.kv_q4 ? (st.kv_fp4 ? 6 : 5) : st.kv_int8 ? 1 : 0;
         const bool rot_out = st.kv_rot || st.kv_hybrid;
         gated_merge = true;
         attn_q8 = true;
-        qsa_dec_attn_seg(v_.qcur_, seg_tab, seg_kv_mode, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_, v_.attn_, n, cs,
-                         v_.qfull_, v_.attn32_, v_.xq_, rot_out);
+        if (v_.batch_stream_ && st.n_slots > 0) {
+            const int max_blocks_per_row =
+                (int) ((std::max<int64_t>(s.idx_top_k, v_.cap_) + s.page_size - 1) / s.page_size) + 2;
+            const int64_t avail_slots = std::max<int64_t>(max_blocks_per_row, st.n_slots - 256);
+            const int sub_w = std::max(1, (int) (avail_slots / max_blocks_per_row));
+            if (n > sub_w) {
+                stamp(l, 12);
+                for (int r0 = 0; r0 < n; r0 += sub_w) {
+                    const int sub_n = std::min(sub_w, n - r0);
+                    kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs, r0, sub_n);
+                    qsa_dec_attn_seg(v_.qcur_, seg_tab, seg_kv_mode, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_,
+                                     v_.attn_, sub_n, cs, v_.qfull_, v_.attn32_, v_.xq_, rot_out, r0);
+                }
+            } else {
+                kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+                stamp(l, 12);
+                qsa_dec_attn_seg(v_.qcur_, seg_tab, seg_kv_mode, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_,
+                                 v_.attn_, n, cs, v_.qfull_, v_.attn32_, v_.xq_, rot_out);
+            }
+        } else {
+            if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
+            stamp(l, 12);
+            qsa_dec_attn_seg(v_.qcur_, seg_tab, seg_kv_mode, v_.sel_, v_.step_, v_.cap_, s, v_.attn_scratch_,
+                             v_.attn_, n, cs, v_.qfull_, v_.attn32_, v_.xq_, rot_out);
+        }
     } else {
     if (!qsaf_wide) {   // else on the selection's branch
         run_scores(cs);

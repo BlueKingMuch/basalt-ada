@@ -143,9 +143,19 @@ int cache_size(Context& context) {
             if (basalt::core::conversation_state_sizes(g, zc, ce)) late_b += (int64_t) zc.gdn;
         }
         // the batch windows' rows: every slot's whole draft window when every expert still fits beside them, else the
-        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows
+        // most rows that leave them all resident (in steps of a slot's window), else the host-planned windows' rows.
+        // Under expert offloading, cap the initial window search at max(kVerifyHostMaxT, dm * kVerifySegMaxT) (<= 96..128)
+        // so high --max-running (e.g. 64) never reserves unused 256-row scratch before sizing ExpertCache.
         {
-            const int want = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            const int want_full = basalt::kernels::verify_window_rows(o.batch, o.spec);
+            const int dm_est = g.n_expert_used > 0
+                                   ? std::clamp<int>(basalt::kernels::kDmCap / (int) g.n_expert_used,
+                                                     basalt::kernels::kVerifyDmMaxT, basalt::kernels::kVerifyDmMaxRows)
+                                   : basalt::kernels::kVerifyDmMaxT;
+            const int offload_cap = std::max(basalt::kernels::kVerifyHostMaxT, dm_est * basalt::kernels::kVerifySegMaxT);
+            const int want = (expert_total_bytes > 0 && (int64_t) expert_total_bytes > (int64_t) free_b)
+                                 ? std::min(want_full, offload_cap)
+                                 : want_full;
             const int floor_rows = std::min(want, std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyHostMaxT), 2}));
             const int64_t fixed = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
             int rows = floor_rows;
@@ -163,8 +173,8 @@ int cache_size(Context& context) {
             const int64_t left = (int64_t) free_b - fixed - window_b(rows) - (int64_t) expert_total_bytes;
             o.window_graph_bytes = batch_windows ? std::max<int64_t>(0, std::min<int64_t>(left, counts * kGraphBytesPerCount)) : 0;
             late_b += o.window_graph_bytes;
-            if (rows < want)
-                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want);
+            if (rows < want_full)
+                basalt::log::info("basalt generate", "batch windows: %d rows (%d would leave experts out of VRAM)", rows, want_full);
         }
         const int64_t base_b = reserve_b + ((int64_t) prefill_mib << 20) + mtp_bind + late_b;
         // the RAM copy of the experts the cache does not hold is page-locked and mapped, which takes device memory per

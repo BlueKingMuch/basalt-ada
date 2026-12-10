@@ -129,7 +129,10 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
-    if (df_on) dflash2.zero_session(b);
+    if (df_on) {
+        dflash2.zero_session(b);
+        if (b > 0 && dflash2.has_rings(b) && !dflash2.detach_rings(b, e)) return false;
+    }
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
@@ -170,8 +173,9 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 }
 
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
-    // a slot's first request brings its drafter ring set at admission: short of room it waits or is refused like its KV
-    if (std::string re; !df_rings(b, re)) return {kv_short ? Status::Refused : Status::Error, re};
+    // Do not blindly allocate a DFlash2 ring set at admission when co-batching (slots_running_ >= dm) or the bounded
+    // ring pool is full; rings are acquired lazily only when a slot actually drafts/commits under low concurrency.
+    if (std::string re; !df_rings_optional(b, positions, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
     const int64_t need = cells_needed(u, positions);
@@ -190,7 +194,12 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     else nvme_clean_invalidate_from(b, positions);
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
-    if (positions <= 0 && df_on) dflash2.zero_session(b);
+    if (positions <= 0 && df_on) {
+        dflash2.zero_session(b);
+        if (b > 0 && dflash2.has_rings(b)) {
+            if (!dflash2.detach_rings(b, e)) basalt::log::warn("basalt serve", "dflash2 detach: %s", e.c_str());
+        }
+    }
     if (kv_floor > 0) {
         basalt::core::SessionState& u = slot_state(b);
         const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
@@ -712,7 +721,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         }
     }
     if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
-    if (!df_rings(b, e)) return 1;
+    if (!df_rings_optional(b, r.pos, e)) return 1;
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };

@@ -182,6 +182,12 @@ int QfnEngine::init_verify() {
         ver.set_dflash2_taps(dflash2.taps(0), dflash2.tap_ld(), dflash2.config().targets, dflash2.config().tap_mean);
         sp.set_dflash2_taps(dflash2.taps(1), dflash2.tap_ld(), basalt::core::Dflash2Drafter::kTapRows,
                             dflash2.config().targets, dflash2.config().tap_mean);
+        const int dm = df_dm_limit();
+        df_ring_cap_ = ver.zero_doorbell() ? std::max(o.batch, 1) : std::min(std::max(o.batch, 1), std::max(dm, 8));
+        dflash2.set_max_rings(df_ring_cap_);
+        basalt::log::info("basalt dflash2", "ring pool cap: %d of %d slots (%.1f MiB/ring, dm=%d, zero_doorbell=%d)",
+                          df_ring_cap_, std::max(o.batch, 1), (double) dflash2.ring_set_bytes() / 1048576.0, dm,
+                          ver.zero_doorbell() ? 1 : 0);
     }
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());

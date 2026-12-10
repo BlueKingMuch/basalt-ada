@@ -115,7 +115,8 @@ struct AttnArgs {
     const float* q_full;       // non-null: the gated output too
     float* attn_gated;
     void* xq;                  // non-null (with the gated output): the gated rows' q8_1 blocks
-    int n_rows = 0;            // verify_attn without SEG: the rows (all of one sequence)
+    int n_rows = 0;            // verify_attn without SEG: the rows (all of one sequence); with SEG: slice row count
+    int row0 = 0;              // starting row offset for sub-wave micro-slicing (0: full window)
     int rot_out = 0;           // non-zero: orthonormal 256-point Hadamard rotation on the merged output before gating
 };
 
@@ -811,7 +812,7 @@ __global__ void __launch_bounds__(THREADS, (KV_MODE == 1 || KV_MODE == 3 || KV_M
     extern __shared__ __align__(16) unsigned char smem_raw[];
     pdl_launch_dependents();
     pdl_wait();
-    attn_chunk_dev<KV_MODE, SEG>(a, blockIdx.x, blockIdx.y, blockIdx.z, *reinterpret_cast<ChunkSmem<KV_MODE>*>(smem_raw));
+    attn_chunk_dev<KV_MODE, SEG>(a, blockIdx.x, blockIdx.y, a.row0 + (int) blockIdx.z, *reinterpret_cast<ChunkSmem<KV_MODE>*>(smem_raw));
 }
 
 __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
@@ -819,7 +820,7 @@ __global__ void __launch_bounds__(THREADS) attn_merge_v2(AttnArgs a) {
     __shared__ float s_rot[8][33];
     pdl_launch_dependents();
     pdl_wait();
-    attn_merge_dev(a, blockIdx.x, blockIdx.y, msm, msm + a.n_chunks, msm + 2 * a.n_chunks, s_rot);
+    attn_merge_dev(a, blockIdx.x, a.row0 + (int) blockIdx.y, msm, msm + a.n_chunks, msm + 2 * a.n_chunks, s_rot);
 }
 
 // ---- verify and batch rows of an INT8 cache on tensor cores (8 query heads per KV head), after NInfer's sparse_gqa compact
@@ -934,13 +935,16 @@ __global__ void __launch_bounds__(32 * NW) verify_attn(AttnArgs a) {
         constexpr int NT = 32 * NW;
         pdl_launch_dependents();
         pdl_wait();
-        const int span = blockIdx.x, kvh = blockIdx.y, z = blockIdx.z;
+        const int span = blockIdx.x, kvh = blockIdx.y, z = a.row0 + (int) blockIdx.z;
         const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
-        int first = 0, len = a.n_rows;
+        const int slice_lo = a.row0, slice_hi = a.row0 + a.n_rows;
+        int first = slice_lo, len = a.n_rows;
         if constexpr (SEG) {
             const QsaSeg rw = a.tab.rows[z];
-            first = rw.first;
-            len = rw.len;
+            const int seg_lo = max(rw.first, slice_lo);
+            const int seg_hi = min(rw.first + rw.len, slice_hi);
+            first = seg_lo;
+            len = max(0, seg_hi - seg_lo);
         }
         // the packet of RP rows z falls in; it runs as one block when every row selects its whole prefix
         const int leader = first + (z - first) / RP * RP;
@@ -1219,7 +1223,7 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
     __shared__ float s_rot[8][33];
     pdl_launch_dependents();
     pdl_wait();
-    const int h = blockIdx.x, qi = blockIdx.y, d = threadIdx.x;
+    const int h = blockIdx.x, qi = a.row0 + (int) blockIdx.y, d = threadIdx.x;
     const float* part_acc = a.scratch + (size_t) qi * (size_t) a.stride;
     const float* part_m = part_acc + (size_t) a.n_chunks * a.n_kv_heads * G * HD;
     const float* part_l = part_m + (size_t) a.n_chunks * a.n_kv_heads * G;
@@ -1443,10 +1447,10 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
 
 void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps,
                       int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
-                      const float* q_full, float* attn_gated, void* xq, bool rot_out) {
+                      const float* q_full, float* attn_gated, void* xq, bool rot_out, int row0) {
     if (n_q <= 0) return;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
-        n_q > 65535 || t.n_rows < n_q) {
+        n_q > 65535 || row0 < 0 || t.n_rows < row0 + n_q) {
         basalt::log::error("basalt", "qsa_dec_attn_seg: unsupported geometry, table or buffers");
         std::exit(1);
     }
@@ -1461,6 +1465,7 @@ void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const i
     a.attn_gated = q_full != nullptr ? attn_gated : nullptr;
     cudaStream_t st = (cudaStream_t) stream;
     a.xq = a.attn_gated != nullptr ? xq : nullptr;
+    a.row0 = row0;
     a.rot_out = rot_out ? 1 : 0;
     const dim3 grid((unsigned) a.n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
     if (kv_mode == 7 && G == 8) {

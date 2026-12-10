@@ -63,11 +63,11 @@ void qsa_dec_attn(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         default: q4_flash::qsa_dec_attn(q, pools, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, merge_after, rot_out);
     }
 }
-void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full, float* attn_gated, void* xq, bool rot_out) {
+void qsa_dec_attn_seg(const float* q, const QsaSegTable& t, int kv_mode, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream, const float* q_full, float* attn_gated, void* xq, bool rot_out, int row0) {
     switch (shape_index()) {
-        case kMoeShape: q4_moe::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, rot_out); break;
-        case kA3bShape: q4_moe::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, rot_out); break;
-        default: q4_flash::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, rot_out);
+        case kMoeShape: q4_moe::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, rot_out, row0); break;
+        case kA3bShape: q4_moe::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, rot_out, row0); break;
+        default: q4_flash::qsa_dec_attn_seg(q, t, kv_mode, ids, steps, cap, s, scratch, attn, n_q, stream, q_full, attn_gated, xq, rot_out, row0);
     }
 }
 

@@ -189,7 +189,7 @@ struct A8UpEpilogue {
     };
 
     template <class S>
-    static constexpr int kSharedBytes = S::kBlockRows * S::kBlockTokens * 4;
+    static inline constexpr int kSharedBytes = S::kBlockRows * S::kBlockTokens * 4;
 
     template <int Tokens>
     __device__ static int at(int r, int t) {
@@ -338,7 +338,7 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
             maximum = warp_maxima[warp];
 #pragma unroll
             for (int i = 1; i < WarpsPerPart; ++i) maximum = fmaxf(maximum, warp_maxima[warp + i]);
-            controls[idx] = segment_scales[part] = maximum / 448.F;
+            controls[idx] = segment_scales[part] = q8_1_fdiv_rn(maximum, 448.F);
         }
         if constexpr (Inject)
             if (lane < 4) {
@@ -349,12 +349,94 @@ __global__ __launch_bounds__(256) void combine_stream_encode(Inputs o, const Bf*
             }
     }
     __syncthreads();
-    const float inv = segment_scales[part] > 0 ? 1.F / segment_scales[part] : 0;
+    const float inv = segment_scales[part] > 0 ? q8_1_frcp_rn(segment_scales[part]) : 0;
     alignas(8) std::uint16_t bits[4];
 #pragma unroll
     for (int p = 0; p < 4; ++p)
         bits[p] = __nv_cvt_float2_to_fp8x2(make_float2(x[p].x * inv, x[p].y * inv), __NV_SATFINITE, __NV_E4M3);
     store_vec(codes + start, load_vec<uint2>(bits));
+}
+
+template <class Sg, int Columns>
+struct SmallDownCpSchedule : Fp8A8MmaSchedule<Columns, Sg::kSmallRows, 128, Columns / 16, Sg::kSmallRows / 16, 2, 2,
+                                              Cache::cg, Cache::ca, Fp8MmaFragmentPipeline::PingPong,
+                                              Fp8MmaRaster::TokenFast> {};
+
+// Ada sm_89 cp.async counterpart to down_small: identical K-segment MMA order and FP32 partial layout.
+template <class Sg, int Columns>
+__global__ __launch_bounds__(SmallDownCpSchedule<Sg, Columns>::kThreads, 2) void down_small_cp(
+    const std::uint8_t* __restrict__ x_codes, const std::uint8_t* __restrict__ w_codes, int columns, float* partials) {
+    using S = SmallDownCpSchedule<Sg, Columns>;
+    constexpr int Rows = S::kBlockRows, K = S::kBlockK, Stages = S::kStages;
+    constexpr int Steps = Sg::kSegmentK / K;
+    static_assert(Sg::kSegmentK % K == 0 && Sg::kRank % Rows == 0);
+    auto* storage = shared_storage<S::kSharedBytes>();
+    auto* x = storage;
+    auto* w = x + Stages * Columns * K;
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid / 32, lane = tid % 32;
+    const int row = blockIdx.x / Sg::kSegmentPartitions * Rows;
+    const int part = blockIdx.x % Sg::kSegmentPartitions;
+    const int first_k = part * Steps;
+    const int token0 = Sg::kTokenMajorPartials ? blockIdx.y * Columns : 0;
+
+    auto stage_tile = [&](int stage, int kt) {
+        const int k0 = (first_k + kt) * K;
+#pragma unroll
+        for (int i = 0; i < Columns * (K / 16) / S::kThreads; ++i) {
+            const int idx = tid + i * S::kThreads;
+            const int r = idx / (K / 16), kb = (idx % (K / 16)) * 16;
+            const bool valid = token0 + r < columns;
+            cp_async_zfill<16, Cache::ca>(x + (stage * Columns + r) * K + fp8_mma_shared_byte<S>(r, kb),
+                                          x_codes + std::size_t(valid ? token0 + r : 0) * Sg::kTotal + k0 + kb,
+                                          valid ? 16 : 0);
+        }
+#pragma unroll
+        for (int i = 0; i < Rows * (K / 16) / S::kThreads; ++i) {
+            const int idx = tid + i * S::kThreads;
+            const int r = idx / (K / 16), kb = (idx % (K / 16)) * 16;
+            cp_async<16, Cache::cg>(w + (stage * Rows + r) * K + fp8_mma_shared_byte<S>(r, kb),
+                                    w_codes + std::size_t(row + r) * Sg::kTotal + k0 + kb);
+        }
+    };
+
+#pragma unroll
+    for (int s = 0; s < Stages; ++s) {
+        if (s < Steps) stage_tile(s, s);
+        cp_commit();
+    }
+    float sum[S::kMmaTokens][S::kMmaRows][4]{};
+#pragma unroll
+    for (int kt = 0; kt < Steps; ++kt) {
+        const int stage = kt % Stages;
+        if (kt + Stages <= Steps)
+            cp_wait<Stages - 1>();
+        else
+            cp_wait<0>();
+        __syncthreads();
+        fp8_mma_compute_stage<S>(x + stage * Columns * K, w + stage * Rows * K, sum, warp, lane);
+        __syncthreads();
+        if (kt + Stages < Steps) {
+            stage_tile(stage, kt + Stages);
+            cp_commit();
+        }
+    }
+#pragma unroll
+    for (int mt = 0; mt < S::kMmaTokens; ++mt) {
+        const int token = warp / S::kWarpsRows * S::kWarpTokens + mt * 16 + lane / 4;
+#pragma unroll
+        for (int mr = 0; mr < S::kMmaRows; ++mr) {
+            const int r = warp % S::kWarpsRows * S::kWarpRows + mr * 8 + 2 * (lane % 4);
+            constexpr int TokenStride = Sg::kTokenMajorPartials ? Sg::kSegmentPartitions * Sg::kRank : Rows;
+            auto* out = Sg::kTokenMajorPartials
+                            ? partials + ((token0 + token) * Sg::kSegmentPartitions + part) * Sg::kRank + row + r
+                            : partials + blockIdx.x * Columns * Rows + token * Rows + r;
+            if (!Sg::kTokenMajorPartials || token0 + token < columns)
+                *reinterpret_cast<float2*>(out) = make_float2(sum[mt][mr][0], sum[mt][mr][1]);
+            if (!Sg::kTokenMajorPartials || token0 + token + 8 < columns)
+                *reinterpret_cast<float2*>(out + 8 * TokenStride) = make_float2(sum[mt][mr][2], sum[mt][mr][3]);
+        }
+    }
 }
 
 template <class Sg, int Columns>
@@ -450,8 +532,8 @@ __global__ __launch_bounds__(Sg::kUpGroup) void finish_small_down(const float* p
     }
     const float value = silu(sum * __bfloat162float(weights[row]) * .25F);
     const float maximum = block_max_broadcast<Sg::kUpGroup>(fabsf(value));
-    const float scale = maximum > 0 ? maximum / 448.F : 0.F;
-    const float inverse = scale > 0 ? 1.F / scale : 0.F;
+    const float scale = maximum > 0 ? q8_1_fdiv_rn(maximum, 448.F) : 0.F;
+    const float inverse = scale > 0 ? q8_1_frcp_rn(scale) : 0.F;
     codes[token * Sg::kRank + row] = __nv_cvt_float_to_fp8(value * inverse, __NV_SATFINITE, __NV_E4M3);
     if (tid == 0) scales[token * (Sg::kRank / Sg::kUpGroup) + group] = scale;
     if constexpr (Injection) {
@@ -567,8 +649,8 @@ __global__ __launch_bounds__(128, 2) void grouped_up_kernel(const std::uint8_t* 
             float maximum = maxima[0];
 #pragma unroll
             for (int i = 1; i < Threads / 32; ++i) maximum = fmaxf(maximum, maxima[i]);
-            const float scale = maximum > 0 ? maximum / 448.F : 0.F;
-            const float inverse = scale > 0 ? 1.F / scale : 0.F;
+            const float scale = maximum > 0 ? q8_1_fdiv_rn(maximum, 448.F) : 0.F;
+            const float inverse = scale > 0 ? q8_1_frcp_rn(scale) : 0.F;
             x[t * Group + fp8_mma_shared_byte<S>(t, tid)] = __nv_cvt_float_to_fp8(v0 * inverse, __NV_SATFINITE, __NV_E4M3);
             x[t * Group + fp8_mma_shared_byte<S>(t, Threads + tid)] =
                 __nv_cvt_float_to_fp8(v1 * inverse, __NV_SATFINITE, __NV_E4M3);
@@ -673,10 +755,10 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         sum = warp_reduce_sum(sum);
         if (lane == 0) sums[s][i / 32] = sum;
         __syncthreads();
-        if (i < 32) {
-            float x = i < 8 ? sums[s][i] : 0.0f;
-            x = warp_reduce_sum<8>(x);
-            if (i == 0) inverse[s] = rsqrtf(x * (1.F / H) + o.epsilon);
+        if (i == 0) {
+            const float x = ((sums[s][0] + sums[s][4]) + (sums[s][2] + sums[s][6])) +
+                            ((sums[s][1] + sums[s][5]) + (sums[s][3] + sums[s][7]));
+            inverse[s] = rsqrtf(x * (1.F / H) + o.epsilon);
         }
         __syncthreads();
         const Bf16x8Pack xn = normalize8(v, o.w_norm + s * H + i * 8, inverse[s]);
@@ -704,12 +786,12 @@ __global__ __launch_bounds__(1024, 1) void combine_stream_down(Inputs o, const s
         if (lane == 0) maxima[warp] = maximum;
         __syncthreads();
         const int part = warp / 2;   // the stream's segment (two warps a segment)
-        const float scale = fmaxf(maxima[2 * part], maxima[2 * part + 1]) / 448.F;
+        const float scale = q8_1_fdiv_rn(fmaxf(maxima[2 * part], maxima[2 * part + 1]), 448.F);
         if (tid == part * 64) {
             scales[t][part] = scale;
             if (injects) inject_parts[t][part] = dots[2 * part] + dots[2 * part + 1];
         }
-        const float inv = scale > 0 ? 1.F / scale : 0;
+        const float inv = scale > 0 ? q8_1_frcp_rn(scale) : 0;
         alignas(8) std::uint16_t bits[4];
 #pragma unroll
         for (int p = 0; p < 4; ++p)
@@ -874,6 +956,14 @@ void launch_stream(const Read& r, Mode mode, Scratch s, cudaStream_t stream) {
 template <class Sg, int T, bool Inject>
 void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream) {
     const int m = r.in.columns;
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    using D = SmallDownCpSchedule<Sg, T>;
+    constexpr auto kernel = down_small_cp<Sg, T>;
+    const int bytes = prepare_shared<D::kSharedBytes, kernel>();
+    const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
+    kernel<<<grid, D::kThreads, bytes, stream>>>(s.codes, r.down.codes, m, s.partials);
+    FP8_TMA_CUDA_CHECK(cudaGetLastError());
+#else
     using D = SmallDownSchedule<Sg, T>;
     const Fp8TmaDescriptors maps{fp8_tma_map(s.codes, m, G::kTotal, D::kBlockTokens, D::kBlockK),
                                  fp8_tma_map(r.down.codes, G::kRank, G::kTotal, D::kBlockRows, D::kBlockK)};
@@ -882,6 +972,7 @@ void launch_encoded_segments(const Read& r, Scratch s, cudaStream_t stream) {
     const dim3 grid(G::kRank / D::kBlockRows * Sg::kSegmentPartitions, div_up(m, T));
     kernel<<<grid, D::kThreads, bytes, stream>>>(maps, s.partials);
     FP8_TMA_CUDA_CHECK(cudaGetLastError());
+#endif
     // The reduction consumes only partials and controls: its output replaces down's codes.
     const int controls = down_control_elements<Sg>(m, Inject);
     FP8_TMA_CUDA_CHECK(launch_dependent({dim3(G::kRank / Sg::kUpGroup, m), dim3(Sg::kUpGroup), 0, stream},

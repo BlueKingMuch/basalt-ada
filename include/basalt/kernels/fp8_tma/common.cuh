@@ -5,6 +5,8 @@
 // src/core/pdl.cuh, src/ops/common/host/launch.h.
 #pragma once
 
+#include "basalt/kernels/ptx_shfl.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -117,8 +119,10 @@ __device__ __forceinline__ void mma_bf16(float& c0, float& c1, float& c2, float&
 // On RTX 5090, block-scaled FP8 avoids the plain form's half-rate FP32 accumulation.
 // UE8M0 0x7f is exactly 1: preserve the raw E4M3 dot product and keep the callers'
 // existing row scales in FP32 after the MMA. No operand repacking is needed.
+// On Ada sm_89, plain m16n8k32.e4m3 computes the identical unscaled E4M3 dot product in FP32.
 __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, float& c3, unsigned a0, unsigned a1,
                                              unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     constexpr unsigned kUnitScale8 = 0x7Fu;
     constexpr unsigned short kScaleBlockId = 0;
     constexpr unsigned short kScaleThreadId = 0;
@@ -129,6 +133,16 @@ __device__ __forceinline__ void mma_fp8_e4m3(float& c0, float& c1, float& c2, fl
                  : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(kUnitScale8), "h"(kScaleBlockId),
                    "h"(kScaleThreadId), "r"(kUnitScale8), "h"(kScaleBlockId), "h"(kScaleThreadId));
+#elif !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 890
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#else
+    (void) c0; (void) c1; (void) c2; (void) c3;
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    __trap();
+#endif
 }
 
 // ---- pipeline -----------------------------------------------------------------------------------------------------
@@ -170,10 +184,16 @@ __device__ __forceinline__ void cp_wait() {
 }
 
 __device__ __forceinline__ void cta_mbarrier_init(std::uint64_t* barrier, std::uint32_t arrivals) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" : : "r"(smem_addr(barrier)), "r"(arrivals) : "memory");
+#else
+    (void) barrier; (void) arrivals;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::uint32_t phase) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     constexpr std::uint32_t kSuspendTicks = 0x989680;
     asm volatile("{\n"
                  ".reg .pred done;\n"
@@ -186,31 +206,54 @@ __device__ __forceinline__ void cta_mbarrier_wait(std::uint64_t* barrier, std::u
                  :
                  : "r"(smem_addr(barrier)), "r"(phase), "r"(kSuspendTicks)
                  : "memory");
+#else
+    (void) barrier; (void) phase;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive(std::uint64_t* barrier) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(smem_addr(barrier)) : "memory");
+#else
+    (void) barrier;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_arrive_expect_tx(std::uint64_t* barrier, std::uint32_t bytes) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                  :
                  : "r"(smem_addr(barrier)), "r"(bytes)
                  : "memory");
+#else
+    (void) barrier; (void) bytes;
+    __trap();
+#endif
 }
 
 __device__ __forceinline__ void cta_mbarrier_fence_init() {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+#else
+    __trap();
+#endif
 }
 
 // The caller owns tensor-map geometry, shared layout, and mbarrier transaction accounting.
 __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap* map, int c0, int c1,
                                             std::uint64_t* barrier) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 900
     asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2, %3}], [%4];"
                  :
                  : "r"(smem_addr(destination)), "l"(map), "r"(c0), "r"(c1), "r"(smem_addr(barrier))
                  : "memory");
+#else
+    (void) destination; (void) map; (void) c0; (void) c1; (void) barrier;
+    __trap();
+#endif
 }
 
 // ---- reductions ---------------------------------------------------------------------------------------------------
@@ -218,27 +261,83 @@ __device__ __forceinline__ void tma_load_2d(void* destination, const CUtensorMap
 inline constexpr int kWarpSize = 32;
 inline constexpr unsigned kFullWarpMask = 0xffffffffu;
 
+template <int Width, int Offset>
+__device__ __forceinline__ float warp_shfl_xor_full(float var) {
+#if defined(__CUDA_ARCH__)
+    unsigned ret;
+    constexpr unsigned c = ((32u - static_cast<unsigned>(Width)) << 8) | 0x1fu;
+    asm volatile("shfl.sync.bfly.b32 %0, %1, %2, %3, 0xffffffff;"
+                 : "=r"(ret)
+                 : "r"(__float_as_uint(var)), "n"(static_cast<unsigned>(Offset)), "n"(c));
+    return __uint_as_float(ret);
+#else
+    return __shfl_xor_sync(kFullWarpMask, var, Offset, Width);
+#endif
+}
+
+template <int Width, int Delta>
+__device__ __forceinline__ float warp_shfl_down_full(float var) {
+#if defined(__CUDA_ARCH__)
+    unsigned ret;
+    constexpr unsigned c = ((32u - static_cast<unsigned>(Width)) << 8) | 0x1fu;
+    asm volatile("shfl.sync.down.b32 %0, %1, %2, %3, 0xffffffff;"
+                 : "=r"(ret)
+                 : "r"(__float_as_uint(var)), "n"(static_cast<unsigned>(Delta)), "n"(c));
+    return __uint_as_float(ret);
+#else
+    return __shfl_down_sync(kFullWarpMask, var, Delta, Width);
+#endif
+}
+
 template <int Width = kWarpSize, class T>
 __device__ __forceinline__ T warp_sum(T x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);
+    if constexpr (std::is_same_v<T, float>) {
+        if (mask == kFullWarpMask) {
+            if constexpr (Width >= 32) x += warp_shfl_xor_full<Width, 16>(x);
+            if constexpr (Width >= 16) x += warp_shfl_xor_full<Width, 8>(x);
+            if constexpr (Width >= 8)  x += warp_shfl_xor_full<Width, 4>(x);
+            if constexpr (Width >= 4)  x += warp_shfl_xor_full<Width, 2>(x);
+            if constexpr (Width >= 2)  x += warp_shfl_xor_full<Width, 1>(x);
+            return x;
+        }
+    }
 #pragma unroll
-    for (int offset = Width / 2; offset > 0; offset >>= 1) x += __shfl_xor_sync(mask, x, offset, Width);
+    for (int offset = Width / 2; offset > 0; offset >>= 1) x += ptx_shfl_xor_sync(mask, x, offset, Width);
     return x;
 }
 
 template <int Width = kWarpSize, class T>
 __device__ __forceinline__ T warp_reduce_sum(T x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);
+    if constexpr (std::is_same_v<T, float>) {
+        if (mask == kFullWarpMask) {
+            if constexpr (Width >= 32) x += warp_shfl_down_full<Width, 16>(x);
+            if constexpr (Width >= 16) x += warp_shfl_down_full<Width, 8>(x);
+            if constexpr (Width >= 8)  x += warp_shfl_down_full<Width, 4>(x);
+            if constexpr (Width >= 4)  x += warp_shfl_down_full<Width, 2>(x);
+            if constexpr (Width >= 2)  x += warp_shfl_down_full<Width, 1>(x);
+            return x;
+        }
+    }
 #pragma unroll
-    for (int offset = Width / 2; offset > 0; offset >>= 1) x += __shfl_down_sync(mask, x, offset, Width);
+    for (int offset = Width / 2; offset > 0; offset >>= 1) x += ptx_shfl_down_sync(mask, x, static_cast<unsigned>(offset), Width);
     return x;
 }
 
 template <int Width = kWarpSize>
 __device__ __forceinline__ float warp_max(float x, unsigned mask = kFullWarpMask) {
     static_assert(Width > 0 && Width <= kWarpSize && (Width & (Width - 1)) == 0);
+    if (mask == kFullWarpMask) {
+        if constexpr (Width >= 32) x = fmaxf(x, warp_shfl_xor_full<Width, 16>(x));
+        if constexpr (Width >= 16) x = fmaxf(x, warp_shfl_xor_full<Width, 8>(x));
+        if constexpr (Width >= 8)  x = fmaxf(x, warp_shfl_xor_full<Width, 4>(x));
+        if constexpr (Width >= 4)  x = fmaxf(x, warp_shfl_xor_full<Width, 2>(x));
+        if constexpr (Width >= 2)  x = fmaxf(x, warp_shfl_xor_full<Width, 1>(x));
+        return x;
+    }
 #pragma unroll
-    for (int offset = Width / 2; offset > 0; offset >>= 1) x = fmaxf(x, __shfl_xor_sync(mask, x, offset, Width));
+    for (int offset = Width / 2; offset > 0; offset >>= 1) x = fmaxf(x, ptx_shfl_xor_sync(mask, x, offset, Width));
     return x;
 }
 
@@ -281,9 +380,9 @@ __device__ __forceinline__ float block_max_broadcast(float value) {
 
 // ---- math and conversions -----------------------------------------------------------------------------------------
 
-__device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
+__device__ __forceinline__ float silu(float x) { return ::basalt::kernels::q8_1_fdiv_rn(x, 1.0f + expf(-x)); }
 
-__device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return ::basalt::kernels::q8_1_frcp_rn(1.0f + expf(-x)); }
 
 template <int Pairs>
 struct alignas(Pairs * static_cast<int>(sizeof(__nv_bfloat162))) Bf16PairPack {
@@ -298,7 +397,8 @@ __device__ __forceinline__ float2 bf16x2_bits_to_float2(std::uint32_t bits) {
 }
 
 __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
+#if (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1000) && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
     unsigned result;
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
     return result;
@@ -330,11 +430,38 @@ struct LaunchConfig {
     cudaStream_t stream = nullptr;
 };
 
+inline bool pdl_device_supported() {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    return false;
+#else
+    constexpr int kMaxDevices = 16;
+    static std::atomic<int> major_cache[kMaxDevices];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxDevices) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int maj = major_cache[dev].load(std::memory_order_relaxed);
+    if (maj == 0) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        major_cache[dev].store(maj, std::memory_order_relaxed);
+    }
+    return maj >= 9;
+#endif
+}
+
 // Launches a consumer kernel as a programmatic dependent of the immediately preceding producer kernel in the same
-// stream. Every consumer control path that reads producer output must first call wait_for_dependencies().
+// stream on sm_90+, or as a plain stream-ordered launch on sm_89.
 template <class... KernelArgs, class... CallArgs>
 [[nodiscard]] inline cudaError_t launch_dependent(const LaunchConfig& launch, void (*kernel)(KernelArgs...),
                                                   CallArgs&&... args) {
+    if (!pdl_device_supported()) {
+        kernel<<<launch.grid, launch.block, launch.dynamic_smem_bytes, launch.stream>>>(std::forward<CallArgs>(args)...);
+        return cudaGetLastError();
+    }
     cudaLaunchAttribute attribute{};
     attribute.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attribute.val.programmaticStreamSerializationAllowed = 1;
@@ -350,10 +477,18 @@ template <class... KernelArgs, class... CallArgs>
 
 // Every producer CTA must call this at least once or exit. This enables dependent scheduling but does not make
 // producer writes visible to the consumer.
-__device__ __forceinline__ void trigger_dependents() { cudaTriggerProgrammaticLaunchCompletion(); }
+__device__ __forceinline__ void trigger_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
 
 // Call on every consumer control path before its first access to producer-dependent data.
-__device__ __forceinline__ void wait_for_dependencies() { cudaGridDependencySynchronize(); }
+__device__ __forceinline__ void wait_for_dependencies() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
 
 // ---- host launch helpers ------------------------------------------------------------------------------------------
 

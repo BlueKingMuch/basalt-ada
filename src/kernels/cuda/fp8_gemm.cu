@@ -88,11 +88,11 @@ __global__ __launch_bounds__(Threads, 2) void fp8_a8_quantize_kernel(const In* _
     if (warp == 0) {
         maximum = lane < warps ? warp_maxima[lane] : 0.0F;
         maximum = warp_max(maximum);
-        if (lane == 0) token_scale = maximum > 0.0F ? maximum / 448.0F : 0.0F;
+        if (lane == 0) token_scale = maximum > 0.0F ? q8_1_fdiv_rn(maximum, 448.0F) : 0.0F;
     }
     __syncthreads();
     const float scale = token_scale;
-    const float inverse = scale > 0.0F ? 1.0F / scale : 0.0F;
+    const float inverse = scale > 0.0F ? q8_1_frcp_rn(scale) : 0.0F;
     for (int pair = tid; pair < pairs_per_token; pair += Threads) {
         const float2 v = load_pair(input, base + pair);
         output_pairs[pair] = __nv_cvt_float2_to_fp8x2(make_float2(v.x * inverse, v.y * inverse), __NV_SATFINITE, __NV_E4M3);
@@ -108,20 +108,38 @@ struct LinearF32Output {
     }
 };
 
-// The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk).
+// The plain projection: NInfer's RTX 5090 tile tiers (32x64 for short windows, 64x128 mid, 128x128 bulk),
+// with matching cp.async schedules on Ada sm_89.
 using Thin = Fp8A8TmaMmaSchedule<32, 64, 128, 1, 2, 3, 2>;
 using Mid = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
 using Bulk = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 2, 1>;
+using CpThin = Fp8A8MmaSchedule<32, 64, 128, 1, 2, 3, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                                Fp8MmaRaster::TokenFast>;
+using CpMid = Fp8A8MmaSchedule<64, 128, 128, 2, 4, 2, 1, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                               Fp8MmaRaster::TokenFast>;
+using CpBulk = Fp8A8MmaSchedule<128, 128, 128, 2, 4, 2, 1, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                                Fp8MmaRaster::TokenFast>;
 
 template <class Output>
 void gemm(const Fp8A8Gemm& g, Output out, cudaStream_t s) {
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    if (g.tokens <= 16)
+        launch_fp8_a8_mma<Fp8A8T16R64K128>(p, out, LinearIdentityEpilogue{}, s);
+    else if (g.tokens <= 32 || g.rows % 128 != 0)
+        launch_fp8_a8_mma<CpThin>(p, out, LinearIdentityEpilogue{}, s);
+    else if (g.tokens <= 256)
+        launch_fp8_a8_mma<CpMid>(p, out, LinearIdentityEpilogue{}, s);
+    else
+        launch_fp8_a8_mma<CpBulk>(p, out, LinearIdentityEpilogue{}, s);
+#else
     if (g.tokens <= 32 || g.rows % 128 != 0)
         launch_fp8_a8_tma_mma<Thin>(p, out, LinearIdentityEpilogue{}, s);
     else if (g.tokens <= 256)
         launch_fp8_a8_tma_mma<Mid>(p, out, LinearIdentityEpilogue{}, s);
     else
         launch_fp8_a8_tma_mma<Bulk>(p, out, LinearIdentityEpilogue{}, s);
+#endif
 }
 
 void check(const Fp8A8Gemm& g) {
@@ -164,6 +182,16 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
         return;
     }
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    if (g.tokens <= 256 || g.rows % 128 != 0) {
+        using S = Fp8A8MmaSchedule<32, 64, 128, 2, 2, 2, 2, Cache::cg, Cache::cg, Fp8MmaFragmentPipeline::PingPong,
+                                   Fp8MmaRaster::TokenFast>;
+        launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
+    } else {
+        using S = CpMid;
+        launch_fp8_a8_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, SwiGluTokenMajorMmaRows<S>{});
+    }
+#else
     const auto launch = [&]<class Schedule> {
         using S = Schedule;
         launch_fp8_a8_tma_mma<S>(p, out, SwiGluTokenMajorMmaEpilogue{}, stream, nullptr, SwiGluTokenMajorMmaRows<S>{});
@@ -176,6 +204,7 @@ void fp8_a8_swiglu_bf16(const Fp8A8Gemm& g, std::uint16_t* y, void* stream_) {
         launch.template operator()<Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>>();
     else
         launch.template operator()<Fp8A8TmaMmaSchedule<128, 128, 128, 4, 4, 2, 1>>();
+#endif
 }
 
 void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* routed, float* y, void* stream_) {
@@ -183,6 +212,15 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
     const auto stream = (cudaStream_t) stream_;
     const Fp8A8Operands p{g.x, g.x_scales, g.w, reinterpret_cast<const __nv_bfloat16*>(g.w_scales), g.rows, g.k, g.tokens};
     const SharedF32Output out{y, beta, routed, g.rows};
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 90
+    if (g.tokens <= 64 || g.rows % 128 != 0) {
+        using S = Fp8A8T16R64K128;
+        launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
+    } else {
+        using S = CpMid;
+        launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
+    }
+#else
     if (g.tokens <= 64) {
         using S = Fp8A8T16R64K128;
         launch_fp8_a8_mma<S>(p, out, SharedA8Epilogue{}, stream);
@@ -193,6 +231,7 @@ void fp8_a8_shared_down_f32(const Fp8A8Gemm& g, const float* beta, const float* 
         using S = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 2, 2>;
         launch_fp8_a8_tma_mma<S>(p, out, SharedA8Epilogue{}, stream, nullptr);
     }
+#endif
 }
 
 }  // namespace basalt::kernels

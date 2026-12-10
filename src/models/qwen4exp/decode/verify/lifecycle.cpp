@@ -5,6 +5,7 @@
 #include "diagnostics.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/core/on_device.hpp"
@@ -54,6 +55,8 @@ Verifier::~Verifier() {
     if (sh_hi_) cudaStreamSynchronize(sh_hi_);
     if (sh_hi2_) cudaStreamSynchronize(sh_hi2_);
     if (ring_hi_) cudaStreamSynchronize(ring_hi_);
+    if (gdn_h2d_cs_) cudaStreamSynchronize(gdn_h2d_cs_);
+    if (gdn_d2h_cs_) cudaStreamSynchronize(gdn_d2h_cs_);
     for (cudaStream_t q : qs_)
         if (q) cudaStreamSynchronize(q);
     dm_free();
@@ -74,6 +77,18 @@ Verifier::~Verifier() {
     if (h_segb_) cudaFreeHost(h_segb_);
     if (h_segf_) cudaFreeHost(h_segf_);
     if (h_qseg_) cudaFreeHost(h_qseg_);
+    if (h_gring_) cudaFreeHost(h_gring_);
+    if (d_gring_) cudaFree(d_gring_);
+    if (gdn_ring_arena_) { delete gdn_ring_arena_; gdn_ring_arena_ = nullptr; gdn_ring_vram_ = nullptr; }
+    else if (gdn_ring_owned_malloc_ && gdn_ring_vram_) { cudaFree(gdn_ring_vram_); gdn_ring_vram_ = nullptr; }
+    if (gdn_h2d_cs_) cudaStreamDestroy(gdn_h2d_cs_);
+    if (gdn_d2h_cs_) cudaStreamDestroy(gdn_d2h_cs_);
+    if (ev_gdn_start_) cudaEventDestroy(ev_gdn_start_);
+    for (int i = 0; i < 3; ++i) {
+        if (ev_gdn_loaded_[i]) cudaEventDestroy(ev_gdn_loaded_[i]);
+        if (ev_gdn_done_[i]) cudaEventDestroy(ev_gdn_done_[i]);
+        if (ev_gdn_stored_[i]) cudaEventDestroy(ev_gdn_stored_[i]);
+    }
     if (cs_) cudaStreamDestroy(cs_);
     if (cm_) cudaStreamDestroy(cm_);
     if (ev_commit_go_) cudaEventDestroy(ev_commit_go_);

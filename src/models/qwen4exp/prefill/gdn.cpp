@@ -16,8 +16,11 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                           *wnm = need(v, "ssm_norm.weight", err), *wdt = need(v, "ssm_dt.bias", err),
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
-    float* state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
-    float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    float* host_state = ss.gdn_layer_s(g, gdn_index);
+    float* state = host_state;
+    float* conv = ss.gdn_layer_conv(g, gdn_index);
+    const size_t s_bytes = (size_t) core::gdn_rec_bytes(g, ss.gdn_bf16);
+    const bool stage_s = ss.gdn_tier2 && m.gdn_stage != nullptr;
     prof.mark(m.cs, kProfGdnProj);
     // qkv and z leave the product as BF16 rows (the int8 tensor cores', sm_89+ fused FP8, or FP16 native GGUF blocks)
     const bool pair_ok = g.native_dense && wqkv->native_data != nullptr && wg->native_data != nullptr &&
@@ -42,19 +45,26 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
+    if (stage_s) {
+        cudaMemcpyAsync(m.gdn_stage, host_state, s_bytes, cudaMemcpyHostToDevice, m.cs);
+        state = m.gdn_stage;
+    }
     if (!g.native_dense) {
         // the norm writes ssm_out's int8 activations into the bound plane
         void* plane = m.gemm.i8_plane();
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
-                            i8::plane_scales(plane, T, K));
+                            i8::plane_scales(plane, T, K), ss.gdn_bf16);
+        if (stage_s) cudaMemcpyAsync(host_state, m.gdn_stage, s_bytes, cudaMemcpyDeviceToHost, m.cs);
         prof.mark(m.cs, kProfGdnOut);
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
     } else {
         // native GGUF blocks: pass the norm's BF16 rows directly into the out projection
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
-                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr);
+                            m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr,
+                            ss.gdn_bf16);
+        if (stage_s) cudaMemcpyAsync(host_state, m.gdn_stage, s_bytes, cudaMemcpyDeviceToHost, m.cs);
         prof.mark(m.cs, kProfGdnOut);
         if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16,
                         /*act_bf16=*/true))

@@ -6,6 +6,7 @@
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/ple_dev.hpp"
+#include "basalt/kernels/gdn_window.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -78,10 +79,44 @@ bool Verifier::WindowRecorder::inputs() {
     // the head's first exact row, read once here: every block of the head's kernels reads it, and a read of the mapped
     // word crosses the link
     if (!v_.batch_rec_ && v_.head_from_d_ != nullptr) copy_i32_from_mapped(v_.head_from_d_, v_.m_head_from_, 1, cs);
+    // per-layer state indices (GDN and QSA layers are numbered separately)
+    gdn_idx.assign((size_t) g.n_layers, -1);
+    qsa_idx.assign((size_t) g.n_layers, -1);
+    {
+        int64_t qi = 0, gi = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
+            else gdn_idx[(size_t) l] = gi++;
+        }
+    }
+    gdn_first = -1;
+    gdn_stage_count = 0;
+    for (int64_t l = v_.lb_; l < v_.le_; ++l) {
+        if (gdn_idx[(size_t) l] >= 0) {
+            if (gdn_first < 0) gdn_first = gdn_idx[(size_t) l];
+            ++gdn_stage_count;
+        }
+    }
     if (v_.batch_rec_) {   // the segment tables: which slot each row is
         copy_i32_from_mapped((int32_t*) v_.segb_, (const int32_t*) v_.m_segb_, (int64_t) T * kSegRowWords, cs);
         copy_i32_from_mapped((int32_t*) v_.segf_, (const int32_t*) v_.m_segf_, (int64_t) std::min(T, v_.segf_cap_) * kSegRowWords, cs);
         copy_i32_from_mapped((int32_t*) v_.d_qrows_, (const int32_t*) v_.m_qseg_, (int64_t) (kQsaSegMaxRows + kVerifyMaxT) * kQsaSegWords, cs);
+        if (v_.has_gdn_tier2() && v_.d_gring_ != nullptr && v_.m_gring_ != nullptr) {
+            copy_i32_from_mapped((int32_t*) v_.d_gring_, (const int32_t*) v_.m_gring_,
+                                 (int64_t) (sizeof(GdnRingPlan) / sizeof(int32_t)), cs);
+            if (gdn_stage_count > 0) {
+                cudaEventRecord(v_.ev_gdn_start_, cs);
+                cudaStreamWaitEvent(v_.gdn_h2d_cs_, v_.ev_gdn_start_, 0);
+                const size_t lb_bytes = v_.gdn_ring_layer_bytes_;
+                const size_t slot_bytes = 3 * lb_bytes;
+                gdn_ring_load(v_.d_gring_, v_.gdn_ring_vram_, lb_bytes, slot_bytes, (int) gdn_first, 0, v_.gdn_h2d_cs_);
+                cudaEventRecord(v_.ev_gdn_loaded_[0], v_.gdn_h2d_cs_);
+                if (gdn_stage_count >= 2) {
+                    gdn_ring_load(v_.d_gring_, v_.gdn_ring_vram_, lb_bytes, slot_bytes, (int) (gdn_first + 1), 1, v_.gdn_h2d_cs_);
+                    cudaEventRecord(v_.ev_gdn_loaded_[1], v_.gdn_h2d_cs_);
+                }
+            }
+        }
         if (ple_on) ple_hist_gather(v_.ple_work_, v_.d_ple_slots_, v_.segb_, HS, T, cs);
     }
     // per-row positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
@@ -115,19 +150,7 @@ bool Verifier::WindowRecorder::inputs() {
         broadcast_streams(v_.emb_, v_.R_, N, (int) HC, T, cs);
     }
 
-    // per-layer state indices (GDN and QSA layers are numbered separately)
-    gdn_idx.assign((size_t) g.n_layers, -1);
-    qsa_idx.assign((size_t) g.n_layers, -1);
-    {
-        int64_t qi = 0, gi = 0;
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            if (is_qsa_layer(g, l)) qsa_idx[(size_t) l] = qi++;
-            else gdn_idx[(size_t) l] = gi++;
-        }
-    }
     // a lazy GDN layer: one after the stage's first, in a solo window (lazy_on)
-    gdn_first = -1;
-    for (int64_t l = v_.lb_; l < v_.le_ && gdn_first < 0; ++l) gdn_first = gdn_idx[(size_t) l];
     lazy = v_.lazy_on() && !v_.batch_rec_ && cs == v_.cs_ && dm;
     lazy_args = lazy ? v_.commit_gdn_lazy_args() : GdnCommitLayers{};
     lz_open = false;

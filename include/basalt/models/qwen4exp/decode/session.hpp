@@ -27,13 +27,56 @@
 
 namespace basalt::core {
 
+class KvHostArena;
+
+/// Number of scalar elements in one GDN layer's recurrence matrix S ([S][h_v][S]).
+inline uint64_t gdn_rec_elems(const ModelGeometry& g) {
+    return (uint64_t) g.ssm_state_size * (uint64_t) g.ssm_v_heads * (uint64_t) g.ssm_state_size;
+}
+/// Number of float32 elements in one GDN layer's conv history ([C][d_conv - 1]).
+inline uint64_t gdn_conv_floats(const ModelGeometry& g) {
+    return (uint64_t) g.ssm_conv_channels * (uint64_t) (g.ssm_d_conv - 1);
+}
+/// Byte size of one GDN layer's recurrence matrix S (BF16 = 2 B/elem, FP32 = 4 B/elem).
+inline uint64_t gdn_rec_bytes(const ModelGeometry& g, bool bf16) {
+    return gdn_rec_elems(g) * (bf16 ? 2ull : 4ull);
+}
+/// Float32-word stride of one GDN layer's recurrence matrix S (exact because S=128 makes element count even).
+inline uint64_t gdn_rec_words(const ModelGeometry& g, bool bf16) {
+    return gdn_rec_bytes(g, bf16) / 4ull;
+}
+/// Byte size of one GDN layer's conv history (always FP32).
+inline uint64_t gdn_conv_bytes(const ModelGeometry& g) {
+    return gdn_conv_floats(g) * 4ull;
+}
+
+/// Process/thread override for BF16 GDN recurrence matrix storage (-1 = --exp gdn_bf16 / default, 0 = FP32, 1 = BF16).
+void gdn_set_state_bf16(int mode);
+/// Whether newly initialized qwen4exp sessions store GDN recurrence matrices S in BF16 (conv_state always stays FP32).
+bool gdn_state_bf16_enabled();
+
 /// Everything a sequence needs that is NOT a weight: the per-layer state, the block scratch, and the pinned
 /// handoff between the GPU and the CPU expert pool.
 struct SessionState {
     int64_t max_cells = 0;
 
     GdnBuffers gdn;                 ///< the 36 GDN layers share one set of scratch; their STATE is per layer
-    float* gdn_state = nullptr;     ///< (n_gdn_layers, gdn_state_floats)
+    float* gdn_state = nullptr;     ///< (gdn_alloc, gdn_layer_words): S matrices (or legacy packed [S|conv] if gdn_conv == nullptr)
+    float* gdn_conv = nullptr;      ///< optional separate (gdn_alloc, gdn_conv_floats) FP32 conv histories in VRAM
+    bool gdn_bf16 = false;          ///< true when gdn_state stores S in BF16 (gdn_conv stays FP32)
+    bool gdn_tier2 = false;         ///< true when gdn_state lives in Tier-2 host RAM (gdn_conv stays in Tier-1 VRAM)
+    KvHostArena* gdn_host_arena = nullptr;   ///< owns Tier-2 host S arena when gdn_tier2 is true
+
+    uint64_t gdn_layer_words(const ModelGeometry& g) const {
+        return gdn_conv != nullptr ? gdn_rec_words(g, gdn_bf16) : (gdn_rec_elems(g) + gdn_conv_floats(g));
+    }
+    float* gdn_layer_s(const ModelGeometry& g, int64_t gi) const {
+        return gdn_state + (size_t) (gi - gdn_ord0) * gdn_layer_words(g);
+    }
+    float* gdn_layer_conv(const ModelGeometry& g, int64_t gi) const {
+        if (gdn_conv != nullptr) return gdn_conv + (size_t) (gi - gdn_ord0) * gdn_conv_floats(g);
+        return gdn_layer_s(g, gi) + gdn_rec_words(g, gdn_bf16);
+    }
 
     QsaState* qsa_states = nullptr;      ///< one per QSA layer
     void* qsa_state_arena = nullptr;
@@ -105,9 +148,11 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
 /// A batch slot's session: only the state a sequence keeps (the GDN recurrences, the QSA layers' indexer tails and K/V
 /// pools, the PLE history), carved over `base` (`slot_state_bytes` long, device memory).  The scratch a window runs on is
 /// the verifier's, and the rope table is `rope_from`'s (the stage's own session).  A layer range as `session_init`.
-uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
+uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1,
+                          bool gdn_tier2 = false);
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1);
+                         const SessionState& rope_from, int64_t layer_lo = 0, int64_t layer_hi = -1,
+                         bool gdn_tier2 = false);
 /// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.

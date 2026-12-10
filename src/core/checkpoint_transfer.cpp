@@ -69,7 +69,7 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess) {
+            if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDefault, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy out", e);
             }
@@ -88,7 +88,7 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess) {
+            if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyDefault, stream); e != cudaSuccess) {
                 if (queued) (void) cudaStreamSynchronize(stream);
                 return fail(error, "copy in", e);
             }

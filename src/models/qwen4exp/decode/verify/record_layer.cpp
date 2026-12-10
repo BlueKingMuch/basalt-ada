@@ -183,7 +183,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             ma.wq = wqkv->native_data; ma.wz = wg->native_data; ma.wo = wout->native_data;
             ma.type_q = wqkv->native_type; ma.type_z = wg->native_type; ma.type_o = wout->native_type;
             DecRecArgs& ra = ma.rec;
-            ra.state = ss.gdn_state + (size_t) (gi - ss.gdn_ord0) * gdn_floats;
+            ra.state = ss.gdn_layer_s(g, gi);
+            ra.conv_state = ss.gdn_conv != nullptr ? ss.gdn_layer_conv(g, gi) : nullptr;
+            ra.state_bf16 = ss.gdn_bf16;
             ra.qkv = v_.qkv_L_ + (size_t) gi * MT * C; ra.conv_w = (const float*) wc->data; ra.x = v_.mixed_;
             ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
             ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = v_.z_;

@@ -1115,6 +1115,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 void qsa_set_kv_elastic(int64_t floor_cells) { g_kv_elastic = floor_cells > 0 ? floor_cells : 0; }
 int64_t qsa_kv_elastic() { return g_kv_elastic; }
 void qsa_set_kv_lazy(bool lazy) { g_kv_lazy = lazy; }
+bool qsa_kv_lazy() { return g_kv_lazy; }
 void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 
 void qsa_state_release(QsaState& st) {

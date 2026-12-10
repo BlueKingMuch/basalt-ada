@@ -141,11 +141,12 @@ basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, co
 // the tokens one native product runs at once, and the widest row count it has: its FP32 products' buffer
 constexpr int64_t kNativeTokens = 1024;
 size_t native_floats() { return (size_t) (kNativeTokens * std::max({C, 2 * ZV, N, SFF})); }
-uint64_t gdn_set_bytes(size_t T, bool native_dense) {
+uint64_t gdn_set_bytes(size_t T, bool native_dense, size_t gdn_stage_bytes = 0) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint16_t>(T * C, ok); a.take<uint16_t>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok); a.take<uint16_t>(T * ZV, ok);
     if (native_dense) a.take<uint16_t>(T * ZV, ok);   // the norm's rows for a native out projection
+    if (gdn_stage_bytes > 0) a.take<uint8_t>(gdn_stage_bytes, ok);
     return a.used;
 }
 uint64_t gdn_set_bytes(size_t T) { return gdn_set_bytes(T, false); }
@@ -504,8 +505,9 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages) 
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz, has_src);
         // the indexer's scores take as many queries a call as the region holds anyway (at least 256, at most 4096):
         // fuller grids for the scorer and the top-k, no extra memory; the ids do not depend on the batch
+        const size_t gdn_stage_b = g.n_gdn_layers() > 0 ? (size_t) core::gdn_rec_bytes(g, ss.gdn_bf16) : 0;
         const uint64_t moe_bytes = moe_set_bytes_impl(T, m.g->n_expert, fz, fp4_fz, has_src);
-        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
+        const uint64_t others = std::max({gdn_set_bytes(T, m.g->native_dense, gdn_stage_b), moe_bytes, hc_set_bytes(T, m.g->hc_bf16, moe_bytes)});
         m.sel_batch = 256;
         while (m.sel_batch * 2 <= std::min<int64_t>(4096, ((int64_t) T + 255) / 256 * 256) &&
                qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch * 2, m.attn_batch, s, m.qsa_bf16) <= others)
@@ -537,6 +539,7 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages) 
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
         m.y = a.take<uint16_t>(T * ZV, ok);
         if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
+        m.gdn_stage = gdn_stage_b > 0 ? reinterpret_cast<float*>(a.take<uint8_t>(gdn_stage_b, ok)) : nullptr;
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         if (m.qsa_bf16) {
@@ -677,7 +680,8 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
     const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
     const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
+    const size_t gdn_stage_b = g.n_gdn_layers() > 0 ? (size_t) core::gdn_rec_bytes(g, ss.gdn_bf16) : 0;
+    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense, gdn_stage_b), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     if (mmq_plan().fallback) {

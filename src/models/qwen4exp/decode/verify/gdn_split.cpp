@@ -138,7 +138,7 @@ int64_t Verifier::gs_peer_bytes(const WeightTable& wt, const ModelGeometry& g, i
 
 void Verifier::gs_init() {
     using basalt::core::GdnHeadSlice;
-    if (dm_ == nullptr || dm_->pdev < 0 || wt_ == nullptr) return;
+    if (dm_ == nullptr || dm_->pdev < 0 || wt_ == nullptr || (ss_ != nullptr && ss_->gdn_bf16)) return;
     const ModelGeometry& g = *g_;
     const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = (int) g.ssm_state_size, HIST = (int) g.ssm_d_conv - 1;
     const int64_t N = g.n_embd, C = g.ssm_conv_channels, ZV = g.ssm_value_dim;
@@ -348,21 +348,31 @@ bool Verifier::gs_move(bool to_peer, std::string& err) {
     const ModelGeometry& g = *g_;
     const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, S = (int) g.ssm_state_size, HIST = (int) g.ssm_d_conv - 1;
     const GdnHeadSlice sl{HK, HV, S, gs_nk0_, HK - gs_nk0_};
-    const size_t full_f = (size_t) S * HV * S + (size_t) g.ssm_conv_channels * HIST;
+    const size_t s_f = (size_t) S * HV * S, c_f = (size_t) g.ssm_conv_channels * HIST;
+    const size_t full_f = s_f + c_f;
     const size_t part_f = basalt::core::gdn_slice_state_floats(sl, HIST), nl = (size_t) gs_ca_.n_layers;
     SessionState& ss = to_peer ? *ss_ : *gs_ss_;
     const auto t0 = std::chrono::steady_clock::now();
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < lb_; ++l) gdn_index += is_qsa_layer(g, l) ? 0 : 1;
-    float* const full_d = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * full_f;
     float* const full = gs_h_full_;
     float* const part = gs_h_slice_;
     const size_t full_n = full_f * nl, part_n = part_f * nl;
     bool ok;
     {
         const OnDevice on(device_);
-        ok = cudaStreamSynchronize(cs_) == cudaSuccess && cudaStreamSynchronize(cm_) == cudaSuccess &&
-             basalt::core::device_copy(full, full_d, full_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        ok = cudaStreamSynchronize(cs_) == cudaSuccess && cudaStreamSynchronize(cm_) == cudaSuccess;
+        if (ok && ss.gdn_conv != nullptr) {
+            for (size_t i = 0; ok && i < nl; ++i) {
+                ok = basalt::core::device_copy(full + i * full_f, ss.gdn_layer_s(g, gdn_index + (int64_t) i), s_f * 4,
+                                               cudaMemcpyDeviceToHost) == cudaSuccess &&
+                     basalt::core::device_copy(full + i * full_f + s_f, ss.gdn_layer_conv(g, gdn_index + (int64_t) i),
+                                               c_f * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+            }
+        } else if (ok) {
+            float* const full_d = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * full_f;
+            ok = basalt::core::device_copy(full, full_d, full_n * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
+        }
     }
     if (to_peer) {
         for (size_t i = 0; i < nl; ++i) basalt::core::gdn_slice_state(sl, HIST, full + full_f * i, part + part_f * i);
@@ -378,7 +388,17 @@ bool Verifier::gs_move(bool to_peer, std::string& err) {
         }
         for (size_t i = 0; i < nl; ++i) basalt::core::gdn_unslice_state(sl, HIST, part + part_f * i, full + full_f * i);
         const OnDevice on(device_);
-        ok = ok && basalt::core::device_copy(full_d, full, full_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        if (ok && ss.gdn_conv != nullptr) {
+            for (size_t i = 0; ok && i < nl; ++i) {
+                ok = basalt::core::device_copy(ss.gdn_layer_s(g, gdn_index + (int64_t) i), full + i * full_f, s_f * 4,
+                                               cudaMemcpyHostToDevice) == cudaSuccess &&
+                     basalt::core::device_copy(ss.gdn_layer_conv(g, gdn_index + (int64_t) i), full + i * full_f + s_f,
+                                               c_f * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+        } else if (ok) {
+            float* const full_d = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * full_f;
+            ok = basalt::core::device_copy(full_d, full, full_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+        }
     }
     if (!ok) {
         err = std::string("verify: the GDN state slice did not move: ") + cudaGetErrorString(cudaGetLastError());

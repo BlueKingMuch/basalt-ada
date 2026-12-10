@@ -3,6 +3,7 @@
 #include "expert_plan.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -145,10 +146,60 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         }
     }
     slots_ = slots;
+    gdn_tier2_count_ = 0;
+    for (SessionState* x : slots)
+        if (x->gdn_tier2 && x->gdn_alloc > 0) ++gdn_tier2_count_;
+    if (gdn_tier2_count_ > basalt::kernels::kGdnRingMaxSlots) {
+        err = "verify: Tier-2 GDN slot count exceeds kGdnRingMaxSlots";
+        return false;
+    }
+    if (gdn_tier2_count_ > 0) {
+        gdn_ring_layer_bytes_ = (size_t) gdn_rec_bytes(*g_, ss_->gdn_bf16);
+        const uint64_t slot_bytes = 3ull * (uint64_t) gdn_ring_layer_bytes_;
+        auto* ra = new KvArena();
+        std::string aerr;
+        if (ra->open({slot_bytes}, gdn_tier2_count_, 1, aerr)) {
+            gdn_ring_arena_ = ra;
+            gdn_ring_vram_ = reinterpret_cast<float*>(ra->array(0));
+            gdn_ring_owned_malloc_ = false;
+            gdn_ring_backed_ = 0;
+        } else {
+            delete ra;
+            void* rbuf = nullptr;
+            if (cudaMalloc(&rbuf, (size_t) gdn_tier2_count_ * (size_t) slot_bytes) != cudaSuccess) {
+                err = "verify: 3-layer GDN rolling ring allocation failed";
+                return false;
+            }
+            gdn_ring_vram_ = reinterpret_cast<float*>(rbuf);
+            gdn_ring_owned_malloc_ = true;
+            gdn_ring_backed_ = gdn_tier2_count_;
+        }
+        if (!mapped(sizeof(basalt::kernels::GdnRingPlan), (void**) &h_gring_, (void**) &m_gring_) ||
+            cudaMalloc((void**) &d_gring_, sizeof(basalt::kernels::GdnRingPlan)) != cudaSuccess) {
+            err = "verify: GDN ring plan staging failed";
+            return false;
+        }
+        cudaMemset(d_gring_, 0, sizeof(basalt::kernels::GdnRingPlan));
+        if (cudaStreamCreateWithFlags(&gdn_h2d_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&gdn_d2h_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_gdn_start_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "verify: GDN ring side streams/events failed";
+            return false;
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (cudaEventCreateWithFlags(&ev_gdn_loaded_[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_gdn_done_[i], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_gdn_stored_[i], cudaEventDisableTiming) != cudaSuccess) {
+                err = "verify: GDN ring stage events failed";
+                return false;
+            }
+        }
+    }
     batch_dm_ = dm_ != nullptr;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
-    basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s", (long long) S,
-                 (long long) lb_, (long long) le_, batch_stream_ ? ", the slots' K/V streamed from RAM" : "");
+    basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s%s", (long long) S,
+                 (long long) lb_, (long long) le_, batch_stream_ ? ", the slots' K/V streamed from RAM" : "",
+                 gdn_tier2_count_ > 0 ? ", 3-layer rolling GDN ring active" : "");
     if (dm_ != nullptr && dm_->stage_src != nullptr)
         basalt::log::info("basalt verify", "batch windows: a layer with %d+ CPU misses sends a share of them over PCIe to "
                           "CUDA0", dm_->stage_min);
@@ -166,6 +217,33 @@ bool Verifier::bind_session(SessionState* s, std::string& err, bool fresh) {
 
 int Verifier::solo_set_count() const {
     return (exec_[1] != nullptr || exec_nr_[1] != nullptr || commit_exec_ != nullptr) ? 1 : 0;
+}
+
+uint64_t Verifier::gdn_ring_mapped_bytes() const {
+    if (gdn_ring_arena_ != nullptr) return gdn_ring_arena_->mapped_bytes();
+    if (gdn_ring_owned_malloc_) return 3ull * (uint64_t) gdn_tier2_count_ * (uint64_t) gdn_ring_layer_bytes_;
+    return 0;
+}
+
+bool Verifier::ensure_gdn_ring(int n_ov, std::string& err) {
+    if (n_ov <= gdn_ring_backed_ || gdn_ring_arena_ == nullptr) return true;
+    const uint64_t add = gdn_ring_arena_->grow_bytes(n_ov);
+    if (add > 0 && graph_room && !graph_room(add, err)) return false;
+    if (!gdn_ring_arena_->map(n_ov, err)) return false;
+    gdn_ring_backed_ = (int) gdn_ring_arena_->cells();
+    return true;
+}
+
+bool Verifier::trim_gdn_ring(int keep_ov, std::string& err) {
+    if (gdn_ring_arena_ == nullptr || keep_ov >= gdn_ring_backed_) return true;
+    const OnDevice on_device(device_);
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        err = std::string("verify: trim_gdn_ring sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    if (!gdn_ring_arena_->unmap(std::max(0, keep_ov), err)) return false;
+    gdn_ring_backed_ = (int) gdn_ring_arena_->cells();
+    return true;
 }
 
 bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {

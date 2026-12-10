@@ -27,13 +27,16 @@ basalt::kernels::GdnCommitLayers Verifier::commit_gdn_layer(int64_t gdn_index) c
     const ModelGeometry& g = *g_;
     const SessionState& ss = *ss_;
     const int64_t C = g.ssm_conv_channels, HV = g.ssm_v_heads, MT = max_t_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t s_words = ss.gdn_layer_words(g);
+    const uint64_t conv_words = gdn_conv_floats(g);
     GdnCommitLayers ga;
-    ga.state = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * gdn_floats;
+    ga.state = ss.gdn_layer_s(g, gdn_index);
+    ga.conv_state = ss.gdn_conv != nullptr ? ss.gdn_layer_conv(g, gdn_index) : nullptr;
+    ga.conv_stride = conv_words;
+    ga.state_bf16 = ss.gdn_bf16;
     ga.h = h_L_ + (size_t) gdn_index * MT * C; ga.qkv = qkv_L_ + (size_t) gdn_index * MT * C;
     ga.gate = gate_L_ + (size_t) gdn_index * MT * HV; ga.beta = beta_L_ + (size_t) gdn_index * MT * HV;
-    ga.state_stride = gdn_floats; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
+    ga.state_stride = s_words; ga.h_stride = (size_t) MT * C; ga.gb_stride = (size_t) MT * HV;
     ga.C = (int) C; ga.h_k = (int) g.ssm_k_heads; ga.h_v = (int) HV; ga.n_keep = commit_;
     ga.in_place = commit_ + 2 + MT + gdn_index;
     ga.n_layers = 1;

@@ -42,6 +42,10 @@ bool Verifier::WindowRecorder::run() {
         if (l + 1 < v_.le_ && !pre(l + 1)) return false;
     }
     if (lz_open) cudaStreamWaitEvent(cs, v_.lz_join_, 0);
+    if (v_.batch_rec_ && v_.has_gdn_tier2() && gdn_stage_count > 0) {
+        const int last_stg = (int) ((gdn_stage_count - 1) % 3);
+        cudaStreamWaitEvent(cs, v_.ev_gdn_stored_[last_stg], 0);
+    }
     if (v_.le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         float* hout = v_.hand_out_;
         copy_from_mapped(hout, v_.R_, (int64_t) T * HC * N, cs);

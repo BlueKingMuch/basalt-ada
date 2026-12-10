@@ -112,6 +112,10 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
     const basalt::core::SessionState& t = stage_state(stage, b);
     v = stage == 0 ? ss : stages[stage - 1]->ss;
     v.gdn_state = t.gdn_state;
+    v.gdn_conv = t.gdn_conv;
+    v.gdn_bf16 = t.gdn_bf16;
+    v.gdn_tier2 = t.gdn_tier2;
+    v.gdn_host_arena = t.gdn_host_arena;
     v.qsa_states = t.qsa_states;
     if (stage > 0) return;   // the PLE block runs on the stage that holds layer 1
     v.ple_hist = t.ple_hist;
@@ -205,6 +209,16 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
         const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
         if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
             basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
+        if (positions <= 0 && ver.gdn_ring_mapped_bytes() > 0 && !bslot_ss.empty()) {
+            int active_t2 = 0;
+            for (const auto& sp_u : bslot_ss[0]) {
+                if (sp_u && sp_u->gdn_tier2 && basalt::core::session_kv_cells(*sp_u) > 0) ++active_t2;
+            }
+            if (active_t2 == 0) {
+                if (!kv_drain(e) || !ver.trim_gdn_ring(0, e))
+                    basalt::log::warn("basalt serve", "GDN ring trim: %s", e.c_str());
+            }
+        }
         regrow_due_ = true;
     }
     // In kv_mode == 1 the Tier-1 CLOCK pool is shared across slots: when a slot is emptied, evict only this owner's
@@ -289,7 +303,17 @@ bool QfnEngine::stage_regions(size_t k, int b, std::vector<basalt::core::DeviceR
     basalt::core::ConversationStateSizes z;
     if (!basalt::core::conversation_session_sizes(g, u, z, e)) return false;
     out.clear();
-    out.push_back({u.gdn_state, z.gdn});
+    if (u.gdn_conv != nullptr) {
+        const size_t sb = (size_t) basalt::core::gdn_rec_bytes(g, u.gdn_bf16);
+        const size_t cb = (size_t) basalt::core::gdn_conv_bytes(g);
+        for (int64_t j = 0; j < u.gdn_alloc; ++j) {
+            const int64_t gi = u.gdn_ord0 + j;
+            out.push_back({u.gdn_layer_s(g, gi), sb});
+            out.push_back({u.gdn_layer_conv(g, gi), cb});
+        }
+    } else {
+        out.push_back({u.gdn_state, z.gdn});
+    }
     if (k == 0 && u.ple_hist) out.push_back({u.ple_hist, z.ple});
     for (int64_t j = 0; j < u.qsa_alloc; ++j) {
         basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
@@ -750,7 +774,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         else
             (void) cudaGetLastError();
     }
-    const bool window = self != nullptr && r.n_tokens <= short_cap && read_windows_ok(r.pos, r.pos + r.n_tokens);
+    const int64_t eff_short = slot.gdn_tier2 ? std::min<int64_t>(short_cap, 4) : short_cap;
+    const bool window = self != nullptr && r.n_tokens <= eff_short && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
         // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
@@ -788,9 +813,10 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
     basalt::model::ModelSession* ms = &self;
     std::vector<int32_t> win((size_t) S), nxt((size_t) S);
+    const int step_cap = slot_state(self.slot()).gdn_tier2 ? 1 : S;
     for (int64_t q = a; q < b;) {
         if (r.stop && r.stop()) { e = "cancelled"; return false; }
-        const int T = (int) std::min<int64_t>(S, b - q);
+        const int T = (int) std::min<int64_t>(step_cap, b - q);
         for (int t = 0; t < T; ++t) {
             win[(size_t) t] = (int32_t) ids[q + t];
             nxt[(size_t) t] = (int32_t) ids[q + t + 1];

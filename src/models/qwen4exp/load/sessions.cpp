@@ -1,6 +1,9 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/elastic_kv.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
@@ -235,10 +238,11 @@ int sessions(Context& context) {
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM (idx_pooled %s)",
+                                 "%.2f GiB of pinned RAM (idx_pooled %s, gdn_S %s)",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0,
-                         ss.qsa_states[ss.qsa_primary()].idx_pooled_bf16 ? "BF16" : "FP32");
+                         ss.qsa_states[ss.qsa_primary()].idx_pooled_bf16 ? "BF16" : "FP32",
+                         ss.gdn_bf16 ? "BF16" : "FP32");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or
@@ -311,6 +315,24 @@ int sessions(Context& context) {
         bslot_ss.resize(1 + stages.size());
         slot_cap.assign((size_t) o.batch, o.max_context);
         slot0_is_solo = stages.empty();   // one GPU: the solo session's state is slot 0's
+        // Hybrid GDN Tier-1 VRAM + Tier-2 Host-Backed 3-Layer Rolling Ring: keep at least max(dm, 8) slots in Tier-1
+        // VRAM (0 B PCIe GDN traffic for c <= K_gdn_vram + full speculative decoding), and place overflow slots
+        // b >= K_gdn_vram in pinned Tier-2 KvHostArena (0 MiB permanent S VRAM, streamed via the 3-layer rolling ring).
+        int k_gdn_vram = o.batch;
+        const bool gdn_t2_elig = o.serve && !multi_gpu && !g.dense() && kv_floor > 0 &&
+                                 g.n_gdn_layers() > 0 && g.n_qsa_layers() > 0 &&
+                                 ss.qsa_states[ss.qsa_primary()].kv_mode == 1 &&
+                                 basalt::core::kv_host_arena_supported(0);
+        if (gdn_t2_elig) {
+            const int dm_est = g.n_expert_used > 0
+                                   ? std::clamp<int>(basalt::kernels::kDmCap / (int) g.n_expert_used,
+                                                     basalt::kernels::kVerifyDmMaxT, basalt::kernels::kVerifyDmMaxRows)
+                                   : basalt::kernels::kVerifyDmMaxT;
+            const int min_vram = std::max(dm_est, 8);
+            const int64_t exp_ov = basalt::core::exp_flag("gdn_vram_slots", -1);
+            if (exp_ov >= 0) k_gdn_vram = (int) std::clamp<int64_t>(exp_ov, 1, o.batch);
+            else k_gdn_vram = std::min(o.batch, min_vram);
+        }
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
@@ -319,10 +341,11 @@ int sessions(Context& context) {
             const basalt::core::OnDevice on_k(dev);
             uint64_t total = 0;
             for (int b = 0; b < fit; ++b) {
+                const bool tier2 = k == 0 && gdn_t2_elig && b >= k_gdn_vram;
                 // a slot past the first keeps only the state a sequence has (the scratch a window runs on is the verifier's)
                 const uint64_t bytes = k == 0 && b == 0 && slot0_is_solo
                                            ? basalt::core::session_bytes(g, slot_cap[(size_t) b], K, lo, hi)
-                                           : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi);
+                                           : basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], lo, hi, tier2);
                 if (k == 0 && b == 0 && slot0_is_solo) {
                     bslot_ss[0].push_back(SlotSession(&ss, SlotDelete{false}));
                     basalt::log::info("basalt generate", "slots: slot 0 on CUDA%d is the solo session (%.2f GiB)", dev,
@@ -342,7 +365,7 @@ int sessions(Context& context) {
                 }
                 basalt::core::qsa_set_kv_lazy(lazy != nullptr);
                 if ((lazy == nullptr && cudaMalloc(&buf, bytes) != cudaSuccess) ||
-                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi) == 0) {
+                    basalt::core::slot_state_init(g, slot_cap[(size_t) b], K, buf, *u, k == 0 ? ss : stages[k - 1]->ss, lo, hi, tier2) == 0) {
                     cudaGetLastError();
                     basalt::core::qsa_set_kv_lazy(false);
                     if (lazy != nullptr) delete lazy;
@@ -388,9 +411,9 @@ int sessions(Context& context) {
             for (size_t k = 0; k < bslot_ss.size(); ++k)   // every slot session allocated, solo state included
                 for (int b = 0; b < o.batch; ++b)
                 {
-                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
-                                                                       k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le);
                     const basalt::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                    const uint64_t sb = basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], k == 0 ? 0 : stages[k - 1]->lb,
+                                                                       k == 0 ? (multi_gpu ? split_at[0] : -1) : stages[k - 1]->le, u.gdn_tier2);
                     basalt::core::LoadProgress::kv(
                         basalt::core::LoadProgress::cuda(k == 0 ? 0 : stages[k - 1]->dev),
                         sb + basalt::core::session_kv_mapped_bytes(u), slot_cap[(size_t) b], "slot",
@@ -400,15 +423,23 @@ int sessions(Context& context) {
             // the sessions' VRAM is the expert cache's: say what it costs (the slots carved on CUDA0 may be fewer than
             // were first carved when a later stage ran out)
             uint64_t kept = 0;
-            for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b)
-                kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1);
+            int n_t2 = 0;
+            for (int b = slot0_is_solo ? 1 : 0; b < o.batch; ++b) {
+                const bool t2 = bslot_ss[0][(size_t) b]->gdn_tier2;
+                if (t2) ++n_t2;
+                kept += basalt::core::slot_state_bytes(g, slot_cap[(size_t) b], 0, multi_gpu ? split_at[0] : -1, t2);
+            }
             slot_kv_cuda0 = kept;
-            const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1);
-            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per slot (%lld tokens), "
-                                 "%.2f GiB in all; the slots beyond the solo one take %.2f GiB of VRAM on CUDA0 that "
-                                 "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
-                         (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
-                         (double) kept / 1073741824.0);
+            const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1, false);
+            basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per Tier-1 slot (%lld tokens), "
+                                 "%.2f GiB on CUDA0 beyond solo (%d Tier-1 VRAM + %d Tier-2 host GDN)", o.batch, (double) per_slot / 1073741824.0,
+                         (long long) slot_cap[0], (double) kept / 1073741824.0, o.batch - n_t2, n_t2);
+            if (n_t2 > 0) {
+                const uint64_t ring_max_b = 3ull * (uint64_t) n_t2 * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
+                basalt::log::info("basalt generate", "GDN hybrid state: %d Tier-1 VRAM + %d Tier-2 host-backed slots "
+                                  "(S %s, lazy 3-layer ring up to %.1f MiB)",
+                                  o.batch - n_t2, n_t2, ss.gdn_bf16 ? "BF16" : "FP32", (double) ring_max_b / 1048576.0);
+            }
             if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 basalt::log::info("basalt generate",
                                   "KV streaming: %d slots initialized with %.1f MiB (%.3f GiB) pinned Tier-2 host RAM",

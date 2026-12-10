@@ -75,7 +75,10 @@ int QfnSession::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
-int QfnSession::max_window() const { return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1; }
+int QfnSession::max_window() const {
+    if (!e_.solo() && e_.slot_state(b_).gdn_tier2) return 1;
+    return e_.solo() ? (e_.mtp_on || e_.df_on ? e_.S : 1) : e_.batch_spec ? e_.S : 1;
+}
 int64_t QfnSession::batch_context() const { return e_.slot_cap[(size_t) b_]; }
 basalt::model::BatchShared& QfnSession::batch_shared() { return e_.slot_shared; }
 cudaStream_t QfnSession::batch_stream() const { return e_.ver.stream(); }
@@ -235,7 +238,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             QfnSession& s = *ss[ord[ci]];
             s.n_dr_ = 0;
             s.take_i_ = -1;
-            if (!no_draft && ci < nfull) {
+            if (!no_draft && !rt.slot_state(s.b_).gdn_tier2 && ci < nfull) {
                 bool fresh_ring = false;
                 if (!rt.dflash2.has_rings(s.b_)) {
                     if (!rt.df_rings_optional(s.b_, pos[ord[ci]], err, &fresh_ring)) return {Status::Error, err};
@@ -312,7 +315,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             rq.tokens = picks_buf[ci];
             rq.p = s.pos0_;
             rq.ple_ss = rt.bslot_ss[0][(size_t) s.b_].get();
-            if (ci < nfull && want > 0) {
+            if (!rt.slot_state(s.b_).gdn_tier2 && ci < nfull && want > 0) {
                 rq.T = s.rows_;
                 rq.a = s.kept_ - 1;
                 rq.want_drafts = want;
@@ -338,7 +341,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
             if (anchors != nullptr && s.kept_ > 0 && s.kept_ <= MR) picks[s.kept_ - 1] = anchors[ord[ci]];
             rt.mtp.set_ple_session(rt.bslot_ss[0][(size_t) s.b_].get());
             s.n_dr_ = 0;
-            if (ci < nfull) {
+            if (!rt.slot_state(s.b_).gdn_tier2 && ci < nfull) {
                 rt.mtp.set_cum_th(s.cum_.th());
                 int nd = 0;
                 if (!rt.mtp.draft_seq(s.b_, rows, s.rows_, picks, s.pos0_, s.kept_ - 1, s.dr_, err, s.dp_, &nd))
@@ -375,6 +378,7 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
+    if (!e_.solo() && e_.slot_state(b_).gdn_tier2) return 1;
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;

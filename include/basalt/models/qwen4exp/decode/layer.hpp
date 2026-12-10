@@ -313,6 +313,7 @@ void qsa_set_kv_elastic(int64_t floor_cells);
 /// While set, an elastic state opens its ranges and backs nothing: its first cells are mapped by the first session_kv_map (a slot
 /// that holds no conversation costs no VRAM).
 void qsa_set_kv_lazy(bool lazy);
+bool qsa_kv_lazy();
 /// One session's elastic states share their K/V pools: each pool array of every layer is a tenant of one range per page size
 /// (the pool arrays of equal page bytes interleave, tenant t at t pages' bytes into each page's stride), so a conversation
 /// maps one allocation granule for every granule's worth of positions and not a granule of every array of every layer. The

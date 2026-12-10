@@ -62,6 +62,7 @@ struct Prefill::Impl {
     uint16_t *qkv = nullptr, *z = nullptr, *y = nullptr;   // BF16: the recurrence's input rows and its output before the norm
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;
     void* gdn_work = nullptr;   // the recurrence's packets (gdn_work_bytes)
+    float* gdn_stage = nullptr; // 1-layer VRAM staging buffer for Tier-2 host-backed GDN S (shares m.region)
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     /// The QSA layer's BF16 rows (the default int8/FP16 KV without rotation, qsa_bf16): K, V, q_full and q, in place of

@@ -76,6 +76,7 @@ struct MPerm {
     const uint8_t *lwq, *lwz, *lwo, *lyq;
     float* lbo;
     const float* seg_st[XT];
+    const float* seg_conv[XT];
     int32_t seg_r0[XT];
     DecRecArgs ra;
     Geo geo;
@@ -185,8 +186,13 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
     if (rec_role && p.segs == nullptr && tid == 96) {
         const int head = b - rec0, qh = head % R_HK, qk = S * R_HK;
         const float* st0 = p.rec.state;
-        const float* hist = st0 + (size_t) S * R_HV * S;
-        pf_l2(st0 + (size_t) head * S * S, (size_t) S * S * 4);
+        const float* hist = p.rec.conv_state != nullptr
+                                ? p.rec.conv_state
+                                : (st0 + (p.rec.state_bf16 ? ((size_t) S * R_HV * S) / 2 : (size_t) S * R_HV * S));
+        if (p.rec.state_bf16)
+            pf_l2(reinterpret_cast<const __nv_bfloat16*>(st0) + (size_t) head * S * S, (size_t) S * S * 2);
+        else
+            pf_l2(st0 + (size_t) head * S * S, (size_t) S * S * 4);
         pf_l2(hist + (size_t) qh * S * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (qk + qh * S) * 3, (size_t) S * 3 * 4);
         pf_l2(hist + (size_t) (2 * qk + head * S) * 3, (size_t) S * 3 * 4);
@@ -338,6 +344,7 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (p.segs != nullptr && tid < T) {
             const SegRow sr = p.segs[tid];
             P.seg_st[tid] = sr.gdn + p.state_off;
+            P.seg_conv[tid] = sr.gdn_conv != nullptr ? (sr.gdn_conv + P.ra.seg_conv_off) : nullptr;
             P.seg_r0[tid] = sr.row0;
         }
         cbar();
@@ -360,7 +367,13 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         const float* const st0 = p.segs != nullptr ? global_ptr(P.seg_st[0]) : global_ptr(a.state);
         float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
         {
-            const float* hist = st0 + (size_t) S * a.h_v * S;
+            const float* hist = p.segs != nullptr
+                                    ? (P.seg_conv[0] != nullptr
+                                           ? global_ptr(P.seg_conv[0])
+                                           : (st0 + (a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S)))
+                                    : (a.conv_state != nullptr
+                                           ? global_ptr(a.conv_state)
+                                           : (st0 + (a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S)));
 #pragma unroll
             for (int j = 0; j < 4; ++j) { wq[j] = __ldg(a.conv_w + cq * 4 + j); wk[j] = __ldg(a.conv_w + ck * 4 + j); wv[j] = __ldg(a.conv_w + cv * 4 + j); }
 #pragma unroll
@@ -369,7 +382,12 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (p.segs != nullptr) {   // warm any later segments' head state into L2 before spinning on C_PAIR
             for (int t = 1; t < T; ++t)
                 if (P.seg_r0[t] == t) {
-                    const float* pf_p = global_ptr(P.seg_st[t]) + ((size_t) (tid >> 2) * a.h_v + head) * S + (tid & 3) * 32;
+                    const void* pf_p =
+                        a.state_bf16
+                            ? (const void*) (reinterpret_cast<const __nv_bfloat16*>(global_ptr(P.seg_st[t])) +
+                                             ((size_t) (tid >> 2) * a.h_v + head) * S + (tid & 3) * 32)
+                            : (const void*) (global_ptr(P.seg_st[t]) + ((size_t) (tid >> 2) * a.h_v + head) * S +
+                                             (tid & 3) * 32);
                     asm volatile("prefetch.global.L2 [%0];" ::"l"(pf_p) : "memory");
                 }
         }
@@ -404,9 +422,20 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         // the state tile: after the hop and the qkv loads (an in-flight 64 KB copy delays this SM's loads and polls)
 #if __CUDA_ARCH__ >= 900
-        if (p.segs == nullptr && tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * 4); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
+        if (p.segs == nullptr && tid == 0) { pfence(); mbar_expect_tx(&P.rbar, S * S * (a.state_bf16 ? 2 : 4)); tma_2d(sm, reinterpret_cast<const CUtensorMap*>(&p.stm), head * S, 0, &P.rbar); }
 #else
-        {
+        if (a.state_bf16) {
+            const uint8_t* st_base = reinterpret_cast<const uint8_t*>(reinterpret_cast<const __nv_bfloat16*>(st0) + (size_t) head * S);
+            const size_t st_stride = (size_t) a.h_v * S * 2;
+            if (lane < 16) {
+#pragma unroll
+                for (int sp = 0; sp < 8; ++sp) {
+                    const int sr = 16 * sp + wp;
+                    hc_cp16(sm + (sr * 256 + 16 * lane), st_base + (size_t) sr * st_stride + 16 * lane);
+                }
+            }
+            hc_cp_commit();
+        } else {
             const uint8_t* st_base = reinterpret_cast<const uint8_t*>(st0 + (size_t) head * S);
             const size_t st_stride = (size_t) a.h_v * S * 4;
 #pragma unroll
@@ -426,7 +455,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 const int r0 = P.seg_r0[t];
                 j_seg = t - r0;
                 if (t > 0 && j_seg == 0) {
-                    const float* hist = global_ptr(P.seg_st[t]) + (size_t) S * a.h_v * S;
+                    const float* hist = P.seg_conv[t] != nullptr
+                                            ? global_ptr(P.seg_conv[t])
+                                            : (global_ptr(P.seg_st[t]) +
+                                               (a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S));
 #pragma unroll
                     for (int j = 0; j < 3; ++j) { hq[j] = hist[cq * 3 + j]; hk[j] = hist[ck * 3 + j]; hv[j] = hist[cv * 3 + j]; }
                 }
@@ -468,13 +500,24 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         float sreg[RPG];
 #if __CUDA_ARCH__ >= 900
         if (p.segs != nullptr) {
-            const float* base = st0 + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
             const size_t row_stride = (size_t) a.h_v * S;
+            if (a.state_bf16) {
+                const __nv_bfloat16* base16 =
+                    reinterpret_cast<const __nv_bfloat16*>(st0) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) sreg[r] = __ldg(&base[r * row_stride]);
+                for (int r = 0; r < RPG; ++r) sreg[r] = __bfloat162float(__ldg(&base16[r * row_stride]));
+            } else {
+                const float* base = st0 + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) sreg[r] = __ldg(&base[r * row_stride]);
+            }
         } else
 #endif
-        {
+        if (a.state_bf16) {
+            const __nv_bfloat16* stile16 = reinterpret_cast<const __nv_bfloat16*>(sm);
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) sreg[r] = __bfloat162float(stile16[(rg * RPG + r) * S + col]);
+        } else {
             const float* stile = reinterpret_cast<const float*>(sm);
 #pragma unroll
             for (int r = 0; r < RPG; ++r) sreg[r] = stile[(rg * RPG + r) * S + col];
@@ -498,10 +541,17 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 cbar();
             }
             if (p.segs != nullptr && t > 0 && P.seg_r0[t] == t) {
-                const float* base = global_ptr(P.seg_st[t]) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
                 const size_t row_stride = (size_t) a.h_v * S;
+                if (a.state_bf16) {
+                    const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(global_ptr(P.seg_st[t])) +
+                                                  ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-                for (int r = 0; r < RPG; ++r) sreg[r] = __ldg(&base[r * row_stride]);
+                    for (int r = 0; r < RPG; ++r) sreg[r] = __bfloat162float(__ldg(&base16[r * row_stride]));
+                } else {
+                    const float* base = global_ptr(P.seg_st[t]) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+                    for (int r = 0; r < RPG; ++r) sreg[r] = __ldg(&base[r * row_stride]);
+                }
             }
             const int ts = TM > RXT && t >= RXT ? t - RXT : t;   // the token's staging row
             const float gg = __expf(RS_.g[rank][t]);
@@ -524,9 +574,16 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
                 RS_.oc[rank][t][lane] = (RS_.red_o[rank][0][lane] + RS_.red_o[rank][1][lane] + RS_.red_o[rank][2][lane] + RS_.red_o[rank][3][lane]) * rsqrtf((float) S);
         }
         if (p.in_place != 0 && T == 1 && p.segs == nullptr) {   // a one-row window keeps its row: the state after it, where it was read
-            float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+            if (a.state_bf16) {
+                __nv_bfloat16* sb16 = reinterpret_cast<__nv_bfloat16*>(const_cast<float*>(a.state)) +
+                                      ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) sb[r * (size_t) a.h_v * S] = sreg[r];
+                for (int r = 0; r < RPG; ++r) sb16[r * (size_t) a.h_v * S] = __float2bfloat16_rn(sreg[r]);
+            } else {
+                float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) sb[r * (size_t) a.h_v * S] = sreg[r];
+            }
         }
         if (rg == 0)   // the sums of squares after the chain (the same butterfly per token)
             for (int t = 0; t < T; ++t) {
@@ -741,7 +798,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (wi >= 0 && wi < nw && wi * CT < P.ra.C) {
             if (tid == 0) spin_ge(&c[C_REC], R_HV);
             cbar();
-            float* hist = const_cast<float*>(P.ra.state) + (size_t) S * P.ra.h_v * S;
+            float* hist = P.ra.conv_state != nullptr
+                              ? const_cast<float*>(P.ra.conv_state)
+                              : (const_cast<float*>(P.ra.state) +
+                                 (P.ra.state_bf16 ? ((size_t) S * P.ra.h_v * S) / 2 : (size_t) S * P.ra.h_v * S));
             for (int ch = wi * CT + tid; ch < P.ra.C; ch += nw * CT) {
                 const float h1 = hist[ch * 3 + 1], h2 = hist[ch * 3 + 2];
                 hist[ch * 3] = h1;
@@ -959,7 +1019,9 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.rflag = a.rec_flags ? 1 : 0;
     if (d.major >= 9 && a.segs == nullptr) {
         CUtensorMap stm_map;
-        if (!tmap_2d(&stm_map, a.rec.state, CU_TENSOR_MAP_DATA_TYPE_FLOAT32, (uint64_t) R_HV * S, S, (uint64_t) R_HV * S * 4, S, S)) {
+        const CUtensorMapDataType ty = a.rec.state_bf16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
+        const uint64_t row_b = (uint64_t) R_HV * S * (a.rec.state_bf16 ? 2 : 4);
+        if (!tmap_2d(&stm_map, a.rec.state, ty, (uint64_t) R_HV * S, S, row_b, S, S)) {
             basalt::log::error("basalt", "mid_chain: the state's tensor map failed");
             std::exit(1);
         }

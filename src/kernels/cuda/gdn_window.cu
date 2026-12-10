@@ -233,6 +233,8 @@ __device__ __forceinline__ DecRecArgs rec_global(DecRecArgs a) {
     a.gate = global_ptr(a.gate); a.beta = global_ptr(a.beta); a.y = global_ptr(a.y); a.y16 = global_ptr(a.y16);
     a.o = global_ptr(a.o); a.yq = global_ptr(a.yq); a.qkv_out = global_ptr(a.qkv_out);
     a.state_out = global_ptr(a.state_out); a.stamps = global_ptr(a.stamps); a.tree_parent = global_ptr(a.tree_parent);
+    a.conv_state = global_ptr(a.conv_state); a.conv_state_out = global_ptr(a.conv_state_out);
+    a.ring_layer = global_ptr(a.ring_layer);
     return a;
 }
 
@@ -258,7 +260,6 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     // ---- constants (the state too: the window does not write it)
     float s[RPG];
     // Load state & conv constants after ab_pair (still before pdl_wait) so ab_pair's registers do not collide with s[RPG] / conv.
-    const float* hist = a.state + (size_t) S * a.h_v * S;
     const int cq = qh * S + tid, ck = qk + qh * S + tid, cv = 2 * qk + gh * S + col;
     const int lcq = hm.lq * S + tid, lck = hm.nkl * S + hm.lq * S + tid, lcv = 2 * hm.nkl * S + head * S + col;
     // the alpha/beta rows into shared memory (GROUPS: the block's threads fill the groups' one copy)
@@ -309,10 +310,22 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
 #endif
     }
     // Load state and conv constants after ab_pair (still before pdl_wait) so ab_pair registers do not collide.
-    const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
-    const size_t row_stride = (size_t) a.h_v * S;
+    {
+        const size_t row_stride = (size_t) a.h_v * S;
+        if (a.state_bf16) {
+            const __nv_bfloat16* base16 =
+                reinterpret_cast<const __nv_bfloat16*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+            for (int r = 0; r < RPG; ++r) s[r] = __bfloat162float(base16[r * row_stride]);
+        } else {
+            const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+        }
+    }
+    const float* hist = a.conv_state != nullptr
+                            ? a.conv_state
+                            : (a.state + (a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S));
     float wq[4], wk[4], wv[4], hq[3], hk[3], hv[3];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
@@ -505,10 +518,20 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     }
     stamp<GROUPS>(a, 6);
     if (!SPLIT && !is_tree && a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
-        float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+        const size_t row_stride = (size_t) a.h_v * S;
+        if (a.state_bf16) {
+            __nv_bfloat16* ob16 =
+                reinterpret_cast<__nv_bfloat16*>(a.state_out) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
-        float* oh = a.state_out + (size_t) S * a.h_v * S;
+            for (int r = 0; r < RPG; ++r) ob16[r * row_stride] = __float2bfloat16_rn(s[r]);
+        } else {
+            float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+#pragma unroll
+            for (int r = 0; r < RPG; ++r) ob[r * row_stride] = s[r];
+        }
+        float* oh = a.conv_state_out != nullptr
+                        ? a.conv_state_out
+                        : (a.state_out + (a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S));
 #pragma unroll
         for (int j = 0; j < 3; ++j) {
             if (rank == 0 && head < hm.nkl) {
@@ -520,9 +543,17 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     }
     if constexpr (SPLIT) {
         if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
-            float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+            const size_t row_stride = (size_t) a.h_v * S;
+            if (a.state_bf16) {
+                __nv_bfloat16* sb16 = reinterpret_cast<__nv_bfloat16*>(const_cast<float*>(a.state)) +
+                                      ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
+                for (int r = 0; r < RPG; ++r) sb16[r * row_stride] = __float2bfloat16_rn(s[r]);
+            } else {
+                float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+#pragma unroll
+                for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
+            }
         }
     }
     if constexpr (!SPLIT) {
@@ -629,6 +660,7 @@ __device__ __forceinline__ DecRecArgs seg_args(const DecRecArgs& a0, const SegRo
     DecRecArgs a = a0;
     const size_t vd = (size_t) S * a.h_v, r0 = (size_t) r.row0;
     a.state = r.gdn + state_off;
+    a.conv_state = r.gdn_conv != nullptr ? (r.gdn_conv + a.seg_conv_off) : nullptr;
     a.tree_parent = r.tree_parent;
     a.qkv += r0 * a.C; a.x += r0 * a.n_embd; a.z += r0 * vd;
     if (!dst) {
@@ -722,7 +754,9 @@ __global__ void __launch_bounds__(S) seg_conv_kernel(const DecRecArgs a0, const 
     const DecRecArgs a = seg_args(a0, r, state_off, dst, off_c, off_hv);
     const int T = r.n, tid = threadIdx.x, rg = ptx_uniform_i32(tid >> 5), lane = tid & 31;
     const int qk = S * a.h_k, C = a.C;
-    const float* hist = a.state + (size_t) S * a.h_v * S;
+    const float* hist = a.conv_state != nullptr
+                            ? a.conv_state
+                            : (a.state + (a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S));
     const bool is_tree = a.tree_parent != nullptr;
     const auto conv_tree = [&](const float (&h)[3], const float (&w)[4], const float* xs, int t) {
         const int p1 = a.tree_parent[t];
@@ -959,12 +993,23 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     const int tid = threadIdx.x, rg = ptx_uniform_i32(tid >> 5), lane = tid & 31;
     const int col = rank * 32 + lane, gh = head, qh = head % a0.h_k;
     const int qk = S * a0.h_k, value_dim = S * a0.h_v, C = a0.C;
+    float* const s_layer = (r.ring_slot >= 0 && a0.ring_layer != nullptr)
+                               ? (global_ptr(a0.ring_layer) + (size_t) r.ring_slot * a0.ring_slot_stride)
+                               : global_ptr(r.gdn + state_off);
     float s[RPG];
     {
-        const float* base = global_ptr(r.gdn + state_off) + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
         const size_t row_stride = (size_t) a0.h_v * S;
+        if (a0.state_bf16) {
+            const __nv_bfloat16* base16 =
+                reinterpret_cast<const __nv_bfloat16*>(s_layer) +
+                ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
 #pragma unroll
-        for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+            for (int i = 0; i < RPG; ++i) s[i] = __bfloat162float(base16[i * row_stride]);
+        } else {
+            const float* base = s_layer + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
+#pragma unroll
+            for (int i = 0; i < RPG; ++i) s[i] = base[i * row_stride];
+        }
     }
     if (a0.early_trigger) pdl_launch_dependents();   // the norm may launch
     pdl_wait();
@@ -1035,10 +1080,18 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
                                             rsqrtf((float) S);
     }
     if (a0.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
-        float* sb = global_ptr(r.gdn + state_off) + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
         const size_t row_stride = (size_t) a0.h_v * S;
+        if (a0.state_bf16) {
+            __nv_bfloat16* sb16 =
+                reinterpret_cast<__nv_bfloat16*>(s_layer) +
+                ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
 #pragma unroll
-        for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+            for (int i = 0; i < RPG; ++i) sb16[i * row_stride] = __float2bfloat16_rn(s[i]);
+        } else {
+            float* sb = s_layer + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
+#pragma unroll
+            for (int i = 0; i < RPG; ++i) sb[i * row_stride] = s[i];
+        }
     }
 }
 
@@ -1083,6 +1136,38 @@ __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T
 #pragma unroll
     for (int r = 0; r < 4; ++r)
         norm_q8(a, t, head, nvl, r, lane, oc[r], ss, gam[r], z[r]);
+}
+
+// Vectorized uint4 H2D/D2H transfers between Tier-2 host-backed GDN S matrices and the 3-layer rolling VRAM ring
+// (layout [N_ov][3][layer_bytes]). Exits immediately when plan->n_ov <= 0 (0 B PCIe traffic for Tier-1-only windows).
+template <bool STORE>
+__global__ void __launch_bounds__(256) gdn_ring_xfer_kernel(const GdnRingPlan* __restrict__ plan,
+                                                            uint8_t* __restrict__ ring_base,
+                                                            uint32_t vecs_per_slot, uint64_t ring_slot_bytes,
+                                                            uint64_t layer_off, uint64_t stage_off) {
+    const int n_ov = plan->n_ov;
+    if (n_ov <= 0) return;
+    const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t stride = gridDim.x * blockDim.x;
+    const uint32_t stride4 = stride * 4u;
+    for (int k = 0; k < n_ov; ++k) {
+        const uint64_t h_addr = plan->host_base[k] + layer_off;
+        uint8_t* r_ptr = ring_base + (uint64_t) k * ring_slot_bytes + stage_off;
+        const uint4* src = STORE ? reinterpret_cast<const uint4*>(r_ptr) : reinterpret_cast<const uint4*>(h_addr);
+        uint4* dst = STORE ? reinterpret_cast<uint4*>(h_addr) : reinterpret_cast<uint4*>(r_ptr);
+        uint32_t i = tid;
+        for (; i + stride * 3u < vecs_per_slot; i += stride4) {
+            const uint4 v0 = src[i];
+            const uint4 v1 = src[i + stride];
+            const uint4 v2 = src[i + stride * 2u];
+            const uint4 v3 = src[i + stride * 3u];
+            dst[i] = v0;
+            dst[i + stride] = v1;
+            dst[i + stride * 2u] = v2;
+            dst[i + stride * 3u] = v3;
+        }
+        for (; i < vecs_per_slot; i += stride) dst[i] = src[i];
+    }
 }
 
 }  // namespace
@@ -1240,34 +1325,89 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
-void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
-                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
-    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o ||
+void dec_gdn_rec_seg_conv(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                          void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows ||
         !rec_width_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
-        basalt::log::error("basalt", "dec_gdn_rec_seg_split: invalid arguments");
+        basalt::log::error("basalt", "dec_gdn_rec_seg_conv: invalid arguments");
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
-    const auto launch = [&](auto conv, auto rec) {
+    const auto launch = [&](auto conv) {
         launch_pdl(conv, dim3((unsigned) (a.h_k + a.h_v), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv,
                    gates, n_tok);
-        launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
-                   n_tok);
     };
     const auto by_t = [&](auto tag) {
         constexpr int NJ = decltype(tag)::value;
-        if (max_n <= 2) launch(seg_conv_kernel<2, NJ>, rec_split_seg_kernel<2>);
-        else if (max_n <= 4) launch(seg_conv_kernel<4, NJ>, rec_split_seg_kernel<4>);
-        else if (max_n <= 8) launch(seg_conv_kernel<8, NJ>, rec_split_seg_kernel<8>);
-        else launch(seg_conv_kernel<16, NJ>, rec_split_seg_kernel<16>);
+        if (max_n <= 2) launch(seg_conv_kernel<2, NJ>);
+        else if (max_n <= 4) launch(seg_conv_kernel<4, NJ>);
+        else if (max_n <= 8) launch(seg_conv_kernel<8, NJ>);
+        else launch(seg_conv_kernel<16, NJ>);
     };
     if (gates != nullptr) by_t(std::integral_constant<int, 0>{});
     else if (a.n_embd == 5120) by_t(std::integral_constant<int, 20>{});
     else if (a.n_embd == 2048) by_t(std::integral_constant<int, 8>{});
     else by_t(std::integral_constant<int, 10>{});
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_split: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_conv: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_rec_seg_rec(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                         void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+    if (n_rows < 1 || max_n < 1 || max_n > kDecMaxT || n_tok < 1 || n_tok > kDecBatchRows || !rows || !a.o ||
+        !rec_width_supported(a.n_embd) || a.h_k <= 0 || a.h_v % a.h_k != 0 || a.nk != 0) {
+        basalt::log::error("basalt", "dec_gdn_rec_seg_rec: invalid arguments");
+        std::exit(1);
+    }
+    const cudaStream_t s = (cudaStream_t) stream;
+    const auto launch = [&](auto rec) {
+        launch_pdl(rec, dim3((unsigned) (a.h_v * 4), (unsigned) n_rows), dim3(S), 0, s, a, rows, state_off, dst, off_c, off_hv, gates,
+                   n_tok);
+    };
+    if (max_n <= 2) launch(rec_split_seg_kernel<2>);
+    else if (max_n <= 4) launch(rec_split_seg_kernel<4>);
+    else if (max_n <= 8) launch(rec_split_seg_kernel<8>);
+    else launch(rec_split_seg_kernel<16>);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "dec_gdn_rec_seg_rec: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                           void* stream, const SegDst* dst, size_t off_c, size_t off_hv, const float* gates) {
+    dec_gdn_rec_seg_conv(a, rows, state_off, n_rows, max_n, n_tok, stream, dst, off_c, off_hv, gates);
+    dec_gdn_rec_seg_rec(a, rows, state_off, n_rows, max_n, n_tok, stream, dst, off_c, off_hv, gates);
     dec_gdn_rec_norm(a, n_tok, stream);
+}
+
+void gdn_ring_load(const GdnRingPlan* plan, float* ring_base, size_t layer_bytes, size_t ring_slot_bytes,
+                   int layer_idx, int ring_stage, void* stream) {
+    if (!plan || !ring_base || layer_bytes == 0 || (layer_bytes & 15u) != 0 || ring_stage < 0 || ring_stage >= 3) {
+        basalt::log::error("basalt", "gdn_ring_load: invalid arguments");
+        std::exit(1);
+    }
+    const uint32_t vecs = (uint32_t) (layer_bytes >> 4);
+    const uint64_t layer_off = (uint64_t) layer_idx * (uint64_t) layer_bytes;
+    const uint64_t stage_off = (uint64_t) ring_stage * (uint64_t) layer_bytes;
+    gdn_ring_xfer_kernel<false><<<16, 256, 0, (cudaStream_t) stream>>>(
+        plan, reinterpret_cast<uint8_t*>(ring_base), vecs, (uint64_t) ring_slot_bytes, layer_off, stage_off);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_ring_load: %s", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void gdn_ring_store(const GdnRingPlan* plan, const float* ring_base, size_t layer_bytes, size_t ring_slot_bytes,
+                    int layer_idx, int ring_stage, void* stream) {
+    if (!plan || !ring_base || layer_bytes == 0 || (layer_bytes & 15u) != 0 || ring_stage < 0 || ring_stage >= 3) {
+        basalt::log::error("basalt", "gdn_ring_store: invalid arguments");
+        std::exit(1);
+    }
+    const uint32_t vecs = (uint32_t) (layer_bytes >> 4);
+    const uint64_t layer_off = (uint64_t) layer_idx * (uint64_t) layer_bytes;
+    const uint64_t stage_off = (uint64_t) ring_stage * (uint64_t) layer_bytes;
+    gdn_ring_xfer_kernel<true><<<16, 256, 0, (cudaStream_t) stream>>>(
+        plan, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ring_base)), vecs, (uint64_t) ring_slot_bytes,
+        layer_off, stage_off);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_ring_store: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {

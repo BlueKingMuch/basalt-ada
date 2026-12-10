@@ -94,12 +94,12 @@ bool gdn_commit_lazy_none(CommitCtl* ctl);
 /// gdn_conv_l2_multi over a segmented window: every row's conv from its own segment's history (hist_off floats past
 /// `gdn`: the layer's conv history), all n_rows rows in one launch; bitwise the per-segment calls.
 void gdn_conv_l2_seg(const SegRow* rows, size_t hist_off, const float* qkv, const float* conv_w, float* h, int channels,
-                     int qk_heads, float eps, int n_rows, void* stream);
+                     int qk_heads, float eps, int n_rows, void* stream, size_t conv_off = 0);
 /// gdn_step_norm_multi's verify form (state read, not written) over every segment of a window, one launch.
 /// state_off: floats from `gdn` to the layer's state.
 void gdn_step_norm_seg(const SegRow* rows, size_t state_off, const float* h, int conv_channels, const float* gate,
                        const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
-                       int n_rows, void* stream, bool silu = false);
+                       int n_rows, void* stream, bool silu = false, bool state_bf16 = false);
 /// gdn_commit_layers over every segment of a window: segment s keeps rows[s.row0].n_keep rows of its own state.  The
 /// layers' rows (h, qkv, gate, beta) are laid out as in GdnCommitLayers with the window's rows in each; state of
 /// layer l at gdn + state_off + l * state_stride.
@@ -109,6 +109,8 @@ struct GdnCommitSeg {
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0, n_rows = 0;
     int single_in_place = 0;   // a one-row segment's window wrote its state: its commit is the conv history alone
+    size_t conv_off = 0, conv_stride = 0;   // when SegRow::gdn_conv != nullptr
+    bool state_bf16 = false;
 };
 void gdn_commit_layers_seg(const GdnCommitSeg& a, void* stream, int blocks = 32);
 /// The PLE history of each row's slot as data: `slots[slot]` is that slot's history (`n` floats).  Gather: work row t =
@@ -125,7 +127,8 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// `silu`: the output gate is silu(z) instead of sigmoid(z).
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin = 0, bool silu = false);
+                         const int32_t* n_keep, void* stream, int t_out_begin = 0, bool silu = false,
+                         bool state_bf16 = false);
 /// Up to kWordCopyMax disjoint device word ranges copied by one launch (the pipelined pair's state snapshot).
 constexpr int kWordCopyMax = 32;
 struct WordCopy {

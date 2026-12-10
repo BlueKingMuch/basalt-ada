@@ -61,6 +61,12 @@ struct DecRecArgs {
     bool early_trigger = true;   // let the next kernel launch once the constants are loaded
     GdnGate gate_act = GdnGate::Sigmoid;
     const int32_t* tree_parent = nullptr;   // optional [n_tok] parent index per node (-1 for root) for tree verify
+    const float* conv_state = nullptr;      // optional separate [C][3] fp32 conv history (null: packed after state)
+    float* conv_state_out = nullptr;        // optional separate conv history output when state_out != nullptr
+    size_t seg_conv_off = 0;                // segmented calls: float offset into SegRow::gdn_conv
+    bool state_bf16 = false;                // state / state_out store S in BF16 (conv_state stays FP32)
+    float* ring_layer = nullptr;            // optional rolling VRAM ring base for this layer (slot k at +k*ring_slot_stride)
+    size_t ring_slot_stride = 0;            // float words between consecutive overflow slots in rolling ring (3 * layer words)
 };
 /// Whether the block width is built and the current device supports the recurrence's clusters.
 bool dec_gdn_rec_supported(int n_embd);
@@ -72,16 +78,29 @@ void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 /// has one entry per window row (a segment's rows all carry the segment's fields), uploaded to the device per window.
 /// A kernel launched over the entries lets only the segment's first row (j == 0) do the segment's work.
 struct SegRow {
-    float* gdn;        // the segment's GDN state of layer 0 (layer l's state at gdn + l * state floats)
-    int32_t row0;      // the segment's first window row
-    int32_t j;         // this row's index in its segment
-    int32_t n;         // the segment's rows
-    int32_t n_keep;    // rows of the segment to commit
-    int32_t slot;      // the sequence's slot
-    int32_t pos;       // this row's position
-    const int32_t* tree_parent;   // optional [n] parent index per node (-1 for root) for batched tree verify
+    float* gdn = nullptr;       // the segment's GDN state of layer 0 (layer l's state at gdn + l * state words)
+    float* gdn_conv = nullptr;  // optional separate FP32 conv history of layer 0 (null: packed after S in gdn)
+    int32_t row0 = 0;           // the segment's first window row
+    int32_t j = 0;              // this row's index in its segment
+    int32_t n = 0;              // the segment's rows
+    int32_t n_keep = 0;         // rows of the segment to commit
+    int32_t slot = 0;           // the sequence's slot
+    int32_t pos = 0;            // this row's position
+    const int32_t* tree_parent = nullptr;   // optional [n] parent index per node (-1 for root) for batched tree verify
+    int32_t ring_slot = -1;                 // >= 0: overflow slot index in 3-layer rolling GDN ring; -1: Tier-1 VRAM
+    int32_t pad0 = 0;
 };
-static_assert(sizeof(SegRow) == 40, "SegRow size");
+static_assert(sizeof(SegRow) == 56, "SegRow size");
+
+/// Per-window descriptor for Tier-2 host-backed GDN slots streamed through the 3-layer rolling VRAM ring.
+/// Copied from mapped pinned staging into device memory at window start so captured graphs never bake host pointers.
+constexpr int kGdnRingMaxSlots = 64;
+struct GdnRingPlan {
+    int32_t n_ov = 0;                           // active Tier-2 overflow slots in this window (0 = no-op)
+    int32_t pad0 = 0;
+    uint64_t host_base[kGdnRingMaxSlots] = {};  // UVA pointer to layer-0 S in Tier-2 host RAM for each active overflow slot
+};
+static_assert(sizeof(GdnRingPlan) % sizeof(int32_t) == 0, "GdnRingPlan int32 words");
 
 /// Where a segment's rows go in its own sequence (its row 0; rows follow at the same strides as a.h, a.gate, a.beta):
 /// its raw qkv channels (the commit's), conv outputs, gates and betas.
@@ -103,6 +122,19 @@ void dec_gdn_rec_seg(const DecRecArgs& a, const SegRow* rows, size_t state_off, 
 void dec_gdn_rec_seg_split(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
                            void* stream, const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0,
                            const float* gates = nullptr);
+/// Split stages of dec_gdn_rec_seg_split: conv+gates (reads only conv_state) and recurrence (reads/updates S or rolling ring).
+void dec_gdn_rec_seg_conv(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                          void* stream, const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0,
+                          const float* gates = nullptr);
+void dec_gdn_rec_seg_rec(const DecRecArgs& a, const SegRow* rows, size_t state_off, int n_rows, int max_n, int n_tok,
+                         void* stream, const SegDst* dst = nullptr, size_t off_c = 0, size_t off_hv = 0,
+                         const float* gates = nullptr);
+/// Vectorized uint4 H2D/D2H transfers between Tier-2 host-backed GDN S matrices and the 3-layer rolling VRAM ring
+/// (layout [N_ov][3][layer_bytes]); instant no-op when plan->n_ov <= 0.
+void gdn_ring_load(const GdnRingPlan* plan, float* ring_base, size_t layer_bytes, size_t ring_slot_bytes,
+                   int layer_idx, int ring_stage, void* stream);
+void gdn_ring_store(const GdnRingPlan* plan, const float* ring_base, size_t layer_bytes, size_t ring_slot_bytes,
+                    int layer_idx, int ring_stage, void* stream);
 /// The gates of rows [0, n_tok) and every value head (a.nk = 0): alpha [n_tok][h_v] at `gates`, then beta, the values
 /// the recurrence kernels compute.  Reads a.x, a.w_alpha, a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
@@ -132,6 +164,9 @@ struct GdnCommitLayers {
     // gdn_commit_layers_dyn / gdn_commit_lazy: layer l's word at in_place[l], nonzero when its window wrote the state and
     // conv history after its rows in place (mid_chain's one-row window), its items then passing; null: none did
     const int32_t* in_place = nullptr;
+    float* conv_state = nullptr;            // optional separate [n_layers][C][3] fp32 conv history (null: packed after state)
+    size_t conv_stride = 0;                 // float stride between layers in conv_state
+    bool state_bf16 = false;                // state stores S in BF16 (state_stride in 4-byte float words)
 };
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32, int max_n = 8);

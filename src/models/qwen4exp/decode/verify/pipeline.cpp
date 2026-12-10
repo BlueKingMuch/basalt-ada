@@ -15,12 +15,10 @@ using namespace verify_detail;
 // ================================ PIPELINED WINDOWS (see run_pair) ================================
 
 uint64_t Verifier::pair_snapshot_bytes(const ModelGeometry& g, const SessionState& ss, int64_t lb, int64_t le) {
-    (void) ss;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_layer_b = gdn_rec_bytes(g, ss.gdn_bf16) + gdn_conv_bytes(g);
     uint64_t n_gdn = 0, n_qsa = 0;
     for (int64_t l = lb; l < le; ++l) (is_qsa_layer(g, l) ? n_qsa : n_gdn) += 1;
-    return n_gdn * gdn_floats * 4 + n_qsa * (uint64_t) (kPairRows * g.idx_key_dim + 4) * 4 + 256;
+    return n_gdn * gdn_layer_b + n_qsa * (uint64_t) (kPairRows * g.idx_key_dim + 4) * 4 + 256;
 }
 
 // The state an optimistic commit changes, taken before it: the stage's recurrent state and conv history, and per QSA layer
@@ -31,17 +29,27 @@ bool Verifier::pl_save(std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int64_t gdn0 = 0, n_gdn = 0, qsa0 = 0;
     for (int64_t l = 0; l < lb_; ++l) (is_qsa_layer(g, l) ? qsa0 : gdn0) += 1;
     for (int64_t l = lb_; l < le_; ++l) n_gdn += is_qsa_layer(g, l) ? 0 : 1;
-    float* const snap = (float*) pair_snap_;
-    if (n_gdn > 0 &&
-        cudaMemcpyAsync(snap, ss.gdn_state + (size_t) (gdn0 - ss.gdn_ord0) * gdn_floats, (size_t) n_gdn * gdn_floats * 4,
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-        err = "verify: the pair's state snapshot";
-        return false;
+    uint8_t* const snap = (uint8_t*) pair_snap_;
+    if (n_gdn > 0) {
+        if (ss.gdn_conv != nullptr) {
+            const size_t sb = (size_t) n_gdn * gdn_rec_bytes(g, ss.gdn_bf16);
+            const size_t cb = (size_t) n_gdn * gdn_conv_bytes(g);
+            if (cudaMemcpyAsync(snap, ss.gdn_layer_s(g, gdn0), sb, cudaMemcpyDefault, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(snap + sb, ss.gdn_layer_conv(g, gdn0), cb, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: the pair's state snapshot";
+                return false;
+            }
+        } else {
+            const uint64_t gdn_floats = gdn_rec_elems(g) + gdn_conv_floats(g);
+            if (cudaMemcpyAsync(snap, ss.gdn_state + (size_t) (gdn0 - ss.gdn_ord0) * gdn_floats,
+                                (size_t) n_gdn * gdn_floats * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: the pair's state snapshot";
+                return false;
+            }
+        }
     }
     snap_pos0_ = last_pos0_;
     snap_ple_[0] = ss.ple_prev[0];
@@ -54,16 +62,27 @@ bool Verifier::pl_restore(std::string& err) {
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     int64_t gdn0 = 0, n_gdn = 0;
     for (int64_t l = 0; l < lb_; ++l) gdn0 += is_qsa_layer(g, l) ? 0 : 1;
     for (int64_t l = lb_; l < le_; ++l) n_gdn += is_qsa_layer(g, l) ? 0 : 1;
-    if (n_gdn > 0 &&
-        cudaMemcpyAsync(ss.gdn_state + (size_t) (gdn0 - ss.gdn_ord0) * gdn_floats, pair_snap_, (size_t) n_gdn * gdn_floats * 4,
-                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
-        err = "verify: the pair's state restore";
-        return false;
+    const uint8_t* const snap = (const uint8_t*) pair_snap_;
+    if (n_gdn > 0) {
+        if (ss.gdn_conv != nullptr) {
+            const size_t sb = (size_t) n_gdn * gdn_rec_bytes(g, ss.gdn_bf16);
+            const size_t cb = (size_t) n_gdn * gdn_conv_bytes(g);
+            if (cudaMemcpyAsync(ss.gdn_layer_s(g, gdn0), snap, sb, cudaMemcpyDefault, cs_) != cudaSuccess ||
+                cudaMemcpyAsync(ss.gdn_layer_conv(g, gdn0), snap + sb, cb, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: the pair's state restore";
+                return false;
+            }
+        } else {
+            const uint64_t gdn_floats = gdn_rec_elems(g) + gdn_conv_floats(g);
+            if (cudaMemcpyAsync(ss.gdn_state + (size_t) (gdn0 - ss.gdn_ord0) * gdn_floats, snap,
+                                (size_t) n_gdn * gdn_floats * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+                err = "verify: the pair's state restore";
+                return false;
+            }
+        }
     }
     if (!pl_qsa_copy(false, err)) return false;
     const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -78,13 +97,12 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
     using namespace basalt::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
-    const uint64_t gdn_floats = (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-                                (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    const uint64_t gdn_layer_b = gdn_rec_bytes(g, ss.gdn_bf16) + gdn_conv_bytes(g);
     int64_t n_gdn = 0, qsa0 = 0;
     for (int64_t l = 0; l < lb_; ++l) qsa0 += is_qsa_layer(g, l) ? 1 : 0;
     for (int64_t l = lb_; l < le_; ++l) n_gdn += is_qsa_layer(g, l) ? 0 : 1;
     const int64_t ID = g.idx_key_dim;
-    float* buf = (float*) pair_snap_ + (size_t) n_gdn * gdn_floats;
+    float* buf = (float*) ((uint8_t*) pair_snap_ + (size_t) n_gdn * gdn_layer_b);
     const int64_t block = (int64_t) shapes_of(g).idx_block;
     WordCopyList list;
     int64_t q = qsa0;

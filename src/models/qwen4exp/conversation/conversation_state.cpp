@@ -135,8 +135,9 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
-    // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
-    z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
+    // Each GDN layer stores S (BF16 or FP32) followed by FP32 conv history.
+    const size_t layer_gdn = (size_t) (gdn_rec_bytes(g, ss.gdn_bf16) + gdn_conv_bytes(g));
+    z.gdn = n_gdn > 0 ? layer_gdn * (size_t) ss.gdn_alloc : 0;
     return true;
 }
 
@@ -155,9 +156,22 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
 namespace {
 // The running state as the checkpoint's five byte parts, each a packed list of this session's device regions.
 template <class P, class C>
-std::vector<Segment<P>> state_segments(C& c, const SessionState& ss, const ConversationStateSizes& z) {
+std::vector<Segment<P>> state_segments(C& c, const SessionState& ss, const ModelGeometry& g,
+                                       const ConversationStateSizes& z) {
     std::vector<Segment<P>> v(5);
-    v[0] = {c.state_a.data(), {{ss.gdn_state, z.gdn}}};
+    v[0].host = c.state_a.data();
+    if (ss.gdn_conv != nullptr) {
+        const size_t sb = (size_t) gdn_rec_bytes(g, ss.gdn_bf16);
+        const size_t cb = (size_t) gdn_conv_bytes(g);
+        v[0].regions.reserve((size_t) ss.gdn_alloc * 2);
+        for (int64_t j = 0; j < ss.gdn_alloc; ++j) {
+            const int64_t gi = ss.gdn_ord0 + j;
+            v[0].regions.push_back({ss.gdn_layer_s(g, gi), sb});
+            v[0].regions.push_back({ss.gdn_layer_conv(g, gi), cb});
+        }
+    } else {
+        v[0].regions.push_back({ss.gdn_state, z.gdn});
+    }
     v[1] = {c.state_b.data(), {{ss.ple_hist, ss.ple_hist ? z.ple : 0}}};
     v[2].host = c.state_c.data();
     v[3].host = c.state_d.data();
@@ -191,7 +205,7 @@ bool conversation_checkpoint_save(ConversationCheckpoint& c, const SessionState&
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     size_parts(c, ss, z);
-    return checkpoint_copy_out(state_segments<uint8_t>(c, ss, z), nullptr, error);
+    return checkpoint_copy_out(state_segments<uint8_t>(c, ss, g, z), nullptr, error);
 }
 
 bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, ConversationCheckpoint& c,
@@ -199,27 +213,40 @@ bool conversation_checkpoint_save_deferred(CheckpointDeferral& deferral, Convers
     ConversationStateSizes z;
     if (!checkpoint_targets(ss, g, c.ids.size(), z, error)) return false;
     size_parts(c, ss, z);
-    return deferral.save(state_segments<uint8_t>(c, ss, z), nullptr, c.state_a.data(), error);
+    return deferral.save(state_segments<uint8_t>(c, ss, g, z), nullptr, c.state_a.data(), error);
 }
 
 bool conversation_checkpoint_save_layers(ConversationCheckpoint& c, const SessionState& part, const ModelGeometry& g,
                                          int64_t layer_lo, int64_t layer_hi, std::string& error) {
     ConversationStateSizes z;
     if (!conversation_state_sizes(g, z, error)) return false;
+    const size_t sb = (size_t) gdn_rec_bytes(g, part.gdn_bf16);
+    const size_t cb = (size_t) gdn_conv_bytes(g);
+    const size_t row = sb + cb;
+    const size_t full_gdn = g.n_gdn_layers() > 0 ? row * (size_t) g.n_gdn_layers() : 0;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t g0 = layer_lo - layer_lo / I, g1 = layer_hi - layer_hi / I;   // the range's GDN ordinals
     const int64_t q0 = layer_lo / I, q1 = layer_hi / I;                         // and its QSA ones
     const size_t n_qsa = (size_t) g.n_qsa_layers();
-    if (layer_lo < 0 || layer_hi > g.n_layers || layer_lo >= layer_hi || c.state_a.size() != z.gdn ||
+    if (layer_lo < 0 || layer_hi > g.n_layers || layer_lo >= layer_hi || c.state_a.size() != full_gdn ||
         c.state_c.size() != n_qsa * z.tail || c.state_d.size() != n_qsa * z.dead || c.state_e.size() != n_qsa * z.block_pos ||
         g0 < part.gdn_ord0 || g1 > part.gdn_ord0 + part.gdn_alloc || q0 < part.qsa_ord0 ||
         q1 > part.qsa_ord0 + part.qsa_alloc || (q1 > q0 && !part.qsa_states))
         return fail(error, "a layer range's running state outside the checkpoint or the session");
-    const size_t row = g.n_gdn_layers() > 0 ? z.gdn / (size_t) g.n_gdn_layers() : 0;
-    if (g1 > g0 && !copy(c.state_a.data() + (size_t) g0 * row,
+    if (g1 > g0) {
+        if (part.gdn_conv != nullptr) {
+            for (int64_t gi = g0; gi < g1; ++gi) {
+                uint8_t* dst = c.state_a.data() + (size_t) gi * row;
+                if (!copy(dst, part.gdn_layer_s(g, gi), sb, error) ||
+                    !copy(dst + sb, part.gdn_layer_conv(g, gi), cb, error))
+                    return false;
+            }
+        } else if (!copy(c.state_a.data() + (size_t) g0 * row,
                          reinterpret_cast<const uint8_t*>(part.gdn_state) + (size_t) (g0 - part.gdn_ord0) * row,
-                         (size_t) (g1 - g0) * row, error))
-        return false;
+                         (size_t) (g1 - g0) * row, error)) {
+            return false;
+        }
+    }
     for (int64_t q = q0; q < q1; ++q) {
         const QsaState& st = part.qsa_states[q];
         if (!copy(c.state_c.data() + (size_t) q * z.tail, st.idx_tail, z.tail, error) ||
@@ -235,7 +262,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, z), nullptr, error)) return false;
+    if (!checkpoint_copy_in(state_segments<const uint8_t>(c, ss, g, z), nullptr, error)) return false;
     if (!c.ids.empty()) {   // the indexer's spare pooled row is a copy of the partial block's dead keys
         const size_t row = c.ids.size() / basalt::kernels::qsa_real_shapes().idx_block;
         for (size_t j = 0; j < owned_qsa(ss); ++j) {
@@ -263,17 +290,32 @@ bool conversation_state_copy(const SessionState& from, SessionState& to, const s
         return false;
     if (from.layer_lo != to.layer_lo || from.layer_hi != to.layer_hi || from.gdn_ord0 != to.gdn_ord0 ||
         from.gdn_alloc != to.gdn_alloc || from.qsa_ord0 != to.qsa_ord0 || from.qsa_alloc != to.qsa_alloc ||
-        zf.gdn != zt.gdn || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
+        from.gdn_bf16 != to.gdn_bf16 || zf.gdn != zt.gdn || (from.ple_hist != nullptr) != (to.ple_hist != nullptr))
         return fail(error, "the two sessions' running-state carves differ");
     auto d2d = [&](void* dst, const void* src, size_t bytes) -> bool {
         if (!bytes) return true;
         if (!dst || !src) return fail(error, "missing running-state buffer");
-        const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, nullptr);
+        const auto status = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, nullptr);
         if (status == cudaSuccess) return true;
         error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
         return false;
     };
-    if (!d2d(to.gdn_state, from.gdn_state, zf.gdn)) return false;
+    if (from.gdn_conv != nullptr && to.gdn_conv != nullptr) {
+        const size_t sb = (size_t) from.gdn_alloc * (size_t) gdn_rec_bytes(g, from.gdn_bf16);
+        const size_t cb = (size_t) from.gdn_alloc * (size_t) gdn_conv_bytes(g);
+        if (!d2d(to.gdn_state, from.gdn_state, sb) || !d2d(to.gdn_conv, from.gdn_conv, cb)) return false;
+    } else if (from.gdn_conv == nullptr && to.gdn_conv == nullptr) {
+        if (!d2d(to.gdn_state, from.gdn_state, zf.gdn)) return false;
+    } else {
+        const size_t sb = (size_t) gdn_rec_bytes(g, from.gdn_bf16);
+        const size_t cb = (size_t) gdn_conv_bytes(g);
+        for (int64_t j = 0; j < from.gdn_alloc; ++j) {
+            const int64_t gi = from.gdn_ord0 + j;
+            if (!d2d(to.gdn_layer_s(g, gi), from.gdn_layer_s(g, gi), sb) ||
+                !d2d(to.gdn_layer_conv(g, gi), from.gdn_layer_conv(g, gi), cb))
+                return false;
+        }
+    }
     if (to.ple_hist && !d2d(to.ple_hist, from.ple_hist, zf.ple)) return false;
     const size_t row = !ids.empty() ? ids.size() / basalt::kernels::qsa_real_shapes().idx_block : 0;
     for (size_t j = 0; j < owned_qsa(from); ++j) {

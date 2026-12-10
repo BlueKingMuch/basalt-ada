@@ -1,5 +1,6 @@
 // src/models/qwen4exp/decode/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "basalt/models/qwen4exp/decode/session.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -32,15 +33,23 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
-/// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
-/// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
-/// its own - they cannot share, because the recurrence is the whole point.
+/// The floats one GDN layer's recurrent + conv state needs in legacy packed FP32 layout.
 uint64_t gdn_state_floats(const ModelGeometry& g) {
-    return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
-           (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
+    return gdn_rec_elems(g) + gdn_conv_floats(g);
 }
 
+thread_local int g_gdn_bf16_override = -1;
+
 }  // namespace
+
+void gdn_set_state_bf16(int mode) { g_gdn_bf16_override = mode < 0 ? -1 : (mode != 0 ? 1 : 0); }
+
+bool gdn_state_bf16_enabled() {
+    if (g_gdn_bf16_override >= 0) return g_gdn_bf16_override != 0;
+    const int64_t flag = basalt::core::exp_flag("gdn_bf16", -1);
+    if (flag >= 0) return flag != 0;
+    return false;
+}
 
 /// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
 /// session arena.  The table and the weights are model-level and the caller owns them.
@@ -56,9 +65,11 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
     const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    const bool bf16 = gdn_state_bf16_enabled();
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
-    n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
+    n += align_up((uint64_t) gdn_n * gdn_rec_bytes(g, bf16), SESSION_STATE_ALIGN);
+    n += align_up((uint64_t) gdn_n * gdn_conv_bytes(g), SESSION_STATE_ALIGN);
     // One QSA state carries the RoPE table; the others borrow it.
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
@@ -92,8 +103,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
 
+    const bool bf16 = gdn_state_bf16_enabled();
+    s.gdn_bf16 = bf16;
+    s.gdn_tier2 = false;
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_rec_bytes(g, bf16));
+    s.gdn_conv = (float*) take((uint64_t) s.gdn_alloc * gdn_conv_bytes(g));
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
     // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
@@ -136,22 +151,24 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     return used;
 }
 
-uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi, bool gdn_tier2) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
     const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
+    const bool bf16 = gdn_state_bf16_enabled();
     uint64_t n = 0;
-    n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
+    if (!gdn_tier2) n += align_up((uint64_t) gdn_n * gdn_rec_bytes(g, bf16), SESSION_STATE_ALIGN);
+    n += align_up((uint64_t) gdn_n * gdn_conv_bytes(g), SESSION_STATE_ALIGN);
     if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, true), SESSION_STATE_ALIGN);
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
 }
 
 uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi) {
+                         const SessionState& rope_from, int64_t layer_lo, int64_t layer_hi, bool gdn_tier2) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -171,7 +188,28 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    const bool bf16 = gdn_state_bf16_enabled();
+    s.gdn_bf16 = bf16;
+    s.gdn_tier2 = gdn_tier2 && s.gdn_alloc > 0;
+    s.gdn_host_arena = nullptr;
+    if (s.gdn_tier2) {
+        int dev = 0;
+        (void) cudaGetDevice(&dev);
+        auto* ha = new KvHostArena();
+        std::string herr;
+        const uint64_t layer_b = gdn_rec_bytes(g, bf16);
+        if (!ha->open({layer_b}, s.gdn_alloc, 1, dev, herr, s.gdn_alloc) ||
+            (!qsa_kv_lazy() && !ha->map(s.gdn_alloc, herr))) {
+            delete ha;
+            s.gdn_tier2 = false;
+            return 0;
+        }
+        s.gdn_host_arena = ha;
+        s.gdn_state = reinterpret_cast<float*>(ha->array(0));
+    } else {
+        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_rec_bytes(g, bf16));
+    }
+    s.gdn_conv = (float*) take((uint64_t) s.gdn_alloc * gdn_conv_bytes(g));
     const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, true);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
@@ -208,7 +246,19 @@ void slot_state_remap(SessionState& s) {
 
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (s.gdn_conv != nullptr) {
+        if (s.gdn_state != nullptr && s.gdn_alloc > 0) {
+            if (s.gdn_tier2) {
+                if (s.gdn_host_arena == nullptr || s.gdn_host_arena->mapped_bytes() > 0)
+                    std::memset(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_rec_bytes(g, s.gdn_bf16));
+            } else {
+                cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_rec_bytes(g, s.gdn_bf16), cs);
+            }
+        }
+        cudaMemsetAsync(s.gdn_conv, 0, (size_t) s.gdn_alloc * gdn_conv_bytes(g), cs);
+    } else if (s.gdn_state != nullptr) {
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    }
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
     s.ple_prev[0] = -1;
@@ -228,6 +278,8 @@ void session_release(SessionState& s) {
     s.kv_extra.erase(std::remove(s.kv_extra.begin(), s.kv_extra.end(), s.kv_group), s.kv_extra.end());
     delete s.kv_group;
     s.kv_group = nullptr;
+    delete s.gdn_host_arena;
+    s.gdn_host_arena = nullptr;
 }
 
 int64_t session_kv_cells(const SessionState& s) {
@@ -239,6 +291,7 @@ int64_t session_kv_cells(const SessionState& s) {
         if (st.host_arena != nullptr) c = c < 0 ? st.host_arena->cells() : std::min(c, st.host_arena->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
+    if (c >= 0 && s.gdn_host_arena != nullptr && s.gdn_host_arena->mapped_bytes() == 0) c = 0;
     return c;
 }
 
@@ -270,6 +323,7 @@ uint64_t session_kv_host_grow_bytes(const SessionState& s, int64_t cells) {
     uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->grow_bytes(cells);
+    if (s.gdn_host_arena != nullptr && cells > 0) b += s.gdn_host_arena->grow_bytes(s.gdn_host_arena->max_cells());
     return b;
 }
 
@@ -277,6 +331,7 @@ uint64_t session_kv_host_shrink_bytes(const SessionState& s, int64_t keep_cells)
     uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->shrink_bytes(keep_cells);
+    if (s.gdn_host_arena != nullptr && keep_cells <= 0) b += s.gdn_host_arena->shrink_bytes(0);
     return b;
 }
 
@@ -284,6 +339,7 @@ uint64_t session_kv_host_mapped_bytes(const SessionState& s) {
     uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->mapped_bytes();
+    if (s.gdn_host_arena != nullptr) b += s.gdn_host_arena->mapped_bytes();
     return b;
 }
 
@@ -294,6 +350,8 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
         if (KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena)
             if (!h->map(cells, err)) return false;
     }
+    if (s.gdn_host_arena != nullptr && cells > 0)
+        if (!s.gdn_host_arena->map(s.gdn_host_arena->max_cells(), err)) return false;
     for (KvArena* a : s.kv_extra)
         if (!a->map(cells, err)) return false;
     return true;
@@ -306,6 +364,8 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
         if (KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena)
             if (!h->unmap(cells, err)) return false;
     }
+    if (s.gdn_host_arena != nullptr && cells <= 0)
+        if (!s.gdn_host_arena->unmap(0, err)) return false;
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
     return true;
@@ -323,7 +383,19 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
     // every owned GDN layer's recurrence and conv history
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (s.gdn_conv != nullptr) {
+        if (s.gdn_state != nullptr && s.gdn_alloc > 0) {
+            if (s.gdn_tier2) {
+                if (s.gdn_host_arena == nullptr || s.gdn_host_arena->mapped_bytes() > 0)
+                    std::memset(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_rec_bytes(g, s.gdn_bf16));
+            } else {
+                cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_rec_bytes(g, s.gdn_bf16), cs);
+            }
+        }
+        cudaMemsetAsync(s.gdn_conv, 0, (size_t) s.gdn_alloc * gdn_conv_bytes(g), cs);
+    } else if (s.gdn_state != nullptr) {
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    }
     // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
     // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
@@ -359,7 +431,11 @@ uint64_t prompt_session_layout(const ModelGeometry& g, int64_t max_cells, int64_
     s.qsa_alloc = std::max<int64_t>(q_n_range, g.n_qsa_layers() > 0 ? 1 : 0);   // the primary state, as session_init
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
+    const bool bf16 = gdn_state_bf16_enabled();
+    s.gdn_bf16 = bf16;
+    s.gdn_tier2 = false;
+    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_rec_bytes(g, bf16));
+    s.gdn_conv = (float*) take((uint64_t) s.gdn_alloc * gdn_conv_bytes(g));
     if (s.qsa_states == nullptr && g.n_qsa_layers() > 0) s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     const uint64_t per = qsa_prompt_state_bytes(g, max_cells);
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_prompt_state_carve(g, max_cells, take(per), s.qsa_states[s.qsa_ord0 + j]);
@@ -389,7 +465,12 @@ void prompt_session_carve(const ModelGeometry& g, int64_t max_cells, int64_t k, 
 
 void prompt_session_clear(SessionState& s, const ModelGeometry& g, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
-    cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    if (s.gdn_conv != nullptr) {
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_rec_bytes(g, s.gdn_bf16), cs);
+        cudaMemsetAsync(s.gdn_conv, 0, (size_t) s.gdn_alloc * gdn_conv_bytes(g), cs);
+    } else if (s.gdn_state != nullptr) {
+        cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
+    }
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_prompt_state_clear(s.qsa_states[s.qsa_ord0 + j], g, stream);
     cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
     s.ple_prev[0] = -1;
@@ -408,11 +489,37 @@ bool session_copy_state(SessionState& dst, const SessionState& src, const ModelG
         err = "a session state copy of layers one of the sessions does not hold";
         return false;
     }
-    const uint64_t row = gdn_state_floats(g);
-    if (g1 > g0 && !copy(dst.gdn_state + (size_t) (g0 - dst.gdn_ord0) * row, src.gdn_state + (size_t) (g0 - src.gdn_ord0) * row,
-                         (uint64_t) (g1 - g0) * row * 4)) {
-        err = "a session state copy could not be queued";
-        return false;
+    if (g1 > g0) {
+        if (dst.gdn_bf16 != src.gdn_bf16) {
+            err = "a session state copy between different GDN state precisions";
+            return false;
+        }
+        if (dst.gdn_conv != nullptr && src.gdn_conv != nullptr) {
+            const uint64_t sb = gdn_rec_bytes(g, dst.gdn_bf16);
+            const uint64_t cb = gdn_conv_bytes(g);
+            if (!copy(dst.gdn_layer_s(g, g0), src.gdn_layer_s(g, g0), (uint64_t) (g1 - g0) * sb) ||
+                !copy(dst.gdn_layer_conv(g, g0), src.gdn_layer_conv(g, g0), (uint64_t) (g1 - g0) * cb)) {
+                err = "a session state copy could not be queued";
+                return false;
+            }
+        } else if (dst.gdn_conv == nullptr && src.gdn_conv == nullptr) {
+            const uint64_t row = gdn_state_floats(g);
+            if (!copy(dst.gdn_state + (size_t) (g0 - dst.gdn_ord0) * row,
+                      src.gdn_state + (size_t) (g0 - src.gdn_ord0) * row, (uint64_t) (g1 - g0) * row * 4)) {
+                err = "a session state copy could not be queued";
+                return false;
+            }
+        } else {
+            const uint64_t sb = gdn_rec_bytes(g, dst.gdn_bf16);
+            const uint64_t cb = gdn_conv_bytes(g);
+            for (int64_t gi = g0; gi < g1; ++gi) {
+                if (!copy(dst.gdn_layer_s(g, gi), src.gdn_layer_s(g, gi), sb) ||
+                    !copy(dst.gdn_layer_conv(g, gi), src.gdn_layer_conv(g, gi), cb)) {
+                    err = "a session state copy could not be queued";
+                    return false;
+                }
+            }
+        }
     }
     for (int64_t q = q0; q < q1; ++q)
         if (!qsa_state_copy_cells(dst.qsa_states[q], src.qsa_states[q], g, cell0, cell1, copy, err, copy_2d))
@@ -430,8 +537,8 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
     for (int64_t l = 0; l < layer; ++l) if (!is_qsa_layer(g, l)) ++gdn_index;
-    s.gdn.state = s.gdn_state + (size_t) (gdn_index - s.gdn_ord0) * gdn_state_floats(g);
-    s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+    s.gdn.state = s.gdn_layer_s(g, gdn_index);
+    s.gdn.conv_state = s.gdn_layer_conv(g, gdn_index);
 }
 
 /// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
@@ -1040,8 +1147,8 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
         // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
-            s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
-            s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            s.gdn.state = s.gdn_layer_s(g, gdn_index);
+            s.gdn.conv_state = s.gdn_layer_conv(g, gdn_index);
             ++gdn_index;
         }
 

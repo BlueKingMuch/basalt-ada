@@ -80,15 +80,42 @@ std::vector<Arr> arrays(const QsaState& st, const ModelGeometry& g) {
     else v = {{h ? st.host.k_pool : st.k_pool, code * 2, 0, 0}, {h ? st.host.v_pool : st.v_pool, code * 2, 0, 0}};
     for (Arr& a : v) { a.bytes = a.page * n; a.stride = a.page * mul; }
     const uint64_t row = (uint64_t) g.idx_key_dim * 4;
-    v.push_back({st.idx_pooled, row, row * (uint64_t) st.idx_pooled_rows, (uint64_t) st.idx_pooled_stride * 4});   // "page": one pooled row
+    const uint64_t pooled_elem = st.idx_pooled_bf16 ? 2 : 4;
+    const uint64_t pooled_row = (uint64_t) g.idx_key_dim * pooled_elem;
+    v.push_back({st.idx_pooled, pooled_row, pooled_row * (uint64_t) st.idx_pooled_rows,
+                 (uint64_t) st.idx_pooled_stride * pooled_elem});   // "page": one pooled row
     v.push_back({st.idx_tail, 0, (uint64_t) (s.idx_block - 1) * row, 0});
     v.push_back({st.idx_dead, 0, row, 0});
     v.push_back({st.idx_block_pos, 0, 4, 0});
     return v;
 }
 
+std::vector<uint8_t> get_gdn_packed(const SessionState& s, const ModelGeometry& g, int64_t ord0, int64_t count) {
+    const uint64_t sb = gdn_rec_bytes(g, s.gdn_bf16);
+    const uint64_t cb = gdn_conv_bytes(g);
+    const uint64_t row = sb + cb;
+    if (s.gdn_conv == nullptr) {
+        return get(reinterpret_cast<const uint8_t*>(s.gdn_state) + (size_t) (ord0 - s.gdn_ord0) * row,
+                   (size_t) count * row);
+    }
+    std::vector<uint8_t> out((size_t) count * row);
+    for (int64_t j = 0; j < count; ++j) {
+        const int64_t gi = ord0 + j;
+        const auto s_part = get(s.gdn_layer_s(g, gi), (size_t) sb);
+        const auto c_part = get(s.gdn_layer_conv(g, gi), (size_t) cb);
+        std::copy(s_part.begin(), s_part.end(), out.begin() + (std::ptrdiff_t) ((size_t) j * row));
+        std::copy(c_part.begin(), c_part.end(), out.begin() + (std::ptrdiff_t) ((size_t) j * row + sb));
+    }
+    return out;
+}
+
 void fill_state(const SessionState& s, const ModelGeometry& g, uint64_t gdn_row) {
-    fill(s.gdn_state, (size_t) (s.gdn_alloc * (int64_t) gdn_row));
+    if (s.gdn_conv != nullptr) {
+        fill(s.gdn_state, (size_t) (s.gdn_alloc * (int64_t) gdn_rec_bytes(g, s.gdn_bf16)));
+        fill(s.gdn_conv, (size_t) (s.gdn_alloc * (int64_t) gdn_conv_bytes(g)));
+    } else {
+        fill(s.gdn_state, (size_t) (s.gdn_alloc * (int64_t) gdn_row));
+    }
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         for (const Arr& a : arrays(s.qsa_states[s.qsa_ord0 + j], g)) fill_arr(a);
 }
@@ -103,6 +130,7 @@ bool range_is(const std::vector<uint8_t>& got, const std::vector<uint8_t>& want,
 
 void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, bool streamed = false,
                 bool elastic = false, bool k8v5 = false, bool use_2d = true) {
+    const int fail0 = g_fail;
     qsa_set_kv_int8(int8);
     qsa_set_kv_q4(q4);
     qsa_set_kv_hybrid(hybrid);
@@ -131,9 +159,11 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
         CHECK(ss.qsa_states[ss.qsa_primary()].kv_group != nullptr && ss.qsa_states[ss.qsa_primary()].page_mul > 1);
     }
     cudaSetDevice(dst_dev);
+    qsa_set_idx_pooled_bf16(ss.qsa_states[ss.qsa_primary()].idx_pooled_bf16 ? 1 : 0);
     const uint64_t pbytes = prompt_session_bytes(g, cells, lb, g.n_layers);
     CHECK(cudaMalloc(&pb, pbytes) == cudaSuccess);
     prompt_session_carve(g, cells, K, pb, ps, lb, g.n_layers);
+    qsa_set_idx_pooled_bf16(-1);
     CHECK(ps.gdn_ord0 == g0 && ps.gdn_alloc == g.n_gdn_layers() - g0 && ps.qsa_ord0 == q0 &&
           ps.qsa_alloc == g.n_qsa_layers() - q0);
     cudaStream_t st = nullptr;
@@ -158,8 +188,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
         : DeviceCopy2D{};
     // ---- in: the range's state and its cells [0, a0)
     CHECK(session_copy_state(ps, ss, g, lb, g.n_layers, 0, a0, copy_in, err, copy_in_2d) && in.wait(err));
-    CHECK(get(ps.gdn_state, ps.gdn_alloc * gdn_row) ==
-          get((const uint8_t*) ss.gdn_state + g0 * gdn_row, ps.gdn_alloc * gdn_row));
+    CHECK(get_gdn_packed(ps, g, g0, ps.gdn_alloc) == get_gdn_packed(ss, g, g0, ps.gdn_alloc));
     basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
     for (int64_t q = q0; q < g.n_qsa_layers(); ++q) {
         const std::vector<Arr> from = arrays(ss.qsa_states[q], g), to = arrays(ps.qsa_states[q], g);
@@ -180,15 +209,15 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     cudaSetDevice(0);
     for (int64_t q = 0; q < g.n_qsa_layers(); ++q)
         for (const Arr& a : arrays(ss.qsa_states[q], g)) before.push_back(get_arr(a, a.bytes));
-    const std::vector<uint8_t> gdn_before = get(ss.gdn_state, ss.gdn_alloc * gdn_row), ple_before = get(ss.ple_hist, z.ple);
+    const std::vector<uint8_t> gdn_before = get_gdn_packed(ss, g, ss.gdn_ord0, ss.gdn_alloc), ple_before = get(ss.ple_hist, z.ple);
     CHECK(session_copy_state(ss, ps, g, lb, g.n_layers, a0, c1, copy_back, err, copy_back_2d) && back.wait(err));
     CHECK(get(ss.ple_hist, z.ple) == ple_before);   // the range does not reach layer 1: the PLE window stays
     std::vector<uint8_t> gdn_want = gdn_before;
     {
-        const std::vector<uint8_t> p = get(ps.gdn_state, ps.gdn_alloc * gdn_row);
+        const std::vector<uint8_t> p = get_gdn_packed(ps, g, g0, ps.gdn_alloc);
         std::copy(p.begin(), p.end(), gdn_want.begin() + (std::ptrdiff_t) (g0 * gdn_row));
     }
-    CHECK(get(ss.gdn_state, ss.gdn_alloc * gdn_row) == gdn_want);
+    CHECK(get_gdn_packed(ss, g, ss.gdn_ord0, ss.gdn_alloc) == gdn_want);
     size_t k = 0;
     for (int64_t q = 0; q < g.n_qsa_layers(); ++q) {
         const std::vector<Arr> to = arrays(ss.qsa_states[q], g);
@@ -219,7 +248,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     CHECK(conversation_checkpoint_save_layers(w, ps, g, lb, g.n_layers, err));
     std::vector<uint8_t> want(c.state_a.begin(), c.state_a.end());
     {
-        const std::vector<uint8_t> p = get(ps.gdn_state, ps.gdn_alloc * gdn_row);
+        const std::vector<uint8_t> p = get_gdn_packed(ps, g, g0, ps.gdn_alloc);
         std::copy(p.begin(), p.end(), want.begin() + (std::ptrdiff_t) (g0 * gdn_row));
     }
     CHECK(std::vector<uint8_t>(w.state_a.begin(), w.state_a.end()) == want);
@@ -243,7 +272,7 @@ void run_format(const char* name, bool int8, bool q4, bool hybrid, int dst_dev, 
     CHECK(!session_copy_state(ss, ps, g, lb - 4, g.n_layers, a0, c1, copy_back, err));
     std::printf("prompt_split_state_test: %s KV%s%s%s, tier card CUDA%d: %s\n", name,
                 streamed ? " streamed" : "", elastic ? " elastic-grouped" : "",
-                elastic && !use_2d ? " (1D fallback)" : "", dst_dev, g_fail ? "FAILED" : "ok");
+                elastic && !use_2d ? " (1D fallback)" : "", dst_dev, g_fail > fail0 ? "FAILED" : "ok");
     cudaSetDevice(dst_dev);
     cudaStreamDestroy(st);
     cudaFree(pb);

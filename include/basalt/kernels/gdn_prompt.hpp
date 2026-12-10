@@ -28,7 +28,8 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads = 48);
 void gdn_recurrence(float* state, float* history, const float* qkv, const float* conv_w, const float* gate,
                     const float* beta, const float* z, const float* gamma, float eps, void* work, void* y, uint16_t* y16,
                     int64_t T, void* stream, GdnGate act = GdnGate::Sigmoid, float* yn = nullptr, uint8_t* y8 = nullptr,
-                    float* y8_scale = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
+                    float* y8_scale = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr,
+                    bool state_bf16 = false);
 /// As gdn_recurrence, of BF16 qkv and z (the prompt chunk's activations; the history stays FP32), the closing norm
 /// straight to E4M3 (y8, y8_scale), or as the rows of an i8_gemm plane (yq, yq_scale: codes [T][v_heads * 128], scales
 /// [T]), or else rounded to BF16 (yn16) with each token's largest |value| as stored (rowmax, for
@@ -36,7 +37,8 @@ void gdn_recurrence(float* state, float* history, const float* qkv, const float*
 void gdn_recurrence_bf16(float* state, float* history, const uint16_t* qkv, const float* conv_w, const float* gate,
                          const float* beta, const uint16_t* z, const float* gamma, float eps, void* work, void* y, int64_t T,
                          void* stream, GdnGate act, uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr,
-                         float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr);
+                         float* rowmax = nullptr, int v_heads = 48, int8_t* yq = nullptr, float* yq_scale = nullptr,
+                         bool state_bf16 = false);
 
 /// Loads this file's kernels now (their first launch otherwise loads them, milliseconds, inside the first prompt).
 void gdn_prompt_warm();

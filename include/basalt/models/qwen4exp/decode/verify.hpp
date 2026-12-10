@@ -49,6 +49,7 @@ namespace basalt::kernels { struct DmMixLayer; }
 
 namespace basalt::core {
 class LoadPlan;
+class KvArena;
 
 class NativeHead;
 class PeerExperts;
@@ -379,6 +380,11 @@ public:
     // split's stages each get their own sessions, and run_slot_segs/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
+    bool has_gdn_tier2() const { return gdn_tier2_count_ > 0; }
+    int gdn_tier2_slots() const { return gdn_tier2_count_; }
+    uint64_t gdn_ring_mapped_bytes() const;
+    bool trim_gdn_ring(int keep_ov, std::string& err);
+    int qsa_subslices() const { return qsa_subslices_; }
     /// Captures every window width's graph now (the solo windows, and the batch windows when slots exist), so no
     /// request pays a capture while others decode.  After the verifier is configured.
     bool warm_graphs(std::string& err);
@@ -640,6 +646,23 @@ private:
     float* ple_work_ = nullptr;            ///< each row's PLE history while the window runs
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
+    int gdn_tier2_count_ = 0;              ///< number of Tier-2 host-backed GDN overflow slots in slots_
+    int gdn_ring_backed_ = 0;              ///< overflow slots currently VMM-backed in gdn_ring_arena_
+    size_t gdn_ring_layer_bytes_ = 0;      ///< bytes of one GDN layer's S matrix (gdn_rec_bytes)
+    KvArena* gdn_ring_arena_ = nullptr;    ///< lazy VMM 3-layer rolling VRAM ring ([N_ov][3][S_bytes])
+    float* gdn_ring_vram_ = nullptr;       ///< fixed UVA base of the 3-layer rolling VRAM ring
+    bool gdn_ring_owned_malloc_ = false;   ///< true when gdn_ring_vram_ fell back to cudaMalloc
+    basalt::kernels::GdnRingPlan* h_gring_ = nullptr;
+    basalt::kernels::GdnRingPlan* m_gring_ = nullptr;
+    basalt::kernels::GdnRingPlan* d_gring_ = nullptr;
+    cudaStream_t gdn_h2d_cs_ = nullptr;
+    cudaStream_t gdn_d2h_cs_ = nullptr;
+    cudaEvent_t ev_gdn_start_ = nullptr;
+    cudaEvent_t ev_gdn_loaded_[3] = {nullptr, nullptr, nullptr};
+    cudaEvent_t ev_gdn_done_[3] = {nullptr, nullptr, nullptr};
+    cudaEvent_t ev_gdn_stored_[3] = {nullptr, nullptr, nullptr};
+    int qsa_subslices_ = 1;
+    bool ensure_gdn_ring(int n_ov, std::string& err);
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[basalt::kernels::kVerifyMaxT] = {};
     bool capture_batch(int R, std::string& err);
@@ -740,15 +763,20 @@ private:
     SessionState* home_ss_ = nullptr;
     struct SoloBound {
         const float* gdn = nullptr;
+        const float* gdn_conv = nullptr;
         const QsaState* qsa = nullptr;
         const float* ple = nullptr;
+        bool gdn_bf16 = false;
         bool valid = false;
         bool operator==(const SoloBound& o) const {
-            return valid == o.valid && gdn == o.gdn && qsa == o.qsa && ple == o.ple;
+            return valid == o.valid && gdn == o.gdn && gdn_conv == o.gdn_conv && qsa == o.qsa && ple == o.ple &&
+                   gdn_bf16 == o.gdn_bf16;
         }
         bool operator!=(const SoloBound& o) const { return !(*this == o); }
     };
-    static SoloBound bound_of(const SessionState& s) { return {s.gdn_state, s.qsa_states, s.ple.hist, true}; }
+    static SoloBound bound_of(const SessionState& s) {
+        return {s.gdn_state, s.gdn_conv, s.qsa_states, s.ple.hist, s.gdn_bf16, true};
+    }
     SoloBound exec_bound_[basalt::kernels::kVerifyMaxT + 1] = {}, exec_nr_bound_[basalt::kernels::kVerifyMaxT + 1] = {}, commit_bound_{};
 
     // mapped staging (host pointer, device alias)

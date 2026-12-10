@@ -5,6 +5,7 @@
 
 #include "basalt/kernels/gdn_window.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -15,6 +16,12 @@ namespace basalt::kernels::gdn_dev {
 constexpr int S = 128;          // GDN state size
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
+
+__device__ __forceinline__ float* commit_conv_ptr(const GdnCommitLayers& a, int l) {
+    if (a.conv_state != nullptr) return a.conv_state + (size_t) l * a.conv_stride;
+    const size_t s_words = a.state_bf16 ? ((size_t) S * a.h_v * S) / 2 : (size_t) S * a.h_v * S;
+    return a.state + (size_t) l * a.state_stride + s_words;
+}
 
 __device__ __forceinline__ void gdn_conv_commit_n(float* __restrict__ hist, const float* __restrict__ qkv, int C, int n,
                                                   int c) {
@@ -83,10 +90,17 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
         commit_cp_async4(&sm.sb[slot][tid], beta + (size_t) tid * a.h_v + head);
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
-    const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    if (a.state_bf16) {
+        const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(a.state + (size_t) l * a.state_stride) +
+                                      ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+        for (int r = 0; r < RPG; ++r) p.s[r] = __bfloat162float(base16[r * row_stride]);
+    } else {
+        const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+    }
 }
 
 // The step-commit math (gdn_step_commit_block) on state registers and cp.async-staged shared-memory token inputs.
@@ -113,10 +127,17 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
 #pragma unroll
         for (int r = 0; r < RPG; ++r) p.s[r] = fmaf(gt, p.s[r], sm.sk[slot][t][rg * RPG + r] * delta);
     }
-    float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
+    if (a.state_bf16) {
+        __nv_bfloat16* base16 = reinterpret_cast<__nv_bfloat16*>(a.state + (size_t) l * a.state_stride) +
+                                ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2bfloat16_rn(p.s[r]);
+    } else {
+        float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+    }
     __syncthreads();
 }
 
@@ -143,7 +164,7 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
             commit_pre_run(a, per_layer, n, i, cur_slot, sm, cur);
         } else {
             const int l = i / per_layer, j = i - l * per_layer;
-            gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
+            gdn_conv_commit_n(commit_conv_ptr(a, l),
                               a.qkv + (size_t) l * a.h_stride, a.C, n,
                               (j - per_state) * 32 * RG + threadIdx.y * 32 + threadIdx.x);
         }

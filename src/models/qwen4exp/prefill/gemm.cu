@@ -981,7 +981,9 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
         else (void) cudaGetLastError();
     }
     note(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH), "cublasSetMathMode");
-    warm_fp8_once(dev, cc_, (cublasLtHandle_t) fp8_lt_, workspace_, ws_bytes, (cudaStream_t) stream);
+    // Never write into external `workspace_` here: in serve mode it aliases live resident expert-cache slots.
+    if (fp8_aux_ != nullptr && fp8_aux_bytes_ >= (128u << 10))
+        warm_fp8_once(dev, cc_, (cublasLtHandle_t) fp8_lt_, fp8_aux_, fp8_aux_bytes_, (cudaStream_t) stream);
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     reset_act_cache();

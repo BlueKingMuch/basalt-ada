@@ -23,6 +23,8 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/pdl.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -174,14 +176,15 @@ __device__ __forceinline__ float expert_scale(const void* blob, const NativeExpe
 __device__ __forceinline__ float swiglu(const NativeExpertLayout& L, float g, float u) {
     if (L.gate_softcap > 0.0f) {
         const float cg = L.gate_softcap, cu = L.up_softcap;
-        return __fmul_rn(__fmul_rn(cg * tanhf(g / cg), 1.0f / (1.0f + expf(-g))), cu * tanhf(u / cu));
+        return __fmul_rn(__fmul_rn(cg * tanhf(q8_1_fdiv_rn(g, cg)), q8_1_frcp_rn(1.0f + expf(-g))),
+                         cu * tanhf(q8_1_fdiv_rn(u, cu)));
     }
     if (L.swiglu_limit > 0.0f) {
         const float gl = fminf(g, L.swiglu_limit);
         const float ul = fmaxf(fminf(u, L.swiglu_limit), -L.swiglu_limit);
-        return __fmul_rn(gl / (1.0f + expf(-gl)), ul);
+        return __fmul_rn(q8_1_fdiv_rn(gl, 1.0f + expf(-gl)), ul);
     }
-    return __fmul_rn(g / (1.0f + expf(-g)), u);
+    return __fmul_rn(q8_1_fdiv_rn(g, 1.0f + expf(-g)), u);
 }
 
 /// The call's plan (one group an expert on the card, its entries in row order): ptr[g] the blob, start[g]..start[g + 1]
@@ -194,12 +197,25 @@ struct Plan {
     const int32_t* tok = nullptr;
 };
 
+template<int Delta>
+__device__ __forceinline__ int xt_shfl_up(int v) {
+    int r;
+    asm volatile("shfl.sync.up.b32 %0, %1, %2, 0x0, 0xffffffff;" : "=r"(r) : "r"(v), "n"(Delta));
+    return r;
+}
+
+__device__ __forceinline__ int xt_shfl_idx31(int v) {
+    int r;
+    asm volatile("shfl.sync.idx.b32 %0, %1, 31, 0x1f, 0xffffffff;" : "=r"(r) : "r"(v));
+    return r;
+}
+
 /// Work item `item` of a grid of tiles x nblk: its group, first entry and entries (group -1: past the call's tiles).
 template<int TT>
 __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
     const int lane = threadIdx.x & 31;
     if (lane == 0) s_t[0] = -1;
-    __syncwarp();
+    ptx_syncwarp();
     const int ng = *P.n_groups;
     int before = 0;
     for (int g0 = 0; g0 < ng; g0 += 32) {
@@ -208,11 +224,11 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
         const int cnt = gi < ng ? P.start[gi + 1] - e0 : 0;
         const int nt = (cnt + TT - 1) / TT;
         int inc = nt;
-#pragma unroll
-        for (int o = 1; o < 32; o <<= 1) {
-            const int v = __shfl_up_sync(0xffffffffu, inc, o);
-            if (lane >= o) inc += v;
-        }
+        { const int v = xt_shfl_up<1>(inc);  if (lane >= 1)  inc += v; }
+        { const int v = xt_shfl_up<2>(inc);  if (lane >= 2)  inc += v; }
+        { const int v = xt_shfl_up<4>(inc);  if (lane >= 4)  inc += v; }
+        { const int v = xt_shfl_up<8>(inc);  if (lane >= 8)  inc += v; }
+        { const int v = xt_shfl_up<16>(inc); if (lane >= 16) inc += v; }
         const int ex = before + inc - nt;
         if (tile >= ex && tile < ex + nt) {
             const int u = tile - ex;
@@ -220,7 +236,7 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
             s_t[1] = e0 + u * TT;
             s_t[2] = min(TT, cnt - u * TT);
         }
-        before += __shfl_sync(0xffffffffu, inc, 31);
+        before += xt_shfl_idx31(inc);
     }
 }
 
@@ -341,7 +357,7 @@ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertL
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
     pdl_wait();   // the plan
     pdl_launch_dependents();
-    if (threadIdx.x < 32) find_tile<C::TT>(P, tile, s_t);
+    if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -418,7 +434,7 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     const int tid = threadIdx.x;
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    if (tid < 32) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
+    if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -469,14 +485,14 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     static_assert(C::TT <= 32, "an item's entries fit a warp");
     __threadfence();
     __syncthreads();
-    if (tid < 32) {
+    if ((threadIdx.x >> 5) == 0) {
         const int lane = tid;
         const int sg = lane < n ? f.seg(P.tok[e0 + lane]) : -1;
-        const int before = __shfl_up_sync(0xffffffffu, sg, 1);
+        const int before = xt_shfl_up<1>(sg);
         const bool head = lane < n && (lane == 0 || before != sg);
-        const unsigned heads = __ballot_sync(0xffffffffu, head);
+        const unsigned heads = ptx_ballot_sync(0xffffffffu, head ? 1 : 0);
         if (lane == 0) s_nfin = 0;
-        __syncwarp();
+        ptx_syncwarp();
         if (head) {
             const unsigned later = heads & ~((2u << lane) - 1u);
             const int m = (later ? __ffs((int) later) - 1 : n) - lane;
@@ -489,7 +505,7 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
                 }
             }
         }
-        __syncwarp();
+        ptx_syncwarp();
         if (lane == 0 && s_nfin) __threadfence();
     }
     __syncthreads();

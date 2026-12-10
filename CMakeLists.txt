@@ -914,9 +914,13 @@ add_library(kernels STATIC src/kernels/cuda/quantize_act.cu
                         src/kernels/cuda/q8_mma.cu
                         src/kernels/cuda/window_pipe.cu
                         src/ngram/ple_reader.cpp)
-# the dense stack's decode-window experts on tensor cores (the E2M1 codes convert with sm_120a instructions)
+# the dense stack's decode-window experts on tensor cores (sm_120a converts E2M1 in hardware; Ada sm_89 uses expert_tile.cuh)
 add_library(kernels_tile STATIC src/kernels/cuda/moe_tile.cu)
-set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+if(BASALT_MAIN_ADA)
+  set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES 89-real)
+else()
+  set_target_properties(kernels_tile PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+endif()
 target_include_directories(kernels_tile PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(kernels_tile PUBLIC core ${_gpu_runtime_target})
 target_link_libraries(kernels PUBLIC core artifact kernels_tile)

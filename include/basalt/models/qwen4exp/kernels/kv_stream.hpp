@@ -110,9 +110,10 @@ void kv_ring_save(const QsaAttnPools& slots, const KvHostPools& host, int fmt, i
                   const QsaShapes& s, void* stream);
 
 /// Copy the first `n_blocks` blocks of the host copy into a fully resident (identity-layout) pool: the prompt
-/// path's staging of one layer. Not capturable (DMA).
+/// path's staging of one layer. Not capturable (DMA). `chunk_blocks` splits copies at `KvHostArena` chunk seams
+/// (0: default 8192-cell chunk seam) so no `cudaMemcpyAsync` crosses a `cudaHostRegister` boundary.
 void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int fmt, int64_t n_blocks,
-                        const QsaShapes& s, void* stream);
+                        const QsaShapes& s, void* stream, int64_t chunk_blocks = 0);
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;

@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include <algorithm>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -235,6 +236,7 @@ int64_t session_kv_cells(const SessionState& s) {
         const QsaState& st = s.qsa_states[s.qsa_ord0 + j];
         if (st.kv_arena == nullptr && st.kv_group == nullptr) return -1;   // not elastic
         if (st.kv_arena != nullptr) c = c < 0 ? st.kv_arena->cells() : std::min(c, st.kv_arena->cells());
+        if (st.host_arena != nullptr) c = c < 0 ? st.host_arena->cells() : std::min(c, st.host_arena->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
     return c;
@@ -264,19 +266,46 @@ uint64_t session_kv_mapped_bytes(const SessionState& s) {
     return b;
 }
 
-bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
+uint64_t session_kv_host_grow_bytes(const SessionState& s, int64_t cells) {
+    uint64_t b = 0;
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->grow_bytes(cells);
+    return b;
+}
+
+uint64_t session_kv_host_shrink_bytes(const SessionState& s, int64_t keep_cells) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->shrink_bytes(keep_cells);
+    return b;
+}
+
+uint64_t session_kv_host_mapped_bytes(const SessionState& s) {
+    uint64_t b = 0;
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        if (const KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena) b += h->mapped_bytes();
+    return b;
+}
+
+bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
             if (!a->map(cells, err)) return false;
+        if (KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena)
+            if (!h->map(cells, err)) return false;
+    }
     for (KvArena* a : s.kv_extra)
         if (!a->map(cells, err)) return false;
     return true;
 }
 
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
-    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j) {
         if (KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena)
             if (!a->unmap(cells, err)) return false;
+        if (KvHostArena* h = s.qsa_states[s.qsa_ord0 + j].host_arena)
+            if (!h->unmap(cells, err)) return false;
+    }
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;
     return true;

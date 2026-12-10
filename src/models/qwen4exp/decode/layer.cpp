@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/bf16_gemv.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -446,7 +447,6 @@ struct Cursor {    uint8_t* p;    uint64_t used = 0;    template <typename T>   
 namespace {
 // KV streaming: 0 keeps every cell in VRAM.
 int64_t g_kv_resident = 0;
-uint64_t g_kv_host_bytes = 0;
 // the elastic KV's floor (0: off)
 int64_t g_kv_elastic = 0;
 bool g_kv_lazy = false;
@@ -518,7 +518,7 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident_min() { return 20480; }
-uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+uint64_t qsa_kv_host_bytes() { return kv_host_pinned_bytes(); }
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
                          bool shared_pool) {
@@ -948,41 +948,95 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         qsa_state_release(st);
         return 0;   // the caller sees a zero byte count; a half-built state is worse than none
     }
-    // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
+    // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout.
+    // Every sub-array starts on a >= 4096 B boundary (2 MiB on Linux elastic arenas for arrays >= 2 MiB) so
+    // every 1024-cell extent is directly O_DIRECT PREADV/PWRITEV capable for Tier-2 <-> Tier-3 NVMe transfer.
     st.host = basalt::kernels::KvHostPools{};
+    st.host_arena = nullptr;
+    st.host_pinned = nullptr;
+    st.host_pinned_bytes = 0;
     if (p.mode != 0) {
-        const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
-        const uint64_t bytes = (uint64_t) pages * basalt::kernels::kv_block_bytes(s, qsa_kv_format(st)) + 4 * 256;
-        uint8_t* h = nullptr;
-        uint8_t* d = nullptr;
-        if (cudaHostAlloc((void**) &h, bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-            cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
-            if (h != nullptr) cudaFreeHost(h);
-            qsa_state_release(st);
-            // the driver may pin only a small amount of host memory in all, which is less than a long context of
-            // 8-bit KV needs
-            if (p.mode == 1) basalt::log::error("basalt", "KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
-                                 "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident)", (double) bytes / 1073741824.0,
-                                 (double) g_kv_host_bytes / 1073741824.0);
-            return 0;
+        const uint64_t pr = (uint64_t) s.n_head_kv * (uint64_t) s.page_size;
+        const uint64_t code_pb = pr * (uint64_t) s.head_dim;
+        const uint64_t scale_pb = pr * (uint64_t) (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2ull;
+        std::vector<uint64_t> host_pb;
+        if (st.kv_k8v5) host_pb = {pr * k80_row, pr * q51_row};
+        else if (st.kv_q4) host_pb = {pr * q4_row, pr * q4_row};
+        else if (st.kv_int8) host_pb = {code_pb, code_pb, scale_pb, scale_pb};
+        else host_pb = {code_pb * 2ull, code_pb * 2ull};
+
+        auto bind_host_ptrs = [&](const std::vector<uint8_t*>& ptrs) {
+            if (st.kv_k8v5) {
+                st.host.k_q80 = ptrs[0];
+                st.host.v_q51 = ptrs[1];
+            } else if (st.kv_q4) {
+                st.host.k_q4 = ptrs[0];
+                st.host.v_q4 = ptrs[1];
+            } else if (st.kv_int8) {
+                st.host.k_q = (int8_t*) ptrs[0];
+                st.host.v_q = (int8_t*) ptrs[1];
+                st.host.k_scale = (uint16_t*) ptrs[2];
+                st.host.v_scale = (uint16_t*) ptrs[3];
+            } else {
+                st.host.k_pool = (uint16_t*) ptrs[0];
+                st.host.v_pool = (uint16_t*) ptrs[1];
+            }
+        };
+
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            cur_dev = 0;
         }
-        st.host_pinned = h;
-        g_kv_host_bytes += bytes;
-        Cursor hc{d};
-        if (st.kv_k8v5) {
-            st.host.k_q80 = hc.take<uint8_t>(hrows * k80_row);
-            st.host.v_q51 = hc.take<uint8_t>(hrows * q51_row);
-        } else if (st.kv_q4) {
-            st.host.k_q4 = hc.take<uint8_t>(hrows * q4_row);
-            st.host.v_q4 = hc.take<uint8_t>(hrows * q4_row);
-        } else if (st.kv_int8) {
-            st.host.k_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.v_q = hc.take<int8_t>(hrows * s.head_dim);
-            st.host.k_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
-            st.host.v_scale = hc.take<uint16_t>(hrows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
+        const bool use_host_arena = (p.mode == 1) && elastic && kv_host_arena_supported(cur_dev);
+        if (use_host_arena) {
+            std::string herr;
+            KvHostArena* ha = new KvHostArena();
+            if (!ha->open(host_pb, pages, s.page_size, cur_dev, herr)) {
+                basalt::log::error("basalt", "KV streaming: %s", herr.c_str());
+                delete ha;
+                qsa_state_release(st);
+                return 0;
+            }
+            if (!g_kv_lazy && !ha->map(std::min(g_kv_elastic, max_cells), herr)) {
+                basalt::log::error("basalt", "KV streaming: %s", herr.c_str());
+                delete ha;
+                qsa_state_release(st);
+                return 0;
+            }
+            st.host_arena = ha;
+            std::vector<uint8_t*> ptrs(host_pb.size(), nullptr);
+            for (size_t i = 0; i < host_pb.size(); ++i) ptrs[i] = ha->array(i);
+            bind_host_ptrs(ptrs);
         } else {
-            st.host.k_pool = hc.take<uint16_t>(hrows * s.head_dim);
-            st.host.v_pool = hc.take<uint16_t>(hrows * s.head_dim);
+            auto align4k = [](uint64_t v) -> uint64_t {
+                return (v + kKvHostPageBytes - 1) & ~(kKvHostPageBytes - 1);
+            };
+            uint64_t total_sub = 0;
+            for (uint64_t pb : host_pb) total_sub += align4k(pb * (uint64_t) pages);
+            const uint64_t bytes = total_sub + kKvHostPageBytes;
+            uint8_t* h = nullptr;
+            uint8_t* d = nullptr;
+            if (cudaHostAlloc((void**) &h, (size_t) bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &d, h, 0) != cudaSuccess) {
+                if (h != nullptr) cudaFreeHost(h);
+                qsa_state_release(st);
+                if (p.mode == 1) basalt::log::error("basalt", "KV streaming: cannot pin %.2f GiB of RAM for a layer's KV copy "
+                                     "(%.2f GiB pinned so far) - lower the context, or run without --kv-resident)",
+                                     (double) bytes / 1073741824.0,
+                                     (double) kv_host_pinned_bytes() / 1073741824.0);
+                return 0;
+            }
+            st.host_pinned = h;
+            st.host_pinned_bytes = bytes;
+            kv_host_pinned_bytes_add(bytes);
+            uint8_t* cur = (uint8_t*) align4k((uintptr_t) d);
+            std::vector<uint8_t*> ptrs(host_pb.size(), nullptr);
+            for (size_t i = 0; i < host_pb.size(); ++i) {
+                ptrs[i] = cur;
+                cur += align4k(host_pb[i] * (uint64_t) pages);
+            }
+            bind_host_ptrs(ptrs);
         }
     }
     // THE ROPE TABLE IS BUILT ON THE HOST IN FLOAT64 and uploaded once, because the reference computes its
@@ -1035,9 +1089,16 @@ void qsa_state_release(QsaState& st) {
     }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
+    if (st.host_arena != nullptr) {
+        delete st.host_arena;
+        st.host_arena = nullptr;
+        st.host = basalt::kernels::KvHostPools{};
+    }
     if (st.host_pinned != nullptr) {
         cudaFreeHost(st.host_pinned);
+        kv_host_pinned_bytes_sub(st.host_pinned_bytes);
         st.host_pinned = nullptr;
+        st.host_pinned_bytes = 0;
         st.host = basalt::kernels::KvHostPools{};
     }
 }
@@ -1216,13 +1277,33 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
                 {dh ? dst.host.v_pool : dst.v_pool, sh ? src.host.v_pool : src.v_pool, code * 2}};
     const int64_t p0 = cell0 / s.page_size, p1 = (cell1 + s.page_size - 1) / s.page_size;
     bool ok = true;
-    for (const Arr& a : arrs) {
+    for (size_t ai = 0; ai < arrs.size(); ++ai) {
+        const Arr& a = arrs[ai];
         const size_t dst_pitch = (size_t) (a.page * dst_mul);
         const size_t src_pitch = (size_t) (a.page * src_mul);
         uint8_t* dp = (uint8_t*) a.d + (size_t) p0 * dst_pitch;
         const uint8_t* sp = (const uint8_t*) a.s + (size_t) p0 * src_pitch;
         if (dst_mul == 1 && src_mul == 1) {
-            ok = ok && copy(dp, sp, (uint64_t) (p1 - p0) * a.page);
+            const uint64_t total = (uint64_t) (p1 - p0) * a.page;
+            uint64_t seam = 0;
+            if (dh && dst.host_arena != nullptr && ai < dst.host_arena->num_arrays()) {
+                seam = dst.host_arena->chunk_bytes(ai);
+            }
+            if (sh && src.host_arena != nullptr && ai < src.host_arena->num_arrays()) {
+                const uint64_t sseam = src.host_arena->chunk_bytes(ai);
+                if (sseam > 0) seam = seam > 0 ? std::min(seam, sseam) : sseam;
+            }
+            if (seam > 0) {
+                const uint64_t base_off = (uint64_t) p0 * a.page;
+                uint64_t done = 0;
+                while (ok && done < total) {
+                    const uint64_t step = std::min<uint64_t>(total - done, seam - ((base_off + done) % seam));
+                    ok = copy(dp + done, sp + done, step);
+                    done += step;
+                }
+            } else {
+                ok = ok && copy(dp, sp, total);
+            }
         } else if (copy_2d) {
             ok = ok && copy_2d(dp, dst_pitch, sp, src_pitch, (size_t) a.page, (size_t) (p1 - p0));
         } else {

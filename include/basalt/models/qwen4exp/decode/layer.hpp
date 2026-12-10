@@ -49,6 +49,7 @@
 namespace basalt::core {
 
 class KvArena;
+class KvHostArena;
 
 /// Every buffer one GDN layer needs, carved from an arena ONCE.  Sizes are functions of `ModelGeometry`, and
 /// `gdn_buffers_bytes` returns the total so a caller can size the arena before committing.
@@ -277,7 +278,9 @@ struct QsaState {
     /// copy and give back the overlap the doorbell protocol exists for.
     int32_t* host_step = nullptr;    ///< (kStepCount,) pinned
     int32_t* host_pos = nullptr;     ///< (n_head,) pinned
-    void* host_pinned = nullptr;     ///< pinned backing for `host` pools (kv_mode != 0)
+    void* host_pinned = nullptr;     ///< pinned backing for `host` pools (fallback cudaHostAlloc when kv_mode != 0)
+    uint64_t host_pinned_bytes = 0;  ///< byte count of `host_pinned` for live telemetry accounting
+    KvHostArena* host_arena = nullptr; ///< prefix-elastic 4K/2M-aligned Tier-2 host arena (kv_mode == 1, elastic)
 };
 
 /// The RoPE cos/sin table (max_cells x n_rot/2 x 2 floats) is identical in every QSA layer.  `with_rope = false` sizes a

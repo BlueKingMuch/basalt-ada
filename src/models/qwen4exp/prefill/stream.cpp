@@ -8,6 +8,7 @@
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -98,8 +99,15 @@ bool Prefill::Impl::build_kv_lookahead(int64_t lb, int64_t le, int64_t qsa_base,
 
         const size_t first_idx = kv_la.pieces.size();
         for (int r = 0; r < n_runs; ++r) {
-            for (size_t off = 0; off < runs[r].bytes; off += kPiece) {
-                const size_t len = std::min(kPiece, runs[r].bytes - off);
+            const size_t seam = (st.host_arena != nullptr && (size_t) r < st.host_arena->num_arrays())
+                                    ? (size_t) st.host_arena->chunk_bytes((size_t) r)
+                                    : 0;
+            for (size_t off = 0; off < runs[r].bytes;) {
+                size_t len = std::min(kPiece, runs[r].bytes - off);
+                if (seam > 0) {
+                    const size_t to_seam = seam - (off % seam);
+                    len = std::min(len, to_seam);
+                }
                 KvPiece p;
                 p.dst = runs[r].d + off;
                 p.src = runs[r].s + off;
@@ -107,6 +115,7 @@ bool Prefill::Impl::build_kv_lookahead(int64_t lb, int64_t le, int64_t qsa_base,
                 p.ord = sched_ord;
                 p.buf = buf;
                 kv_la.pieces.push_back(p);
+                off += len;
             }
         }
         const size_t np = kv_la.pieces.size() - first_idx;

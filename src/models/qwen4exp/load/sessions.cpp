@@ -408,6 +408,12 @@ int sessions(Context& context) {
                                  "the expert cache would otherwise hold", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) (per_slot * (uint64_t) o.batch) / 1073741824.0,
                          (double) kept / 1073741824.0);
+            if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+                basalt::log::info("basalt generate",
+                                  "KV streaming: %d slots initialized with %.1f MiB (%.3f GiB) pinned Tier-2 host RAM",
+                                  o.batch, (double) basalt::core::qsa_kv_host_bytes() / 1048576.0,
+                                  (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+            }
         }
     }
 

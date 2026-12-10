@@ -3,6 +3,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include "conversation_checked.hpp"
 #include <cuda_runtime.h>
 
@@ -130,17 +131,25 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 bool backed(const QsaState& st, const Layout& l, std::string& error) {
     int64_t have = st.kv_arena ? st.kv_arena->cells() : l.cells;
     if (st.kv_group) have = std::min(have, st.kv_group->cells());
+    if (st.host_arena) have = std::min(have, st.host_arena->cells());
     if (have >= l.cells) return true;
     error = "conversation snapshot: " + std::to_string((long long) l.cells) + " cells to copy, " +
             std::to_string((long long) have) + " backed";
     return false;
 }
 
-bool transfer(void* dst, const void* src, size_t n, std::string& error) {
+bool transfer(void* dst, const void* src, size_t n, std::string& error, bool host_host = false,
+              uint64_t byte_off = 0, uint64_t chunk_bytes = 0) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
-    // Default handles both device allocations and device-mapped host pool aliases.
-    const cudaError_t e = basalt::core::device_copy(dst, src, n, cudaMemcpyDefault);
+    if (host_host) {
+        std::memcpy(dst, src, n);
+        return true;
+    }
+    // Default handles both device allocations and device-mapped host pool aliases, chunk-split on KvHostArena seams.
+    const cudaError_t e = chunk_bytes > 0
+                              ? KvHostArena::copy_chunked(dst, src, byte_off, n, chunk_bytes, cudaMemcpyDefault)
+                              : basalt::core::device_copy(dst, src, n, cudaMemcpyDefault);
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
     return false;
@@ -148,10 +157,11 @@ bool transfer(void* dst, const void* src, size_t n, std::string& error) {
 
 // An array of a session's shared range (QsaState::page_mul > 1) has its pages `stride` bytes apart; the image holds them end to
 // end. Bytes [at, at + n) of the image side against the array's pages (to_dev: the image is the source).
-bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error) {
+bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* image, size_t n, size_t at, std::string& error,
+                    bool host_mem = false) {
     if (!n) return true;
-    if (stride == page || page == 0) return to_dev ? transfer(static_cast<uint8_t*>(dev) + at, image, n, error)
-                                                   : transfer(image, static_cast<const uint8_t*>(dev) + at, n, error);
+    if (stride == page || page == 0) return to_dev ? transfer(static_cast<uint8_t*>(dev) + at, image, n, error, host_mem)
+                                                   : transfer(image, static_cast<const uint8_t*>(dev) + at, n, error, host_mem);
     if (!dev || !image) { error = "conversation snapshot: missing state buffer"; return false; }
     const auto copy2d = [&](size_t first, size_t offset, size_t width, size_t height, size_t done) {
         uint8_t* d = static_cast<uint8_t*>(dev) + first * stride + offset;
@@ -232,6 +242,13 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     image.page_size = l.page_size;
     image.pooled_rows = l.pooled_rows;
     image.idx_dim = g.idx_key_dim;
+    if (st.kv_mode != 0) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            error = std::string("conversation snapshot sync: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
@@ -244,8 +261,9 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
         dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below
         size_t page = 0, stride = 0;
         page_span(st, l, sizes[i], i, page, stride);
+        const bool host_mem = (i < 4 && st.kv_mode != 0);
         if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(false, src[i], page, stride, p, n, at, error);
+                return paged_transfer(false, src[i], page, stride, p, n, at, error, host_mem);
             })) return false;
         if (reused_bytes) *reused_bytes += keep;
     }
@@ -303,8 +321,9 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     for (size_t i = 0; i < src.size(); ++i) {
         size_t page = 0, stride = 0;
         page_span(st, l, src[i]->size(), i, page, stride);
+        const bool host_mem = (i < 4 && st.kv_mode != 0);
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error);
+                return paged_transfer(true, dst[i], page, stride, const_cast<uint8_t*>(p), n, at, error, host_mem);
             })) return false;
     }
     return settle_resident(st, g, upto, error);
@@ -341,7 +360,17 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
                     return false;
                 }
             } else {
-                if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+                const bool host_host = (i < 4 && from.kv_mode != 0 && to.kv_mode != 0);
+                uint64_t seam = 0;
+                if (!host_host && i < 4) {
+                    if (from.host_arena != nullptr && i < from.host_arena->num_arrays())
+                        seam = from.host_arena->chunk_bytes(i);
+                    if (to.host_arena != nullptr && i < to.host_arena->num_arrays()) {
+                        const uint64_t ts = to.host_arena->chunk_bytes(i);
+                        if (ts > 0) seam = seam > 0 ? std::min(seam, ts) : ts;
+                    }
+                }
+                if (!transfer(dst[i], src[i], sizes[i], error, host_host, 0, seam)) return false;
             }
         } else {   // pages of the shared ranges are apart: the pages copy as one 2-D copy
             if (!src[i]) { error = "conversation snapshot: missing state buffer"; return false; }
@@ -361,10 +390,10 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash, size_t page = 0,
-                       size_t stride = 0, size_t base = 0) {
+                       size_t stride = 0, size_t base = 0, bool host_mem = false) {
         for (size_t offset = 0; offset < bytes;) {
             const size_t n = std::min(buffer.size(), bytes - offset);
-            if (!paged_transfer(false, const_cast<void*>(device), page, stride, buffer.data(), n, base + offset, error)) return false;
+            if (!paged_transfer(false, const_cast<void*>(device), page, stride, buffer.data(), n, base + offset, error, host_mem)) return false;
             if (std::memcmp(buffer.data(), expected + offset, n) != 0) {
                 error = "conversation snapshot: restored K/V bytes differ";
                 return false;
@@ -381,8 +410,9 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         Layout l{};
         if (!layout(st, g, upto, index, l, error)) return false;
         page_span(st, l, saved[i]->size(), i, page, stride);
+        const bool host_mem = (i < 4 && st.kv_mode != 0);
         if (!saved[i]->visit(0, saved[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
-                return compare(authoritative[i], p, n, true, page, stride, at);
+                return compare(authoritative[i], p, n, true, page, stride, at, host_mem);
             })) return false;
     }
     if (st.kv_mode == 2 && image.cells > 0) {

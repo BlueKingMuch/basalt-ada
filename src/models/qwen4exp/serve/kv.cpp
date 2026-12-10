@@ -271,11 +271,30 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     if (kv_floor <= 0) return true;
     cells = std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);   // (a pool slot: what it asks)
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
-    if (add <= 0) return true;
+    const uint64_t host_add = basalt::core::session_kv_host_grow_bytes(s, cells);
+    if (add <= 0 && host_add == 0) return true;
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
     const int64_t before = xcache.slots();
     const uint64_t kv_before = basalt::core::session_kv_mapped_bytes(s);
+    const uint64_t host_before = basalt::core::session_kv_host_mapped_bytes(s);
+    if (add <= 0 && host_add > 0) {
+        if (!basalt::core::session_kv_map(s, cells, e)) {
+            kv_short = true;
+            e = "elastic KV: " + e;
+            return false;
+        }
+        const uint64_t host_delta = basalt::core::session_kv_host_mapped_bytes(s) - host_before;
+        ++kv_moves;
+        basalt::log::info("basalt serve",
+                          "elastic KV: %lld cells backed (+0 MiB VRAM, +%.0f MiB host RAM, total host %.0f MiB), "
+                          "in %.1f ms",
+                          (long long) basalt::core::session_kv_cells(s), (double) host_delta / 1048576.0,
+                          (double) basalt::core::qsa_kv_host_bytes() / 1048576.0,
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+        kv_ceiling_note();
+        return true;
+    }
     // a pool of slots needs window graphs (up to a few row counts at once) beyond the reserve: a slot is admitted only with
     // room left for them, so the requests past what memory admits wait instead of starving the windows
     const int64_t headroom = pool_headroom();
@@ -333,7 +352,16 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     bool driver_oom = false;
     for (int shrink_pass = 0;; ++shrink_pass) {
         add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
-        if (add <= 0) break;
+        if (add <= 0) {
+            if (basalt::core::session_kv_host_grow_bytes(s, cells) > 0) {
+                if (!basalt::core::session_kv_map(s, cells, e)) {
+                    kv_short = true;
+                    e = "elastic KV: " + e;
+                    return false;
+                }
+            }
+            break;
+        }
         auto fail_room = [&] {
             const int64_t left_now = std::max<int64_t>(0, room);
             kv_short = true;
@@ -431,11 +459,23 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         }
     }
     const int64_t mapped_delta = (int64_t) (basalt::core::session_kv_mapped_bytes(s) - kv_before);
+    const uint64_t host_after = basalt::core::session_kv_host_mapped_bytes(s);
+    const int64_t host_delta = (int64_t) (host_after > host_before ? (host_after - host_before) : 0);
     ++kv_moves;
-    basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) basalt::core::session_kv_cells(s),
-                 (double) mapped_delta / 1048576.0, (long long) before, (long long) xcache.slots(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    if (host_delta > 0 || basalt::core::qsa_kv_host_bytes() > 0) {
+        basalt::log::info("basalt serve",
+                          "elastic KV: %lld cells backed (+%.0f MiB VRAM, +%.0f MiB host RAM, total host %.0f MiB), "
+                          "the expert cache %lld -> %lld slots, in %.1f ms",
+                          (long long) basalt::core::session_kv_cells(s), (double) mapped_delta / 1048576.0,
+                          (double) host_delta / 1048576.0, (double) basalt::core::qsa_kv_host_bytes() / 1048576.0,
+                          (long long) before, (long long) xcache.slots(),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    } else {
+        basalt::log::info("basalt serve", "elastic KV: %lld cells backed (+%.0f MiB), the expert cache %lld -> %lld "
+                             "slots, in %.1f ms", (long long) basalt::core::session_kv_cells(s),
+                     (double) mapped_delta / 1048576.0, (long long) before, (long long) xcache.slots(),
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    }
     kv_ceiling_note();
     return true;
 }
@@ -516,18 +556,32 @@ bool QfnEngine::kv_release(basalt::core::SessionState& s, int64_t cells, std::st
     // a slot past the first gives everything back, its state too, when its conversation leaves; a pool slot keeps what it
     // holds, the solo session at least its base
     cells = to_zero ? 0 : std::min<int64_t>(o.batch > 0 ? cells : std::max<int64_t>(cells, kv_floor), s.max_cells);
-    if (basalt::core::session_kv_bytes_for(s, basalt::core::session_kv_cells(s)) <=
-        basalt::core::session_kv_bytes_for(s, cells)) return true;
+    const bool vram_shrink = basalt::core::session_kv_mapped_bytes(s) > basalt::core::session_kv_bytes_for(s, cells);
+    const bool host_shrink = basalt::core::session_kv_host_shrink_bytes(s, cells) > 0;
+    if (!vram_shrink && !host_shrink) return true;
     const auto t0 = Clock::now();
     if (!kv_drain(e)) return false;
     const int64_t before = xcache.slots(), had = basalt::core::session_kv_cells(s);
+    const uint64_t host_before = basalt::core::session_kv_host_mapped_bytes(s);
     if (!basalt::core::session_kv_unmap(s, cells, e)) { e = "elastic KV: " + e; return false; }
-    if (regrow && !cache_regrow(e)) return false;
+    if (regrow && vram_shrink && !cache_regrow(e)) return false;
     ++kv_moves;
-    basalt::log::info("basalt serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
-                         "slots, in %.1f ms", (long long) had, (long long) basalt::core::session_kv_cells(s),
-                 (long long) before, (long long) xcache.slots(),
-                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    if (host_shrink || host_before > 0) {
+        const uint64_t host_after = basalt::core::session_kv_host_mapped_bytes(s);
+        basalt::log::info("basalt serve",
+                          "elastic KV: %lld -> %lld cells backed (host %.0f -> %.0f MiB, total host %.0f MiB), "
+                          "the expert cache %lld -> %lld slots, in %.1f ms",
+                          (long long) had, (long long) basalt::core::session_kv_cells(s),
+                          (double) host_before / 1048576.0, (double) host_after / 1048576.0,
+                          (double) basalt::core::qsa_kv_host_bytes() / 1048576.0,
+                          (long long) before, (long long) xcache.slots(),
+                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    } else {
+        basalt::log::info("basalt serve", "elastic KV: %lld -> %lld cells backed, the expert cache %lld -> %lld "
+                             "slots, in %.1f ms", (long long) had, (long long) basalt::core::session_kv_cells(s),
+                     (long long) before, (long long) xcache.slots(),
+                     std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+    }
     kv_ceiling_note();
     return true;
 }

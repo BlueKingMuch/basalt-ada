@@ -124,6 +124,10 @@ uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells);
 uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells);
 /// The VRAM backing the session's elastic KV now (0 when it is not elastic).
 uint64_t session_kv_mapped_bytes(const SessionState& s);
+/// Host RAM (Tier-2 KvHostArena) growth/shrink/mapped bytes for elastic kv_mode == 1 sessions (0 otherwise).
+uint64_t session_kv_host_grow_bytes(const SessionState& s, int64_t cells);
+uint64_t session_kv_host_shrink_bytes(const SessionState& s, int64_t keep_cells);
+uint64_t session_kv_host_mapped_bytes(const SessionState& s);
 bool session_kv_map(SessionState& s, int64_t cells, std::string& err);
 bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err);
 /// Zeroes every layer's state - the residual to `R_init`, everything else to zero, so a fresh sequence starts

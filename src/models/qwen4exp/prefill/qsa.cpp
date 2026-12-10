@@ -8,6 +8,7 @@
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
+#include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_decode_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
@@ -108,7 +109,8 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         } else if (p0 > 0) {
             basalt::kernels::kv_stage_from_host(pools_of(cur_stage, m.ident_table), st.host,
                                                 core::qsa_kv_format(st),
-                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs,
+                                                st.host_arena != nullptr ? st.host_arena->chunk_pages() : 0);
         }
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;

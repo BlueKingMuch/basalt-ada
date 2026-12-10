@@ -39,7 +39,13 @@ public:
     int pool_slots(const program::CommonOptions& o) const override {
         const size_t gb = o.gpu_mode.find_first_not_of(" \t"), ge = o.gpu_mode.find_last_not_of(" \t");
         const bool split = gb != std::string::npos && o.gpu_mode.compare(gb, ge - gb + 1, "split") == 0;   // (--gpu-mode, as given)
-        const bool elastic = !split && o.kv_resident == 0 && !static_cast<const Options&>(o).vram_elastic &&
+#if defined(__linux__)
+        const bool host_elastic = true;
+#else
+        const bool host_elastic = false;
+#endif
+        const bool elastic = !split && (o.kv_resident == 0 || host_elastic) &&
+                             !static_cast<const Options&>(o).vram_elastic &&
                              o.max_context > core::kElasticKvBaseBatch;
         return elastic ? kernels::kMaxBatchSlots : 1;
     }

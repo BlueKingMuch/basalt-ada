@@ -8,6 +8,7 @@
 // layout is process-wide, so the layout is the argument: nvfp4 (every layer NVFP4 with a tail: the FP4 path), mixed
 // (NVFP4 and K-quant layers), kquant (Q4_K / Q5_1) and q2 (no native layout, as in the IQ and Q2_0 packs).  Needs a
 // CUDA device for the MMQ plan (exit 77 without).
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -47,15 +48,120 @@ bool load_layout(const std::string& mode, const basalt::core::ModelGeometry& g, 
     }
     return cpu::expert_layout_load_text(t.str(), g.n_layers, g.n_expert, err, g.n_embd, g.n_ff);
 }
+int run_kv_stage_cpu_test() {
+    basalt::core::ModelGeometry g;
+    g.native_dense = false;
+    g.hc_bf16 = false;
+    int fails = 0, cases = 0;
+    const int64_t kMaxCells = 262144;
+    const int64_t kPageSize = 4;
+    const char* fmt_names[] = {"fp16", "int8", "q4_0", "k8v5"};
+    for (int fmt = 0; fmt < 4; ++fmt) {
+        basalt::core::SessionState ss;
+        basalt::core::QsaState qs;
+        qs.max_cells = kMaxCells;
+        qs.n_pages = kMaxCells / kPageSize;
+        qs.kv_mode = 1;
+        qs.kv_int8 = (fmt == 1);
+        qs.kv_q4 = (fmt == 2);
+        qs.kv_k8v5 = (fmt == 3);
+        qs.kv_rot = (fmt == 2 || fmt == 3);
+        ss.qsa_states = &qs;
+
+        // Baseline without KV streaming (kv_mode = 0) to isolate exact stage bytes
+        basalt::core::QsaState qs_res = qs;
+        qs_res.kv_mode = 0;
+        basalt::core::SessionState ss_res;
+        ss_res.qsa_states = &qs_res;
+
+        Prefill::set_stream_all_min(Prefill::kStreamAllMinDefault);
+        Prefill::set_ring_depth(384);
+
+        for (int64_t T : {int64_t{512}, int64_t{2048}, int64_t{8192}}) {
+            const uint64_t base_b = Prefill::bytes_needed(g, ss_res, T);
+            basalt::core::diagnostics().exp["kv_lookahead"] = 0.0;
+            const uint64_t legacy_1x262k = Prefill::bytes_needed(g, ss, T, 0);
+            for (int la : {0, 1}) {
+                basalt::core::diagnostics().exp["kv_lookahead"] = (double) la;
+                uint64_t prev_cells_b = 0;
+                for (int64_t ce : {int64_t{4096}, int64_t{8192}, int64_t{65536}, int64_t{131072}, int64_t{262144}, int64_t{0}}) {
+                    for (int st_arg : {0, 1}) {
+                        const uint64_t need = Prefill::bytes_needed(g, ss, T, ce, st_arg);
+                        if (st_arg == 0 && ce > 0) {
+                            if (need < prev_cells_b) {
+                                ++fails;
+                                std::printf("  FAIL kv_stage non-monotone fmt=%s la=%d T=%lld ce=%lld: %llu < %llu\n",
+                                            fmt_names[fmt], la, (long long) T, (long long) ce,
+                                            (unsigned long long) need, (unsigned long long) prev_cells_b);
+                            }
+                            prev_cells_b = need;
+                        }
+                        for (bool src : {true, false}) {
+                            uint64_t used = 0, cap = 0;
+                            const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, ce, st_arg);
+                            ++cases;
+                            if (!ok) {
+                                ++fails;
+                                std::printf("  FAIL kv_stage layout_fits fmt=%s la=%d T=%lld ce=%lld st=%d src=%d: used %llu of %llu\n",
+                                            fmt_names[fmt], la, (long long) T, (long long) ce, st_arg, (int) src,
+                                            (unsigned long long) used, (unsigned long long) cap);
+                            }
+                        }
+                    }
+                }
+                const uint64_t b_262k = Prefill::bytes_needed(g, ss, T, 262144);
+                const uint64_t b_full = Prefill::bytes_needed(g, ss, T, 0);
+                ++cases;
+                if (b_262k != b_full) {
+                    ++fails;
+                    std::printf("  FAIL kv_stage ce=262144 != ce=0 fmt=%s la=%d T=%lld: %llu vs %llu\n",
+                                fmt_names[fmt], la, (long long) T,
+                                (unsigned long long) b_262k, (unsigned long long) b_full);
+                }
+                if (la == 1) {
+                    const uint64_t b_64k_2x = Prefill::bytes_needed(g, ss, T, 65536);
+                    ++cases;
+                    if (b_64k_2x >= legacy_1x262k) {
+                        ++fails;
+                        std::printf("  FAIL kv_stage 2x64K not smaller than 1x262K fmt=%s T=%lld: %llu vs %llu\n",
+                                    fmt_names[fmt], (long long) T,
+                                    (unsigned long long) b_64k_2x, (unsigned long long) legacy_1x262k);
+                    }
+                }
+            }
+            if (T == 2048 && (fmt == 1 || fmt == 3)) {
+                basalt::core::diagnostics().exp["kv_lookahead"] = 0.0;
+                const uint64_t s_leg = Prefill::bytes_needed(g, ss, T, 0) - base_b;
+                std::printf("  stage bytes [%s, T=%lld] legacy 1x262K = %.2f MiB (%llu B)\n",
+                            fmt_names[fmt], (long long) T, (double) s_leg / 1048576.0, (unsigned long long) s_leg);
+                for (int64_t ce : {int64_t{8192}, int64_t{65536}, int64_t{131072}, int64_t{262144}}) {
+                    basalt::core::diagnostics().exp["kv_lookahead"] = 1.0;
+                    const uint64_t s1 = Prefill::bytes_needed(g, ss, T, ce, 1) - base_b;
+                    const uint64_t s2 = Prefill::bytes_needed(g, ss, T, ce, 0) - base_b;
+                    std::printf("    p_end=%6lld: 1-stage(cold)=%6.2f MiB (%10llu B), 2-stage(la)=%6.2f MiB (%10llu B), delta_vs_legacy=%+.2f MiB\n",
+                                (long long) ce, (double) s1 / 1048576.0, (unsigned long long) s1,
+                                (double) s2 / 1048576.0, (unsigned long long) s2,
+                                ((double) s2 - (double) s_leg) / 1048576.0);
+                }
+            }
+        }
+        ss.qsa_states = nullptr;
+        ss_res.qsa_states = nullptr;
+    }
+    basalt::core::diagnostics().exp.erase("kv_lookahead");
+    std::printf("kv_stage CPU test: %d cases, %d failed\n", cases, fails);
+    return fails ? 1 : 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+    const std::string mode = argc > 1 ? argv[1] : "nvfp4";
+    if (mode == "kv_stage") return run_kv_stage_cpu_test();
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
         std::printf("no CUDA device: skipped\n");
         return 77;
     }
-    const std::string mode = argc > 1 ? argv[1] : "nvfp4";
     basalt::core::ModelGeometry g;
     if (mode == "a3b") {
         basalt::models::qwen4exp::active_shape_index_ref() = basalt::models::qwen4exp::kA3bShape;

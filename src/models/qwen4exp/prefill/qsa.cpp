@@ -75,34 +75,63 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                   basalt::kernels::rope_scaling(), m.cs);
     }
     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
-    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks
+    // chunk's cells go to the host copy, the staging pool, and the VRAM slots of resident blocks.
+    // With double-buffered lookahead active, m.copy has already streamed [0, p0) into m.stage[stage_buf]
+    // during the preceding GDN layers; m.cs only waits on kv_stage_filled[stage_buf].
     const bool staged = st.kv_mode == 1;
+    const int local_q = (int) (qsa_index - m.kv_la.qsa_base);
+    const bool la_here = staged && m.kv_la.active && local_q >= 0 && local_q < (int) m.kv_la.layer_buf.size() &&
+                         m.kv_la.layer_buf[(size_t) local_q] >= 0;
+    const int stage_buf = la_here ? m.kv_la.layer_buf[(size_t) local_q] : 0;
+    basalt::kernels::KvHostPools& cur_stage = m.stage[stage_buf];
     if (staged) {
-        basalt::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
-                                            core::qsa_kv_format(st),
-                                            (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        if (p0 + T > m.stage_cells) {
+            err = "prefill: KV staging pool (" + std::to_string(m.stage_cells) +
+                  " cells) is too small for prompt end " + std::to_string(p0 + T);
+            return false;
+        }
+        if (la_here) {
+            if (threaded_issue) {
+                const int want_filled = m.kv_la.layer_ord[(size_t) local_q] + 1;
+                while (m.a_kv_filled.load(std::memory_order_acquire) < want_filled) {
+                    if (a_stop.load(std::memory_order_acquire)) {
+                        err = "prefill: KV lookahead transfer stopped early";
+                        return false;
+                    }
+                    std::this_thread::yield();
+                }
+            }
+            if (cudaStreamWaitEvent(m.cs, m.kv_stage_filled[stage_buf], 0) != cudaSuccess) {
+                err = std::string("prefill: KV lookahead wait failed: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        } else if (p0 > 0) {
+            basalt::kernels::kv_stage_from_host(pools_of(cur_stage, m.ident_table), st.host,
+                                                core::qsa_kv_format(st),
+                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs);
+        }
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (m.qsa_bf16) {   // INT8 / FP16 KV, or fused norm + RoPE + FWHT + K8V5 append
         if (st.kv_k8v5) {
             if (!norm_rope_fwht_append_k8v5_bf16(m.Kb, 512, 256, m.Vb, 512, 256, (const float*) wkn->data, T, 2, 256,
                                                  EPS, p0, basalt::kernels::rope_scaling(), st.page_table, s.page_size,
-                                                 st.k_q80, st.v_q51, m.cs, host_w, staged ? &m.stage : nullptr)) {
+                                                 st.k_q80, st.v_q51, m.cs, host_w, staged ? &cur_stage : nullptr)) {
                 err = "prefill: " + v.name("attn_k.weight") + ": fused k8v5 BF16 norm/rope/append did not run";
                 return false;
             }
         } else {
             kv_append(m.Kb, m.Vb, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr);
+                      host_w, staged ? &cur_stage : nullptr);
         }
     } else if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
         basalt::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
         kv_append(m.Kc, m.Kc, T, p0, st.page_table, s.page_size, nullptr, nullptr,
                   st.k_q, st.k_q, st.k_scale, st.k_scale, m.cs, nullptr,   // mode 0: no host mirror
-                  staged ? &m.stage : nullptr);
+                  staged ? &cur_stage : nullptr);
         basalt::kernels::kv_append_q4(st.v_q4, st.v_q4, st.page_table, p0, T, m.Vc, m.Vc, s, m.cs,
-                                      nullptr, staged ? &m.stage : nullptr);
+                                      nullptr, staged ? &cur_stage : nullptr);
     } else {
         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
             basalt::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
@@ -111,14 +140,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (st.kv_k8v5)
             basalt::kernels::kv_append_k8v5(st.k_q80, st.v_q51, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                             st.host.k_q80, st.host.v_q51,
-                                            staged ? m.stage.k_q80 : nullptr, staged ? m.stage.v_q51 : nullptr);
+                                            staged ? cur_stage.k_q80 : nullptr, staged ? cur_stage.v_q51 : nullptr);
         else if (st.kv_q4)
             basalt::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
-                                          host_w, staged ? &m.stage : nullptr, st.kv_fp4);
+                                          host_w, staged ? &cur_stage : nullptr, st.kv_fp4);
         else
             kv_append(m.Kc, m.Vc, T, p0, st.page_table, s.page_size, st.kv_int8 ? nullptr : st.k_pool,
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
-                      host_w, staged ? &m.stage : nullptr);
+                      host_w, staged ? &cur_stage : nullptr);
     }
     // q from q_full's q halves, normed and rotated (and FWHT-rotated when K8V5 BF16)
     if (m.qsa_bf16) {
@@ -265,7 +294,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
-    basalt::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+    basalt::kernels::QsaAttnPools pools = staged ? pools_of(cur_stage, m.ident_table)
                                                  : core::qsa_attn_pools(st);
     pools.kv_fp4 = st.kv_fp4;
     // the whole chunk on tensor cores, one block per (query, KV head), FP32-level
@@ -303,6 +332,21 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         if (st.kv_rot || st.kv_hybrid) basalt::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
         gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
+    }
+    if (staged) {
+        if (!m.ensure_kv_stage_events()) {
+            err = "prefill: could not create KV staging events";
+            return false;
+        }
+        if (cudaEventRecord(m.kv_stage_used[stage_buf], m.cs) != cudaSuccess) {
+            err = std::string("prefill: KV staging release event failed: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        m.kv_stage_used_live[stage_buf] = true;
+        if (la_here) {
+            if (threaded_issue) (void) cudaStreamQuery(m.cs);
+            m.a_kv_done.store(m.kv_la.layer_ord[(size_t) local_q] + 1, std::memory_order_release);
+        }
     }
     prof.mark(m.cs, kProfQsaOut);
     // the o-projection: from the plane the attention filled (rows_i8), else from its FP16 rows

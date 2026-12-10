@@ -31,7 +31,8 @@ private:
     bool refill_one(PfPart& p, std::string& e);
     void free_own(PfPart& p);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
-    bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0);
+    bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0,
+              int64_t pos0 = -1, int64_t pos_end = 0);
     SplitPlan split_plan(int64_t a0, int64_t b0, const char* no_split);
     bool read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ran, std::string& e);
 

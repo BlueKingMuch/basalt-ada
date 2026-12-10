@@ -21,6 +21,7 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -54,12 +55,40 @@ bool fused_ring() {
 
 int64_t resident_fused_min() { return std::min<int64_t>(256, stream_all_min()); }
 
-// the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
-void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
-                basalt::kernels::KvHostPools& st, bool& ok) {
+struct KvStageSpec {
+    int64_t pages = 0;
+    int64_t cells = 0;
+    int count = 1;
+};
+
+bool kv_lookahead_enabled() {
+    return basalt::core::exp_flag("kv_lookahead", 1.0) != 0.0;
+}
+
+KvStageSpec resolve_kv_stage(const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
+                             int64_t kv_cells_end, int kv_stages) {
+    KvStageSpec sp;
+    if (ss.qsa_states == nullptr) return sp;
     const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
-    if (q0.kv_mode != 1) return;
-    const size_t rows = (size_t) q0.n_pages * s.n_head_kv * s.page_size;
+    if (q0.kv_mode != 1) return sp;
+    const int64_t ps = std::max<int64_t>(1, s.page_size);
+    const int64_t max_pages = std::max<int64_t>(1, q0.n_pages);
+    int64_t pages = max_pages;
+    if (kv_cells_end > 0) {
+        pages = std::clamp<int64_t>((kv_cells_end + ps - 1) / ps, 1, max_pages);
+    }
+    sp.pages = pages;
+    sp.cells = pages * ps;
+    const bool la = kv_lookahead_enabled();
+    sp.count = (kv_stages == 1 || !la) ? 1 : 2;
+    return sp;
+}
+
+void take_stage_pages(Alloc& o, const core::QsaState& q0, const basalt::kernels::QsaShapes& s,
+                      int64_t pages, basalt::kernels::KvHostPools& st, bool& ok) {
+    st = {};
+    if (q0.kv_mode != 1 || pages <= 0) return;
+    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
     if (q0.kv_k8v5) {
         st.k_q80 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim), ok);
         st.v_q51 = o.take<uint8_t>(rows * basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim), ok);
@@ -75,6 +104,25 @@ void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::Q
         st.k_pool = o.take<uint16_t>(rows * s.head_dim, ok);
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
+}
+
+// the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
+void take_stage(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
+                basalt::kernels::KvHostPools& st, bool& ok) {
+    if (ss.qsa_states == nullptr) { st = {}; return; }
+    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+    take_stage_pages(o, q0, s, q0.n_pages, st, ok);
+}
+
+KvStageSpec take_stages(Alloc& o, const core::SessionState& ss, const basalt::kernels::QsaShapes& s,
+                        int64_t kv_cells_end, int kv_stages, basalt::kernels::KvHostPools (&st)[2], bool& ok) {
+    st[0] = {};
+    st[1] = {};
+    const KvStageSpec sp = resolve_kv_stage(ss, s, kv_cells_end, kv_stages);
+    if (sp.pages <= 0) return sp;
+    const core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+    for (int i = 0; i < sp.count; ++i) take_stage_pages(o, q0, s, sp.pages, st[i], ok);
+    return sp;
 }
 basalt::kernels::QsaAttnPools pools_of(const basalt::kernels::KvHostPools& h, const int32_t* table) {
     basalt::kernels::QsaAttnPools p;
@@ -333,7 +381,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
 
 }
 
-bool Prefill::carve(size_t T, void* alloc) {
+bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
     const core::ModelGeometry& g = *m.g;
@@ -461,12 +509,16 @@ bool Prefill::carve(size_t T, void* alloc) {
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
-    take_stage(o, ss, s, m.stage, ok);
+    const KvStageSpec ksp = take_stages(o, ss, s, kv_cells_end, kv_stages, m.stage, ok);
+    m.stage_count = ksp.count;
+    m.stage_cells = ksp.cells;
+    m.kv_stage_used_live[0] = m.kv_stage_used_live[1] = false;
     m.T = (int64_t) T;
     return ok;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err) {
+bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err,
+                       int64_t kv_cells_end, int kv_stages) {
     Impl& m = *impl_;
     if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
@@ -484,7 +536,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o)) {
+    if (!ok || !carve((size_t) chunk, &o, kv_cells_end, kv_stages)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -492,6 +544,8 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
 }
 
 int64_t Prefill::chunk() const { return impl_->T; }
+int64_t Prefill::kv_stage_cells() const { return impl_->stage_cells; }
+int Prefill::kv_stage_count() const { return impl_->stage_count; }
 
 void Prefill::set_pinned_share(double share) { g_pinned_share = share; }
 float* Prefill::Impl::mixed32(int64_t T, void* stream) {
@@ -511,7 +565,8 @@ double Prefill::pinned_share() { return g_pinned_share; }
 
 namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack of a borrowed region
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk) {
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                               int64_t kv_cells_end, int kv_stages) {
     // the same allocation sequence as `init`, counted
     sync_dims(g);
     const size_t T = (size_t) chunk;
@@ -550,20 +605,20 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
-    basalt::kernels::KvHostPools stage;
-    take_stage(o, ss, s, stage, ok);
+    basalt::kernels::KvHostPools stage[2];
+    (void) take_stages(o, ss, s, kv_cells_end, kv_stages, stage, ok);
     return o.used + kSizingSlack;
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity) {
+                          uint64_t* used, uint64_t* capacity, int64_t kv_cells_end, int kv_stages) {
     sync_dims(g);
     Prefill p;
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk) - kSizingSlack;   // the layout must fit the count itself
+    const uint64_t cap = bytes_needed(g, ss, chunk, kv_cells_end, kv_stages) - kSizingSlack;   // the layout must fit the count itself
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
@@ -571,7 +626,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.owned = &m.owned;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    ok = p.carve((size_t) chunk, &o) && ok;
+    ok = p.carve((size_t) chunk, &o, kv_cells_end, kv_stages) && ok;
     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
     // image: those must not alias them
     const size_t T = (size_t) chunk;

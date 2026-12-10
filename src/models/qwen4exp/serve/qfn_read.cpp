@@ -129,7 +129,7 @@ uint64_t QfnEngine::read_room_wanted(int64_t tokens, bool window_eligible, uint6
 // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
-bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) {
+bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, int64_t pos0, int64_t pos_end) {
     // whether the slots decode while this part is read: it decides the layout, and read_part() reads the part alone
     // when it is false.  On a layer split the read is always exclusive so the windows wait and the loan sizes as on
     // an idle engine.
@@ -222,6 +222,28 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
     }
     bool any = false;
     int ring_now = (int) basalt::prefill::Prefill::ring_slots_for(want);
+    const int64_t kv_cells_end = pos_end > 0 ? pos_end : 0;
+    const bool kv_la_on = basalt::core::exp_flag("kv_lookahead", 1.0) != 0.0;
+    // Use 2 stages only when lookahead is enabled and at least one chunk of the read has p0 > 0
+    // (pos0 > 0, or a multi-chunk cold read whose later chunks have p0 > 0); single-chunk cold reads
+    // at pos0 == 0 copy 0 historical KV blocks and save one stage of VRAM with 1 stage.
+    auto kv_stages_for = [&](int64_t cur_want, int64_t cur_head) -> int {
+        if (!kv_la_on) return 1;
+        if (pos0 < 0) return 2;
+        const bool multi_chunk = (cur_head > 0 && tokens > cur_head) || (cur_want > 0 && tokens > cur_want);
+        return (pos0 > 0 || multi_chunk) ? 2 : 1;
+    };
+    auto kv_layout_ok = [&](const PfPart& p, int64_t cells_end, int want_st) -> bool {
+        if (p.ses == nullptr || p.ses->qsa_states == nullptr) return true;
+        const basalt::core::QsaState& q0 = p.ses->qsa_states[p.ses->qsa_primary()];
+        if (q0.kv_mode != 1) return true;
+        const int64_t ps = std::max<int64_t>(1, basalt::kernels::qsa_real_shapes().page_size);
+        const int64_t max_cells = q0.n_pages * ps;
+        const int64_t need_cells = cells_end > 0
+                                       ? std::clamp<int64_t>(((cells_end + ps - 1) / ps) * ps, ps, max_cells)
+                                       : max_cells;
+        return p.sp->kv_stage_cells() >= need_cells && p.sp->kv_stage_count() == want_st;
+    };
     // `--exp beside_loan=1`: a read beside the decoding slots lends cache slots even when the card has room for its
     // buffers of its own, so the two ways are measured on one binary
     static const bool keep_loan = basalt::core::exp_flag("beside_loan", 0) == 1;
@@ -234,45 +256,58 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
         // stages the read is exclusive and lends as idle.
         if (!keep_loan && (beside_ || rt_.stages.empty()) && rt_.pf_parts.size() == 1) {
             const basalt::core::OnDevice on_own(p.dev);
+            const int want_kv_st = kv_stages_for(want, head_tok);
             // the exact bytes of this chunk's layout at the ring depth set above (`part_slots` rounds them to slots)
-            const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want);
+            const uint64_t need = basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want, kv_cells_end, want_kv_st);
             size_t free_b = 0, total_b = 0;        // the free memory the fit test read; 0 when it did not read it
             const bool mem_read = basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess;
             if (!mem_read) (void) cudaGetLastError();   // a refused read of the free memory: this code's own error
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
             const uint64_t own_floor = reserve + (beside_ ? (256ull << 20) : (128ull << 20));
-            // Check `want` first; if it does not fit, halve down to >= 512 (rounded to 256) so the read stays in
-            // memory of its own rather than borrowing/evicting resident expert cache slots (`p.lent`).
+            // Check `want` first; if it does not fit, try 1 KV stage before halving down to >= 512 (rounded to 256)
+            // so the read stays in memory of its own rather than borrowing/evicting resident expert cache slots (`p.lent`).
             int64_t try_want = want;
             uint64_t try_need = need;
+            int try_kv_st = want_kv_st;
             if (p.own_bytes < need) {
                 const uint64_t avail = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
                 int64_t cw = want;
                 for (;;) {
-                    const uint64_t cneed =
-                        cw == want ? need : basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, cw);
-                    if (p.own != nullptr && p.own_bytes >= cneed) {
-                        try_want = cw;
-                        try_need = cneed;
-                        break;
-                    }
-                    if (mem_read && own_buffers_fit(avail, own_floor, cneed)) {
-                        if (p.own != nullptr) free_own(p);
-                        void* ptr = nullptr;
-                        const bool kept = cudaMalloc(&ptr, (size_t) cneed) == cudaSuccess;
-                        if (!kept) (void) cudaGetLastError();   // a refused malloc: this code's own error
-                        if (kept) {
-                            p.own = ptr;
-                            p.own_bytes = cneed;
+                    const int c_st_pref = kv_stages_for(cw, cw == want ? head_tok : 0);
+                    bool fitted = false;
+                    for (int c_st = c_st_pref; c_st >= 1; --c_st) {
+                        const uint64_t cneed =
+                            (cw == want && c_st == want_kv_st)
+                                ? need
+                                : basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, cw, kv_cells_end, c_st);
+                        if (p.own != nullptr && p.own_bytes >= cneed) {
                             try_want = cw;
                             try_need = cneed;
-                            basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
-                                                 "GiB of memory of its own and lends no cache slot",
-                                              (double) cneed / 1073741824.0);
+                            try_kv_st = c_st;
+                            fitted = true;
                             break;
                         }
+                        if (mem_read && own_buffers_fit(avail, own_floor, cneed)) {
+                            if (p.own != nullptr) free_own(p);
+                            void* ptr = nullptr;
+                            const bool kept = cudaMalloc(&ptr, (size_t) cneed) == cudaSuccess;
+                            if (!kept) (void) cudaGetLastError();   // a refused malloc: this code's own error
+                            if (kept) {
+                                p.own = ptr;
+                                p.own_bytes = cneed;
+                                try_want = cw;
+                                try_need = cneed;
+                                try_kv_st = c_st;
+                                basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
+                                                     "GiB of memory of its own and lends no cache slot",
+                                                  (double) cneed / 1073741824.0);
+                                fitted = true;
+                                break;
+                            }
+                        }
                     }
+                    if (fitted) break;
                     if (chunk > 0 || cw <= 512) break;
                     const int64_t next = (cw / 2) & ~int64_t{255};
                     if (next < 512 || next >= cw) break;
@@ -291,8 +326,9 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                     if (!refill_one(p, e)) return false;
                     rt_.res_upload();
                 }
-                if (!p.own_now || try_want != p.sp->chunk() || p.sp->ring_depth() != try_ring) {
-                    if (!p.sp->relayout(try_want, p.own, try_need, e)) {
+                if (!p.own_now || try_want != p.sp->chunk() || p.sp->ring_depth() != try_ring ||
+                    !kv_layout_ok(p, kv_cells_end, try_kv_st)) {
+                    if (!p.sp->relayout(try_want, p.own, try_need, e, kv_cells_end, try_kv_st)) {
                         // the layout did not bind on the region: restore original chunk/head and lend cache slots below
                         if (try_want < want) rt_.sp.set_head_chunk(head_tok);
                         basalt::log::warn("basalt batch", "a read cannot lay its buffers "
@@ -326,10 +362,22 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
                               (long long) tokens, (long long) want, (double) need / 1073741824.0,
                               (double) free_b / 1073741824.0, (double) own_floor / 1073741824.0);
         }
-        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - rt_.part_slots(p, want)));
+        int kv_st = kv_stages_for(want, head_tok);
+        int64_t slots_need = serve_loans::cache_slots_for(
+            *p.cache, basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want, kv_cells_end, kv_st));
+        if (kv_st == 2 && p.cache->slots() - slots_need < p.first) {
+            const int64_t slots_1 = serve_loans::cache_slots_for(
+                *p.cache, basalt::prefill::Prefill::bytes_needed(rt_.g, *p.ses, want, kv_cells_end, 1));
+            if (p.cache->slots() - slots_1 >= p.first) {
+                kv_st = 1;
+                slots_need = slots_1;
+            }
+        }
+        const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots_need));
         std::vector<serve_loans::LentEntry> again;   // taken again: their slots hold no expert
         if (!p.lent.empty()) {
             if (want <= p.lent_chunk && p.sp->ring_depth() == ring_now && !ov_copied &&
+                kv_layout_ok(p, kv_cells_end, kv_st) &&
                 (fixed_chunk <= 0 || want == p.sp->chunk()))
                 continue;   // its loan covers this (a fixed chunk must be the layout's)
             // the slots the new loan takes again are not refilled first (their experts would be
@@ -353,8 +401,18 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head) 
             if (!rt_.move_routed_below(first, "prompt loan", e, &again)) return false;
             any = true;
         }
-        if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now) {
-            if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e)) return false;
+        if (want != p.sp->chunk() || first != p.first_now || p.sp->ring_depth() != ring_now ||
+            !kv_layout_ok(p, kv_cells_end, kv_st)) {
+            if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e, kv_cells_end, kv_st)) {
+                if (kv_st == 2) {
+                    e.clear();
+                    kv_st = 1;
+                    if (!p.sp->relayout(want, p.cache->device_slot(first), rt_.part_bytes(p, first), e, kv_cells_end, 1))
+                        return false;
+                } else {
+                    return false;
+                }
+            }
             free_own(p);   // the layout has left its own memory
             p.first_now = first;
         }
@@ -395,7 +453,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
-    bool ok = lend(b0 - a0, e, split.chunk, split.head);
+    bool ok = lend(b0 - a0, e, split.chunk, split.head, a0, b0);
     bool ran = true;
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);

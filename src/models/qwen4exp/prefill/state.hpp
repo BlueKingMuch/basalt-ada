@@ -12,6 +12,7 @@
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include <algorithm>
 #include <atomic>
@@ -152,9 +153,50 @@ struct Prefill::Impl {
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
-    // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
-    basalt::kernels::KvHostPools stage;
+    // KV streaming: one or two staging pools (double-buffered 1-layer lookahead), sized to stage_cells (<= max_cells)
+    basalt::kernels::KvHostPools stage[2];
+    int stage_count = 1;
+    int64_t stage_cells = 0;
+    cudaEvent_t kv_stage_filled[2] = {};
+    cudaEvent_t kv_stage_used[2] = {};
+    bool kv_stage_used_live[2] = {};
     int32_t* ident_table = nullptr;
+    struct KvPiece {
+        uint8_t* dst = nullptr;
+        const uint8_t* src = nullptr;
+        size_t bytes = 0;
+        int ord = 0;
+        int buf = 0;
+        bool first = false;
+        bool last = false;
+        size_t issue_idx = 0;
+        int64_t issue_layer = 0;
+    };
+    struct KvLookahead {
+        bool active = false;
+        int64_t qsa_base = 0;
+        bool init_used_live[2] = {};
+        std::vector<int> layer_buf;
+        std::vector<int> layer_ord;
+        std::vector<KvPiece> pieces;
+        size_t cursor = 0;
+    } kv_la;
+    std::atomic<int> a_kv_done{0};
+    std::atomic<int> a_kv_filled{0};
+    bool ensure_kv_stage_events();
+    bool build_kv_lookahead(int64_t lb, int64_t le, int64_t qsa_base, int64_t p0, int64_t T_chunk,
+                            const basalt::kernels::QsaShapes& s, bool stream_all,
+                            const std::vector<size_t>& seq_start, std::string& err);
+    bool issue_kv_piece(const KvPiece& p, bool from_issuer, const std::atomic<bool>* stop, std::string* err);
+    bool kv_lookahead_step(int64_t l, bool threaded_issue, std::string& err);
+    ~Impl() {
+        if (!kv_stage_filled[0] && !kv_stage_filled[1] && !kv_stage_used[0] && !kv_stage_used[1]) return;
+        const core::OnDevice od(device);
+        for (int b = 0; b < 2; ++b) {
+            if (kv_stage_filled[b]) { cudaEventDestroy(kv_stage_filled[b]); kv_stage_filled[b] = nullptr; }
+            if (kv_stage_used[b]) { cudaEventDestroy(kv_stage_used[b]); kv_stage_used[b] = nullptr; }
+        }
+    }
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};

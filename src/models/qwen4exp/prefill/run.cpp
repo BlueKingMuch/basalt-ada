@@ -78,6 +78,7 @@ bool Prefill::Run::finish() {
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    m.kv_stage_used_live[0] = m.kv_stage_used_live[1] = false;
     static const bool tp_check = basalt::core::exp_flag("qsa_two_pass_check", 0) != 0 &&
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
@@ -93,6 +94,7 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
+        if (!m.kv_lookahead_step(l, threaded_issue, err)) return false;
         if (!layer(l)) return false;
     }
     prof.mark(m.cs, kProfCount);

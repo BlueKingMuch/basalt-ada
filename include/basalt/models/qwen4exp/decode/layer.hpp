@@ -252,9 +252,10 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim, `idx_pooled_stride` floats apart
-    int64_t idx_pooled_stride = 0;   ///< idx_dim: the state's own rows; layers x idx_dim: a session's layers interleaved
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2) rows of idx_dim (FP32 or BF16 if `idx_pooled_bf16`)
+    int64_t idx_pooled_stride = 0;   ///< elements from a pooled row to the next (idx_dim or layers x idx_dim)
     int32_t* idx_block_pos = nullptr;
+    bool idx_pooled_bf16 = false;    ///< true: `idx_pooled` stores BF16 (2 B/elem); `idx_tail` & `idx_dead` stay FP32
 
     float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
@@ -301,6 +302,11 @@ uint64_t qsa_kv_host_bytes();
 /// Store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and initializing the
 /// session; default off.
 void qsa_set_kv_int8(bool enabled);
+/// Override native BF16 `idx_pooled` storage: -1 = auto (default: enabled in kv_mode == 1 on sm_80+, or `--exp idx_bf16=0|1`),
+/// 0 = force FP32, 1 = force BF16 (kv_mode == 2 draft rings without indexer always keep FP32).
+void qsa_set_idx_pooled_bf16(int mode);
+/// Whether a QSA state of `kv_mode` uses native BF16 `idx_pooled` on the current device.
+bool qsa_idx_pooled_bf16_enabled(int kv_mode);
 /// The elastic KV: states initialized while `floor_cells` > 0 (and not streamed, not a ring) put their K/V pools in a
 /// KvArena with the first `floor_cells` cells backed, instead of in the session arena; 0 turns it off.
 void qsa_set_kv_elastic(int64_t floor_cells);

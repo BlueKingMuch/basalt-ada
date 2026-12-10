@@ -241,8 +241,10 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
         for (size_t j = 0; j < owned_qsa(ss); ++j) {
             const auto& st = owned(ss, j);
             if (!z.dead) continue;
-            if (const auto status = cudaMemcpyAsync(st.idx_pooled + row * st.idx_pooled_stride, st.idx_dead, z.dead,
-                                                    cudaMemcpyDeviceToDevice, nullptr); status != cudaSuccess) {
+            const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+            uint8_t* dst_row = reinterpret_cast<uint8_t*>(st.idx_pooled) + row * (size_t) st.idx_pooled_stride * elem_bytes;
+            basalt::kernels::qsa_copy_dead_to_pooled(dst_row, st.idx_dead, g.idx_key_dim, st.idx_pooled_bf16, nullptr);
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) {
                 error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
                 return false;
             }
@@ -281,8 +283,15 @@ bool conversation_state_copy(const SessionState& from, SessionState& to, const s
             !d2d(st.idx_dead, sf.idx_dead, zf.dead) ||
             !d2d(st.idx_block_pos, sf.idx_block_pos, zf.block_pos))
             return false;
-        if (!ids.empty() && zf.dead && !d2d(st.idx_pooled + row * (size_t) st.idx_pooled_stride, sf.idx_dead, zf.dead))
-            return false;
+        if (!ids.empty() && zf.dead) {
+            const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+            uint8_t* dst_row = reinterpret_cast<uint8_t*>(st.idx_pooled) + row * (size_t) st.idx_pooled_stride * elem_bytes;
+            basalt::kernels::qsa_copy_dead_to_pooled(dst_row, sf.idx_dead, g.idx_key_dim, st.idx_pooled_bf16, nullptr);
+            if (const auto status = cudaGetLastError(); status != cudaSuccess) {
+                error = std::string("conversation snapshot running-state copy: ") + cudaGetErrorString(status);
+                return false;
+            }
+        }
     }
     const size_t tokens = ids.size();
     to.ple_prev[0] = tokens >= 2 ? ids[tokens - 2] : -1;

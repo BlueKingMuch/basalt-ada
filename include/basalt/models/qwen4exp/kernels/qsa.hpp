@@ -213,9 +213,14 @@ struct QsaIndexerBuffers {
     float* tail = nullptr;
     float* dead = nullptr;
     float* pooled = nullptr;
-    int64_t pooled_stride = 0;   ///< floats from a pooled row to the next (idx_dim: contiguous)
+    int64_t pooled_stride = 0;   ///< elements from a pooled row to the next (idx_dim: contiguous)
     int32_t* block_pos = nullptr;
+    bool pooled_bf16 = false;    ///< true: `pooled` stores BF16 (uint16_t, 2 B/elem); tail & dead remain FP32
 };
+
+/// Copy FP32 `dead[0..idx_dim)` into a single pooled row (`pooled_row`), converting to BF16 (round-to-nearest-even)
+/// when `pooled_bf16` is true, or plain FP32 D2D copy when false. Capturable.
+void qsa_copy_dead_to_pooled(void* pooled_row, const float* dead, int64_t idx_dim, bool pooled_bf16, void* stream);
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated) and
 /// run the pooling if this cell COMPLETES a block.

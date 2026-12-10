@@ -72,7 +72,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         kp.idx_raw = idx_raw; kp.idx_k_norm = (const float*) wikn->data;
         kp.tail = st.idx_tail; kp.dead = st.idx_dead; kp.pooled = st.idx_pooled; kp.pooled_stride = (int) st.idx_pooled_stride; kp.block_pos = st.idx_block_pos;
         kp.tail_snap = v_.batch_rec_ ? v_.tail_snap_b_ : v_.tail_snap_ + (size_t) qi * TS;
-        kp.max_cells = (int) st.max_cells; kp.eps = EPS;
+        kp.max_cells = (int) st.max_cells; kp.eps = EPS; kp.pooled_bf16 = st.idx_pooled_bf16;
         return kp;
     };
     // a batch window's rows are different sequences: the per-slot pointers come from the layer's table
@@ -83,15 +83,16 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     auto run_scores = [&](cudaStream_t stream) {
         if (v_.batch_rec_) {
             if (!(n >= 24 && dec_bf16 &&
-                  qsa_block_scores_seg_bf16(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, stream, true)))
+                  qsa_block_scores_seg_bf16(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, stream, true,
+                                            st.idx_pooled_bf16)))
                 qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, stream, true);
         } else {
             PdlScope pb(pdl);   // after the indexer query post
             if (!(n >= 5 && dec_bf16 &&
                   qsa_block_scores_bf16(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                                        v_.max_blocks_, s, v_.scores_, stream, -1, true)))
+                                        v_.max_blocks_, s, v_.scores_, stream, -1, true, st.idx_pooled_bf16)))
                 qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, v_.qidx_, v_.step_, n,
-                                 v_.max_blocks_, s, v_.scores_, stream, -1, true);
+                                 v_.max_blocks_, s, v_.scores_, stream, -1, true, st.idx_pooled_bf16);
         }
     };
     auto run_topk = [&](cudaStream_t stream) {
@@ -258,7 +259,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                                v_.vcur_ + t * NKV * HD, s, cs, &st.host);
         }
         for (int t = 0; t < T; ++t) {
-            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};
+            const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos,
+                                       st.idx_pooled_bf16};
             native_qsa_indexer_append(idx_raw + t * ID, v_.step_ + t * kStepCount + kStepPos, 0,
                                       (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                       rope_scaling(), cs, pos_k + t * NKV);

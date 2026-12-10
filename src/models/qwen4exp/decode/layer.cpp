@@ -1,6 +1,7 @@
 
 // src/models/qwen4exp/decode/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
@@ -34,6 +35,7 @@
 #include "basalt/models/qwen4exp/kernels/fused_gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <cuda_runtime.h>
@@ -514,7 +516,43 @@ uint64_t kv_pool_bytes(const QsaShapes& s, int64_t pages, bool k8v5, bool hybrid
     return int8 ? (uint64_t) pages * s.page_size * basalt::kernels::kv_q8_bytes_per_cell(s) + 64
                 : (uint64_t) pages * s.n_head_kv * s.page_size * s.head_dim * 2 * 2;
 }
+bool device_has_bf16_tc() {
+    static std::atomic<int> cc_major[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    if (dev >= 64) {
+        int maj = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return maj >= 8;
+    }
+    int maj = cc_major[dev].load(std::memory_order_acquire);
+    if (maj == 0) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            maj = -1;
+        }
+        cc_major[dev].store(maj, std::memory_order_release);
+    }
+    return maj >= 8;
+}
+thread_local int g_idx_bf16_override = -1;
 }  // namespace
+
+void qsa_set_idx_pooled_bf16(int mode) { g_idx_bf16_override = mode < 0 ? -1 : (mode != 0 ? 1 : 0); }
+
+bool qsa_idx_pooled_bf16_enabled(int kv_mode) {
+    if (kv_mode == 2) return false;   // draft rings have no indexer
+    if (g_idx_bf16_override >= 0) return g_idx_bf16_override != 0;
+    const int64_t flag = basalt::core::exp_flag("idx_bf16", -1);
+    if (flag >= 0) return flag != 0;
+    return kv_mode == 1 && device_has_bf16_tc();
+}
 
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident_min() { return 20480; }
@@ -524,6 +562,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                          bool shared_pool) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
+    const bool pooled_bf16 = qsa_idx_pooled_bf16_enabled(p.mode);
+    const uint64_t pooled_elem_bytes = pooled_bf16 ? 2ull : 4ull;
     uint64_t n = 0;
     const bool elastic = kv_elastic_state(s, p);   // elastic: mode 0 puts K/V+pooled+rope in KvArena; mode 1 puts pooled+rope
     const bool elastic_kv = elastic && p.mode == 0;
@@ -534,9 +574,9 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (p.mode == 2) n += (uint64_t) p.pages * 4;                // ring page_table (mode 1 allocates fixed cudaMalloc)
     if (p.mode == 1 && !shares_tier1)
         n += basalt::kernels::kv_stream_map_bytes(p.slots) + 9 * 16;   // shared residency map (primary owner only)
-    n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
-    n += (uint64_t) s.idx_dim * 4;                                             // dead
-    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
+    n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail (FP32)
+    n += (uint64_t) s.idx_dim * 4;                                             // dead (FP32)
+    if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * pooled_elem_bytes; // pooled (BF16 or FP32)
     n += 16;                                                                   // block_pos
     if (with_rope && !elastic) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;   // cos + sin tables
     n += basalt::kernels::qsa_step_bytes();                                    // counts
@@ -576,6 +616,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
     st.kv_mode = p.mode;
+    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(p.mode);
+    const uint64_t pooled_elem_bytes = st.idx_pooled_bf16 ? 2ull : 4ull;
     st.n_slots = p.slots;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim);
@@ -626,7 +668,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
                     // the layers' pooled indexer keys, a row of each layer every page (two spare rows of each past the last)
                     const bool pooled_rows = s.page_size == s.idx_block;
                     if (pooled_rows) {
-                        const uint64_t prow = (uint64_t) s.idx_dim * 4 * (uint64_t) grp->layers;
+                        const uint64_t prow = (uint64_t) s.idx_dim * pooled_elem_bytes * (uint64_t) grp->layers;
                         stride.push_back(prow);
                         tails.push_back(2 * prow);
                     }
@@ -665,7 +707,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const bool grouped = grp != nullptr && !grp->refused && grp->arena != nullptr && tenant[0] >= 0;
         // the indexer's pooled keys (one row per idx_block cells, two spare rows past the last block): a tenant of the
         // group's interleaved range, or this state's own; then, for the state that owns the rope table, its cos and sin rows
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        const uint64_t row = (uint64_t) s.idx_dim * pooled_elem_bytes, rope_row = (uint64_t) (s.n_rot / 2) * 4;
         const bool pooled_grouped = grouped && grp->pooled >= 0;
         if (pooled_grouped && grp->pooled_taken >= grp->layers) {
             basalt::log::error("basalt", "elastic KV: a state's pooled keys do not fit the session's shared range");
@@ -778,7 +820,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         // and RoPE cos/sin tables (primary layer of primary session only). K/V pools stay in the fixed shared pool
         // and page_table stays a small fixed cudaMalloc below to avoid VMM zero-page corruption.
         std::string err;
-        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        const uint64_t row = (uint64_t) s.idx_dim * pooled_elem_bytes, rope_row = (uint64_t) (s.n_rot / 2) * 4;
         QsaKvGroup* grp = g_kv_group;
         bool pooled_grouped = false;
         int64_t pooled_tenant = -1;
@@ -927,7 +969,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
     st.idx_pooled_rows = p.pooled_rows;
     if (!elastic) {
-        st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
+        st.idx_pooled = st.idx_pooled_bf16
+                            ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) p.pooled_rows * s.idx_dim))
+                            : c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
         st.idx_pooled_stride = s.idx_dim;
     }
     st.idx_block_pos = c.take<int32_t>(1);
@@ -1152,8 +1196,10 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const int64_t pooled_rows = pooled_in != nullptr
         ? (pooled_in->cells() > 0 ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : 0)
         : st.idx_pooled_rows;
+    const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
     if (pooled_rows > 0)
-        cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
+        cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * elem_bytes, 0, (size_t) s.idx_dim * elem_bytes,
+                          (size_t) pooled_rows, cs);
 }
 
 namespace {
@@ -1211,8 +1257,11 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.map.n_slots = pages;
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
+    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(g_kv_resident > 0 ? 1 : 0);
     st.idx_pooled_rows = max_cells / s.idx_block + 2;
-    st.idx_pooled = c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
+    st.idx_pooled = st.idx_pooled_bf16
+                        ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) st.idx_pooled_rows * s.idx_dim))
+                        : c.take<float>((uint64_t) st.idx_pooled_rows * s.idx_dim);
     st.idx_pooled_stride = s.idx_dim;
     st.idx_block_pos = c.take<int32_t>(1);
     return c.used;
@@ -1238,7 +1287,7 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
     const QsaShapes s = qsa_shapes(g);
     if (dst.kv_mode == 2 || src.kv_mode == 2 || (dst.kv_mode == 1 && !dst.host.present()) ||
         (src.kv_mode == 1 && !src.host.present()) || dst.kv_int8 != src.kv_int8 || dst.kv_q4 != src.kv_q4 ||
-        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5) {
+        dst.kv_hybrid != src.kv_hybrid || dst.kv_k8v5 != src.kv_k8v5 || dst.idx_pooled_bf16 != src.idx_pooled_bf16) {
         err = "a QSA state copy needs two states of one format, each whole in VRAM or streamed";
         return false;
     }
@@ -1312,21 +1361,23 @@ bool qsa_state_copy_cells(QsaState& dst, const QsaState& src, const ModelGeometr
         }
     }
     // the pooled keys of the blocks the cells reach and the spare row after them, the tail, the spare, the block position
-    const uint64_t row = (uint64_t) s.idx_dim * 4;
+    const uint64_t f32_row = (uint64_t) s.idx_dim * 4;
+    const uint64_t elem_bytes = src.idx_pooled_bf16 ? 2ull : 4ull;
+    const uint64_t pooled_row = (uint64_t) s.idx_dim * elem_bytes;
     const int64_t r0 = cell0 / s.idx_block;
     const int64_t r1 = std::min<int64_t>({cell1 / s.idx_block + 2, dst.idx_pooled_rows, src.idx_pooled_rows});
     if (r1 > r0) {
-        float* dp = dst.idx_pooled + (size_t) r0 * dst.idx_pooled_stride;
-        const float* sp = src.idx_pooled + (size_t) r0 * src.idx_pooled_stride;
-        const size_t dpitch = (size_t) dst.idx_pooled_stride * 4, spitch = (size_t) src.idx_pooled_stride * 4;
-        if (dpitch == row && spitch == row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * row);
-        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) row, (size_t) (r1 - r0));
+        const size_t dpitch = (size_t) dst.idx_pooled_stride * elem_bytes, spitch = (size_t) src.idx_pooled_stride * elem_bytes;
+        uint8_t* dp = reinterpret_cast<uint8_t*>(dst.idx_pooled) + (size_t) r0 * dpitch;
+        const uint8_t* sp = reinterpret_cast<const uint8_t*>(src.idx_pooled) + (size_t) r0 * spitch;
+        if (dpitch == pooled_row && spitch == pooled_row) ok = ok && copy(dp, sp, (uint64_t) (r1 - r0) * pooled_row);
+        else if (copy_2d) ok = ok && copy_2d(dp, dpitch, sp, spitch, (size_t) pooled_row, (size_t) (r1 - r0));
         else
             for (int64_t r = 0; ok && r < r1 - r0; ++r)
-                ok = copy((uint8_t*) dp + (size_t) r * dpitch, (const uint8_t*) sp + (size_t) r * spitch, row);
+                ok = copy(dp + (size_t) r * dpitch, sp + (size_t) r * spitch, pooled_row);
     }
-    ok = ok && copy(dst.idx_tail, src.idx_tail, (uint64_t) (s.idx_block - 1) * row) &&
-         copy(dst.idx_dead, src.idx_dead, row) && copy(dst.idx_block_pos, src.idx_block_pos, 4);
+    ok = ok && copy(dst.idx_tail, src.idx_tail, (uint64_t) (s.idx_block - 1) * f32_row) &&
+         copy(dst.idx_dead, src.idx_dead, f32_row) && copy(dst.idx_block_pos, src.idx_block_pos, 4);
     if (!ok) err = "a QSA state copy could not be queued";
     return ok;
 }
@@ -1527,7 +1578,7 @@ if (st.kv_k8v5) {
                                          st.host.k_q80, st.host.v_q51);
 } else if (st.kv_q4) {
     basalt::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host, st.kv_fp4);
-} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos};        try {
+} else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_pooled_stride, st.idx_block_pos, st.idx_pooled_bf16};        try {
             native_qsa_indexer_append(b.idx_raw, st.step + kStepPos, pos_base,
                 (const float*) w_ikn->data, RMS_EPS, ib, s, st.max_cells, rope_scaling(), stream);
         } catch (const std::exception& error) { err = v.name("native_indexer") + ": " + error.what(); return false; }
@@ -1550,7 +1601,7 @@ if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim))
 // graph, and the kernels guard for the surplus.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     // block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
-    qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
+    qsa_block_scores(st.idx_pooled, st.idx_pooled_stride, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream, -1, false, st.idx_pooled_bf16);
     qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);

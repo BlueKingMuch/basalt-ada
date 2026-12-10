@@ -235,9 +235,10 @@ int sessions(Context& context) {
         }
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM",
+                                 "%.2f GiB of pinned RAM (idx_pooled %s)",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0);
+                         (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0,
+                         ss.qsa_states[ss.qsa_primary()].idx_pooled_bf16 ? "BF16" : "FP32");
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt path or

@@ -87,4 +87,32 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     }
 }
 
+namespace {
+__global__ void __launch_bounds__(256) copy_dead_to_pooled_bf16_kernel(uint16_t* __restrict__ dst,
+                                                                        const float* __restrict__ dead, int64_t idx_dim) {
+    for (int64_t d = threadIdx.x; d < idx_dim; d += 256) {
+        const float x = dead[d];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        uint16_t r;
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(x));
+        dst[d] = r;
+#else
+        const uint32_t u = __float_as_uint(x);
+        if ((u & 0x7fffffffu) > 0x7f800000u) dst[d] = (uint16_t) ((u >> 16) | 0x0040u);
+        else dst[d] = (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+#endif
+    }
+}
+}  // namespace
+
+void qsa_copy_dead_to_pooled(void* pooled_row, const float* dead, int64_t idx_dim, bool pooled_bf16, void* stream) {
+    if (pooled_row == nullptr || dead == nullptr || idx_dim <= 0) return;
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (!pooled_bf16) {
+        (void) cudaMemcpyAsync(pooled_row, dead, (size_t) idx_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
+        return;
+    }
+    copy_dead_to_pooled_bf16_kernel<<<1, 256, 0, st>>>(static_cast<uint16_t*>(pooled_row), dead, idx_dim);
+}
+
 }  // namespace basalt::kernels

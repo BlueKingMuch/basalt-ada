@@ -50,9 +50,10 @@ struct QsaSegSlot {
     float* tail_snap = nullptr;                       ///< ((idx_block - 1) * idx_dim) floats: the tail before the window
     int32_t* block_pos = nullptr;
     int32_t max_cells = 0;
-    int32_t pooled_stride = 0;                        ///< floats from a pooled row to the next (0: idx_dim)
+    int32_t pooled_stride = 0;                        ///< elements from a pooled row to the next (0: idx_dim)
     int32_t mrope_off = 0;
     bool kv_fp4 = false;
+    bool pooled_bf16 = false;                         ///< true: `pooled` holds BF16 (uint16_t); `dead` & `tail` stay FP32
 
     QSA_SEG_HD QsaAttnPools pools() const {
         QsaAttnPools p;

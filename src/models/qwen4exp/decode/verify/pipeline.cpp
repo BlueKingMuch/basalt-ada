@@ -105,10 +105,14 @@ bool Verifier::pl_qsa_copy(bool save, std::string& err) {
                 list.n = 0;
             }
         };
-        if (rows > 0 && st.idx_pooled_stride == ID) add(st.idx_pooled + (size_t) b0 * ID, mine, (int) (rows * ID));
+        const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+        const int row_words = (int) (((size_t) ID * elem_bytes) / sizeof(int32_t));
+        const size_t stride_bytes = (size_t) st.idx_pooled_stride * elem_bytes;
+        uint8_t* pooled_bytes = reinterpret_cast<uint8_t*>(st.idx_pooled);
+        if (rows > 0 && st.idx_pooled_stride == ID) add(pooled_bytes + (size_t) b0 * stride_bytes, mine, (int) rows * row_words);
         else   // a session's interleaved layers: a row at a time
             for (int64_t r = 0; r < rows; ++r)
-                add(st.idx_pooled + (size_t) (b0 + r) * st.idx_pooled_stride, mine + r * ID, (int) ID);
+                add(pooled_bytes + (size_t) (b0 + r) * stride_bytes, mine + r * ID, row_words);
         add(st.idx_block_pos, mine + kPairRows * ID, 1);
     }
     if (list.n > 0) word_copy_list(list, cs_);

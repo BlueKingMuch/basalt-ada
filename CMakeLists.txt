@@ -1962,6 +1962,10 @@ add_executable(kv_tier2_tier3_zerocopy_test tests/models/qwen4exp/kv_tier2_tier3
 target_include_directories(kv_tier2_tier3_zerocopy_test PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_tier2_tier3_zerocopy_test PRIVATE model_qwen4exp_engine tiers ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_tier2_tier3_zerocopy_test COMMAND kv_tier2_tier3_zerocopy_test)
+add_executable(qsa_idx_bf16_test tests/models/qwen4exp/qsa_idx_bf16_test.cu)
+target_include_directories(qsa_idx_bf16_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(qsa_idx_bf16_test PRIVATE model_qwen4exp_engine tiers ${_gpu_runtime_target})
+basalt_gpu_test(NAME qsa_idx_bf16_test COMMAND qsa_idx_bf16_test)
 
 # the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
 add_executable(kv_hybrid_parity tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp)

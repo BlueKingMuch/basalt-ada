@@ -33,16 +33,18 @@ bool describe_direct_qsa_layer(const basalt::core::QsaState& st, const basalt::c
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
     const int64_t pooled = upto > 0 ? upto / s.idx_block + 1 : 0;
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
+    const int bf16_idx = st.idx_pooled_bf16 ? 32 : 0;
+    const uint64_t pooled_elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
 
     out = {};
-    out.format = (st.kv_k8v5 ? 5 : st.kv_fp4 ? 4 : basalt::core::qsa_kv_format(st)) + rotated;
+    out.format = (st.kv_k8v5 ? 5 : st.kv_fp4 ? 4 : basalt::core::qsa_kv_format(st)) + rotated + bf16_idx;
     out.cells = cells;
     out.heads = g.n_head_kv;
     out.head_dim = g.head_dim;
     out.page_size = s.page_size;
     out.pooled_rows = pooled;
     out.idx_dim = g.idx_key_dim;
-    out.rate_row = (uint64_t) g.idx_key_dim * sizeof(float);
+    out.rate_row = (uint64_t) g.idx_key_dim * pooled_elem_bytes;
 
     if (st.kv_k8v5) {
         out.rate_cell[0] = (uint64_t) g.n_head_kv * (uint64_t) basalt::kernels::kv_k8v5_key_bytes_per_head(g.head_dim);
@@ -370,9 +372,12 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
         const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
         for (int64_t j = 0; z.dead > 0 && j < t.qsa_alloc; ++j) {
             const basalt::core::QsaState& st = t.qsa_states[t.qsa_ord0 + j];
-            if (cudaMemcpyAsync(st.idx_pooled + row * (size_t) st.idx_pooled_stride, st.idx_dead, z.dead, cudaMemcpyDeviceToDevice,
-                                k == 0 ? nullptr : stages[k - 1]->stream) != cudaSuccess) {
-                e = std::string("running state: ") + cudaGetErrorString(cudaGetLastError());
+            const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+            uint8_t* dst_row = reinterpret_cast<uint8_t*>(st.idx_pooled) + row * (size_t) st.idx_pooled_stride * elem_bytes;
+            basalt::kernels::qsa_copy_dead_to_pooled(dst_row, st.idx_dead, g.idx_key_dim, st.idx_pooled_bf16,
+                                                     k == 0 ? nullptr : stages[k - 1]->stream);
+            if (const cudaError_t se = cudaGetLastError(); se != cudaSuccess) {
+                e = std::string("running state: ") + cudaGetErrorString(se);
                 return false;
             }
         }
@@ -512,9 +517,10 @@ bool QfnEngine::slot_park_direct_arena(int b, basalt::core::ConversationStore& s
             return false;
         }
         const basalt::core::OnDevice on0(0);
-        const size_t row_bytes = (size_t) g.idx_key_dim * sizeof(float);
-        const size_t stride_bytes = (size_t) st.idx_pooled_stride * sizeof(float);
-        const float* src = st.idx_pooled + (size_t) row0 * (size_t) st.idx_pooled_stride;
+        const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t row_bytes = (size_t) g.idx_key_dim * elem_bytes;
+        const size_t stride_bytes = (size_t) st.idx_pooled_stride * elem_bytes;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(st.idx_pooled) + (size_t) row0 * stride_bytes;
         const cudaError_t err_c =
             stride_bytes == row_bytes
                 ? basalt::core::device_copy(dst, src, (size_t) row_count * row_bytes, cudaMemcpyDeviceToHost)
@@ -605,9 +611,10 @@ bool QfnEngine::slot_restore_direct_arena(int b, basalt::core::ConversationStore
             return false;
         }
         const basalt::core::OnDevice on0(0);
-        const size_t row_bytes = (size_t) g.idx_key_dim * sizeof(float);
-        const size_t stride_bytes = (size_t) st.idx_pooled_stride * sizeof(float);
-        float* dst = st.idx_pooled + (size_t) row0 * (size_t) st.idx_pooled_stride;
+        const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t row_bytes = (size_t) g.idx_key_dim * elem_bytes;
+        const size_t stride_bytes = (size_t) st.idx_pooled_stride * elem_bytes;
+        uint8_t* dst = reinterpret_cast<uint8_t*>(st.idx_pooled) + (size_t) row0 * stride_bytes;
         const cudaError_t err_c =
             stride_bytes == row_bytes
                 ? basalt::core::device_copy(dst, src, (size_t) row_count * row_bytes, cudaMemcpyHostToDevice)

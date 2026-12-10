@@ -137,6 +137,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 e.block_pos = st.idx_block_pos; e.max_cells = (int32_t) st.max_cells;
                 e.pooled_stride = (int32_t) st.idx_pooled_stride;
                 e.mrope_off = (int32_t) slot_mrope_off((int) i);
+                e.pooled_bf16 = st.idx_pooled_bf16;
             }
             basalt::core::device_copy(dev, hs.data(), (size_t) S * sizeof(QsaSegSlot), cudaMemcpyHostToDevice);
             d_qslots_[(size_t) qi] = dev;

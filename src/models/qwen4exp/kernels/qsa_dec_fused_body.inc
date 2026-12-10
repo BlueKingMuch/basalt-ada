@@ -89,13 +89,26 @@ __device__ __forceinline__ void append_q8_row(float x, int d, long long pos, int
     __syncthreads();
 }
 
+__device__ __forceinline__ uint16_t f32_to_bf16_rn_u16(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint16_t r;
+    asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(r) : "f"(x));
+    return r;
+#else
+    const uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+#endif
+}
+
 // native_qsa_indexer.cu's append<TAB> for one row (pos_base 0). Thread d < ID owns column d of the tail, the dead row and
 // the pooled rows (it alone reads and writes them), so the loads go out first and no barrier orders them; the RoPE angle
 // is taken before the norm's reduction.
 template <bool TAB>
 __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, const float* gamma, float epsilon,
                                                    float* tail, float* dead, float* pooled, int ps, int32_t* block_pos,
-                                                   int max_cells, const RopeArgs& ra, float* values, float* partials, int rope_off) {
+                                                   int max_cells, const RopeArgs& ra, float* values, float* partials, int rope_off,
+                                                   bool pooled_bf16) {
     const int d = threadIdx.x;
     if (pos < 0 || pos >= max_cells) return;
     const int slot = pos % R;
@@ -151,9 +164,16 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
             y = d < ROT / 2 ? a * c - z * sn : a * sn + z * c;
         }
         const int ps_eff = ps > 0 ? ps : ID;
-        pooled[std::size_t(b) * ps_eff + d] = y;
-        if (pos == 0) dead[d] = y;
-        else pooled[std::size_t(b + 1) * ps_eff + d] = dd;
+        if (pooled_bf16) {
+            uint16_t* p16 = reinterpret_cast<uint16_t*>(pooled);
+            p16[std::size_t(b) * ps_eff + d] = f32_to_bf16_rn_u16(y);
+            if (pos == 0) dead[d] = y;
+            else p16[std::size_t(b + 1) * ps_eff + d] = f32_to_bf16_rn_u16(dd);
+        } else {
+            pooled[std::size_t(b) * ps_eff + d] = y;
+            if (pos == 0) dead[d] = y;
+            else pooled[std::size_t(b + 1) * ps_eff + d] = dd;
+        }
         if (d == 0 && pos != 0) *block_pos = rope_pos;
     }
     __syncthreads();
@@ -316,7 +336,7 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         // the slot's rows of the image position table: its rotary positions are staged as the table row, cell + offset
         const int rope_off = a.pos_k != nullptr ? __ldg(a.pos_k + (size_t) t * (a.pos_stride > 0 ? a.pos_stride : n_kv)) - pos : 0;
         indexer_append_row<TAB>(a.idx_raw + (size_t) t * ID, pos, a.idx_k_norm, a.eps, a.tail, a.dead, a.pooled,
-                                a.pooled_stride, a.block_pos, a.max_cells, ra, row, sums, rope_off);
+                                a.pooled_stride, a.block_pos, a.max_cells, ra, row, sums, rope_off, a.pooled_bf16);
         __syncthreads();
     }
 }
@@ -361,6 +381,7 @@ __device__ __forceinline__ void take_slot(QsaDecKvPost& a, const QsaSegSlot& sl)
     a.k_pool = sl.k_pool; a.v_pool = sl.v_pool; a.page_table = sl.page_table;
     a.host = sl.host; a.tail = sl.tail; a.dead = sl.dead; a.pooled = sl.pooled; a.block_pos = sl.block_pos;
     a.max_cells = sl.max_cells; a.pooled_stride = sl.pooled_stride > 0 ? sl.pooled_stride : ID;
+    a.pooled_bf16 = sl.pooled_bf16;
 }
 
 // kv_post_kernel with each row's slot from the table: blocks [0, n * n_kv) the rows' K/V, then one block per segment

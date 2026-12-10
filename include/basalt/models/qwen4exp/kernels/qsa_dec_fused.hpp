@@ -40,9 +40,10 @@ struct QsaDecKvPost {
     int32_t* block_pos = nullptr;
     float* tail_snap = nullptr;         ///< non-null: the tail ((idx_block - 1) * idx_dim) copied here first
     int max_cells = 0;
-    int pooled_stride = 0;              ///< floats from a pooled row to the next
+    int pooled_stride = 0;              ///< elements from a pooled row to the next
     float eps = 1e-6f;
     int part = 0;                       ///< 0: K/V rows and indexer; 1: K/V rows only; 2: indexer only
+    bool pooled_bf16 = false;           ///< true: `pooled` holds BF16 (uint16_t); `dead` & `tail` stay FP32
 };
 
 struct QsaDecQPost {

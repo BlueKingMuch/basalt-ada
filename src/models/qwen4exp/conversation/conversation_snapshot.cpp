@@ -57,14 +57,17 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     // (KV_ROT=1) is another format too (+16): its bytes mean nothing to a state that does not rotate, so a
     // snapshot or prompt checkpoint taken with the rotation never restores into one without it, nor the reverse.
     // (Q4_0 is always rotated: nothing to tell apart; without the rotation the format is the one it always was.)
+    // Native BF16 pooled indexer keys add +32 when `index` is true so BF16 and FP32 pooled snapshots never collide.
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid && !st.kv_k8v5 ? 16 : 0;
-    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated,
+    const int bf16_idx = index && st.idx_pooled_bf16 ? 32 : 0;
+    const uint64_t pooled_elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+    l = {(st.kv_k8v5 ? 5 : st.kv_hybrid ? 3 : st.kv_fp4 ? 4 : qsa_kv_format(st)) + rotated + bf16_idx,
          cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
     if (!product(l.data, {(uint64_t) cells, (uint64_t) g.n_head_kv, per}) ||
         !product(l.scales, {(uint64_t) cells, (uint64_t) g.n_head_kv,
                            int8_keys && !st.kv_q4 ? (uint64_t) (g.head_dim / 64) * 2 : 0}) ||
-        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, sizeof(float)})) {
+        !product(l.pooled, {(uint64_t) pooled, (uint64_t) g.idx_key_dim, pooled_elem_bytes})) {
         error = "conversation snapshot: K/V byte count overflow";
         return false;
     }
@@ -192,8 +195,9 @@ bool paged_transfer(bool to_dev, void* dev, size_t page, size_t stride, void* im
 // (a pooled row for 4) and its pages' stride.
 void page_span(const QsaState& st, const Layout& l, size_t bytes, size_t i, size_t& page, size_t& stride) {
     if (i == 4) {
+        const size_t elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
         page = l.pooled_rows > 0 && bytes ? bytes / (size_t) l.pooled_rows : 0;
-        stride = page != 0 ? (size_t) st.idx_pooled_stride * sizeof(float) : 0;
+        stride = page != 0 ? (size_t) st.idx_pooled_stride * elem_bytes : 0;
         return;
     }
     page = l.cells > 0 && bytes ? bytes / (size_t) (l.cells / l.page_size) : 0;
@@ -255,7 +259,8 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     for (size_t i = 0; i < dst.size(); ++i) {
         // Recopy the partial page and the indexer's moving spare row. Completed
         // pages/rows strictly before the first rewritten token remain identical.
-        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
+        const size_t pooled_elem_bytes = st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / basalt::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * pooled_elem_bytes : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
         dst[i]->resize_for_overwrite(sizes[i]);   // every new byte is copied in below

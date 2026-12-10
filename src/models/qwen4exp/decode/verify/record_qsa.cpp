@@ -331,6 +331,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                 (int) ((std::max<int64_t>(s.idx_top_k, v_.cap_) + s.page_size - 1) / s.page_size) + 2;
             const int64_t avail_slots = std::max<int64_t>(max_blocks_per_row, st.n_slots - 256);
             const int sub_w = std::max(1, (int) (avail_slots / max_blocks_per_row));
+            const int waves = n > sub_w ? (n + sub_w - 1) / sub_w : 1;
+            if (waves > v_.qsa_subslices_) v_.qsa_subslices_ = waves;
             if (n > sub_w) {
                 stamp(l, 12);
                 for (int r0 = 0; r0 < n; r0 += sub_w) {

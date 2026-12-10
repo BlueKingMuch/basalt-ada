@@ -22,6 +22,7 @@
 #include <cooperative_groups.h>
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -313,10 +314,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     {
         const size_t row_stride = (size_t) a.h_v * S;
         if (a.state_bf16) {
-            const __nv_bfloat16* base16 =
-                reinterpret_cast<const __nv_bfloat16*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+            const __half* base16 =
+                reinterpret_cast<const __half*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) s[r] = __bfloat162float(base16[r * row_stride]);
+            for (int r = 0; r < RPG; ++r) s[r] = __half2float(base16[r * row_stride]);
         } else {
             const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -520,10 +521,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
     if (!SPLIT && !is_tree && a.state_out != nullptr) {   // every row kept: the commit's state and conv history, from registers
         const size_t row_stride = (size_t) a.h_v * S;
         if (a.state_bf16) {
-            __nv_bfloat16* ob16 =
-                reinterpret_cast<__nv_bfloat16*>(a.state_out) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+            __half* ob16 =
+                reinterpret_cast<__half*>(a.state_out) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) ob16[r * row_stride] = __float2bfloat16_rn(s[r]);
+            for (int r = 0; r < RPG; ++r) ob16[r * row_stride] = __float2half_rn(fminf(fmaxf(s[r], -65504.0f), 65504.0f));
         } else {
             float* ob = a.state_out + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -545,10 +546,10 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a_in, int T, int hea
         if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
             const size_t row_stride = (size_t) a.h_v * S;
             if (a.state_bf16) {
-                __nv_bfloat16* sb16 = reinterpret_cast<__nv_bfloat16*>(const_cast<float*>(a.state)) +
-                                      ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
+                __half* sb16 = reinterpret_cast<__half*>(const_cast<float*>(a.state)) +
+                               ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
-                for (int r = 0; r < RPG; ++r) sb16[r * row_stride] = __float2bfloat16_rn(s[r]);
+                for (int r = 0; r < RPG; ++r) sb16[r * row_stride] = __float2half_rn(fminf(fmaxf(s[r], -65504.0f), 65504.0f));
             } else {
                 float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + gh) * S + col;
 #pragma unroll
@@ -1000,11 +1001,11 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     {
         const size_t row_stride = (size_t) a0.h_v * S;
         if (a0.state_bf16) {
-            const __nv_bfloat16* base16 =
-                reinterpret_cast<const __nv_bfloat16*>(s_layer) +
+            const __half* base16 =
+                reinterpret_cast<const __half*>(s_layer) +
                 ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
 #pragma unroll
-            for (int i = 0; i < RPG; ++i) s[i] = __bfloat162float(base16[i * row_stride]);
+            for (int i = 0; i < RPG; ++i) s[i] = __half2float(base16[i * row_stride]);
         } else {
             const float* base = s_layer + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
 #pragma unroll
@@ -1082,11 +1083,11 @@ __global__ void __launch_bounds__(S, 4) rec_split_seg_kernel(const DecRecArgs a0
     if (a0.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
         const size_t row_stride = (size_t) a0.h_v * S;
         if (a0.state_bf16) {
-            __nv_bfloat16* sb16 =
-                reinterpret_cast<__nv_bfloat16*>(s_layer) +
+            __half* sb16 =
+                reinterpret_cast<__half*>(s_layer) +
                 ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
 #pragma unroll
-            for (int i = 0; i < RPG; ++i) sb16[i * row_stride] = __float2bfloat16_rn(s[i]);
+            for (int i = 0; i < RPG; ++i) sb16[i * row_stride] = __float2half_rn(fminf(fmaxf(s[i], -65504.0f), 65504.0f));
         } else {
             float* sb = s_layer + ((size_t) (rg * RPG) * a0.h_v + gh) * S + col;
 #pragma unroll
@@ -1388,7 +1389,7 @@ void gdn_ring_load(const GdnRingPlan* plan, float* ring_base, size_t layer_bytes
     const uint32_t vecs = (uint32_t) (layer_bytes >> 4);
     const uint64_t layer_off = (uint64_t) layer_idx * (uint64_t) layer_bytes;
     const uint64_t stage_off = (uint64_t) ring_stage * (uint64_t) layer_bytes;
-    gdn_ring_xfer_kernel<false><<<16, 256, 0, (cudaStream_t) stream>>>(
+    gdn_ring_xfer_kernel<false><<<32, 256, 0, (cudaStream_t) stream>>>(
         plan, reinterpret_cast<uint8_t*>(ring_base), vecs, (uint64_t) ring_slot_bytes, layer_off, stage_off);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { basalt::log::error("basalt", "gdn_ring_load: %s", cudaGetErrorString(e)); std::exit(1); }
@@ -1403,7 +1404,7 @@ void gdn_ring_store(const GdnRingPlan* plan, const float* ring_base, size_t laye
     const uint32_t vecs = (uint32_t) (layer_bytes >> 4);
     const uint64_t layer_off = (uint64_t) layer_idx * (uint64_t) layer_bytes;
     const uint64_t stage_off = (uint64_t) ring_stage * (uint64_t) layer_bytes;
-    gdn_ring_xfer_kernel<true><<<16, 256, 0, (cudaStream_t) stream>>>(
+    gdn_ring_xfer_kernel<true><<<32, 256, 0, (cudaStream_t) stream>>>(
         plan, const_cast<uint8_t*>(reinterpret_cast<const uint8_t*>(ring_base)), vecs, (uint64_t) ring_slot_bytes,
         layer_off, stage_off);
     const cudaError_t e = cudaGetLastError();

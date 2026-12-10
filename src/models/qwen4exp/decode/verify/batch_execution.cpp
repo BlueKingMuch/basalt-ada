@@ -80,9 +80,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566)
+    constexpr size_t kMaxCachedBatchGraphs = 12;
     const auto room_for = [&] {
         refresh_ar();
         if (!graph_room || (exec_bm_[bkey(R)] != nullptr && commit_bm_[R] != nullptr)) return true;
+        if (exec_bm_.size() >= kMaxCachedBatchGraphs && evict_batch_graph(R)) return true;
         if (graph_room(kBatchGraphBytes, err)) return true;
         err.clear();   // the cache cannot give more: a row count that has not run lately gives up its graphs instead
         return evict_batch_graph(R);

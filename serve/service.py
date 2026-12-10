@@ -110,7 +110,7 @@ def _kv_ssd_status(info: dict) -> dict | None:
 
 def _kv_stream_status(info: dict) -> dict | None:
     """KV-streaming residency telemetry parsed from the engine's INFO kv_stream_* facts, or None when inactive."""
-    if not info or not any(k.startswith("kv_stream_") for k in info):
+    if not info or (not any(k.startswith("kv_stream_") for k in info) and not info.get("kv_resident")):
         return None
 
     def _int(k: str) -> int:
@@ -127,13 +127,25 @@ def _kv_stream_status(info: dict) -> dict | None:
             hit_pct = float(info["kv_stream_hit_pct"])
         except (TypeError, ValueError):
             pass
-    return {
+    out = {
         "lookups": lookups,
         "misses": misses,
         "hit_pct": hit_pct,
         "calls": _int("kv_stream_calls"),
         "overflow": bool(_int("kv_stream_overflow")),
     }
+    if "gdn_tier2_slots" in info:
+        out["gdn_tier2_slots"] = _int("gdn_tier2_slots")
+    if "gdn_ring_mib" in info:
+        try:
+            out["gdn_ring_mib"] = float(info["gdn_ring_mib"])
+        except (TypeError, ValueError):
+            out["gdn_ring_mib"] = 0.0
+    if "df2_rings_active" in info:
+        out["df2_rings_active"] = _int("df2_rings_active")
+    if "qsa_subslices" in info:
+        out["qsa_subslices"] = _int("qsa_subslices")
+    return out
 
 
 # trailing effort turn (effort_end): sentences for the non-default efforts

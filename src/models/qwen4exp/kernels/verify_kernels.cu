@@ -12,6 +12,7 @@
 #include "basalt/core/draft_cum.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -224,9 +225,9 @@ __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state,
     float s[RPG];
     const size_t row_stride = (size_t) h_v * S;
     if (state_bf16) {
-        const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
+        const __half* base16 = reinterpret_cast<const __half*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = __bfloat162float(base16[r * row_stride]);
+        for (int r = 0; r < RPG; ++r) s[r] = __half2float(base16[r * row_stride]);
     } else {
         float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
@@ -249,9 +250,9 @@ __device__ __forceinline__ void gdn_step_commit_block(float* __restrict__ state,
         for (int r = 0; r < RPG; ++r) s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
     }
     if (state_bf16) {
-        __nv_bfloat16* base16 = reinterpret_cast<__nv_bfloat16*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
+        __half* base16 = reinterpret_cast<__half*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2bfloat16_rn(s[r]);
+        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2half_rn(fminf(fmaxf(s[r], -65504.0f), 65504.0f));
     } else {
         float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
@@ -541,10 +542,10 @@ __device__ __forceinline__ void seg_commit_state_load(const GdnCommitLayers& a, 
     const int col = cblk * 32 + threadIdx.x;
     const size_t row_stride = (size_t) a.h_v * S;
     if (a.state_bf16) {
-        const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(a.state + (size_t) l * a.state_stride) +
-                                      ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
+        const __half* base16 = reinterpret_cast<const __half*>(a.state + (size_t) l * a.state_stride) +
+                               ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = __bfloat162float(base16[r * row_stride]);
+        for (int r = 0; r < RPG; ++r) s[r] = __half2float(base16[r * row_stride]);
     } else {
         const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
 #pragma unroll
@@ -594,10 +595,10 @@ __device__ __forceinline__ void seg_commit_state_run(const GdnCommitLayers& a, i
     }
     const size_t row_stride = (size_t) a.h_v * S;
     if (a.state_bf16) {
-        __nv_bfloat16* base16 = reinterpret_cast<__nv_bfloat16*>(a.state + (size_t) l * a.state_stride) +
-                                ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+        __half* base16 = reinterpret_cast<__half*>(a.state + (size_t) l * a.state_stride) +
+                         ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2bfloat16_rn(s[r]);
+        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2half_rn(fminf(fmaxf(s[r], -65504.0f), 65504.0f));
     } else {
         float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
@@ -666,9 +667,9 @@ __device__ __forceinline__ void gdn_step_norm_body(float* __restrict__ state, co
     float s[RPG];
     const size_t row_stride = (size_t) h_v * S;
     if (state_bf16) {
-        const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
+        const __half* base16 = reinterpret_cast<const __half*>(state) + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) s[r] = __bfloat162float(base16[r * row_stride]);
+        for (int r = 0; r < RPG; ++r) s[r] = __half2float(base16[r * row_stride]);
     } else {
         float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
 #pragma unroll

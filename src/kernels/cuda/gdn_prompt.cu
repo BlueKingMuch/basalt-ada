@@ -10,6 +10,7 @@
 #include "basalt/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -398,12 +399,12 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
     const int col = warp * 8 + t * 2;
     float st[MT][4];   // S[key][value] tiles as MMA accumulators
     if (state_bf16) {
-        const __nv_bfloat16* st16 = reinterpret_cast<const __nv_bfloat16*>(state);
+        const __half* st16 = reinterpret_cast<const __half*>(state);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const int key = m * 16 + g, v = head * S + vstart + col;
-            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(st16 + key * rs + v));
-            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(st16 + (key + 8) * rs + v));
+            const float2 a = __half22float2(*reinterpret_cast<const __half2*>(st16 + key * rs + v));
+            const float2 b = __half22float2(*reinterpret_cast<const __half2*>(st16 + (key + 8) * rs + v));
             st[m][0] = a.x; st[m][1] = a.y; st[m][2] = b.x; st[m][3] = b.y;
         }
     } else {
@@ -487,12 +488,14 @@ __device__ __forceinline__ void consume(ChunkShared<In, DV>& sm, float* __restri
         if (lane == 0) mbar_arrive(&sm.empty[slot]);
     }
     if (state_bf16) {
-        __nv_bfloat16* st16 = reinterpret_cast<__nv_bfloat16*>(state);
+        __half* st16 = reinterpret_cast<__half*>(state);
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             const int key = m * 16 + g, v = head * S + vstart + col;
-            *reinterpret_cast<__nv_bfloat162*>(st16 + key * rs + v) = __floats2bfloat162_rn(st[m][0], st[m][1]);
-            *reinterpret_cast<__nv_bfloat162*>(st16 + (key + 8) * rs + v) = __floats2bfloat162_rn(st[m][2], st[m][3]);
+            *reinterpret_cast<__half2*>(st16 + key * rs + v) =
+                __floats2half2_rn(fminf(fmaxf(st[m][0], -65504.0f), 65504.0f), fminf(fmaxf(st[m][1], -65504.0f), 65504.0f));
+            *reinterpret_cast<__half2*>(st16 + (key + 8) * rs + v) =
+                __floats2half2_rn(fminf(fmaxf(st[m][2], -65504.0f), 65504.0f), fminf(fmaxf(st[m][3], -65504.0f), 65504.0f));
         }
     } else {
 #pragma unroll

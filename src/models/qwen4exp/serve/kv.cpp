@@ -44,6 +44,7 @@ int64_t QfnEngine::kv_ceiling() {
 
 // the server's copy of the ceiling, sent again whenever it moves
 void QfnEngine::kv_ceiling_note() {
+    cobatch_telemetry_note();
     const int64_t n = kv_ceiling();
     if (n < 0 || n == kv_ceiling_sent) return;
     kv_ceiling_sent = n;

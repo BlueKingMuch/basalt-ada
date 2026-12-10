@@ -6,6 +6,7 @@
 #include "basalt/kernels/gdn_window.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -92,10 +93,10 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
     asm volatile("cp.async.commit_group;" ::: "memory");
     const size_t row_stride = (size_t) a.h_v * S;
     if (a.state_bf16) {
-        const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(a.state + (size_t) l * a.state_stride) +
-                                      ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+        const __half* base16 = reinterpret_cast<const __half*>(a.state + (size_t) l * a.state_stride) +
+                               ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) p.s[r] = __bfloat162float(base16[r * row_stride]);
+        for (int r = 0; r < RPG; ++r) p.s[r] = __half2float(base16[r * row_stride]);
     } else {
         const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
@@ -129,10 +130,10 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     }
     const size_t row_stride = (size_t) a.h_v * S;
     if (a.state_bf16) {
-        __nv_bfloat16* base16 = reinterpret_cast<__nv_bfloat16*>(a.state + (size_t) l * a.state_stride) +
-                                ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+        __half* base16 = reinterpret_cast<__half*>(a.state + (size_t) l * a.state_stride) +
+                         ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2bfloat16_rn(p.s[r]);
+        for (int r = 0; r < RPG; ++r) base16[r * row_stride] = __float2half_rn(fminf(fmaxf(p.s[r], -65504.0f), 65504.0f));
     } else {
         float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll

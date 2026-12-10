@@ -180,8 +180,10 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
         cudaMemset(d_gring_, 0, sizeof(basalt::kernels::GdnRingPlan));
-        if (cudaStreamCreateWithFlags(&gdn_h2d_cs_, cudaStreamNonBlocking) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&gdn_d2h_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+        int p_lo = 0, p_hi = 0;
+        (void) cudaDeviceGetStreamPriorityRange(&p_lo, &p_hi);
+        if (cudaStreamCreateWithPriority(&gdn_h2d_cs_, cudaStreamNonBlocking, p_hi) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&gdn_d2h_cs_, cudaStreamNonBlocking, p_hi) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev_gdn_start_, cudaEventDisableTiming) != cudaSuccess) {
             err = "verify: GDN ring side streams/events failed";
             return false;

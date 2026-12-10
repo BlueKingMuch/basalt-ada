@@ -221,6 +221,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
         }
         regrow_due_ = true;
     }
+    cobatch_telemetry_note();
     // In kv_mode == 1 the Tier-1 CLOCK pool is shared across slots: when a slot is emptied, evict only this owner's
     // pages (never touching other active slots or shared counters) so its VRAM pages are free immediately.
     if (positions <= 0) {

@@ -186,6 +186,23 @@ void QfnEngine::at_exit() {
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 
+void QfnEngine::cobatch_telemetry_note() {
+    const int t2 = ver.gdn_tier2_slots();
+    const double ring_mib = (double) ver.gdn_ring_mapped_bytes() / 1048576.0;
+    const int ring10 = (int) std::llround(ring_mib * 10.0);
+    const int df2 = df_on ? dflash2.active_rings() : 0;
+    const int qsa = ver.qsa_subslices();
+    if (t2 == cobatch_t2_sent && ring10 == cobatch_ring10_sent && df2 == cobatch_df2_sent && qsa == cobatch_qsa_sent)
+        return;
+    cobatch_t2_sent = t2;
+    cobatch_ring10_sent = ring10;
+    cobatch_df2_sent = df2;
+    cobatch_qsa_sent = qsa;
+    std::printf("INFO gdn_tier2_slots=%d gdn_ring_mib=%.1f df2_rings_active=%d qsa_subslices=%d\n",
+                t2, ring_mib, df2, qsa);
+    std::fflush(stdout);
+}
+
 // what the server's Monitor tab shows (the server skips unknown lines until READY): the engine's own INFO words
 std::string QfnEngine::info_words() {
     size_t free_b = 0, total_b = 0;
@@ -196,14 +213,23 @@ std::string QfnEngine::info_words() {
     const int64_t slots_all = gpu_slots();
     int64_t mib_all = mib_primary;
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
-    char line[1200];
+    const int t2_slots = ver.gdn_tier2_slots();
+    const double ring_mib = (double) ver.gdn_ring_mapped_bytes() / 1048576.0;
+    const int df2_rings = df_on ? dflash2.active_rings() : 0;
+    const int qsa_slices = ver.qsa_subslices();
+    cobatch_t2_sent = t2_slots;
+    cobatch_ring10_sent = (int) std::llround(ring_mib * 10.0);
+    cobatch_df2_sent = df2_rings;
+    cobatch_qsa_sent = qsa_slices;
+    char line[1400];
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
                   "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
-                  "ram_experts_mib=%lld kv_host_mib=%lld ",
+                  "ram_experts_mib=%lld kv_host_mib=%lld "
+                  "gdn_tier2_slots=%d gdn_ring_mib=%.1f df2_rings_active=%d qsa_subslices=%d ",
                   o.kv.c_str(),
                   (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
                                    ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
@@ -219,7 +245,8 @@ std::string QfnEngine::info_words() {
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read
                   (long long) ((srcp == &src ? (src.complement_ready() ? src.resident_bytes() : 0)
                                              : basalt::kernels::cpu::expert_layout().total) >> 20),
-                  (long long) (basalt::core::qsa_kv_host_bytes() >> 20));
+                  (long long) (basalt::core::qsa_kv_host_bytes() >> 20),
+                  t2_slots, ring_mib, df2_rings, qsa_slices);
     return line;
 }
 

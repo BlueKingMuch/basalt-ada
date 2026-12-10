@@ -2006,6 +2006,9 @@ class ProcessEngine:
             m = meet[b]
             return m if 0 < m < size and (m >= SHARED_HEAD_MIN or is_cancelled(b)) else 0
 
+        t2 = int((self.info or {}).get("gdn_tier2_slots") or 0)
+        k_t1 = self.batch - t2 if 0 < t2 < self.batch else 0
+
         def best(pool: list[int]) -> int:
             top = max(pool, key=held_prefix)
             if held_prefix(top) > 0:
@@ -2013,7 +2016,7 @@ class ProcessEngine:
             head = max(pool, key=lambda b: (shared_head(b), is_cancelled(b), -self.slot_used[b]))
             if shared_head(head) > 0:
                 return head
-            return min(pool, key=lambda b: (self.slot_held[b] > 0, self.slot_used[b]))
+            return min(pool, key=lambda b: (self.slot_held[b] > 0, (b >= k_t1) if k_t1 > 0 else False, self.slot_used[b]))
 
         mine = [b for b in free if session is not None and self.slot_owner.get(b) == session]
         if mine:

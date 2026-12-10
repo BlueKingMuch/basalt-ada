@@ -29,6 +29,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         kv_keep_routed = false;
         last_window_end_ = Clock::time_point{};
         round_rb0_ = Clock::time_point{};
+        cobatch_telemetry_note();
         return true;
     }
     round_rb0_ = rb0;
@@ -53,6 +54,15 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",
                           (double) bt_slotwin / w, (double) bt_tokens / w, (double) bt_dr_off / w, (double) bt_dr_acc / w);
+        if (ver.has_gdn_tier2() || ver.qsa_subslices() > 1) {
+            basalt::log::info("basalt batch",
+                              "co-batch state: gdn_tier2_slots=%d gdn_ring_mib=%.1f df2_rings_active=%d qsa_subslices=%d "
+                              "expert_slots=%lld kv_host_mib=%.1f",
+                              ver.gdn_tier2_slots(), (double) ver.gdn_ring_mapped_bytes() / 1048576.0,
+                              df_on ? dflash2.active_rings() : 0, ver.qsa_subslices(),
+                              (long long) xcache.slots(), (double) basalt::core::qsa_kv_host_bytes() / 1048576.0);
+        }
+        cobatch_telemetry_note();
         bt_slotwin = bt_tokens = bt_dr_off = bt_dr_acc = 0;
         bt_windows = bt_rows = 0;
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;

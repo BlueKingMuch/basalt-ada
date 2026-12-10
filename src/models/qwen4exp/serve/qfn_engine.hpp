@@ -411,6 +411,11 @@ private:
     int64_t kv_moves{};
     std::chrono::steady_clock::time_point kv_mapped_at{};   // last session_kv_map timestamp (paged-driver telemetry settles after)
     int64_t kv_ceiling_sent = -1;   // the elastic KV's ceiling the server was last told (INFO elastic_kv_ceiling)
+    int cobatch_t2_sent = -1;
+    int cobatch_ring10_sent = -1;
+    int cobatch_df2_sent = -1;
+    int cobatch_qsa_sent = -1;
+    void cobatch_telemetry_note();
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
     bool kv_keep_routed{};   // an admission while slots decode: a shrink keeps their routed experts

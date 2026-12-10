@@ -502,10 +502,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         if (p.segs != nullptr) {
             const size_t row_stride = (size_t) a.h_v * S;
             if (a.state_bf16) {
-                const __nv_bfloat16* base16 =
-                    reinterpret_cast<const __nv_bfloat16*>(st0) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+                const __half* base16 =
+                    reinterpret_cast<const __half*>(st0) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-                for (int r = 0; r < RPG; ++r) sreg[r] = __bfloat162float(__ldg(&base16[r * row_stride]));
+                for (int r = 0; r < RPG; ++r) sreg[r] = __half2float(__ldg(&base16[r * row_stride]));
             } else {
                 const float* base = st0 + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
@@ -514,9 +514,9 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         } else
 #endif
         if (a.state_bf16) {
-            const __nv_bfloat16* stile16 = reinterpret_cast<const __nv_bfloat16*>(sm);
+            const __half* stile16 = reinterpret_cast<const __half*>(sm);
 #pragma unroll
-            for (int r = 0; r < RPG; ++r) sreg[r] = __bfloat162float(stile16[(rg * RPG + r) * S + col]);
+            for (int r = 0; r < RPG; ++r) sreg[r] = __half2float(stile16[(rg * RPG + r) * S + col]);
         } else {
             const float* stile = reinterpret_cast<const float*>(sm);
 #pragma unroll
@@ -543,10 +543,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
             if (p.segs != nullptr && t > 0 && P.seg_r0[t] == t) {
                 const size_t row_stride = (size_t) a.h_v * S;
                 if (a.state_bf16) {
-                    const __nv_bfloat16* base16 = reinterpret_cast<const __nv_bfloat16*>(global_ptr(P.seg_st[t])) +
-                                                  ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+                    const __half* base16 = reinterpret_cast<const __half*>(global_ptr(P.seg_st[t])) +
+                                           ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-                    for (int r = 0; r < RPG; ++r) sreg[r] = __bfloat162float(__ldg(&base16[r * row_stride]));
+                    for (int r = 0; r < RPG; ++r) sreg[r] = __half2float(__ldg(&base16[r * row_stride]));
                 } else {
                     const float* base = global_ptr(P.seg_st[t]) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
@@ -575,10 +575,10 @@ __global__ void __launch_bounds__(CT, 1) k_mid(const __grid_constant__ MP p) {
         }
         if (p.in_place != 0 && T == 1 && p.segs == nullptr) {   // a one-row window keeps its row: the state after it, where it was read
             if (a.state_bf16) {
-                __nv_bfloat16* sb16 = reinterpret_cast<__nv_bfloat16*>(const_cast<float*>(a.state)) +
-                                      ((size_t) (rg * RPG) * a.h_v + head) * S + col;
+                __half* sb16 = reinterpret_cast<__half*>(const_cast<float*>(a.state)) +
+                               ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
-                for (int r = 0; r < RPG; ++r) sb16[r * (size_t) a.h_v * S] = __float2bfloat16_rn(sreg[r]);
+                for (int r = 0; r < RPG; ++r) sb16[r * (size_t) a.h_v * S] = __float2half_rn(fminf(fmaxf(sreg[r], -65504.0f), 65504.0f));
             } else {
                 float* sb = const_cast<float*>(a.state) + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
 #pragma unroll
@@ -1019,7 +1019,7 @@ void MID_FN(mid_chain)(const MidChainArgs& a, void* stream) {
     p.rflag = a.rec_flags ? 1 : 0;
     if (d.major >= 9 && a.segs == nullptr) {
         CUtensorMap stm_map;
-        const CUtensorMapDataType ty = a.rec.state_bf16 ? CU_TENSOR_MAP_DATA_TYPE_BFLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
+        const CUtensorMapDataType ty = a.rec.state_bf16 ? CU_TENSOR_MAP_DATA_TYPE_FLOAT16 : CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
         const uint64_t row_b = (uint64_t) R_HV * S * (a.rec.state_bf16 ? 2 : 4);
         if (!tmap_2d(&stm_map, a.rec.state, ty, (uint64_t) R_HV * S, S, row_b, S, S)) {
             basalt::log::error("basalt", "mid_chain: the state's tensor map failed");

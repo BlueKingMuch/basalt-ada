@@ -46,6 +46,8 @@ void gdn_set_state_bf16(int mode) { g_gdn_bf16_override = mode < 0 ? -1 : (mode 
 
 bool gdn_state_bf16_enabled() {
     if (g_gdn_bf16_override >= 0) return g_gdn_bf16_override != 0;
+    const int64_t fp16_flag = basalt::core::exp_flag("gdn_fp16", -1);
+    if (fp16_flag >= 0) return fp16_flag != 0;
     const int64_t flag = basalt::core::exp_flag("gdn_bf16", -1);
     if (flag >= 0) return flag != 0;
     return false;

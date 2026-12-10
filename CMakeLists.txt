@@ -1941,6 +1941,10 @@ add_executable(kv_stream_parity tests/models/qwen4exp/kernels/kv_stream_parity.c
 target_include_directories(kv_stream_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(kv_stream_parity PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
 basalt_gpu_test(NAME kv_stream_parity COMMAND kv_stream_parity)
+add_executable(kv_stream_resolve_test tests/models/qwen4exp/kv_stream_resolve_test.cu)
+target_include_directories(kv_stream_resolve_test PRIVATE ${_gpu_include_directories})
+target_link_libraries(kv_stream_resolve_test PRIVATE model_qwen4exp_kernels ${_gpu_runtime_target})
+basalt_gpu_test(NAME kv_stream_resolve_test COMMAND kv_stream_resolve_test)
 
 # the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
 add_executable(kv_hybrid_parity tests/models/qwen4exp/kernels/kv_hybrid_parity.cpp)

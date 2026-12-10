@@ -245,7 +245,7 @@ int resident_plan(Context& context) {
         in.floor_bytes = in.ram_available - basalt::core::ram_tier_room(
             in.ram_available,
             std::max(o.resident_headroom, basalt::core::plan_reserve(basalt::platform::ram_reserve())) +
-                basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()),
+                basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()) + o.kv_host_reserve,
             o.resident_pin);
         bp::AutoGiven& gv = in.given;
         if (!(in.peer && in.serve) || o.peer_exclusive_given) {   // not applicable, or given

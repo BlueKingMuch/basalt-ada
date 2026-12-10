@@ -59,7 +59,7 @@ struct KvStreamMap {
     int32_t* slot_block = nullptr;          ///< (n_slots,) shared: physical slot -> logical block, or -1
     int32_t* slot_owner = nullptr;          ///< (n_slots,) shared: physical slot -> owner_id, or -1 (null: single-owner)
     int32_t* slot_stamp = nullptr;          ///< (n_slots,) shared: the resolve epoch that last used the slot
-    int32_t* slot_ref = nullptr;            ///< (n_slots,) shared: clock reference bit
+    int32_t* slot_ref = nullptr;            ///< null for the elastic pool, which packs the reference bit into slot_owner
     int32_t* ctl = nullptr;                 ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
     int32_t* miss_block = nullptr;          ///< (n_slots,) shared: missed logical block
     int32_t* miss_slot = nullptr;           ///< (n_slots,) shared: assigned physical slot
@@ -69,6 +69,7 @@ struct KvStreamMap {
     int64_t n_slots = 0;
     int32_t owner_id = 0;                   ///< this owner's index in [0, max_owners)
     int32_t max_owners = 0;                 ///< entries in owner_page_tables (0: single-owner)
+    int32_t miss_capacity = 0;              ///< miss list capacity (0: n_slots)
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] active slots (0: full capacity)
@@ -78,8 +79,9 @@ inline int64_t kv_stream_row_pages(const QsaShapes& s, int64_t cap) {
     return (cap + s.page_size - 1) / s.page_size + 2;
 }
 
-inline uint64_t kv_stream_map_bytes(int64_t n_slots) {
-    return (uint64_t) n_slots * 4 * 7 + kKvCtlInts * 4 + (uint64_t) kKvStreamMaxOwners * sizeof(int32_t*);
+inline uint64_t kv_stream_map_bytes(int64_t n_slots, int64_t miss_capacity = 0) {
+    const uint64_t words = miss_capacity > 0 ? 3 * n_slots + 3 * miss_capacity : 7 * n_slots;
+    return words * sizeof(int32_t) + kKvCtlInts * 4 + (uint64_t) kKvStreamMaxOwners * sizeof(int32_t*);
 }
 
 /// Full pool reset (initial pool setup or standalone single-owner map): page table all -1, all slots free, counters zero.

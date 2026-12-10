@@ -5,6 +5,7 @@
 #include "models/qwen4exp/serve/resource_planner.hpp"
 
 #include <cmath>
+#include <numeric>
 #include <cstdio>
 #include <random>
 #include <vector>
@@ -22,6 +23,24 @@ int main() {
         equilibrium_pcie_fraction(20, 2, 3, 45) != 0 ||
         !gdn_promotion_pays(4, 1, 24, 9) || gdn_promotion_pays(4, 3, 1, 9) ||
         !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
+
+    const auto fast_bus = decode_quantum(32, 16, 512, 64.0, 40.0, 100.0);
+    const auto slow_bus = decode_quantum(64, 16, 768, 900.0, 40.0, 260.0);
+    if (fast_bus.windows != 0 || slow_bus.windows <= 1 || slow_bus.quantum_tps <= slow_bus.ring_tps) return 1;
+
+    std::vector<int> active(24), waiting, running;
+    std::iota(active.begin(), active.end(), 0);
+    quantum_refresh(active, waiting, running);
+    int visits[24]{};
+    for (int round = 0; round < 4; ++round) {
+        quantum_rotate(7, waiting, running);
+        for (int slot : running) ++visits[slot];
+    }
+    for (int count : visits) if (count < 1 || count > 2) return 1;
+    active = {4};
+    quantum_refresh(active, waiting, running);
+    quantum_rotate(1, waiting, running);
+    if (running != active || !waiting.empty()) return 1;
 
     if (!vmm::supported() || !kv_host_arena_supported()) return 77;
     const auto baseline = kv_host_pinned_bytes();

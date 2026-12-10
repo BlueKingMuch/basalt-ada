@@ -136,12 +136,27 @@ __device__ __forceinline__ int block_scan_bool(bool cand, int* warp_sums, int& t
 // One owner's solo resolve by the whole block (RT threads): resolve_kernel's body.
 // When backed by a shared multi-owner pool (`m.slot_owner != nullptr && m.owner_page_tables != nullptr`),
 // evicting a physical slot owned by another slot updates `owner_page_tables[old_owner][old_block] = -1`.
+// The elastic map stores the clock reference alongside the owner. Free slots still use -1.
+constexpr int kClockRef = 1 << 8;
+static_assert(kKvStreamMaxOwners <= kClockRef);
+__device__ __forceinline__ int clock_owner(int value) { return value < 0 ? value : value & ~kClockRef; }
+
+__device__ __forceinline__ bool clock_referenced(const int32_t* ref, const int32_t* owner, int slot) {
+    return ref != nullptr ? ref[slot] != 0 : (owner[slot] & kClockRef) != 0;
+}
+
+__device__ __forceinline__ void clock_reference(int32_t* ref, int32_t* owner, int slot, bool recent) {
+    if (ref != nullptr) ref[slot] = (int) recent;
+    else if (owner[slot] >= 0) owner[slot] = (owner[slot] & ~kClockRef) | (recent ? kClockRef : 0);
+}
+
 __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ ids,
                                               const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
                                               int sink_blocks, int recent_blocks) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int n = m.ctl[10] > 0 ? m.ctl[10] : (int) m.n_slots;
+    const int limit = m.miss_capacity > 0 && m.miss_capacity < n ? m.miss_capacity : n;
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
@@ -160,10 +175,10 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
             const int sl = m.page_table[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
+                clock_reference(m.slot_ref, m.slot_owner, sl, true);
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 const int idx = atomicAdd(&s_nmiss, 1);
-                if (idx < n) m.miss_block[idx] = b;
+                if (idx < limit) m.miss_block[idx] = b;
                 else m.page_table[b] = -1;
             }
         }
@@ -176,7 +191,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
     //    [0, sink_blocks) or Recent [total_blocks - recent_blocks, total_blocks) are shielded from eviction unless
     //    unpinned victims are completely exhausted (fallback pass prevents overflow).
     const int raw_need = s_nmiss;
-    const int need = raw_need < n ? raw_need : n;
+    const int need = raw_need < limit ? raw_need : limit;
     const int n_kv = n_q > 0 ? steps[(n_q - 1) * kStepCount + kStepNKv] : 0;
     const int total_blocks = n_kv > 0 ? (int) (((uint32_t) n_kv + u_ps - 1u) / u_ps) : 0;
     const bool pin_active = (sink_blocks > 0 || recent_blocks > 0) && (sink_blocks + recent_blocks <= (n >> 2));
@@ -193,10 +208,10 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
         const bool mine = m.slot_stamp[j] == epoch;
         const int blk = m.slot_block[j];
         const bool enforce_pin = pin_active && (scanned < 3 * n);
-        const bool owner_pin = !shared_pool || m.slot_owner[j] == m.owner_id;
+        const bool owner_pin = !shared_pool || clock_owner(m.slot_owner[j]) == m.owner_id;
         const bool pinned = enforce_pin && owner_pin && blk >= 0 &&
                             (blk < pin_sink || (blk >= pin_recent_lo && blk < total_blocks));
-        const bool cand = active && !mine && !pinned && (blk < 0 || m.slot_ref[j] == 0);
+        const bool cand = active && !mine && !pinned && (blk < 0 || !clock_referenced(m.slot_ref, m.slot_owner, (int) j));
         int total = 0;
         const int rank = block_scan_bool(cand, warp_sums, total);
         const int want = need - got;
@@ -209,7 +224,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
             m.miss_slot[got + rank] = (int) j;
             m.slot_stamp[j] = epoch;   // taken: a sweep that wraps around must not take it twice
         } else if ((int) threadIdx.x < cut && !mine && !pinned) {
-            m.slot_ref[j] = 0;
+            clock_reference(m.slot_ref, m.slot_owner, (int) j, false);
         }
         got += total < want ? total : want;
         uint32_t nh = (uint32_t) hand + (uint32_t) cut;
@@ -226,7 +241,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
         const int old = m.slot_block[sl];
         if (old >= 0) {
             if (shared_pool) {
-                const int old_ow = m.slot_owner[sl];
+                const int old_ow = clock_owner(m.slot_owner[sl]);
                 if (old_ow >= 0 && old_ow < m.max_owners) {
                     int32_t* old_pt = global_ptr(m.owner_page_tables[old_ow]);
                     if (old_pt != nullptr) old_pt[old] = -1;
@@ -238,7 +253,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
         m.slot_block[sl] = b;
         if (shared_pool) m.slot_owner[sl] = m.owner_id;
         m.slot_stamp[sl] = epoch;
-        m.slot_ref[sl] = 1;
+        clock_reference(m.slot_ref, m.slot_owner, sl, true);
         m.page_table[b] = sl;
     }
     if (threadIdx.x == 0) {
@@ -345,6 +360,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     const int n = ctl[10] > 0 ? ctl[10] : (int) s_map.n_slots;
     const int max_owners = s_map.max_owners;
     const bool shared_pool = slot_owner != nullptr && owner_pts != nullptr && max_owners > 0;
+    const int limit = s_map.miss_capacity > 0 && s_map.miss_capacity < n ? s_map.miss_capacity : n;
     const int epoch = ctl[0] + 1;
 
     // 1. Walk all active streamed segments together: hits stamp this shared epoch; misses are claimed atomically.
@@ -369,10 +385,10 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
                 const int sl = pt[b];
                 if (sl >= 0) {
                     slot_stamp[sl] = epoch;
-                    slot_ref[sl] = 1;
+                    clock_reference(slot_ref, slot_owner, sl, true);
                 } else if (sl == -1 && atomicCAS(&pt[b], -1, -2) == -1) {
                     const int idx = atomicAdd(&s_nmiss, 1);
-                    if (idx < n) {
+                    if (idx < limit) {
                         miss_block[idx] = b;
                         if (miss_owner != nullptr) miss_owner[idx] = sg.slot;
                     } else {
@@ -387,7 +403,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
 
     // 2. Single shared CLOCK victim sweep across all misses of this window.
     const int raw_need = s_nmiss;
-    const int need = raw_need < n ? raw_need : n;
+    const int need = raw_need < limit ? raw_need : limit;
     const int active_k = s_active_owners > 0 ? s_active_owners : 1;
     int eff_sink = 0, eff_recent = 0;
     if ((sink_blocks > 0 || recent_blocks > 0) && active_k * (sink_blocks + recent_blocks) <= (n >> 2)) {
@@ -410,7 +426,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
         const int blk = slot_block[j];
         bool pinned = false;
         if (pin_active && scanned < 3 * n && blk >= 0) {
-            const int ow = shared_pool ? slot_owner[j] : s_map.owner_id;
+            const int ow = shared_pool ? clock_owner(slot_owner[j]) : s_map.owner_id;
             if (ow >= 0 && ow < kKvStreamMaxOwners) {
                 const int tb = s_owner_total_blocks[ow];
                 if (tb >= 0) {
@@ -419,7 +435,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
                 }
             }
         }
-        const bool cand = active && !mine && !pinned && (blk < 0 || slot_ref[j] == 0);
+        const bool cand = active && !mine && !pinned && (blk < 0 || !clock_referenced(slot_ref, slot_owner, (int) j));
         int total = 0;
         const int rank = block_scan_bool(cand, warp_sums, total);
         const int want = need - got;
@@ -432,7 +448,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
             miss_slot[got + rank] = (int) j;
             slot_stamp[j] = epoch;
         } else if ((int) threadIdx.x < cut && !mine && !pinned) {
-            slot_ref[j] = 0;
+            clock_reference(slot_ref, slot_owner, (int) j, false);
         }
         got += total < want ? total : want;
         uint32_t nh = (uint32_t) hand + (uint32_t) cut;
@@ -453,7 +469,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
         const int old_blk = slot_block[sl];
         if (old_blk >= 0) {
             if (shared_pool) {
-                const int old_ow = slot_owner[sl];
+                const int old_ow = clock_owner(slot_owner[sl]);
                 if (old_ow >= 0 && old_ow < max_owners) {
                     int32_t* const old_pt = global_ptr(owner_pts[old_ow]);
                     if (old_pt != nullptr) old_pt[old_blk] = -1;
@@ -465,7 +481,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
         slot_block[sl] = b;
         if (shared_pool) slot_owner[sl] = dst_entry.map.owner_id;
         slot_stamp[sl] = epoch;
-        slot_ref[sl] = 1;
+        clock_reference(slot_ref, slot_owner, sl, true);
         new_pt[b] = sl;
     }
     if (threadIdx.x == 0) {
@@ -554,7 +570,7 @@ __global__ void reset_all_kernel(KvStreamMap m) {
         m.slot_block[i] = -1;
         if (m.slot_owner != nullptr) m.slot_owner[i] = -1;
         m.slot_stamp[i] = -1;
-        m.slot_ref[i] = 0;
+        if (m.slot_ref != nullptr) m.slot_ref[i] = 0;
     }
     if (i0 < (uint32_t) kKvCtlInts) m.ctl[i0] = 0;
 }
@@ -568,11 +584,11 @@ __global__ void reset_owner_kernel(KvStreamMap m) {
         for (uint32_t i = i0; i < n_blocks; i += st) m.page_table[i] = -1;
     const int32_t ow = m.owner_id;
     for (uint32_t i = i0; i < n_slots; i += st) {
-        if (m.slot_owner[i] == ow) {
+        if (clock_owner(m.slot_owner[i]) == ow) {
             m.slot_owner[i] = -1;
             m.slot_block[i] = -1;
             m.slot_stamp[i] = -1;
-            m.slot_ref[i] = 0;
+            if (m.slot_ref != nullptr) m.slot_ref[i] = 0;
         }
     }
 }
@@ -585,7 +601,7 @@ __global__ void shrink_pool_kernel(KvStreamMap m, int32_t slots) {
             if (m.slot_owner == nullptr) {
                 m.page_table[block] = -1;
             } else {
-                const int owner = m.slot_owner[i];
+                const int owner = clock_owner(m.slot_owner[i]);
                 if (owner >= 0 && owner < m.max_owners) {
                     int32_t* table = m.owner_page_tables[owner];
                     if (table != nullptr) table[block] = -1;

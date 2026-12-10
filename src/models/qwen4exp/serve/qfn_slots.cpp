@@ -194,6 +194,10 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 }
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
+    if (positions <= 0) {
+        std::erase(quantum_fifo_, b);
+        std::erase(quantum_group_, b);
+    }
     if (positions <= 0) nvme_clean_clear(b);
     else nvme_clean_invalidate_from(b, positions);
     std::string e;
@@ -240,6 +244,14 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
                 }
             }
             if (any) (void) cudaStreamSynchronize(cs);
+        }
+        // The driver can stop issuing rounds as soon as the last slot leaves.
+        if (drive.d.live_pcie_fraction >= 0.0 && !bslot_ss.empty() &&
+            std::none_of(bslot_ss[0].begin(), bslot_ss[0].end(),
+                         [](const auto& slot) { return basalt::core::session_kv_cells(*slot) > 0; })) {
+            if (kv_drain(e) && plan_clock(0, 0.0, true, e) && cache_regrow(e)) regrow_due_ = false;
+            else basalt::log::warn("basalt resource", "idle cache refill: %s", e.c_str());
+            planner_telemetry_note();
         }
     }
 }

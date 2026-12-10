@@ -1,5 +1,6 @@
 // src/models/qwen4exp/serve/qfn_commands.cpp - the protocol commands that reach Flash-Next's tiers.
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/program/qwen_forms.hpp"
 #include "models/qwen4exp/adapter.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -186,7 +187,28 @@ void QfnEngine::at_exit() {
     save_profile("exit");   // QUIT, or the server closed stdin
 }
 
+void QfnEngine::planner_telemetry_note() {
+    if (drive.d.live_pcie_fraction < 0.0 || bslot_ss.empty()) return;
+    int tier1 = 0;
+    for (const auto& slot : bslot_ss[0])
+        if (!slot->gdn_tier2 && basalt::core::session_kv_cells(*slot) > 0) ++tier1;
+    const auto* arena = ss.qsa_states[ss.qsa_primary()].clock_arena;
+    const int pages = arena != nullptr ? (int) arena->cells() : 0;
+    const int pcie = drive.d.pcie_num;
+    if (tier1 == planner_tier1_sent && pages == planner_qsa_sent && pcie == planner_pcie_sent &&
+        quantum_size_ == planner_quantum_sent) return;
+    planner_tier1_sent = tier1;
+    planner_qsa_sent = pages;
+    planner_pcie_sent = pcie;
+    planner_quantum_sent = quantum_size_;
+    std::printf("INFO planner_gdn_tier1=%d planner_qsa_pages=%d planner_pcie_fraction=%.6f planner_quantum=%d "
+                "planner_mode=%s\n", tier1, pages, drive.d.live_pcie_fraction, quantum_size_,
+                quantum_width_ > 0 ? "quantum" : "ring");
+    std::fflush(stdout);
+}
+
 void QfnEngine::cobatch_telemetry_note() {
+    planner_telemetry_note();
     const int t2 = ver.gdn_tier2_slots();
     const double ring_mib = (double) ver.gdn_ring_mapped_bytes() / 1048576.0;
     const int ring10 = (int) std::llround(ring_mib * 10.0);

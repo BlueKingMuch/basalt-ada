@@ -25,6 +25,8 @@ void sort_small(int* v, int n, Less less) {
 }  // namespace
 
 void QfnSession::reset() {
+    std::erase(e_.quantum_fifo_, b_);
+    std::erase(e_.quantum_group_, b_);
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
     acc_ = 0.6;
     since_draft_ = 0;
@@ -225,7 +227,7 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     sort_small(ord, count, [&](int x1, int x2) {
         return ss[x1]->acc_ + 0.05 * (double) ss[x1]->since_draft_ > ss[x2]->acc_ + 0.05 * (double) ss[x2]->since_draft_;
     });
-    const int nfull = std::min(count, MR - count);
+    const int nfull = rt.live_draft_ ? std::min(count, MR - count) : 0;
     if (rt.df_on) {   // the block drafter: each slot's kept rows join its context, then a block from its anchor
         const cudaStream_t st = rt.ver.stream();
         // every drafting slot's block in one call of the drafter (its passes)
@@ -382,7 +384,7 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
-    if (!e_.solo() && e_.slot_state(b_).gdn_tier2) return 1;
+    if (!e_.solo() && (!e_.live_draft_ || e_.slot_state(b_).gdn_tier2)) return 1;
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
     if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
     int T = 1;

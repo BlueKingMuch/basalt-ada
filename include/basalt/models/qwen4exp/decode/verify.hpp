@@ -727,6 +727,7 @@ private:
     /// Batch windows' staged copies timed on the GPU (two stamps a layer, written around the copy when it runs inline) and the link rate they imply.
     unsigned long long* link_st_ = nullptr;
     double link_gbps_ = 18.0;
+    bool time_device_stage_ = false;
     static std::vector<int32_t> staged_table(int64_t blob, int stage_slots, double link_gbps);
     std::vector<int32_t> build_staged_tables(int stage_slots, double link_gbps, int* min_m_out = nullptr) const;
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps

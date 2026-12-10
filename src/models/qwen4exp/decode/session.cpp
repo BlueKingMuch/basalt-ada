@@ -7,6 +7,7 @@
 #include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
 #include <algorithm>
 #include <chrono>
+#include <memory>
 
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/kernels/elementwise.hpp"
@@ -60,7 +61,8 @@ static uint64_t ple_hist_bytes() {
     return (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim() * sizeof(float);
 }
 
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi,
+                       bool elastic_gdn) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
@@ -71,7 +73,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     const bool bf16 = gdn_state_bf16_enabled();
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
-    n += align_up((uint64_t) gdn_n * gdn_rec_bytes(g, bf16), SESSION_STATE_ALIGN);
+    if (!elastic_gdn) n += align_up((uint64_t) gdn_n * gdn_rec_bytes(g, bf16), SESSION_STATE_ALIGN);
     n += align_up((uint64_t) gdn_n * gdn_conv_bytes(g), SESSION_STATE_ALIGN);
     // One QSA state carries the RoPE table; the others borrow it.
     if (g.n_qsa_layers() > 0)
@@ -84,7 +86,7 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo, int64_t layer_hi) {
+                      int64_t layer_lo, int64_t layer_hi, bool elastic_gdn) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
     uint8_t* p = (uint8_t*) base;
@@ -110,7 +112,15 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     s.gdn_bf16 = bf16;
     s.gdn_tier2 = false;
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
-    s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_rec_bytes(g, bf16));
+    if (elastic_gdn) {
+        std::string err;
+        if (!slot_gdn_reserve(s, g, true, err)) {
+            basalt::log::error("basalt generate", "GDN Tier-1 reservation: %s", err.c_str());
+            return 0;
+        }
+    } else {
+        s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_rec_bytes(g, bf16));
+    }
     s.gdn_conv = (float*) take((uint64_t) s.gdn_alloc * gdn_conv_bytes(g));
 
     // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
@@ -240,6 +250,22 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     return used;
 }
 
+bool slot_gdn_reserve(SessionState& s, const ModelGeometry& g, bool device_home, std::string& err) {
+    auto device = std::make_unique<KvArena>();
+    const uint64_t layer_bytes = gdn_rec_bytes(g, s.gdn_bf16);
+    if (!device->open({layer_bytes}, s.gdn_alloc, 1, err)) return false;
+    if (device_home) {
+        auto host = std::make_unique<KvHostArena>();
+        if (!host->open({layer_bytes}, s.gdn_alloc, 1, 0, err, s.gdn_alloc) || !device->map(s.gdn_alloc, err))
+            return false;
+        s.gdn_host_arena = host.release();
+        s.gdn_state = reinterpret_cast<float*>(device->array(0));
+    }
+    s.gdn_device_home = device_home;
+    s.gdn_device_arena = device.release();
+    return true;
+}
+
 bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err) {
     if (s.gdn_tier2 == tier2) return true;
     auto& host = *s.gdn_host_arena;
@@ -318,6 +344,7 @@ int64_t session_kv_cells(const SessionState& s) {
         if (st.host_arena != nullptr) c = c < 0 ? st.host_arena->cells() : std::min(c, st.host_arena->cells());
     }
     for (const KvArena* a : s.kv_extra) c = c < 0 ? a->cells() : std::min(c, a->cells());
+    if (c >= 0 && s.gdn_device_arena != nullptr && !s.gdn_tier2 && s.gdn_device_arena->mapped_bytes() == 0) c = 0;
     if (c >= 0 && s.gdn_tier2 && s.gdn_host_arena != nullptr && s.gdn_host_arena->mapped_bytes() == 0) c = 0;
     return c;
 }
@@ -327,6 +354,8 @@ uint64_t session_kv_grow_bytes(const SessionState& s, int64_t cells) {
     for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->grow_bytes(cells);
     for (const KvArena* a : s.kv_extra) b += a->grow_bytes(cells);
+    if (s.gdn_device_arena != nullptr && !s.gdn_tier2 && cells > 0)
+        b += s.gdn_device_arena->grow_bytes(s.gdn_device_arena->max_cells());
     return b;
 }
 
@@ -336,7 +365,7 @@ uint64_t session_kv_bytes_for(const SessionState& s, int64_t cells) {
         if (const KvArena* a = s.qsa_states[s.qsa_ord0 + j].kv_arena) b += a->bytes_for(cells);
     for (const KvArena* a : s.kv_extra) b += a->bytes_for(cells);
     if (s.gdn_device_arena != nullptr && !s.gdn_tier2 && cells > 0)
-        b += s.gdn_device_arena->mapped_bytes();
+        b += s.gdn_device_arena->bytes_for(s.gdn_device_arena->max_cells());
     return b;
 }
 
@@ -382,6 +411,8 @@ bool session_kv_map(SessionState& s, int64_t cells, std::string& err) {
     }
     if (s.gdn_tier2 && s.gdn_host_arena != nullptr && cells > 0)
         if (!s.gdn_host_arena->map(s.gdn_host_arena->max_cells(), err)) return false;
+    if (s.gdn_device_arena != nullptr && !s.gdn_tier2 && cells > 0)
+        if (!s.gdn_device_arena->map(s.gdn_device_arena->max_cells(), err)) return false;
     for (KvArena* a : s.kv_extra)
         if (!a->map(cells, err)) return false;
     return true;
@@ -398,8 +429,9 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
         if (s.gdn_host_arena != nullptr && !s.gdn_host_arena->unmap(0, err)) return false;
         if (s.gdn_device_arena != nullptr) {
             if (!s.gdn_device_arena->unmap(0, err)) return false;
-            s.gdn_tier2 = true;
-            s.gdn_state = reinterpret_cast<float*>(s.gdn_host_arena->array(0));
+            s.gdn_tier2 = !s.gdn_device_home;
+            auto* next = s.gdn_tier2 ? s.gdn_host_arena->array(0) : s.gdn_device_arena->array(0);
+            s.gdn_state = reinterpret_cast<float*>(next);
         }
     }
     for (KvArena* a : s.kv_extra)

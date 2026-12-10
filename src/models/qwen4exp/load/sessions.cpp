@@ -222,15 +222,19 @@ int sessions(Context& context) {
         auto shape = basalt::kernels::qsa_real_shapes();
         shape.n_head_kv = g.n_head_kv;
         shape.head_dim = g.head_dim;
-        const auto fmt = o.kv == "k8v5" ? basalt::kernels::kKvK8V5 : basalt::kernels::kKvInt8;
+        const auto fmt = o.kv == "k8v5" ? basalt::kernels::kKvK8V5
+                       : o.kv == "int8" ? basalt::kernels::kKvInt8 : basalt::kernels::kKvF16;
         const uint64_t pages = (o.max_context + shape.page_size - 1) / shape.page_size;
         const uint64_t host_kv = pages * g.n_qsa_layers() * basalt::kernels::kv_block_bytes(shape, fmt);
         const uint64_t reserve = basalt::platform::ram_reserve();
         const uint64_t ram = basalt::platform::available_memory();
         o.kv_resident_auto = kv_floor > 0 && g.n_qsa_layers() > 0 && g.n_gdn_layers() > 0 &&
-                             (o.kv == "int8" || o.kv == "k8v5") && basalt::core::vmm::supported() &&
+                             (o.kv == "fp16" || o.kv == "int8" || o.kv == "k8v5") && basalt::core::vmm::supported() &&
                              basalt::core::kv_host_arena_supported(0) && ram > reserve && ram - reserve >= host_kv;
+        o.kv_host_reserve = o.kv_resident_auto ? host_kv : 0;
     }
+    if (o.pcie_frac < 0.0)
+        o.pcie_frac = o.kv_resident_auto ? 0.0 : pcie_frac_for_gbps(*context.main_link_gbps, 0.55);
     basalt::core::qsa_set_kv_resident(o.kv_resident, o.kv_resident_auto);
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
@@ -245,12 +249,14 @@ int sessions(Context& context) {
     {
         const basalt::core::OnDevice on0(0);
         const int64_t hi0 = multi_gpu ? split_at[0] : -1;
-        if (cudaMalloc(&sbuf, basalt::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
+        const bool elastic_gdn = o.kv_resident_auto && o.batch > 1;
+        const auto bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0, elastic_gdn);
+        if (cudaMalloc(&sbuf, bytes) != cudaSuccess) {
             basalt::log::error("basalt generate", "session state allocation failed");
             return 1;
         }
-        solo_kv_bytes = basalt::core::session_bytes(g, o.max_context, K, 0, hi0);
-        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        solo_kv_bytes = bytes;
+        if (basalt::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0, elastic_gdn) == 0) {
             basalt::log::error("basalt generate", "session_init failed");
             return 1;
         }
@@ -408,14 +414,11 @@ int sessions(Context& context) {
                     basalt::core::slot_state_zero(*u, g, nullptr);
                 }
                 if (tier2 && o.kv_resident_auto) {
-                    const uint64_t bytes_per_layer = basalt::core::gdn_rec_bytes(g, u->gdn_bf16);
                     std::string ae;
-                    auto arena = std::make_unique<basalt::core::KvArena>();
-                    if (!arena->open({bytes_per_layer}, u->gdn_alloc, 1, ae)) {
+                    if (!basalt::core::slot_gdn_reserve(*u, g, false, ae)) {
                         basalt::log::error("basalt generate", "GDN Tier-1 reservation: %s", ae.c_str());
                         return 1;
                     }
-                    u->gdn_device_arena = arena.release();
                 }
                 bslot_ss[k].push_back(std::move(u));
                 total += bytes;

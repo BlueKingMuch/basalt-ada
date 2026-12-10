@@ -145,6 +145,14 @@ def _kv_stream_status(info: dict) -> dict | None:
         out["df2_rings_active"] = _int("df2_rings_active")
     if "qsa_subslices" in info:
         out["qsa_subslices"] = _int("qsa_subslices")
+    if info.get("planner_mode") in ("ring", "quantum"):
+        out["planner_mode"] = info["planner_mode"]
+        for key in ("planner_gdn_tier1", "planner_qsa_pages", "planner_quantum"):
+            out[key] = _int(key)
+        try:
+            out["planner_pcie_fraction"] = float(info.get("planner_pcie_fraction", 0))
+        except (TypeError, ValueError):
+            pass
     return out
 
 

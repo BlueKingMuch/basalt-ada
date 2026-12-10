@@ -161,26 +161,28 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
     const int sub_w = elastic ? 1 : std::max(1, (int) ((n_slots - 256) / max_blocks_per_row));
 
     const bool is_k8v5 = (kv_fmt == k::kKvK8V5);
-    const int seg_kv_mode = is_k8v5 ? 7 : 1;
+    const bool is_f16 = kv_fmt == k::kKvF16;
+    const bool has_scales = !is_k8v5 && !is_f16;
+    const int seg_kv_mode = is_k8v5 ? 7 : is_f16 ? 0 : 1;
     const bool rot_out = is_k8v5;
 
     const int64_t rows_per_blk = s.n_head_kv * s.page_size;
     const size_t blk_k_bytes = is_k8v5 ? (size_t) rows_per_blk * (size_t) k::kv_k8v5_key_bytes_per_head(s.head_dim)
-                                       : (size_t) rows_per_blk * (size_t) s.head_dim;
+                                       : (size_t) rows_per_blk * (size_t) s.head_dim * (is_f16 ? 2 : 1);
     const size_t blk_v_bytes = is_k8v5 ? (size_t) rows_per_blk * (size_t) k::kv_k8v5_value_bytes_per_head(s.head_dim)
-                                       : (size_t) rows_per_blk * (size_t) s.head_dim;
-    const size_t blk_sc_bytes = is_k8v5 ? 0 : (size_t) rows_per_blk * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2;
+                                       : (size_t) rows_per_blk * (size_t) s.head_dim * (is_f16 ? 2 : 1);
+    const size_t blk_sc_bytes = !has_scales ? 0 : (size_t) rows_per_blk * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2;
 
     // Shared physical Tier-1 VRAM K/V pool + shared CLOCK residency arrays.
     DevBuf<uint8_t> pool_k(elastic ? 0 : (size_t) n_slots * blk_k_bytes);
     DevBuf<uint8_t> pool_v(elastic ? 0 : (size_t) n_slots * blk_v_bytes);
-    DevBuf<uint8_t> pool_ks(elastic || is_k8v5 ? 0 : (size_t) n_slots * blk_sc_bytes);
-    DevBuf<uint8_t> pool_vs(elastic || is_k8v5 ? 0 : (size_t) n_slots * blk_sc_bytes);
+    DevBuf<uint8_t> pool_ks(elastic || !has_scales ? 0 : (size_t) n_slots * blk_sc_bytes);
+    DevBuf<uint8_t> pool_vs(elastic || !has_scales ? 0 : (size_t) n_slots * blk_sc_bytes);
     basalt::core::KvArena arena;
     std::string err;
     if (elastic) {
         std::vector<uint64_t> bytes = {blk_k_bytes, blk_v_bytes};
-        if (!is_k8v5) bytes.insert(bytes.end(), {blk_sc_bytes, blk_sc_bytes});
+        if (has_scales) bytes.insert(bytes.end(), {blk_sc_bytes, blk_sc_bytes});
         if (!arena.open(bytes, n_slots, 1, err)) {
             fail(err.c_str());
             return false;
@@ -195,11 +197,14 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
     DevBuf<int32_t> slot_block((size_t) n_slots);
     DevBuf<int32_t> slot_owner((size_t) n_slots);
     DevBuf<int32_t> slot_stamp((size_t) n_slots);
-    DevBuf<int32_t> slot_ref((size_t) n_slots);
+    DevBuf<int32_t> slot_ref(elastic ? 0 : (size_t) n_slots);
     DevBuf<int32_t> miss_block((size_t) n_slots);
     DevBuf<int32_t> miss_slot((size_t) n_slots);
     DevBuf<int32_t> miss_owner((size_t) n_slots);
     DevBuf<int32_t> ctl(k::kKvCtlInts);
+    DevBuf<int32_t> small_block(elastic ? max_blocks_per_row : 0);
+    DevBuf<int32_t> small_slot(elastic ? max_blocks_per_row : 0);
+    DevBuf<int32_t> small_owner(elastic ? max_blocks_per_row : 0);
 
     std::vector<DevBuf<int32_t>> owner_pts;
     std::vector<int32_t*> h_owner_pts((size_t) k::kKvStreamMaxOwners, nullptr);
@@ -219,6 +224,13 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
             host_ks.emplace_back(0);
             host_vs.emplace_back(0);
             fill_k8v5_host(host_k.back().host, host_v.back().host, n_blocks, s, 0x10000u + (uint32_t) ow * 7919u);
+        } else if (is_f16) {
+            host_ks.emplace_back(0);
+            host_vs.emplace_back(0);
+            std::mt19937 rng((uint32_t) ow);
+            for (auto* pool : {host_k.back().host, host_v.back().host})
+                for (size_t x = 0; x < (size_t) n_blocks * blk_k_bytes / 2; ++x)
+                    reinterpret_cast<uint16_t*>(pool)[x] = __half_as_ushort(__float2half((int) (rng() % 101) / 100.0f));
         } else {
             host_ks.emplace_back((size_t) n_blocks * blk_sc_bytes);
             host_vs.emplace_back((size_t) n_blocks * blk_sc_bytes);
@@ -258,6 +270,11 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
             sl.v_q51 = elastic ? arena.array(1) : pool_v.ptr;
             sl.host.k_q80 = host_k[(size_t) ow].dev;
             sl.host.v_q51 = host_v[(size_t) ow].dev;
+        } else if (is_f16) {
+            sl.k_pool = reinterpret_cast<uint16_t*>(elastic ? arena.array(0) : pool_k.ptr);
+            sl.v_pool = reinterpret_cast<uint16_t*>(elastic ? arena.array(1) : pool_v.ptr);
+            sl.host.k_pool = reinterpret_cast<uint16_t*>(host_k[(size_t) ow].dev);
+            sl.host.v_pool = reinterpret_cast<uint16_t*>(host_v[(size_t) ow].dev);
         } else {
             sl.k_q = reinterpret_cast<int8_t*>(elastic ? arena.array(0) : pool_k.ptr);
             sl.v_q = reinterpret_cast<int8_t*>(elastic ? arena.array(1) : pool_v.ptr);
@@ -270,6 +287,12 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
         }
         sl.page_table = owner_pts[(size_t) ow].ptr;
         sl.map = make_map(ow);
+        if (elastic) {
+            sl.map.miss_capacity = max_blocks_per_row;
+            sl.map.miss_block = small_block.ptr;
+            sl.map.miss_slot = small_slot.ptr;
+            sl.map.miss_owner = small_owner.ptr;
+        }
         sl.max_cells = (int32_t) ctx_cells;
     }
 
@@ -489,6 +512,7 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
 int main(int argc, char**) {
     if (argc > 1) {
         if (!basalt::core::vmm::supported()) return 77;
+        run_case("elastic kFlash FP16", q4::kFlashShape, k::kKvF16, 8, 1, true, true);
         run_case("elastic kFlash INT8", q4::kFlashShape, k::kKvInt8, 24, 1, true, true);
         run_case("elastic kA3b K8V5", q4::kA3bShape, k::kKvK8V5, 6, 4, true, true);
         return g_fail == 0 ? 0 : 1;

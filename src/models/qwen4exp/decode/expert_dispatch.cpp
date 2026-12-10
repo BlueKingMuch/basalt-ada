@@ -303,7 +303,10 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                 if (kind[i] == 1 && ext) {
                     bool first_st = true;
                     for (int64_t p = 0; first_st && p < i; ++p) first_st = !(ids[p] == e && kind[p] == 1);
-                    if (first_st) ++d.pcie_experts;
+                    if (first_st) {
+                        ++d.pcie_experts;
+                        if (d.live_pcie_fraction >= 0.0) ++d.fetch_groups[(size_t) d.layers];
+                    }
                 }
                 if (kind[i] == 2 && d.peer != nullptr) ++d.peer_entries;
                 // multi-GPU: a direct peer launch is writing this row right now - zeroing it would race it;

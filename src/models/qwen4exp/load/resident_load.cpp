@@ -52,7 +52,8 @@ int resident_load(Context& context) {
         // buffers whose RAM is held for them
         const uint64_t reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());
         uint64_t resident_headroom =
-            std::max(o.resident_headroom, reserve) + basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes());
+            std::max(o.resident_headroom, reserve) + basalt::core::pin_tracking_bytes(basalt::core::host_plan_bytes()) +
+            o.kv_host_reserve;
         // the adaptive swaps' exchange buffers, before the copy reads the free memory
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !adapt_fast_on &&
             !src.reserve_exchanges(std::min<int64_t>(o.adapt_swaps, 96), err)) {

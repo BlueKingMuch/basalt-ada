@@ -486,8 +486,11 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             cudaEventRecord(v_.dm_->st_fork, cs);
             cudaStreamWaitEvent(v_.dm_->st_s, v_.dm_->st_fork, 0);
             PdlScope pst(false);
+            const bool timed = v_.time_device_stage_ && v_.batch_rec_ && v_.link_st_ != nullptr && !v_.prof_on_;
+            if (timed) gpu_stamp(v_.link_st_ + 2 * r, 0, v_.dm_->st_s);
             dec_moe_stage(ra, v_.staging_, v_.dm_->stage_stride,
                           (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(l), v_.dm_->stage_blocks, v_.dm_->st_s);
+            if (timed) gpu_stamp(v_.link_st_ + 2 * r, 1, v_.dm_->st_s);
             cudaEventRecord(v_.dm_->st_join, v_.dm_->st_s);
         }
     } else if (route_planned || pk_on) {

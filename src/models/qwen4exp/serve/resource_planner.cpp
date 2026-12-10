@@ -21,7 +21,7 @@ void observe(double& mean, double sample) {
 }
 }  // namespace
 
-bool QfnEngine::observe_decode_window(int rows, double ms, std::string&) {
+void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms) {
     auto& d = drive.d;
     const auto& layout = basalt::kernels::cpu::expert_layout();
     const int64_t cpu_misses = d.multi_misses - last_cpu_misses_;
@@ -32,18 +32,21 @@ bool QfnEngine::observe_decode_window(int rows, double ms, std::string&) {
     last_pcie_misses_ = d.pcie_experts;
     last_ms_run_ = d.ms_run;
     last_ms_wait_ = ver.ms_wait;
-    last_decode_ms_ = ms;
-    decode_rows_ = rows;
+    const double link = decode_link_gbps();
+    const double h2d = gdn_h2d_gbps_ > 0.0 ? gdn_h2d_gbps_ : link;
+    const double d2h = gdn_d2h_gbps_ > 0.0 ? gdn_d2h_gbps_ : link;
+    const uint64_t ring_bytes = tier2 * g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
+    const double ring_ms = std::max(transfer_ms(ring_bytes, h2d), transfer_ms(ring_bytes, d2h));
+    if (slots > 0 && slots < (int) decode_step_ms_.size() && ms > ring_ms)
+        observe(decode_step_ms_[(size_t) slots], (ms - ring_ms) * slots / rows);
     ++measured_windows_;
 
     if (cpu_misses > 0 && cpu_ms > 0.0) observe(cpu_miss_ms_, cpu_ms / cpu_misses);
-    // Wide windows have exact counts of staged blobs. Device-planned windows contribute their CPU count
-    // and use the measured copy bandwidth until a wider window samples the staged transfer directly.
-    if (bus_misses > 0 && reach_ms > 0.0 && layout.max_blob > 0) {
-        const double blob = (double) layout.max_blob;
-        const double dma = transfer_ms((uint64_t) (blob * bus_misses), decode_link_gbps());
-        observe(pcie_miss_ms_, std::min(reach_ms, dma > 0.0 ? dma : reach_ms) / bus_misses);
-    }
+    if (cpu_misses + bus_misses > 0) observe(misses_per_window_, (double) (cpu_misses + bus_misses));
+    if (bus_misses > 0 && measured_link_ms_ > 0.0)
+        observe(pcie_miss_ms_, measured_link_ms_ / bus_misses);
+    else if (bus_misses > 0 && reach_ms > 0.0)
+        observe(pcie_miss_ms_, reach_ms / bus_misses);
     const double bus_ms = pcie_miss_ms_ > 0.0 ? pcie_miss_ms_ : transfer_ms(layout.max_blob, decode_link_gbps());
     if (cpu_miss_ms_ > 0.0)
         miss_ms_ = bus_ms > 0.0 ? cpu_miss_ms_ * bus_ms / (cpu_miss_ms_ + bus_ms) : cpu_miss_ms_;
@@ -54,7 +57,18 @@ bool QfnEngine::observe_decode_window(int rows, double ms, std::string&) {
             decode_usage_[j] = (decode_usage_[j] + count) / 2.0f;
         }
     }
-    return true;
+}
+
+double QfnEngine::step_ms(int slots) const {
+    // Interpolate between sampled widths. With only one side sampled, use its measured per-row rate.
+    int lo = slots, hi = slots;
+    while (lo > 0 && decode_step_ms_[(size_t) lo] <= 0.0) --lo;
+    while (hi < (int) decode_step_ms_.size() && decode_step_ms_[(size_t) hi] <= 0.0) ++hi;
+    if (lo == hi) return decode_step_ms_[(size_t) lo];
+    if (lo == 0) return hi < (int) decode_step_ms_.size() ? decode_step_ms_[(size_t) hi] * slots / hi : 0.0;
+    if (hi == (int) decode_step_ms_.size()) return decode_step_ms_[(size_t) lo] * slots / lo;
+    return decode_step_ms_[(size_t) lo] +
+           (decode_step_ms_[(size_t) hi] - decode_step_ms_[(size_t) lo]) * (slots - lo) / (hi - lo);
 }
 
 double QfnEngine::expert_tail_ms(uint64_t bytes, bool more) {
@@ -111,7 +125,7 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
         // Try the VMM extents that cover the measured missed working set, then keep them only
         // if the subsequent miss time falls by more than those extents cost in expert misses.
         const auto shape = basalt::kernels::qsa_real_shapes();
-        const auto bytes = basalt::kernels::kv_block_bytes(shape, main.kv_k8v5 ? basalt::kernels::kKvK8V5 : basalt::kernels::kKvInt8);
+        const auto bytes = basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(main));
         const auto missing_pages = (int64_t) (qsa_ms * decode_link_gbps() * bytes_per_gbps_ms / (bytes * ss.qsa_alloc));
         target = (int32_t) std::min<int64_t>(want, live + std::max<int64_t>(1, missing_pages));
     }
@@ -133,8 +147,18 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
         clock_warming_ = true;
     }
     if (!commit_settle(err) || !kv_drain(err)) return false;
-    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-        if (!basalt::core::qsa_resize_clock(ss.qsa_states[ss.qsa_ord0 + j], target, err)) return false;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        if (basalt::core::qsa_resize_clock(ss.qsa_states[ss.qsa_ord0 + j], target, err)) continue;
+        if (add == 0 || err.rfind(basalt::core::kKvNoVram, 0) != 0) return false;
+        basalt::log::warn("basalt resource", "QSA CLOCK growth deferred: %s", err.c_str());
+        err.clear();
+        for (int64_t k = 0; k < j; ++k)
+            if (!basalt::core::qsa_resize_clock(ss.qsa_states[ss.qsa_ord0 + k], live, err)) return false;
+        clock_retry_ = false;
+        clock_trial_from_ = 0;
+        clock_warming_ = false;
+        return cache_regrow(err);
+    }
     if (add == 0 && !cache_regrow(err)) return false;
     basalt::log::info("basalt resource", "QSA CLOCK %d -> %lld slots, miss %.2f ms/window, expert tail %.2f ms/window",
                       live, (long long) arena.cells(), qsa_ms, clock_price_ms_);
@@ -185,7 +209,7 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
         if (st.clock_arena == nullptr) continue;
         misses += basalt::kernels::kv_stream_counters(st.map).misses;
-        miss_bytes = basalt::kernels::kv_block_bytes(shape, st.kv_k8v5 ? basalt::kernels::kKvK8V5 : basalt::kernels::kKvInt8);
+        miss_bytes = basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(st));
     }
 
     const double link = decode_link_gbps();
@@ -195,12 +219,10 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     last_qsa_misses_ = misses;
     const double gdn_ms = std::max(transfer_ms(gdn_bus_bytes, h2d), transfer_ms(gdn_bus_bytes, d2h));
     if (!ver.zero_doorbell() && cpu_miss_ms_ > 0.0 && link > 0.0) {
-        double n = 0.0;
-        for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
-            if (host_res[j] < 0) n += decode_usage_[j];
+
         const double bus = pcie_miss_ms_ > 0.0 ? pcie_miss_ms_
             : transfer_ms(basalt::kernels::cpu::expert_layout().max_blob, link);
-        const double share = equilibrium_pcie_fraction(n, cpu_miss_ms_, bus, qsa_ms + gdn_ms);
+        const double share = equilibrium_pcie_fraction(misses_per_window_, cpu_miss_ms_, bus, qsa_ms + gdn_ms);
         const int units = (int) std::lround(256.0 * share);
         if (units != d.pcie_num && !ver.set_staged_fraction(units / 256.0)) {
             err = "updating the live PCIe share failed";
@@ -213,10 +235,16 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
 
     if (!plan_clock(working_pages, qsa_ms, changed, err)) return false;
     if (h2d <= 0.0 || d2h <= 0.0 || measured_windows_ == 0) return true;
+    if (quantum_width_ > 0) {
+        if (!plan_quantum(slots, remaining, err)) return false;
+        if (quantum_width_ > 0) return true;
+    }
+
     bool released = false;
     for (size_t i = 0; i < slots.size(); ++i) {
         auto& s = slot_state(slots[i]);
-        if (s.gdn_device_arena == nullptr || basalt::core::session_kv_cells(s) <= 0) continue;
+        if (s.gdn_device_arena == nullptr || basalt::core::session_kv_cells(s) <= 0 ||
+            (s.gdn_device_home && !s.gdn_tier2)) continue;
         const uint64_t bytes = s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
         const uint64_t device_bytes = s.gdn_device_arena->bytes_for(s.gdn_device_arena->max_cells());
         const double window_saved = std::max(transfer_ms(bytes, h2d), transfer_ms(bytes, d2h));
@@ -229,13 +257,10 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
             err.clear();
             continue;
         }
-        solo_leave(err);
-        double copy_ms = 0.0;
-        if (!basalt::core::slot_gdn_migrate(s, !s.gdn_tier2, adapt_stream, copy_ms, err)) return false;
-        if (copy_ms > 0.0) observe(s.gdn_tier2 ? gdn_d2h_gbps_ : gdn_h2d_gbps_, bytes / (copy_ms * bytes_per_gbps_ms));
+        if (!migrate_gdn(slots[i], !s.gdn_tier2, err)) return false;
         released = released || s.gdn_tier2;
-        basalt::log::info("basalt resource", "slot %d GDN Tier-%d, copy %.2f ms, ring %.2f ms/window, expert tail %.2f ms/window",
-                          slots[i], s.gdn_tier2 ? 2 : 1, copy_ms, window_saved, price);
+        basalt::log::info("basalt resource", "slot %d GDN Tier-%d, ring %.2f ms/window, expert tail %.2f ms/window",
+                          slots[i], s.gdn_tier2 ? 2 : 1, window_saved, price);
     }
     const int tier2 = (int) std::count_if(slots.begin(), slots.end(),
                                          [&](int b) { return slot_state(b).gdn_tier2; });
@@ -243,6 +268,80 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     if (tier2 == 0 && ver.gdn_ring_mapped_bytes() > 0) {
         if (!ver.trim_gdn_ring(0, err) || !cache_regrow(err)) return false;
     }
+    return plan_quantum(slots, remaining, err);
+}
+
+bool QfnEngine::migrate_gdn(int b, bool tier2, std::string& err) {
+    auto& s = slot_state(b);
+    if (s.gdn_tier2 == tier2) return true;
+    solo_leave(err);
+    double copy_ms = 0.0;
+    if (!basalt::core::slot_gdn_migrate(s, tier2, adapt_stream, copy_ms, err)) return false;
+    if (copy_ms > 0.0) {
+        const uint64_t bytes = s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
+        observe(tier2 ? gdn_d2h_gbps_ : gdn_h2d_gbps_, bytes / (copy_ms * bytes_per_gbps_ms));
+    }
+    return true;
+}
+
+bool QfnEngine::plan_quantum(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& err) {
+    const int active = (int) slots.size();
+    const int resident = (int) std::count_if(slots.begin(), slots.end(),
+                                            [&](int b) { return !slot_state(b).gdn_tier2; });
+    const int width = quantum_width_ > 0 ? std::min(active, quantum_width_) : resident;
+    const double link = decode_link_gbps();
+    const double h2d = gdn_h2d_gbps_ > 0.0 ? gdn_h2d_gbps_ : link;
+    const double d2h = gdn_d2h_gbps_ > 0.0 ? gdn_d2h_gbps_ : link;
+    const uint64_t state_bytes = ss.gdn_alloc * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
+    const double in = transfer_ms(state_bytes, h2d);
+    const double out = transfer_ms(state_bytes, d2h);
+    const double ring = step_ms(active) + (active - width) * std::max(in, out);
+    const double swap = std::min(width, active - width) * (in + out);
+    const int64_t horizon = remaining.empty() ? 0 : *std::min_element(remaining.begin(), remaining.end());
+    const bool movable = std::all_of(slots.begin(), slots.end(),
+                                    [&](int b) { return slot_state(b).gdn_device_arena != nullptr; });
+    const DecodeQuantum choice = movable ? decode_quantum(active, width, horizon, ring, step_ms(width), swap)
+                                         : DecodeQuantum{};
+    if (choice.windows <= 0) {
+        if (quantum_width_ > 0)
+            basalt::log::info("basalt resource", "ring mode, active %d, Tier-1 %d, ring %.1f tok/s, quantum %.1f tok/s",
+                              active, resident, choice.ring_tps, choice.quantum_tps);
+        quantum_width_ = quantum_size_ = quantum_left_ = 0;
+        quantum_group_.clear();
+        quantum_fifo_.clear();
+        return true;
+    }
+
+    quantum_refresh(slots, quantum_fifo_, quantum_group_);
+    if (quantum_left_ <= 0 || (int) quantum_group_.size() != width) {
+        quantum_rotate(width, quantum_fifo_, quantum_group_);
+        const auto start = Clock::now();
+        if (!kv_drain(err)) return false;
+        int demoted = 0, promoted = 0;
+        for (int b : slots)
+            if (!quantum_has_slot(quantum_group_, b) && !slot_state(b).gdn_tier2) {
+                if (!migrate_gdn(b, true, err)) return false;
+                ++demoted;
+            }
+        if (ver.gdn_ring_mapped_bytes() > 0 && !ver.trim_gdn_ring(0, err)) return false;
+        for (int b : quantum_group_)
+            if (slot_state(b).gdn_tier2) {
+                auto& arena = *slot_state(b).gdn_device_arena;
+                if (!graph_room(arena.grow_bytes(arena.max_cells()), err, "GDN quantum") ||
+                    !migrate_gdn(b, false, err)) return false;
+                ++promoted;
+            }
+        const double swap_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        quantum_size_ = quantum_left_ = choice.windows;
+        basalt::log::info("basalt resource",
+                          "quantum mode, active %d, Tier-1 %d, Q %d, ring %.1f tok/s, quantum %.1f tok/s, "
+                          "GDN %d out %d in in %.2f ms, KV copy 0 B",
+                          active, width, choice.windows, choice.ring_tps, choice.quantum_tps, demoted, promoted, swap_ms);
+    }
+    quantum_width_ = width;
+    quantum_left_ = std::min(quantum_left_, choice.windows) - 1;
+    live_draft_ = false;
+    slots = quantum_group_;
     return true;
 }
 

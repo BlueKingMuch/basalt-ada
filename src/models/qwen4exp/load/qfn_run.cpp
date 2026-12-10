@@ -395,18 +395,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     if (dense_pack) o.pcie_frac = 0.0;   // no experts to share over the link
     if (o.pcie_frac < 0.0) {
-        const double base = 0.55;
         std::string how;
         const double bw = link_gbps(o.reproducible, &how);
         main_link_gbps = bw;
-        if (bw > 0.0) {
-            o.pcie_frac = pcie_frac_for_gbps(bw, base);
-            basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device (%s) -> pcie_frac %.2f "
-                                 "(default %.2f)", bw, how.c_str(), o.pcie_frac, base);
-        } else {
-            o.pcie_frac = base;
-            basalt::log::warn("basalt generate", "PCIe probe failed -> pcie_frac default %.2f", base);
-        }
+        if (bw > 0.0) basalt::log::info("basalt generate", "PCIe probe: %.1f GB/s host->device (%s)", bw, how.c_str());
+        else basalt::log::warn("basalt generate", "PCIe probe failed");
+        // The elastic clock's eligibility is decided when the session geometry and host memory are known.
+        if (multi_gpu) o.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
         basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "

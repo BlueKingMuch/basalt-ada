@@ -67,6 +67,7 @@ struct SessionState {
     bool gdn_tier2 = false;         ///< true when gdn_state lives in Tier-2 host RAM (gdn_conv stays in Tier-1 VRAM)
     KvHostArena* gdn_host_arena = nullptr;   ///< the Tier-2 reservation
     KvArena* gdn_device_arena = nullptr;    ///< optional Tier-1 reservation for the same recurrence
+    bool gdn_device_home = false;           ///< start the next conversation on the device
 
     uint64_t gdn_layer_words(const ModelGeometry& g) const {
         return gdn_conv != nullptr ? gdn_rec_words(g, gdn_bf16) : (gdn_rec_elems(g) + gdn_conv_floats(g));
@@ -141,11 +142,11 @@ struct SessionState {
 /// [layer_lo, layer_hi) carves only that range's per-layer state (a split stage runs a slice of the model); the
 /// default full range is the whole-model carve.  Pure arithmetic - safe to call for a candidate range before anything
 /// is allocated, which is how the layer-split search prices a placement.
-uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0,
-                       int64_t layer_hi = -1);
+uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo = 0, int64_t layer_hi = -1,
+                       bool elastic_gdn = false);
 /// Carves `base` (DEVICE memory) into `s`.  Returns the bytes used.  Same range convention as `session_bytes`.
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s,
-                      int64_t layer_lo = 0, int64_t layer_hi = -1);
+                      int64_t layer_lo = 0, int64_t layer_hi = -1, bool elastic_gdn = false);
 /// A batch slot's session: only the state a sequence keeps (the GDN recurrences, the QSA layers' indexer tails and K/V
 /// pools, the PLE history), carved over `base` (`slot_state_bytes` long, device memory).  The scratch a window runs on is
 /// the verifier's, and the rope table is `rope_from`'s (the stage's own session).  A layer range as `session_init`.
@@ -156,6 +157,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
                          bool gdn_tier2 = false);
 /// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
+bool slot_gdn_reserve(SessionState& s, const ModelGeometry& g, bool device_home, std::string& err);
 bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);

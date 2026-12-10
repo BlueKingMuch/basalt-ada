@@ -415,6 +415,11 @@ private:
     int cobatch_ring10_sent = -1;
     int cobatch_df2_sent = -1;
     int cobatch_qsa_sent = -1;
+    int planner_tier1_sent = -1;
+    int planner_qsa_sent = -1;
+    int planner_pcie_sent = -1;
+    int planner_quantum_sent = -1;
+    void planner_telemetry_note();
     void cobatch_telemetry_note();
     /// the last kv_fit, graph_room or df_rings refused for want of room (it waits or is refused), not for an error
     bool kv_short{};
@@ -660,21 +665,30 @@ private:
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);
     bool round_begin(int running, std::string& e);
     bool plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& e);
-    bool observe_decode_window(int rows, double ms, std::string& e);
+    void observe_decode_window(int rows, int slots, int tier2, double ms);
+    bool plan_quantum(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& e);
+    bool migrate_gdn(int b, bool tier2, std::string& e);
+    double step_ms(int slots) const;
+    std::array<double, basalt::kernels::kMaxBatchSlots + 1> decode_step_ms_{};
+    std::vector<int> quantum_fifo_;
+    std::vector<int> quantum_group_;
+    int quantum_left_ = 0;
+    int quantum_size_ = 0;
+    int quantum_width_ = 0;
     bool plan_clock(int64_t working_pages, double qsa_ms, bool changed, std::string& e);
     double expert_tail_ms(uint64_t bytes, bool more);
     double decode_link_gbps() const { return link_gbps_ > 0.0 ? link_gbps_ : drive.d.bus_gbps; }
     double miss_ms_ = 0.0;
+    double misses_per_window_ = 0.0;
+    double measured_link_ms_ = 0.0;
     double cpu_miss_ms_ = 0.0;
     double pcie_miss_ms_ = 0.0;
     double gdn_h2d_gbps_ = 0.0;
     double gdn_d2h_gbps_ = 0.0;
-    double last_decode_ms_ = 0.0;
     double last_ms_wait_ = 0.0;
     double last_ms_run_ = 0.0;
     int64_t last_cpu_misses_ = 0;
     int64_t last_pcie_misses_ = 0;
-    int decode_rows_ = 0;
     int measured_windows_ = 0;
     std::vector<float> prior_usage_;
     std::vector<float> decode_usage_;

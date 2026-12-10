@@ -12,6 +12,7 @@
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/models/qwen4exp/kernels/gdn.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
@@ -474,7 +475,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
         const int64_t floor = basalt::kernels::kv_stream_row_pages(s, basalt::kernels::qsa_selection_width(max_cells, s));
         if (floor < p.pages) {
             p.mode = 1;
-            p.slots = std::min(p.pages, 64 * 2 * s.idx_top_k / s.page_size);
+            p.slots = std::min(p.pages, basalt::kernels::kMaxBatchSlots * 2 * s.idx_top_k / s.page_size);
             p.clock_min = floor;
         }
     } else {
@@ -482,6 +483,10 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
         if (r < p.pages) { p.mode = 1; p.slots = r; }
     }
     return p;
+}
+int kv_index_mode(const KvPlan& p) {
+    // The automatic FP16 pool keeps the resident FP16 path's index precision.
+    return p.clock_min > 0 && !g_kv_int8 && !g_kv_k8v5 ? 0 : p.mode;
 }
 // A state is elastic when the process asks for it and its K/V is either whole in VRAM (mode 0: K/V pools, indexer's
 // pooled keys and rope tables live in KvArena) or streamed (mode 1: indexer's pooled keys and rope tables live in
@@ -575,7 +580,11 @@ bool qsa_resize_clock(QsaState& st, int32_t slots, std::string& err) {
         return false;
     }
     const int32_t had = (int32_t) arena->cells();
-    if (slots > had && !arena->map(slots, err)) return false;
+    if (slots > had && !arena->map(slots, err)) {
+        std::string rollback;
+        if (!arena->unmap(had, rollback)) err = rollback;
+        return false;
+    }
     basalt::kernels::kv_stream_shrink_pool(st.map, slots > had ? (int32_t) arena->cells() : slots, nullptr);
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = "KV streaming: updating the CLOCK pool failed";
@@ -583,8 +592,13 @@ bool qsa_resize_clock(QsaState& st, int32_t slots, std::string& err) {
     }
     if (slots < had && !arena->unmap(slots, err)) return false;
     // The last physical extent can have room for additional whole slots.
-    if (arena->cells() != slots && slots < had)
+    if (arena->cells() != slots && slots < had) {
         basalt::kernels::kv_stream_shrink_pool(st.map, (int32_t) arena->cells(), nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = "KV streaming: publishing the backed CLOCK prefix failed";
+            return false;
+        }
+    }
     return true;
 }
 int64_t qsa_kv_resident_min() { return 20480; }
@@ -594,7 +608,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                          bool shared_pool) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
-    const bool pooled_bf16 = qsa_idx_pooled_bf16_enabled(p.mode);
+    const bool pooled_bf16 = qsa_idx_pooled_bf16_enabled(kv_index_mode(p));
     const uint64_t pooled_elem_bytes = pooled_bf16 ? 2ull : 4ull;
     uint64_t n = 0;
     const bool elastic = kv_elastic_state(s, p);   // elastic: mode 0 puts K/V+pooled+rope in KvArena; mode 1 puts pooled+rope
@@ -605,7 +619,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     if (p.mode == 2) n += (uint64_t) p.pages * 4;                // ring page_table (mode 1 allocates fixed cudaMalloc)
     if (p.mode == 1 && !shares_tier1)
-        n += basalt::kernels::kv_stream_map_bytes(p.slots) + 9 * 16;   // shared residency map (primary owner only)
+        n += basalt::kernels::kv_stream_map_bytes(p.slots, p.clock_min) + 9 * 16;   // shared residency map (primary owner only)
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail (FP32)
     n += (uint64_t) s.idx_dim * 4;                                             // dead (FP32)
     if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * pooled_elem_bytes; // pooled (BF16 or FP32)
@@ -648,7 +662,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     }
     st.kv_rot = st.kv_q4 || st.kv_k8v5;   // K8V4 rotates only V (below); K8V5 rotates K, V and Q
     st.kv_mode = p.mode;
-    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(p.mode);
+    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(kv_index_mode(p));
     const uint64_t pooled_elem_bytes = st.idx_pooled_bf16 ? 2ull : 4ull;
     st.n_slots = p.slots;
     st.clock_min_slots = (int32_t) p.clock_min;
@@ -835,7 +849,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
         const std::vector<uint64_t> bytes = st.kv_k8v5
             ? std::vector<uint64_t>{pr * k80_row, pr * q51_row}
-            : std::vector<uint64_t>{code, code, scale, scale};
+            : st.kv_int8 ? std::vector<uint64_t>{code, code, scale, scale}
+                         : std::vector<uint64_t>{2 * code, 2 * code};
         std::string err;
         auto* arena = new KvArena();
         const uint64_t gran = basalt::core::vmm::granularity();
@@ -849,11 +864,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         if (st.kv_k8v5) {
             st.k_q80 = arena->array(0);
             st.v_q51 = arena->array(1);
-        } else {
+        } else if (st.kv_int8) {
             st.k_q = (int8_t*) arena->array(0);
             st.v_q = (int8_t*) arena->array(1);
             st.k_scale = (uint16_t*) arena->array(2);
             st.v_scale = (uint16_t*) arena->array(3);
+        } else {
+            st.k_pool = (uint16_t*) arena->array(0);
+            st.v_pool = (uint16_t*) arena->array(1);
         }
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
@@ -1006,10 +1024,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
             st.map.slot_owner = c.take<int32_t>((uint64_t) p.slots);
             st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
-            st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
-            st.map.miss_block = c.take<int32_t>((uint64_t) p.slots);
-            st.map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
-            st.map.miss_owner = c.take<int32_t>((uint64_t) p.slots);
+            if (p.clock_min == 0) st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
+            const uint64_t misses = p.clock_min > 0 ? p.clock_min : p.slots;
+            st.map.miss_capacity = (int32_t) p.clock_min;
+            st.map.miss_block = c.take<int32_t>(misses);
+            st.map.miss_slot = c.take<int32_t>(misses);
+            st.map.miss_owner = c.take<int32_t>(misses);
             st.map.ctl = c.take<int32_t>((uint64_t) basalt::kernels::kKvCtlInts);
             st.map.owner_page_tables = c.take<int32_t*>((uint64_t) basalt::kernels::kKvStreamMaxOwners);
             st.map.owner_id = 0;
@@ -1323,7 +1343,8 @@ uint64_t qsa_prompt_layout(const ModelGeometry& g, int64_t max_cells, uint8_t* b
     st.map.n_slots = pages;
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
-    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(g_kv_resident > 0 || g_kv_resident_auto ? 1 : 0);
+    st.idx_pooled_bf16 = qsa_idx_pooled_bf16_enabled(
+        g_kv_resident > 0 || (g_kv_resident_auto && (g_kv_int8 || g_kv_k8v5)) ? 1 : 0);
     st.idx_pooled_rows = max_cells / s.idx_block + 2;
     st.idx_pooled = st.idx_pooled_bf16
                         ? reinterpret_cast<float*>(c.take<uint16_t>((uint64_t) st.idx_pooled_rows * s.idx_dim))

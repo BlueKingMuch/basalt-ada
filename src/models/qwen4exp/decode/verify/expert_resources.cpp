@@ -117,6 +117,7 @@ void Verifier::set_staged_link(double gbps) {
 }
 
 bool Verifier::set_staged_fraction(double fraction) {
+    time_device_stage_ = true;
     DecMoe* d = dm_;
     if (d == nullptr || d->stage_k == nullptr) return true;
     std::vector<int32_t> table((size_t) g_->n_layers * (basalt::kernels::kDmCap + 1));

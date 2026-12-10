@@ -31,8 +31,14 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         round_rb0_ = Clock::time_point{};
         cobatch_telemetry_note();
         planned_slots_.clear();
+        quantum_fifo_.clear();
+        quantum_group_.clear();
+        quantum_left_ = quantum_size_ = quantum_width_ = 0;
         live_draft_ = true;
         if (o.kv_resident_auto && !o.reproducible && !plan_clock(0, 0.0, true, e)) return false;
+        if (regrow_due_ && (!kv_drain(e) || !cache_regrow(e))) return false;
+        regrow_due_ = false;
+        planner_telemetry_note();
         return true;
     }
     round_rb0_ = rb0;
@@ -74,7 +80,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     // Entering 1-row/slot co-batch mode (running >= dm under offloading): detach non-slot-0 DFlash2 rings back to the
     // free list and return unused ring VRAM to the expert cache before room_take() runs.
-    if (df_on && df_cobatch_no_draft()) {
+    const bool sampling_plain_window = !live_draft_ && nondraft_rate_ == 0.0 && quantum_width_ == 0;
+    if (df_on && df_cobatch_no_draft() && !sampling_plain_window) {
         const int keep = live_draft_ ? 1 : 0;
         if (dflash2.active_rings() > keep) {
             if (!df2_flush(e)) return false;
@@ -85,8 +92,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         if (dflash2.free_rings() > 0 && (!live_draft_ || (xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()))) {
             const size_t freed = dflash2.trim_free_rings(0);
             if (freed > 0) {
-                basalt::log::info("basalt dflash2", "co-batch mode (%d running >= dm=%d): freed %zu pooled rings (%.0f MiB)",
-                                  running, df_dm_limit(), freed, (double) (freed * dflash2.ring_set_bytes()) / 1048576.0);
+                basalt::log::info("basalt dflash2", "one-row windows for %d slots: freed %zu pooled rings (%.0f MiB)",
+                                  running, freed, (double) (freed * dflash2.ring_set_bytes()) / 1048576.0);
                 regrow_due_ = true;
             }
         }
@@ -135,6 +142,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
             ba_swaps_l = ba_swaps; ba_rounds_l = ba_rounds; ba_h_l = h; ba_m_l = m;
         }
     }
+    planner_telemetry_note();
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     return true;
 }
@@ -289,7 +297,11 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     win_segs = n;
     measure_link();
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
-    if (drive.d.live_pcie_fraction >= 0.0 && !observe_decode_window(R, ms, e)) return false;
+    if (drive.d.live_pcie_fraction >= 0.0) {
+        int tier2 = 0;
+        for (int i = 0; i < n; ++i) tier2 += slot_state(slots[i]).gdn_tier2 ? 1 : 0;
+        observe_decode_window(R, n, tier2, ms);
+    }
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;
@@ -300,7 +312,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
 
 void QfnEngine::measure_link() {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
-    if (o.reproducible || fg.empty() || win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT)) return;   // only the host-planned windows copy inline
+    measured_link_ms_ = 0.0;
+    const bool live = drive.d.live_pcie_fraction >= 0.0;
+    if (o.reproducible || fg.empty() ||
+        (!live && win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT))) return;
     std::vector<unsigned long long> st;
     if (!ver.link_stamps(st)) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -310,9 +325,12 @@ void QfnEngine::measure_link() {
         bytes += (double) fg[l] * (double) lay.blob_bytes((int64_t) l);
         ns += (double) (st[2 * l + 1] - st[2 * l]);
     }
-    if (bytes < 24e6 || ns <= 0.0) return;   // a few blobs: the copy's launch is most of its time
-    const double rate = bytes / ns;           // bytes a ns = GB/s
-    link_gbps_ = link_n_ == 0 ? rate : link_gbps_ + 0.05 * (rate - link_gbps_);
+    if (ns <= 0.0 || bytes <= 0.0 || (!live && bytes < 24e6)) return;
+    if (live) measured_link_ms_ = ns / 1e6;
+    const double rate = bytes / ns;
+    if (link_n_ == 0) link_gbps_ = rate;
+    else if (live) link_gbps_ = (link_gbps_ + rate) / 2.0;
+    else link_gbps_ += 0.05 * (rate - link_gbps_);
     ++link_n_;
     drive.d.bus_gbps = link_gbps_;
     if (drive.d.live_pcie_fraction < 0.0 && link_n_ % 64 == 0) ver.set_staged_link(link_gbps_);

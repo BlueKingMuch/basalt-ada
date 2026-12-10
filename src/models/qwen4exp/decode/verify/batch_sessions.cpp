@@ -77,16 +77,15 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 err = "verify: batch windows do not support ring KV mode";
                 return false;
             }
-            // Streamed resolve copies INT8 or K8V5 pools; other formats require resident K/V.
-            if (!st.kv_int8 && !st.kv_k8v5 && st.kv_mode != 0) {
-                err = "verify: non-INT8/K8V5 batch windows require resident K/V (drop --kv-resident)";
+            if (!st.kv_int8 && !st.kv_k8v5 && st.clock_min_slots == 0 && st.kv_mode != 0) {
+                err = "verify: this fixed streaming format does not have batch windows";
                 return false;
             }
             if (st.kv_rot && !st.kv_k8v5 && !st.kv_q4) {
                 err = "verify: rotated INT8 K/V has no segmented batch kernel";
                 return false;
             }
-            batch_stream_ = batch_stream_ || ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1);
+            batch_stream_ = batch_stream_ || st.kv_mode == 1;
         }
     }
     const uint64_t a = ((uint64_t) S * CB * 4 + 255) & ~255ull;
@@ -144,7 +143,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
     slots_ = slots;
     gdn_tier2_count_ = 0;
     for (SessionState* x : slots)
-        if (x->gdn_tier2 && x->gdn_alloc > 0) ++gdn_tier2_count_;
+        if ((x->gdn_tier2 || x->gdn_device_arena != nullptr) && x->gdn_alloc > 0) ++gdn_tier2_count_;
     if (gdn_tier2_count_ > basalt::kernels::kGdnRingMaxSlots) {
         err = "verify: Tier-2 GDN slot count exceeds kGdnRingMaxSlots";
         return false;

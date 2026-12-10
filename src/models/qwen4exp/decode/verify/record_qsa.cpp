@@ -361,7 +361,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
     const int sub_w = st.clock_min_slots > 0 ? 1 : n;
-    stamp(l, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
     const bool rot_out = st.kv_rot || st.kv_hybrid;
     // staged chunks (or tensor-core verify_attn) and the gate in the merge; rotated caches (k8v5 / k8v4 / q4_0 / nvfp4)
@@ -369,7 +368,6 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     gated_merge = qsa_dec_attn_supported(pools, s) && (!rot_out || fused_q4 || st.kv_k8v5);
     chunk_attn = gated_merge;
     attn_q8 = gated_merge;
-    PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
     const size_t q8_stride = native_q8_1_bytes((int) (NH * HD));
     for (int r = 0; r < n; r += sub_w) {
         const auto* ids = v_.sel_ + r * v_.cap_;
@@ -377,6 +375,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         const auto row = r * NH * HD;
         const int rows = std::min(sub_w, n - r);
         qsa_kv_resolve(st, *v_.g_, ids, steps, rows, v_.cap_, cs);
+        if (r == 0) stamp(l, 12);
+        PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
         if (chunk_attn)
             qsa_dec_attn(v_.qcur_ + row, pools, ids, steps, v_.cap_, s,
                          v_.attn_scratch_, v_.attn_ + row, rows, cs,

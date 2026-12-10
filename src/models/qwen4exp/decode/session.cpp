@@ -144,7 +144,7 @@ uint64_t slot_state_bytes(const ModelGeometry& g, int64_t max_cells, int64_t lay
     const int64_t gdn_n = std::max<int64_t>((layer_hi - layer_lo) - std::max<int64_t>(q_hi - q_lo, 0), 0);
     uint64_t n = 0;
     n += align_up((uint64_t) gdn_n * gdn_state_floats(g) * 4, SESSION_STATE_ALIGN);
-    if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false), SESSION_STATE_ALIGN);
+    if (g.n_qsa_layers() > 0) n += align_up((uint64_t) q_n * qsa_state_bytes(g, max_cells, false, 0, true), SESSION_STATE_ALIGN);
     n += align_up(ple_hist_bytes(), SESSION_STATE_ALIGN);
     return n + 4096;
 }
@@ -171,16 +171,19 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     s.gdn_ord0 = layer_lo - layer_lo / I;
     s.gdn_alloc = std::max<int64_t>((layer_hi - layer_lo) - q_n_range, 0);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
-    const uint64_t rest = qsa_state_bytes(g, max_cells, false);
+    const uint64_t rest = qsa_state_bytes(g, max_cells, false, 0, true);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? (uint64_t) s.qsa_alloc * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
     const QsaState* rope = &rope_from.qsa_states[rope_from.qsa_primary()];
-    QsaKvGroup group;   // the layers' pool arrays share one range (elastic states)
+    QsaKvGroup group;   // the layers' pool arrays (mode 0) or pooled indexer keys (mode 1) share one range
     group.layers = s.qsa_alloc;
     qsa_set_kv_group(&group);
-    for (int64_t j = 0; j < s.qsa_alloc; ++j)
-        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[s.qsa_ord0 + j], rope) == 0) {
+    for (int64_t j = 0; j < s.qsa_alloc; ++j) {
+        const int64_t ord = s.qsa_ord0 + j;
+        const QsaState* share_pool = (ord >= rope_from.qsa_ord0 && ord < rope_from.qsa_ord0 + rope_from.qsa_alloc)
+                                         ? &rope_from.qsa_states[ord] : nullptr;
+        if (qsa_state_init(g, max_cells, qp + (uint64_t) j * rest, s.qsa_states[ord], rope, 0, share_pool) == 0) {
             qsa_set_kv_group(nullptr);
             s.kv_group = group.arena;
             session_release(s);
@@ -188,6 +191,7 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
             s.qsa_states = nullptr;
             return 0;
         }
+    }
     qsa_set_kv_group(nullptr);
     if (group.arena != nullptr) { s.kv_group = group.arena; s.kv_extra.push_back(group.arena); }
     s.ple_hist = (float*) take(ple_hist_bytes());

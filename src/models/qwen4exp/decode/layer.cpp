@@ -472,11 +472,12 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
     }
     return p;
 }
-// A state is elastic when the process asks for it and its K/V is whole in VRAM: the K/V pools, the indexer's pooled
-// keys and the rope tables then live in the state's arena, backed by prefix.  The pooled keys are one row per
-// idx_block cells, so they page with the K/V only when a page holds a whole number of rows.
+// A state is elastic when the process asks for it and its K/V is either whole in VRAM (mode 0: K/V pools, indexer's
+// pooled keys and rope tables live in KvArena) or streamed (mode 1: indexer's pooled keys and rope tables live in
+// KvArena, while K/V pages stay in the shared Tier-1 CLOCK pool and page_table stays a small fixed cudaMalloc).
+// The pooled keys are one row per idx_block cells, so they page cleanly when a page holds a whole number of rows.
 bool kv_elastic_state(const QsaShapes& s, const KvPlan& p) {
-    return g_kv_elastic > 0 && p.mode == 0 && s.idx_block > 0 && s.page_size % s.idx_block == 0;
+    return g_kv_elastic > 0 && (p.mode == 0 || p.mode == 1) && s.idx_block > 0 && s.page_size % s.idx_block == 0;
 }
 // A whole-in-VRAM state's page table is the identity (logical page p at p * page_mul) and nothing writes it: one table per
 // (device, pages, multiplier) serves every such state of the process, so a session's layers and all its slots read one
@@ -519,16 +520,20 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident_min() { return 20480; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
-uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
+uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells,
+                         bool shared_pool) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     uint64_t n = 0;
-    const bool elastic = kv_elastic_state(s, p);   // elastic: pools, pooled keys and rope live in their own ranges
-    if (!elastic)
+    const bool elastic = kv_elastic_state(s, p);   // elastic: mode 0 puts K/V+pooled+rope in KvArena; mode 1 puts pooled+rope
+    const bool elastic_kv = elastic && p.mode == 0;
+    const bool shares_tier1 = p.mode == 1 && shared_pool;
+    if (!elastic_kv && !shares_tier1)
         n += kv_pool_bytes(s, p.slots, g_kv_k8v5 && ring_cells <= 0, g_kv_hybrid && ring_cells <= 0,
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
-    if (p.mode != 0) n += (uint64_t) p.pages * 4;                              // page_table (whole: the shared identity)
-    if (p.mode == 1) n += basalt::kernels::kv_stream_map_bytes(p.slots) + 6 * 16;   // the residency map
+    if (p.mode == 2) n += (uint64_t) p.pages * 4;                // ring page_table (mode 1 allocates fixed cudaMalloc)
+    if (p.mode == 1 && !shares_tier1)
+        n += basalt::kernels::kv_stream_map_bytes(p.slots) + 9 * 16;   // shared residency map (primary owner only)
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail
     n += (uint64_t) s.idx_dim * 4;                                             // dead
     if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * 4;               // pooled
@@ -540,7 +545,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 }
 
 uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, QsaState& st,
-                        const QsaState* share_rope, int64_t ring_cells) {
+                        const QsaState* share_rope, int64_t ring_cells, const QsaState* share_pool) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
     const int64_t pages = p.pages;
@@ -577,9 +582,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     const uint64_t k80_row = basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim);
     const uint64_t q51_row = basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim);
     st.kv_arena = nullptr;
+    st.owns_page_table = false;
+    st.shared_owners = 0;
     std::vector<uint8_t> rope_cos_host, rope_sin_host;   // the rope table, kept to fill the arena as it grows
     const bool elastic = kv_elastic_state(s, p);
-    if (elastic) {
+    const bool shares_tier1 = p.mode == 1 && share_pool != nullptr && share_pool->kv_mode == 1 &&
+                              share_pool->map.ctl != nullptr && share_pool->n_slots == p.slots;
+    if (elastic && p.mode == 0) {
         // the same arrays, each in its own reserved range: per page, the row bytes of each array
         const uint64_t pr = (uint64_t) s.n_head_kv * s.page_size;
         const uint64_t code = pr * s.head_dim, scale = pr * (s.head_dim / basalt::kernels::KV_Q8_GROUP) * 2;
@@ -738,6 +747,13 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         } else {
             st.k_pool = (uint16_t*) pool_array(0); st.v_pool = (uint16_t*) pool_array(1);
         }
+    } else if (shares_tier1) {
+        // Bind to the layer's shared Tier-1 physical VRAM K/V pool (O(1) VRAM across all batch slots).
+        st.k_pool = share_pool->k_pool; st.v_pool = share_pool->v_pool;
+        st.k_q = share_pool->k_q; st.v_q = share_pool->v_q;
+        st.k_scale = share_pool->k_scale; st.v_scale = share_pool->v_scale;
+        st.k_q4 = share_pool->k_q4; st.v_q4 = share_pool->v_q4;
+        st.k_q80 = share_pool->k_q80; st.v_q51 = share_pool->v_q51;
     } else if (st.kv_hybrid) {
         st.k_q = c.take<int8_t>(rows * s.head_dim);
         st.k_scale = c.take<uint16_t>(rows * (s.head_dim / basalt::kernels::KV_Q8_GROUP));
@@ -757,7 +773,105 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.k_pool = c.take<uint16_t>(rows * s.head_dim);
         st.v_pool = c.take<uint16_t>(rows * s.head_dim);
     }
-    st.page_table = p.mode == 0 ? identity_page_table(pages, st.page_mul) : c.take<int32_t>((uint64_t) pages);
+    if (elastic && p.mode == 1) {
+        // Prefix-elastic indexer pooled keys (interleaved across all QSA layers of this slot via QsaKvGroup)
+        // and RoPE cos/sin tables (primary layer of primary session only). K/V pools stay in the fixed shared pool
+        // and page_table stays a small fixed cudaMalloc below to avoid VMM zero-page corruption.
+        std::string err;
+        const uint64_t row = (uint64_t) s.idx_dim * 4, rope_row = (uint64_t) (s.n_rot / 2) * 4;
+        QsaKvGroup* grp = g_kv_group;
+        bool pooled_grouped = false;
+        int64_t pooled_tenant = -1;
+        if (grp != nullptr && !grp->refused && grp->layers > 0 && s.page_size == s.idx_block) {
+            if (grp->arena == nullptr) {
+                const uint64_t prow = row * (uint64_t) grp->layers;
+                KvArena* ga = new KvArena();
+                if (!ga->open({prow}, pages, s.page_size, err, {2 * prow})) {
+                    basalt::log::error("basalt", "elastic KV: %s", err.c_str());
+                    delete ga;
+                    return 0;
+                }
+                ga->set_extent_cells(g_kv_elastic);
+                grp->arena = ga;
+                grp->mul = 1;
+                grp->pooled = 0;
+                grp->pooled_taken = 0;
+            }
+            if (grp->pooled >= 0) {
+                if (grp->pooled_taken >= grp->layers) {
+                    basalt::log::error("basalt", "elastic KV: a state's pooled keys do not fit the session's shared range");
+                    return 0;
+                }
+                pooled_grouped = true;
+                pooled_tenant = grp->pooled_taken++;
+            }
+        }
+        std::vector<uint64_t> page_bytes, tails;
+        if (!pooled_grouped) {
+            page_bytes.push_back((uint64_t) (s.page_size / s.idx_block) * row);
+            tails.push_back(2 * row);
+        }
+        const size_t rope_at = page_bytes.size();
+        if (share_rope == nullptr) {
+            page_bytes.push_back((uint64_t) s.page_size * rope_row);
+            page_bytes.push_back((uint64_t) s.page_size * rope_row);
+            tails.resize(page_bytes.size(), 0);
+            rope_cos_host.resize((size_t) max_cells * rope_row);
+            rope_sin_host.resize((size_t) max_cells * rope_row);
+            basalt::kernels::build_rope_table((int) s.n_rot, basalt::kernels::rope_scaling(), (int) max_cells,
+                                              (float*) rope_cos_host.data(), (float*) rope_sin_host.data());
+        }
+        KvArena* a = page_bytes.empty() ? nullptr : new KvArena();
+        if (a != nullptr && !a->open(page_bytes, pages, s.page_size, err, tails)) {
+            basalt::log::error("basalt", "elastic KV: %s", err.c_str());
+            delete a;
+            return 0;
+        }
+        if (share_rope == nullptr) {
+            a->set_contents(rope_at, std::move(rope_cos_host));
+            a->set_contents(rope_at + 1, std::move(rope_sin_host));
+        }
+        if (a != nullptr) a->set_extent_cells(g_kv_elastic);
+        if (a != nullptr && !g_kv_lazy && !a->map(std::min(g_kv_elastic, max_cells), err)) {
+            basalt::log::error("basalt", "elastic KV: %s", err.c_str());
+            delete a;
+            return 0;
+        }
+        if (pooled_grouped) {
+            st.kv_group = grp->arena;
+            st.page_mul = 1;
+            if (!g_kv_lazy && !grp->arena->map(std::min(g_kv_elastic, max_cells), err)) {
+                basalt::log::error("basalt", "elastic KV: %s", err.c_str());
+                delete a;
+                return 0;
+            }
+            st.idx_pooled = (float*) (grp->arena->array((size_t) grp->pooled) + (uint64_t) pooled_tenant * row);
+            st.idx_pooled_stride = s.idx_dim * grp->layers;
+        } else {
+            st.idx_pooled = (float*) a->array(0);
+            st.idx_pooled_stride = s.idx_dim;
+        }
+        st.kv_arena = a;
+        if (share_rope == nullptr) {
+            st.cos_tab = (float*) a->array(rope_at);
+            st.sin_tab = (float*) a->array(rope_at + 1);
+        }
+    }
+    if (p.mode == 0) {
+        st.page_table = identity_page_table(pages, st.page_mul);
+    } else if (p.mode == 1) {
+        // Dedicated small fixed cudaMalloc (pages * 4 B = 256 KiB/layer at 262K) outside any lazy VMM arena:
+        // 1) VMM zero-pages would read as "resident in physical slot 0" instead of -1;
+        // 2) CLOCK evictions from other active slots write owner_page_tables[old_owner][old_block] = -1 at any time.
+        if (cudaMalloc((void**) &st.page_table, std::max<size_t>((size_t) pages * 4, 4)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            st.page_table = nullptr;
+        } else {
+            st.owns_page_table = true;
+        }
+    } else {
+        st.page_table = c.take<int32_t>((uint64_t) pages);
+    }
     if (st.page_table == nullptr) {
         basalt::log::error("basalt", "QSA state: no device memory for the %lld-page table", (long long) pages);
         qsa_state_release(st);
@@ -770,12 +884,44 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.map.n_blocks = pages;
     st.map.n_slots = p.slots;
     if (p.mode == 1) {
-        st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
-        st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
-        st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
-        st.map.miss_block = c.take<int32_t>((uint64_t) p.slots);
-        st.map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
-        st.map.ctl = c.take<int32_t>((uint64_t) basalt::kernels::kKvCtlInts);
+        if (shares_tier1) {
+            const int32_t ow = share_pool->shared_owners++;
+            if (ow <= 0 || ow >= share_pool->map.max_owners) {
+                basalt::log::error("basalt", "KV streaming: slot owner %d exceeds shared pool capacity (%d)",
+                                   ow, share_pool->map.max_owners);
+                qsa_state_release(st);
+                return 0;
+            }
+            st.map = share_pool->map;
+            st.map.page_table = st.page_table;
+            st.map.n_blocks = pages;
+            st.map.owner_id = ow;
+            if (basalt::core::device_copy(st.map.owner_page_tables + ow, &st.page_table, sizeof(int32_t*),
+                                          cudaMemcpyHostToDevice) != cudaSuccess) {
+                qsa_state_release(st);
+                return 0;
+            }
+        } else {
+            st.map.slot_block = c.take<int32_t>((uint64_t) p.slots);
+            st.map.slot_owner = c.take<int32_t>((uint64_t) p.slots);
+            st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
+            st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
+            st.map.miss_block = c.take<int32_t>((uint64_t) p.slots);
+            st.map.miss_slot = c.take<int32_t>((uint64_t) p.slots);
+            st.map.miss_owner = c.take<int32_t>((uint64_t) p.slots);
+            st.map.ctl = c.take<int32_t>((uint64_t) basalt::kernels::kKvCtlInts);
+            st.map.owner_page_tables = c.take<int32_t*>((uint64_t) basalt::kernels::kKvStreamMaxOwners);
+            st.map.owner_id = 0;
+            st.map.max_owners = basalt::kernels::kKvStreamMaxOwners;
+            st.shared_owners = 1;
+            if (cudaMemset(st.map.owner_page_tables, 0,
+                           (size_t) basalt::kernels::kKvStreamMaxOwners * sizeof(int32_t*)) != cudaSuccess ||
+                basalt::core::device_copy(st.map.owner_page_tables + 0, &st.page_table, sizeof(int32_t*),
+                                          cudaMemcpyHostToDevice) != cudaSuccess) {
+                qsa_state_release(st);
+                return 0;
+            }
+        }
     }
     st.idx_tail = c.take<float>((uint64_t) (s.idx_block - 1) * s.idx_dim);
     st.idx_dead = c.take<float>((uint64_t) s.idx_dim);
@@ -856,9 +1002,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             basalt::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, basalt::kernels::rope_scaling());
     }
     // a whole state's page table is the shared IDENTITY (identity_page_table), the simplest legal mapping; a streamed
-    // state starts with nothing resident, a ring at `block % n_slots`.
+    // state starts with nothing resident (primary initializes the shared pool; sharing slots reset only their own table),
+    // a ring at `block % n_slots`.
     if (p.mode == 1) {
-        basalt::kernels::kv_stream_reset(st.map, nullptr);
+        if (shares_tier1) basalt::kernels::kv_stream_reset_owner(st.map, nullptr);
+        else basalt::kernels::kv_stream_reset_all(st.map, nullptr);
     } else if (p.mode == 2) {
         basalt::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
@@ -874,6 +1022,17 @@ void qsa_set_kv_group(QsaKvGroup* group) { g_kv_group = group; }
 void qsa_state_release(QsaState& st) {
     delete st.kv_arena;
     st.kv_arena = nullptr;
+    if (st.owns_page_table && st.page_table != nullptr) {
+        if (st.map.slot_owner != nullptr && st.map.owner_page_tables != nullptr &&
+            st.map.owner_id > 0 && st.map.owner_id < st.map.max_owners) {
+            int32_t* null_pt = nullptr;
+            (void) basalt::core::device_copy(st.map.owner_page_tables + st.map.owner_id, &null_pt, sizeof(int32_t*),
+                                             cudaMemcpyHostToDevice);
+        }
+        cudaFree(st.page_table);
+        st.page_table = nullptr;
+        st.owns_page_table = false;
+    }
     if (st.host_step != nullptr) { cudaFreeHost(st.host_step); st.host_step = nullptr; }
     if (st.host_pos != nullptr) { cudaFreeHost(st.host_pos); st.host_pos = nullptr; }
     if (st.host_pinned != nullptr) {
@@ -886,47 +1045,54 @@ void qsa_state_release(QsaState& st) {
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
-    // elastic: only the backed pages (the rest has no memory; mapping more zeroes it)
-    const int64_t pages = st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
-                        : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
-    const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
-    // an array of `row` bytes a row: contiguous, or a tenant of the session's range (one page's bytes every page_mul pages')
-    const auto clear = [&](void* at, size_t row) {
-        if (st.page_mul > 1 && st.kv_group != nullptr)
-            cudaMemset2DAsync(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row, 0, (size_t) s.n_head_kv * s.page_size * row,
-                              (size_t) pages, cs);
-        else cudaMemsetAsync(at, 0, rows * row, cs);
-    };
-    if (st.kv_hybrid) {
-        clear(st.k_q, s.head_dim);
-        clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
-        clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-    } else if (st.kv_k8v5) {
-        clear(st.k_q80, basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim));
-        clear(st.v_q51, basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim));
-    } else if (st.kv_q4) {
-        clear(st.k_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-        clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
-    } else if (st.kv_int8) {
-        clear(st.k_q, s.head_dim);
-        clear(st.v_q, s.head_dim);
-        clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
-        clear(st.v_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+    // In kv_mode == 1 the physical VRAM K/V pool is shared across all batch slots and must NEVER be zeroed by a single
+    // slot reset. Evicting only this owner (`kv_stream_reset_owner`) sets page_table[*] = -1 and frees its shared slots
+    // without disturbing any other active slot or shared counters; its host copy is left untouched as before.
+    if (st.kv_mode == 1) {
+        basalt::kernels::kv_stream_reset_owner(st.map, stream);
     } else {
-        clear(st.k_pool, s.head_dim * 2);
-        clear(st.v_pool, s.head_dim * 2);
+        // elastic: only the backed pages (the rest has no memory; mapping more zeroes it)
+        const int64_t pages = st.kv_group != nullptr ? st.kv_group->cells() / s.page_size
+                            : st.kv_arena != nullptr ? st.kv_arena->cells() / s.page_size : st.n_slots;
+        const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
+        if (pages > 0) {
+            // an array of `row` bytes a row: contiguous, or a tenant of the session's range (one page's bytes every page_mul pages')
+            const auto clear = [&](void* at, size_t row) {
+                if (st.page_mul > 1 && st.kv_group != nullptr)
+                    cudaMemset2DAsync(at, (size_t) st.page_mul * s.n_head_kv * s.page_size * row, 0,
+                                      (size_t) s.n_head_kv * s.page_size * row, (size_t) pages, cs);
+                else cudaMemsetAsync(at, 0, rows * row, cs);
+            };
+            if (st.kv_hybrid) {
+                clear(st.k_q, s.head_dim);
+                clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+                clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+            } else if (st.kv_k8v5) {
+                clear(st.k_q80, basalt::kernels::kv_k8v5_key_bytes_per_head((int) s.head_dim));
+                clear(st.v_q51, basalt::kernels::kv_k8v5_value_bytes_per_head((int) s.head_dim));
+            } else if (st.kv_q4) {
+                clear(st.k_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+                clear(st.v_q4, basalt::kernels::kv_q4_bytes_per_head((int) s.head_dim));
+            } else if (st.kv_int8) {
+                clear(st.k_q, s.head_dim);
+                clear(st.v_q, s.head_dim);
+                clear(st.k_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+                clear(st.v_scale, s.head_dim / basalt::kernels::KV_Q8_GROUP * 2);
+            } else {
+                clear(st.k_pool, s.head_dim * 2);
+                clear(st.v_pool, s.head_dim * 2);
+            }
+        }
     }
-    // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
-    // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
-    // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) basalt::kernels::kv_stream_reset(st.map, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     // elastic: the pooled rows of the backed pages and the spare rows past them (mapping more zeroes the rest)
     const KvArena* pooled_in = st.idx_pooled_stride != s.idx_dim ? st.kv_group : st.kv_arena;   // the range backing them
-    const int64_t pooled_rows =
-        pooled_in != nullptr ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : st.idx_pooled_rows;
-    cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
+    const int64_t pooled_rows = pooled_in != nullptr
+        ? (pooled_in->cells() > 0 ? std::min(st.idx_pooled_rows, pooled_in->cells() / s.idx_block + 2) : 0)
+        : st.idx_pooled_rows;
+    if (pooled_rows > 0)
+        cudaMemset2DAsync(st.idx_pooled, (size_t) st.idx_pooled_stride * 4, 0, (size_t) s.idx_dim * 4, (size_t) pooled_rows, cs);
 }
 
 namespace {

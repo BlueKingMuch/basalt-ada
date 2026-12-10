@@ -106,12 +106,33 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (positions <= 0 && df_on) dflash2.zero_session(b);
-    if (kv_floor <= 0) return;
-    basalt::core::SessionState& u = slot_state(b);
-    const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
-    if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
-        basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
-    regrow_due_ = true;
+    if (kv_floor > 0) {
+        basalt::core::SessionState& u = slot_state(b);
+        const int64_t keep = positions <= 0 ? 0 : o.batch > 0 ? cells_needed(u, positions) : positions + kKvGrowCells;
+        if (!kv_release(u, keep, e, false, positions <= 0 && b > 0))
+            basalt::log::warn("basalt serve", "elastic KV: %s", e.c_str());
+        regrow_due_ = true;
+    }
+    // In kv_mode == 1 the Tier-1 CLOCK pool is shared across slots: when a slot is emptied, evict only this owner's
+    // pages (never touching other active slots or shared counters) so its VRAM pages are free immediately.
+    if (positions <= 0) {
+        if (!ver.wait_commit(e)) basalt::log::warn("basalt serve", "kv trim: %s", e.c_str());
+        for (size_t k = 0; k <= stages.size(); ++k) {
+            const basalt::core::SessionState& u = stage_state(k, b);
+            if (u.qsa_states == nullptr || u.qsa_alloc <= 0) continue;
+            const basalt::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+            cudaStream_t cs = k == 0 ? main_stream : stages[k - 1]->stream;
+            bool any = false;
+            for (int64_t j = 0; j < u.qsa_alloc; ++j) {
+                const basalt::core::QsaState& st = u.qsa_states[u.qsa_ord0 + j];
+                if (st.kv_mode == 1 && st.map.ctl != nullptr) {
+                    basalt::kernels::kv_stream_reset_owner(st.map, (void*) cs);
+                    any = true;
+                }
+            }
+            if (any) (void) cudaStreamSynchronize(cs);
+        }
+    }
 }
 
 // the cache maps its tail again where the cells left room

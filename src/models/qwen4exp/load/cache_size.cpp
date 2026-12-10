@@ -324,7 +324,9 @@ int cache_size(Context& context) {
     uint64_t kv_unbacked = 0;
     if (kv_floor > 0) {
         auto add = [&](const basalt::core::SessionState& s) {
-            kv_unbacked += basalt::core::session_kv_bytes_for(s, s.max_cells) - basalt::core::session_kv_bytes_for(s, kv_floor);
+            const uint64_t full = basalt::core::session_kv_bytes_for(s, s.max_cells);
+            const uint64_t now = basalt::core::session_kv_mapped_bytes(s);
+            if (full > now) kv_unbacked += full - now;
         };
         add(ss);
         if (!bslot_ss.empty())

@@ -1604,6 +1604,85 @@ void test_arena_direct_zerocopy(const std::string& base_dir) {
             CHECK(ast_div.written_extent - ext_before_div == 2 * one_extent_bytes);
             CHECK(ast_div.clean_skips - skips_before_div == 2);
         }
+
+        // Step 6b: Async RAM-cache spill (`put(SavedConversation)`) followed IMMEDIATELY (no caller flush!) by
+        // `load_arena_direct` must drain the in-flight writer job instead of falsely failing/dropping the entry.
+        {
+            std::vector<int32_t> spill_ids(2200);
+            for (size_t i = 0; i < spill_ids.size(); ++i) spill_ids[i] = (int32_t) (880000 + i * 7);
+            SavedConversation spilled;
+            spilled.cvec = true;
+            spilled.live = make_ck(spill_ids, 2200, Src::kTurnEnd, 0x66);
+            spilled.checkpoints = {make_ck(spill_ids, 1024, Src::kRoot, 0x61), spilled.live};
+            spilled.kv.resize(kLayers);
+            for (size_t i = 0; i < kLayers; ++i) {
+                ConversationKv& kv = spilled.kv[i];
+                kv.format = 1;
+                kv.cells = 2200;
+                kv.heads = kH;
+                kv.head_dim = kD;
+                kv.page_size = kPg;
+                kv.pooled_rows = 2200 / kIb + 1;
+                kv.idx_dim = kIdDim;
+                kv.k.resize_for_overwrite(2200u * kRateKV);
+                kv.v.resize_for_overwrite(2200u * kRateKV);
+                kv.k_scale.resize_for_overwrite(2200u * kRateSc);
+                kv.v_scale.resize_for_overwrite(2200u * kRateSc);
+                kv.pooled.resize_for_overwrite((size_t) kv.pooled_rows * kRateRow);
+                kv.k.visit(0, kv.k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, src_layers[i]->k.data() + at, n);
+                    return true;
+                });
+                kv.v.visit(0, kv.v.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, src_layers[i]->v.data() + at, n);
+                    return true;
+                });
+                kv.k_scale.visit(0, kv.k_scale.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, src_layers[i]->ks.data() + at, n);
+                    return true;
+                });
+                kv.v_scale.visit(0, kv.v_scale.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, src_layers[i]->vs.data() + at, n);
+                    return true;
+                });
+                kv.pooled.visit(0, kv.pooled.size(), [&](uint8_t* p, size_t n, size_t at) {
+                    std::memcpy(p, src_layers[i]->pooled.data() + at, n);
+                    return true;
+                });
+            }
+            const size_t dropped_before = st.stats().dropped;
+            CHECK(st.put(std::move(spilled), 1ull << 30));
+            // Deliberately NO st.flush() here: query best() and load_arena_direct() immediately while queued/writing!
+            std::vector<int32_t> qspill = spill_ids;
+            qspill.push_back(-55);
+            const auto mspill = st.best(qspill.data(), qspill.size(), {}, true);
+            CHECK(mspill.tokens == 2200);
+            std::vector<std::unique_ptr<LayerBufs>> spill_dst;
+            for (size_t i = 0; i < kLayers; ++i) spill_dst.push_back(std::make_unique<LayerBufs>());
+            ConversationStore::DirectArenaResume rspill;
+            rspill.prepare = [&](int64_t positions, const ConversationCheckpoint&, const ConversationCheckpoint*,
+                                 const std::vector<ConversationStore::DirectKvLayer>&,
+                                 std::vector<ConversationStore::DirectKvLayer>& targets, std::string&) {
+                CHECK(positions == 2200);
+                targets = build_direct_layers(spill_dst, positions);
+                return true;
+            };
+            rspill.write_pooled = [&](size_t li, int64_t r0, int64_t rc, const uint8_t* src, std::string&) {
+                std::memcpy(spill_dst[li]->pooled.data() + (size_t) r0 * kRateRow, src, (size_t) rc * kRateRow);
+                return true;
+            };
+            CHECK(st.load_arena_direct(mspill, rspill, err));
+            CHECK(st.stats().dropped == dropped_before);
+            CHECK(rspill.zero_copy_extents == 2 && rspill.loaded_ekeys.size() == 2);
+            for (size_t i = 0; i < kLayers; ++i) {
+                for (int k = 0; k < 4; ++k) {
+                    const size_t n = (k < 2 ? kRateKV : kRateSc) * 2200u;
+                    CHECK(std::memcmp(spill_dst[i]->ptr(k), src_layers[i]->ptr(k), n) == 0);
+                }
+                const size_t pn = (2200u / (size_t) kIb + 1u) * (size_t) kRateRow;
+                CHECK(std::memcmp(spill_dst[i]->pooled.data(), src_layers[i]->pooled.data(), pn) == 0);
+            }
+        }
     }
 
     // Step 7b: Corrupt an extent byte on disk -> load_arena_direct fails closed and drops corrupt records.

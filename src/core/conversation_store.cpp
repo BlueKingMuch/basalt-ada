@@ -2772,6 +2772,10 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
         }
         const KvSsdBatchResult cr = arena_.commit_batch(chunk_batch);
         if (!kv_ssd_put_ok(cr.status)) {
+            if (ext_cursor > 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_arena_entries_locked(true);
+            }
             error = cr.error.empty() ? "arena extent batch commit failed" : cr.error;
             return false;
         }
@@ -2825,6 +2829,10 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
 
     const KvSsdBatchResult br = arena_.commit_batch(batch);
     if (!kv_ssd_put_ok(br.status)) {
+        if (ext_cursor > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            sync_arena_entries_locked(true);
+        }
         error = br.error.empty() ? "arena commit failed" : br.error;
         return false;
     }
@@ -3279,6 +3287,10 @@ bool ConversationStore::put_arena_direct(DirectArenaPark&& req, std::vector<uint
         }
         const KvSsdBatchResult cr = arena_.commit_batch(chunk_batch);
         if (!kv_ssd_put_ok(cr.status)) {
+            if (ext_cursor > 0) {
+                std::lock_guard<std::mutex> lk(mu_);
+                sync_arena_entries_locked(true);
+            }
             error = cr.error.empty() ? "arena extent batch commit failed" : cr.error;
             return false;
         }
@@ -3318,6 +3330,10 @@ bool ConversationStore::put_arena_direct(DirectArenaPark&& req, std::vector<uint
 
     const KvSsdBatchResult br = arena_.commit_batch(batch);
     if (!kv_ssd_put_ok(br.status)) {
+        if (ext_cursor > 0) {
+            std::lock_guard<std::mutex> lk(mu_);
+            sync_arena_entries_locked(true);
+        }
         error = br.error.empty() ? "arena commit failed" : br.error;
         return false;
     }
@@ -3414,12 +3430,17 @@ bool ConversationStore::load_arena_direct(const Match& m, DirectArenaResume& req
     std::vector<uint8_t> kinds;
     bool entry_cvec = true;
     {
-        std::lock_guard<std::mutex> lk(mu_);
-        const Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        std::unique_lock<std::mutex> lk(mu_);
+        Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        if (ep != nullptr && ep->job != nullptr) {
+            idle_.wait(lk, [&] { return queue_.empty() && !busy_; });
+            ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        }
         if (ep == nullptr) {
             error = "conversation store: no such entry";
             return false;
         }
+        ep->used = ++clock_;
         const Entry& e = *ep;
         arena_rec_key = e.arena_record_key;
         name = e.name;

@@ -232,6 +232,8 @@ struct QsaState {
     /// The elastic KV (qsa_set_kv_elastic): the pool arrays above live in this arena's ranges, and only its first
     /// `cells()` cells are backed.  Null: the pools are carved from the session arena, all backed.
     KvArena* kv_arena = nullptr;
+    KvArena* clock_arena = nullptr;  ///< physical backing owned by the primary CLOCK pool
+    int32_t clock_min_slots = 0;    ///< capacity guaranteed for every captured resolve
     /// A session's pool arrays side by side in one range (QsaKvGroup): array i of this layer sits `page_mul` pages' bytes
     /// apart from its next page, the page table holds logical page * `page_mul`, and `kv_group` is the range's arena (not
     /// owned). `page_mul` 1: the arrays are this state's own, contiguous.
@@ -293,7 +295,8 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully
 /// resident state).
-void qsa_set_kv_resident(int64_t cells);
+void qsa_set_kv_resident(int64_t cells, bool automatic = false);
+bool qsa_resize_clock(QsaState& st, int32_t slots, std::string& err);
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();

@@ -316,7 +316,7 @@ std::vector<int32_t> make_sorted_cells(const std::set<int32_t>& blocks, int page
 
 void test_single_slot_formats() {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t n_blocks = 2200, n_slots = k::kKvStreamMinSlots;   // 1024 slots < 2200 blocks -> constant eviction
+    const int64_t n_blocks = 2200, n_slots = 1024;   // 1024 slots < 2200 blocks -> constant eviction
     const int64_t n_kv = n_blocks * s.page_size;
     const int64_t n_q = 2, cap = 1024;
     const int formats[4] = {k::kKvF16, k::kKvInt8, k::kKvQ4, k::kKvK8V5};
@@ -590,7 +590,7 @@ void test_shared_pool_multi_owner() {
     for (int oc_i = 0; oc_i < 2; ++oc_i) {
         const int n_owners = owner_counts[oc_i];
         const int64_t n_blocks = 1400;
-        const int64_t n_slots = k::kKvStreamMinSlots;   // 1024 shared slots across 4 or 16 owners -> heavy cross-owner eviction!
+        const int64_t n_slots = 1024;   // 1024 shared slots across 4 or 16 owners -> heavy cross-owner eviction!
         const int64_t n_kv = n_blocks * s.page_size;
         const int blks_per_row = n_owners == 4 ? 120 : 35;   // total distinct blocks per window < 1024
         const int max_rows = n_owners * 2;
@@ -740,7 +740,7 @@ void test_shared_pool_multi_owner() {
 
 void test_clock_pinning_thrash() {
     const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t n_blocks = 4096, n_slots = k::kKvStreamMinSlots;   // 1024 slots; sink=16, recent=128 -> 144 <= 256
+    const int64_t n_blocks = 4096, n_slots = 1024;   // 1024 slots; sink=16, recent=128 -> 144 <= 256
     const int64_t n_kv = n_blocks * s.page_size;                     // 16384 cells
     const int32_t sink_end = 16;
     const int32_t recent_lo = (int32_t) (n_blocks - 128);            // 3968..4095

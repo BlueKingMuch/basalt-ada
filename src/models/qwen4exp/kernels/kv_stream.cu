@@ -141,6 +141,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
                                               int sink_blocks, int recent_blocks) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
+    const int n = m.ctl[10] > 0 ? m.ctl[10] : (int) m.n_slots;
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
@@ -162,7 +163,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
                 const int idx = atomicAdd(&s_nmiss, 1);
-                if (idx < (int) m.n_slots) m.miss_block[idx] = b;
+                if (idx < n) m.miss_block[idx] = b;
                 else m.page_table[b] = -1;
             }
         }
@@ -174,7 +175,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
     //    When pinning is active (sink_blocks + recent_blocks <= n / 4), resident blocks of this owner in Sink
     //    [0, sink_blocks) or Recent [total_blocks - recent_blocks, total_blocks) are shielded from eviction unless
     //    unpinned victims are completely exhausted (fallback pass prevents overflow).
-    const int raw_need = s_nmiss, n = (int) m.n_slots;
+    const int raw_need = s_nmiss;
     const int need = raw_need < n ? raw_need : n;
     const int n_kv = n_q > 0 ? steps[(n_q - 1) * kStepCount + kStepNKv] : 0;
     const int total_blocks = n_kv > 0 ? (int) (((uint32_t) n_kv + u_ps - 1u) / u_ps) : 0;
@@ -184,8 +185,10 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
     const int max_scan = pin_active ? 5 * n : 3 * n;
     int hand = m.ctl[1], got = 0;
     const uint32_t u_n = (uint32_t) n;
-    for (int scanned = 0; got < need && scanned < max_scan; scanned += RT) {
-        uint32_t j = (uint32_t) hand + (uint32_t) threadIdx.x;
+    const int sweep = n < RT ? n : RT;
+    for (int scanned = 0; got < need && scanned < max_scan; scanned += sweep) {
+        const bool active = (int) threadIdx.x < sweep;
+        uint32_t j = (uint32_t) hand + (active ? (uint32_t) threadIdx.x : 0u);
         if (j >= u_n) j -= u_n;
         const bool mine = m.slot_stamp[j] == epoch;
         const int blk = m.slot_block[j];
@@ -193,11 +196,11 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
         const bool owner_pin = !shared_pool || m.slot_owner[j] == m.owner_id;
         const bool pinned = enforce_pin && owner_pin && blk >= 0 &&
                             (blk < pin_sink || (blk >= pin_recent_lo && blk < total_blocks));
-        const bool cand = !mine && !pinned && (blk < 0 || m.slot_ref[j] == 0);
+        const bool cand = active && !mine && !pinned && (blk < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan_bool(cand, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
+        if (threadIdx.x == 0) s_cut = sweep;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = (int) threadIdx.x + 1;   // the hand stops just past the last slot taken
         __syncthreads();
@@ -339,7 +342,7 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     int32_t* const miss_slot  = global_ptr(s_map.miss_slot);
     int32_t* const miss_owner = global_ptr(s_map.miss_owner);
     int32_t** const owner_pts = global_ptr(s_map.owner_page_tables);
-    const int n = (int) s_map.n_slots;
+    const int n = ctl[10] > 0 ? ctl[10] : (int) s_map.n_slots;
     const int max_owners = s_map.max_owners;
     const bool shared_pool = slot_owner != nullptr && owner_pts != nullptr && max_owners > 0;
     const int epoch = ctl[0] + 1;
@@ -398,8 +401,10 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
     const int max_scan = pin_active ? 5 * n : 3 * n;
     int hand = ctl[1], got = 0;
     const uint32_t u_n = (uint32_t) n;
-    for (int scanned = 0; got < need && scanned < max_scan; scanned += RT) {
-        uint32_t j = (uint32_t) hand + (uint32_t) threadIdx.x;
+    const int sweep = n < RT ? n : RT;
+    for (int scanned = 0; got < need && scanned < max_scan; scanned += sweep) {
+        const bool active = (int) threadIdx.x < sweep;
+        uint32_t j = (uint32_t) hand + (active ? (uint32_t) threadIdx.x : 0u);
         if (j >= u_n) j -= u_n;
         const bool mine = slot_stamp[j] == epoch;
         const int blk = slot_block[j];
@@ -414,11 +419,11 @@ __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const in
                 }
             }
         }
-        const bool cand = !mine && !pinned && (blk < 0 || slot_ref[j] == 0);
+        const bool cand = active && !mine && !pinned && (blk < 0 || slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan_bool(cand, warp_sums, total);
         const int want = need - got;
-        if (threadIdx.x == 0) s_cut = RT;
+        if (threadIdx.x == 0) s_cut = sweep;
         __syncthreads();
         if (cand && rank == want - 1) s_cut = (int) threadIdx.x + 1;
         __syncthreads();
@@ -572,6 +577,31 @@ __global__ void reset_owner_kernel(KvStreamMap m) {
     }
 }
 
+__global__ void shrink_pool_kernel(KvStreamMap m, int32_t slots) {
+    const int previous = m.ctl[10] > 0 ? m.ctl[10] : (int) m.n_slots;
+    for (int i = slots + (int) threadIdx.x; i < previous; i += (int) blockDim.x) {
+        const int block = m.slot_block[i];
+        if (block >= 0) {
+            if (m.slot_owner == nullptr) {
+                m.page_table[block] = -1;
+            } else {
+                const int owner = m.slot_owner[i];
+                if (owner >= 0 && owner < m.max_owners) {
+                    int32_t* table = m.owner_page_tables[owner];
+                    if (table != nullptr) table[block] = -1;
+                }
+            }
+        }
+        m.slot_block[i] = -1;
+        if (m.slot_owner != nullptr) m.slot_owner[i] = -1;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        if (m.ctl[1] >= slots) m.ctl[1] %= slots;
+        m.ctl[10] = slots;
+    }
+}
+
 __global__ void ring_kernel(int32_t* table, uint32_t n_blocks, uint32_t n_slots) {
     const uint32_t i0 = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t st = gridDim.x * blockDim.x;
@@ -608,20 +638,21 @@ void kv_stream_reset(const KvStreamMap& m, void* stream) {
     else kv_stream_reset_all(m, stream);
 }
 
+void kv_stream_shrink_pool(const KvStreamMap& m, int32_t new_n_slots, void* stream) {
+    if (new_n_slots <= 0 || new_n_slots > m.n_slots) {
+        basalt::log::error("basalt", "kv_stream: invalid active pool size %d", new_n_slots);
+        std::exit(1);
+    }
+    shrink_pool_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(m, new_n_slots);
+    check("resize pool");
+}
+
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream) {
     if (n_q <= 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");
-        std::exit(1);
-    }
-    // one sweep step looks at RT consecutive slots `(hand + thread) % n_slots`; with fewer slots than RT two
-    // threads see the same slot and may both take it for two different misses.  The engine never streams with fewer
-    // than qsa_kv_resident_min() / page_size = 5,120 slots, so this is a guard, not a limit.
-    if (m.n_slots < kKvStreamMinSlots) {
-        basalt::log::error("basalt", "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
-                             "slot twice", (long long) m.n_slots, RT);
         std::exit(1);
     }
     int sink_blocks = 0, recent_blocks = 0;
@@ -635,7 +666,6 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
 
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream, int row0, int n_rows) {
-    static_assert(kKvStreamMinSlots == RT, "a streamed slot's pool holds at least one sweep step");
     if (t.n_seg <= 0 || n_rows == 0) return;
     if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
         basalt::log::error("basalt", "kv_stream: a block's scale run must be a multiple of 16 bytes");

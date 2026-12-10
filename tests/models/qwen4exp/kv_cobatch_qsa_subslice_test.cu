@@ -6,7 +6,9 @@
 //   * both eager stream launch AND captured CUDA graph replay,
 //   * checks bit-exact parity (0.0 max_abs_diff, memcmp == 0 on attn, attn_gated, and xq) vs solo execution
 //     and guarantees kv_stream overflow == 0.
+#include "basalt/core/vmm.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_k8v5.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q8.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
@@ -139,7 +141,7 @@ void fill_k8v5_host(uint8_t* k80, uint8_t* v51, int64_t n_blocks, const k::QsaSh
     }
 }
 
-bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_len, bool use_graph) {
+bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_len, bool use_graph, bool elastic = false) {
     q4::active_shape_index_ref() = shape_idx;
     const q4::Shape& sh = q4::kShapes[shape_idx];
     k::QsaShapes s = k::qsa_real_shapes();
@@ -156,7 +158,7 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
     // Shared Tier-1 CLOCK pool intentionally much smaller than 64 * 512 = 32768 blocks so sub-slicing is mandatory.
     const int64_t n_slots = 4096;
     const int max_blocks_per_row = (int) ((std::max<int64_t>(s.idx_top_k, cap) + s.page_size - 1) / s.page_size) + 2;
-    const int sub_w = std::max(1, (int) ((n_slots - 256) / max_blocks_per_row));
+    const int sub_w = elastic ? 1 : std::max(1, (int) ((n_slots - 256) / max_blocks_per_row));
 
     const bool is_k8v5 = (kv_fmt == k::kKvK8V5);
     const int seg_kv_mode = is_k8v5 ? 7 : 1;
@@ -170,10 +172,25 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
     const size_t blk_sc_bytes = is_k8v5 ? 0 : (size_t) rows_per_blk * (size_t) (s.head_dim / k::KV_Q8_GROUP) * 2;
 
     // Shared physical Tier-1 VRAM K/V pool + shared CLOCK residency arrays.
-    DevBuf<uint8_t> pool_k((size_t) n_slots * blk_k_bytes);
-    DevBuf<uint8_t> pool_v((size_t) n_slots * blk_v_bytes);
-    DevBuf<uint8_t> pool_ks(is_k8v5 ? 0 : (size_t) n_slots * blk_sc_bytes);
-    DevBuf<uint8_t> pool_vs(is_k8v5 ? 0 : (size_t) n_slots * blk_sc_bytes);
+    DevBuf<uint8_t> pool_k(elastic ? 0 : (size_t) n_slots * blk_k_bytes);
+    DevBuf<uint8_t> pool_v(elastic ? 0 : (size_t) n_slots * blk_v_bytes);
+    DevBuf<uint8_t> pool_ks(elastic || is_k8v5 ? 0 : (size_t) n_slots * blk_sc_bytes);
+    DevBuf<uint8_t> pool_vs(elastic || is_k8v5 ? 0 : (size_t) n_slots * blk_sc_bytes);
+    basalt::core::KvArena arena;
+    std::string err;
+    if (elastic) {
+        std::vector<uint64_t> bytes = {blk_k_bytes, blk_v_bytes};
+        if (!is_k8v5) bytes.insert(bytes.end(), {blk_sc_bytes, blk_sc_bytes});
+        if (!arena.open(bytes, n_slots, 1, err)) {
+            fail(err.c_str());
+            return false;
+        }
+        // Separate the floor backing from the tail so the resize releases physical pages.
+        if (!arena.map(max_blocks_per_row, err) || !arena.map(n_slots, err)) {
+            fail(err.c_str());
+            return false;
+        }
+    }
 
     DevBuf<int32_t> slot_block((size_t) n_slots);
     DevBuf<int32_t> slot_owner((size_t) n_slots);
@@ -237,15 +254,15 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
     for (int ow = 0; ow < n_seqs; ++ow) {
         k::QsaSegSlot& sl = h_slots[(size_t) ow];
         if (is_k8v5) {
-            sl.k_q80 = pool_k.ptr;
-            sl.v_q51 = pool_v.ptr;
+            sl.k_q80 = elastic ? arena.array(0) : pool_k.ptr;
+            sl.v_q51 = elastic ? arena.array(1) : pool_v.ptr;
             sl.host.k_q80 = host_k[(size_t) ow].dev;
             sl.host.v_q51 = host_v[(size_t) ow].dev;
         } else {
-            sl.k_q = reinterpret_cast<int8_t*>(pool_k.ptr);
-            sl.v_q = reinterpret_cast<int8_t*>(pool_v.ptr);
-            sl.k_scale = reinterpret_cast<uint16_t*>(pool_ks.ptr);
-            sl.v_scale = reinterpret_cast<uint16_t*>(pool_vs.ptr);
+            sl.k_q = reinterpret_cast<int8_t*>(elastic ? arena.array(0) : pool_k.ptr);
+            sl.v_q = reinterpret_cast<int8_t*>(elastic ? arena.array(1) : pool_v.ptr);
+            sl.k_scale = reinterpret_cast<uint16_t*>(elastic ? arena.array(2) : pool_ks.ptr);
+            sl.v_scale = reinterpret_cast<uint16_t*>(elastic ? arena.array(3) : pool_vs.ptr);
             sl.host.k_q = reinterpret_cast<int8_t*>(host_k[(size_t) ow].dev);
             sl.host.v_q = reinterpret_cast<int8_t*>(host_v[(size_t) ow].dev);
             sl.host.k_scale = reinterpret_cast<uint16_t*>(host_ks[(size_t) ow].dev);
@@ -384,10 +401,32 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
         ck(cudaStreamEndCapture(stream, &gr), "end capture");
         ck(cudaGraphInstantiate(&exec, gr, 0), "graph instantiate");
         cudaGraphDestroy(gr);
-        // Replay twice: first pass cold misses, second pass warm/eviction cycle under CLOCK.
-        ck(cudaGraphLaunch(exec, stream), "graph launch 1");
-        ck(cudaGraphLaunch(exec, stream), "graph launch 2");
-        ck(cudaStreamSynchronize(stream), "graph sync");
+        // Every replay uses the same graph executable and must match the independent reference.
+        const uint64_t full_bytes = arena.mapped_bytes();
+        auto check_replay = [&] {
+            auto equal = [&](const auto* ref, const auto* batch, size_t count) {
+                std::vector<uint8_t> a(count), b(count);
+                ck(cudaMemcpy(a.data(), ref, count, cudaMemcpyDeviceToHost), "reference result");
+                ck(cudaMemcpy(b.data(), batch, count, cudaMemcpyDeviceToHost), "replay result");
+                return a == b;
+            };
+            ck(cudaGraphLaunch(exec, stream), "graph launch");
+            ck(cudaStreamSynchronize(stream), "graph sync");
+            if (elastic && (!equal(d_attn_ref.ptr, d_attn_bat.ptr, attn_elems * sizeof(float)) ||
+                            !equal(d_gated_ref.ptr, d_gated_bat.ptr, attn_elems * sizeof(float)) ||
+                            !equal(d_xq_ref.ptr, d_xq_bat.ptr, xq_bytes)))
+                fail("elastic graph replay differs from solo reference");
+        };
+        check_replay();
+        if (elastic) {
+            k::kv_stream_shrink_pool(make_map(0), max_blocks_per_row, stream);
+            ck(cudaStreamSynchronize(stream), "shrink before unmapping");
+            if (!arena.unmap(max_blocks_per_row, err) || arena.mapped_bytes() >= full_bytes) fail("pool did not unmap");
+            check_replay();
+            if (!arena.map(n_slots, err) || arena.mapped_bytes() != full_bytes) fail("pool did not remap");
+            k::kv_stream_shrink_pool(make_map(0), (int32_t) n_slots, stream);
+        }
+        check_replay();
         cudaGraphExecDestroy(exec);
     } else {
         record_subsliced(stream);
@@ -447,7 +486,13 @@ bool run_case(const char* label, int shape_idx, int kv_fmt, int n_seqs, int seg_
 
 }  // namespace
 
-int main() {
+int main(int argc, char**) {
+    if (argc > 1) {
+        if (!basalt::core::vmm::supported()) return 77;
+        run_case("elastic kFlash INT8", q4::kFlashShape, k::kKvInt8, 24, 1, true, true);
+        run_case("elastic kA3b K8V5", q4::kA3bShape, k::kKvK8V5, 6, 4, true, true);
+        return g_fail == 0 ? 0 : 1;
+    }
     std::printf("kv_cobatch_qsa_subslice_test: testing c=64 overflow-free QSA micro-slicing\n");
     run_case("kFlash int8 64x1 eager", q4::kFlashShape, k::kKvInt8, 64, 1, false);
     run_case("kFlash int8 64x1 graph", q4::kFlashShape, k::kKvInt8, 64, 1, true);

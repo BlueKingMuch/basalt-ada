@@ -86,10 +86,6 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
                 err = "verify: rotated INT8 K/V has no segmented batch kernel";
                 return false;
             }
-            if ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1 && st.n_slots < basalt::kernels::kKvStreamMinSlots) {
-                err = "verify: a streamed slot holds too few pages for the resolve; raise --kv-resident";
-                return false;
-            }
             batch_stream_ = batch_stream_ || ((st.kv_int8 || st.kv_k8v5) && st.kv_mode == 1);
         }
     }

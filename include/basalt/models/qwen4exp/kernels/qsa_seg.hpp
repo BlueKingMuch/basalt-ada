@@ -119,7 +119,7 @@ void qsa_block_scores_seg_wide(const QsaSegTable& t, const float* q_idx, const i
 /// kv_stream_resolve over segments, INT8 or K8V5 pools: segment j's rows (their ids and steps from its first row on) resolve
 /// into its slot's map and the misses are copied from that slot's host copy into its pool, for each slot what
 /// kv_stream_resolve does over that slot's rows alone.  A segment with a negative slot or no rows, and a resident slot
-/// (null map), are skipped.  Capturable.  Every streamed slot holds at least kKvStreamMinSlots pages.
+/// (null map), are skipped.  Capturable.  The active pool must hold the wave's distinct pages.
 /// When `n_rows > 0`, only window rows in `[row0, row0 + n_rows)` are resolved (sub-wave micro-slicing for large batches).
 void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32_t* steps, int64_t cap,
                            const QsaShapes& s, void* stream, int row0 = 0, int n_rows = -1);

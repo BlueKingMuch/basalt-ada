@@ -327,9 +327,9 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         gated_merge = true;
         attn_q8 = true;
         if (v_.batch_stream_ && st.n_slots > 0) {
-            const int max_blocks_per_row =
-                (int) ((std::max<int64_t>(s.idx_top_k, v_.cap_) + s.page_size - 1) / s.page_size) + 2;
-            const int64_t avail_slots = std::max<int64_t>(max_blocks_per_row, st.n_slots - 256);
+            const int max_blocks_per_row = (int) kv_stream_row_pages(s, v_.cap_);
+            const int64_t avail_slots = st.clock_min_slots > 0 ? st.clock_min_slots
+                                                              : std::max<int64_t>(max_blocks_per_row, st.n_slots - 256);
             const int sub_w = std::max(1, (int) (avail_slots / max_blocks_per_row));
             const int waves = n > sub_w ? (n + sub_w - 1) / sub_w : 1;
             if (waves > v_.qsa_subslices_) v_.qsa_subslices_ = waves;
@@ -360,7 +360,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-    qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
+    const int sub_w = st.clock_min_slots > 0 ? 1 : n;
     stamp(l, 12);
     const QsaAttnPools pools = qsa_attn_pools(st);
     const bool rot_out = st.kv_rot || st.kv_hybrid;
@@ -370,14 +370,22 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     chunk_attn = gated_merge;
     attn_q8 = gated_merge;
     PdlScope pa(pdl);   // the chunks after the top-k, the merge after them
-    if (chunk_attn)
-        qsa_dec_attn(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_, s,
-                     v_.attn_scratch_, v_.attn_, n, cs,
-                     gated_merge ? v_.qfull_ : nullptr, gated_merge ? v_.attn32_ : nullptr,
-                     attn_q8 ? v_.xq_ : nullptr, qhalf ? (void*) v_.qev_[1] : nullptr, rot_out);
-    else
-    qsa_decode_attn_batch(v_.qcur_, pools, v_.sel_, v_.step_, v_.cap_,
-                          s, v_.attn_scratch_, v_.attn_, n, cs);
+    const size_t q8_stride = native_q8_1_bytes((int) (NH * HD));
+    for (int r = 0; r < n; r += sub_w) {
+        const auto* ids = v_.sel_ + r * v_.cap_;
+        const auto* steps = v_.step_ + r * kStepCount;
+        const auto row = r * NH * HD;
+        const int rows = std::min(sub_w, n - r);
+        qsa_kv_resolve(st, *v_.g_, ids, steps, rows, v_.cap_, cs);
+        if (chunk_attn)
+            qsa_dec_attn(v_.qcur_ + row, pools, ids, steps, v_.cap_, s,
+                         v_.attn_scratch_, v_.attn_ + row, rows, cs,
+                         v_.qfull_ + 2 * row, v_.attn32_ + row,
+                         v_.xq_ + r * q8_stride, qhalf ? (void*) v_.qev_[1] : nullptr, rot_out);
+        else
+            qsa_decode_attn_batch(v_.qcur_ + row, pools, ids, steps, v_.cap_, s,
+                                  v_.attn_scratch_, v_.attn_ + row, rows, cs);
+    }
     }
     stamp(l, 13);
     if ((st.kv_rot || st.kv_hybrid) && !gated_merge) fwht256_inplace_cuda(v_.attn_, (int64_t) n * NH, cs);   // back: H^-1 = H

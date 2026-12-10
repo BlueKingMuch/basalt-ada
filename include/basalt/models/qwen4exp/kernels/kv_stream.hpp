@@ -71,10 +71,13 @@ struct KvStreamMap {
     int32_t max_owners = 0;                 ///< entries in owner_page_tables (0: single-owner)
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
-/// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
-inline constexpr int64_t kKvStreamMinSlots = 1024;
-/// Bytes of the shared map's arrays besides the per-owner page tables: 7 per-slot ints + ctl + owner_page_tables.
+inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; [10] active slots (0: full capacity)
+
+/// Maximum distinct pages of one block-aligned selection and its partial tail.
+inline int64_t kv_stream_row_pages(const QsaShapes& s, int64_t cap) {
+    return (cap + s.page_size - 1) / s.page_size + 2;
+}
+
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) {
     return (uint64_t) n_slots * 4 * 7 + kKvCtlInts * 4 + (uint64_t) kKvStreamMaxOwners * sizeof(int32_t*);
 }
@@ -88,6 +91,10 @@ void kv_stream_reset_owner(const KvStreamMap& m, void* stream);
 
 /// Safe reset: owner-local when `m` is backed by a shared pool (`m.slot_owner != nullptr`), full reset otherwise.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
+
+/// Change the active prefix at a window boundary. Invalidate evicted pages before unmapping
+/// their backing. When growing, map the new backing before launching this operation.
+void kv_stream_shrink_pool(const KvStreamMap& m, int32_t new_n_slots, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

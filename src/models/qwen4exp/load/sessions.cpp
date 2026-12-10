@@ -5,6 +5,9 @@
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/elastic_kv.hpp"
+#include "basalt/core/vmm.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/platform/file.hpp"
 #include "context.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
@@ -214,6 +217,21 @@ int sessions(Context& context) {
     // (a dense model has no expert cache to give the unbacked cells' VRAM to: its K/V is backed whole)
     const int64_t kv_floor = o.serve && !multi_gpu && !g.dense() && !o.vram_elastic &&
                              o.max_context > kv_base ? kv_base : 0;
+    if (o.kv_resident_auto) {
+        const basalt::core::OnDevice on0(0);
+        auto shape = basalt::kernels::qsa_real_shapes();
+        shape.n_head_kv = g.n_head_kv;
+        shape.head_dim = g.head_dim;
+        const auto fmt = o.kv == "k8v5" ? basalt::kernels::kKvK8V5 : basalt::kernels::kKvInt8;
+        const uint64_t pages = (o.max_context + shape.page_size - 1) / shape.page_size;
+        const uint64_t host_kv = pages * g.n_qsa_layers() * basalt::kernels::kv_block_bytes(shape, fmt);
+        const uint64_t reserve = basalt::platform::ram_reserve();
+        const uint64_t ram = basalt::platform::available_memory();
+        o.kv_resident_auto = kv_floor > 0 && g.n_qsa_layers() > 0 && g.n_gdn_layers() > 0 &&
+                             (o.kv == "int8" || o.kv == "k8v5") && basalt::core::vmm::supported() &&
+                             basalt::core::kv_host_arena_supported(0) && ram > reserve && ram - reserve >= host_kv;
+    }
+    basalt::core::qsa_set_kv_resident(o.kv_resident, o.kv_resident_auto);
     basalt::core::qsa_set_kv_elastic(kv_floor);
     struct KvElasticGuard {
         bool active = true;
@@ -239,7 +257,9 @@ int sessions(Context& context) {
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             basalt::log::info("basalt generate", "KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM (idx_pooled %s, gdn_S %s)",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                         (long long) (ss.qsa_states[ss.qsa_primary()].clock_arena
+                             ? ss.qsa_states[ss.qsa_primary()].clock_arena->cells() * basalt::kernels::qsa_real_shapes().page_size
+                             : ss.qsa_states[ss.qsa_primary()].n_slots * basalt::kernels::qsa_real_shapes().page_size),
                          (long long) o.max_context, (double) basalt::core::qsa_kv_host_bytes() / 1073741824.0,
                          ss.qsa_states[ss.qsa_primary()].idx_pooled_bf16 ? "BF16" : "FP32",
                          ss.gdn_bf16 ? "BF16" : "FP32");

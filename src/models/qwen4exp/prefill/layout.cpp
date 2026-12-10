@@ -26,6 +26,7 @@
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -244,9 +245,60 @@ bool fused_layout(size_t T, bool src) {
 // The MoE buffers MMQ and the fused path share: GU and H in floats, Xq and Hq in bytes.  Without `fused` (the
 // default): MMQ's, for T tokens.
 struct MoeBufs { size_t gu, h, xq, hq; };
-// An NVFP4 pack's prompt experts run on the FP4 tensor cores: the activation planes, token scales and tile tables sit
-// in Xq (the layer's token planes) and Hq (H planes).
+
+bool fp4_tc_ok() {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC < 100
+    return false;
+#else
+    static std::atomic<int> cc_major[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int maj = cc_major[dev].load(std::memory_order_relaxed);
+    if (maj == 0) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess || maj <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cc_major[dev].store(maj, std::memory_order_relaxed);
+    }
+    return maj >= 10;
+#endif
+}
+
+bool ada_e4m3_moe_ok() {
+    if (fp4_tc_ok()) return false;
+    static const int env = [] {
+        const char* v = std::getenv("BASALT_QWEN4_PROMPT_E4M3");
+        return v && *v ? std::atoi(v) : -1;
+    }();
+    if (env == 0) return false;
+    static std::atomic<int> cc_ver[16];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cc = cc_ver[dev].load(std::memory_order_relaxed);
+    if (cc == 0) {
+        int maj = 0, min = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || maj <= 0) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        cc = maj * 10 + min;
+        cc_ver[dev].store(cc, std::memory_order_relaxed);
+    }
+    return cc >= 89;
+}
+
+// An NVFP4 pack's prompt experts run on the FP4 tensor cores on sm_100+: the activation planes, token scales and tile
+// tables sit in Xq (the layer's token planes) and Hq (H planes).
 bool fp4_pack() {
+    if (!fp4_tc_ok()) return false;
     static const bool any = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         if (!lay.native) return false;
@@ -263,8 +315,7 @@ size_t fp4_h_bytes(size_t rows) {
     return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
            al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
 }
-// Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
-bool fp4_every_layer() {
+bool nvfp4_every_layer() {
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
@@ -276,6 +327,14 @@ bool fp4_every_layer() {
         return true;
     }();
     return all;
+}
+// Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
+bool fp4_every_layer() { return fp4_tc_ok() && nvfp4_every_layer(); }
+bool e4m3_every_layer() { return ada_e4m3_moe_ok() && N % 128 == 0 && FF % 64 == 0 && nvfp4_every_layer(); }
+bool e4m3_fused_layout(size_t T, bool src) {
+    if (!fused::built() || fused_ring() || !e4m3_every_layer()) return false;
+    return src ? (ring_slots(T) > STAGE && (int64_t) T >= stream_all_min())
+               : ((int64_t) T >= resident_fused_min());
 }
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
@@ -313,6 +372,20 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused, bool sr
                                 al256(fp4::scale_count((int64_t) (T * K), (int) n_expert) * sizeof(float));
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
+    }
+    if (e4m3_fused_layout(T, src)) {
+        const int64_t min_t = src ? stream_all_min() : resident_fused_min();
+        const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, min_t - 1));
+        const size_t grp_b = al256(fused::group_bytes((int64_t) (T * K), (int) n_expert)) +
+                             al256((size_t) (n_expert + 1) * sizeof(int32_t)) +
+                             al256((size_t) n_expert * sizeof(unsigned long long));
+        const size_t gu_e = std::max<size_t>(ts * K * 2 * FF, (grp_b + 3) / 4);
+        const size_t h_e = std::max<size_t>(ts * K * FF, (T * K * FF * sizeof(uint16_t) + 3) / 4);
+        const size_t xq_e = std::max<size_t>(mmq::q8_bytes((int64_t) (ts * K), N),
+                                             al256(T * N) + al256(T * sizeof(float)));
+        const size_t hq_e = std::max<size_t>(mmq::q8_bytes((int64_t) (ts * K), FF),
+                                             al256(T * K * FF) + al256(T * K * sizeof(float)));
+        return {gu_e, h_e, xq_e, hq_e};
     }
     if (!fused) {
         // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest
@@ -355,6 +428,21 @@ Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_e
     p.tile_off = (int32_t*) g;
     p.blk_off = p.tile_off + (n_expert + 1);
     p.blk_gate = p.blk_off + (n_expert + 1);
+    return p;
+}
+E4m3FusedPtrs e4m3_fused_ptrs(void* xq, void* hq, void* h, void* gu, int64_t T, int64_t n_expert) {
+    E4m3FusedPtrs p;
+    uint8_t* x = (uint8_t*) xq;
+    p.x_e4m3 = x;
+    p.x_sc = (float*) (x + al256((size_t) T * N));
+    uint8_t* hb = (uint8_t*) hq;
+    p.h_e4m3 = hb;
+    p.h_sc = (float*) (hb + al256((size_t) (T * K) * FF));
+    p.h16 = reinterpret_cast<uint16_t*>(h);
+    p.grp = gu;
+    uint8_t* g = (uint8_t*) gu + al256(fused::group_bytes(T * K, (int) n_expert));
+    p.blk_off = reinterpret_cast<int32_t*>(g);
+    p.table = reinterpret_cast<unsigned long long*>(g + al256((size_t) (n_expert + 1) * sizeof(int32_t)));
     return p;
 }
 uint64_t moe_set_bytes_impl(size_t T, int64_t n_expert, bool fused, bool fp4_fused, bool src) {

@@ -5,6 +5,7 @@
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/native_head.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
+#include "basalt/prefill/moe_f16.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -74,6 +75,98 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         }
         core::progress_beat();
         fp4::run_batch(b, m.cs);
+        if (k > k0) {
+            const int rel = (int) ((k - 1) % (size_t) m.ring);
+            cudaEventRecord(m.used[rel], m.cs);
+            for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
+            consumed = k;
+            give_back(consumed);
+        }
+    }
+    return true;
+}
+
+bool Prefill::Run::Chunk::Experts::e4m3_fused() {
+    if (static bool said = false; !said) {
+        said = true;
+        basalt::log::info("basalt", "prompt experts on Ada NVFP4 -> FP8 E4M3 Tensor Core kernels (GPU-grouped)");
+    }
+    const int E = (int) m.g->n_expert;
+    if (E <= 0 || E > f16::kMaxPtrTable) {
+        err = "prefill e4m3: unsupported expert count";
+        return false;
+    }
+    const E4m3FusedPtrs ep = e4m3_fused_ptrs(m.Xq, m.Hq, m.H, m.GU, m.T, E);
+    if (m.mixed32_ok) f16::tokens_e4m3(m.mixed, T, N, N, ep.x_e4m3, ep.x_sc, m.cs);
+    else f16::tokens_e4m3_f16(m.mixed_h, T, N, N, ep.x_e4m3, ep.x_sc, m.cs);
+    fused::group(m.ids, T * K, (int) K, E, ep.grp, m.slot_dev, m.src_dev, m.cs);
+    const int32_t* off_dev = reinterpret_cast<const int32_t*>(ep.grp) + E;
+    const auto& f = lay.fmt[(size_t) l];
+    const size_t per = (size_t) std::max(1, m.ring / 3);
+    size_t k = stream_all ? seq_start[(size_t) l] : 0;
+    const size_t kend = stream_all ? seq_start[(size_t) l + 1] : 0;
+    const uint8_t* ptrs[f16::kMaxPtrTable];
+    for (int32_t e = 0; e < E;) {
+        const int32_t e0 = e;
+        const size_t k0 = k;
+        for (; e < E; ++e) {
+            if (k < kend && seq[k].e == e) {
+                if (k - k0 == per) break;
+                ptrs[e - e0] = m.stage_dev[k % (size_t) m.ring];
+                ++k;
+            } else {
+                const int32_t rs = m.host_res && m.cache ? m.host_res[(size_t) l * (size_t) E + (size_t) e] : -1;
+                if (rs < 0) {
+                    err = "prefill: an expert is neither resident nor streamed";
+                    return false;
+                }
+                ptrs[e - e0] = m.cache->device_slot(rs);
+                ++owner.stats_.experts_resident;
+            }
+        }
+        const int n = e - e0;
+        if (k > k0) {
+            wait_issued(k - 1);
+            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+        }
+        core::progress_beat();
+        f16::put_ptr_table(ep.table, n, ptrs, m.cs);
+        f16::plan_blocks(off_dev + e0, n, ep.blk_off, m.cs);
+        f16::Product gu;
+        gu.type = 40;
+        gu.stages = 2;
+        gu.table = ep.table;
+        gu.w_rows = 2 * FF;
+        gu.w_cols = N;
+        gu.n = n;
+        gu.bounds = off_dev + e0;
+        gu.blk_off = ep.blk_off;
+        gu.blocks = f16::max_blocks(T * K, n);
+        gu.a_e4m3 = ep.x_e4m3;
+        gu.a_scales_e4m3 = ep.x_sc;
+        gu.ids = m.src_dev;
+        gu.lda = N;
+        gu.swiglu = true;
+        gu.tail_off = f.bytes - f.tail;
+        gu.h = ep.h16;
+        gu.ld_h = FF;
+        f16::run_e4m3(gu, m.cs);
+        if (n == E) f16::tokens_e4m3_f16(ep.h16, T * K, FF, FF, ep.h_e4m3, ep.h_sc, m.cs);
+        else f16::tokens_e4m3_f16_span(ep.h16, off_dev + e0, n, T * K, FF, FF, ep.h_e4m3, ep.h_sc, m.cs);
+        f16::Product dn = gu;
+        dn.swiglu = false;
+        dn.w_off = f.down_off;
+        dn.w_rows = N;
+        dn.w_cols = FF;
+        dn.a_e4m3 = ep.h_e4m3;
+        dn.a_scales_e4m3 = ep.h_sc;
+        dn.ids = nullptr;
+        dn.lda = FF;
+        dn.h = nullptr;
+        dn.dst = m.Dm;
+        dn.dst_ids = nullptr;
+        dn.ld_dst = N;
+        f16::run_e4m3(dn, m.cs);
         if (k > k0) {
             const int rel = (int) ((k - 1) % (size_t) m.ring);
             cudaEventRecord(m.used[rel], m.cs);

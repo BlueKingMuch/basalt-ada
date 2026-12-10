@@ -27,6 +27,7 @@ struct Prefill::Run::Chunk::Experts {
     bool execute();
     bool fused();
     bool fp4_fused();
+    bool e4m3_fused();
     bool finish();
     void wait_issued(size_t k) { chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
@@ -98,8 +99,8 @@ struct Prefill::Run::Chunk::Experts {
     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
     const int mmq_ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;   // the up rows' type
-    // NVFP4 experts: FP4 block-scaled tensor cores, read in place from the blobs
-    const bool fp4_l = use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
+    // NVFP4 experts: FP4 block-scaled tensor cores on sm_100+, read in place from the blobs
+    const bool fp4_l = fp4_tc_ok() && use_mmq && lay.native && mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
                        lay.fmt[(size_t) l].tail != 0 && T >= FP4_MIN_TOKENS;
     const bool can_fuse = stream_all || (all_resident && T >= std::min<int64_t>(256, stream_all_min()));
     const bool fused_nat = use_mmq && can_fuse && lay.native &&
@@ -109,6 +110,11 @@ struct Prefill::Run::Chunk::Experts {
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
+    // Ada sm_89: Inkling 2 Mini's NVFP4 -> FP8 E4M3 Tensor Core prefill path (prefill/moe_f16), GPU-grouped.
+    const bool e4m3_fused_l = !fp4_l && !fused_l && !ppc && can_fuse && use_mmq && lay.native &&
+                              mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
+                              lay.fmt[(size_t) l].tail != 0 && m.g->n_expert <= 256 &&
+                              e4m3_fused_layout((size_t) m.T, m.src != nullptr);
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it

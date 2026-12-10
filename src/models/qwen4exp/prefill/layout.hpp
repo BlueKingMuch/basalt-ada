@@ -80,6 +80,14 @@ struct Fp4FusedPtrs {
     void* grp;
     int32_t *tile_off, *blk_off, *blk_gate;
 };
+struct E4m3FusedPtrs {
+    uint8_t *x_e4m3, *h_e4m3;
+    float *x_sc, *h_sc;
+    uint16_t* h16;
+    void* grp;
+    int32_t* blk_off;
+    unsigned long long* table;
+};
 // Where the FP4 path's tables sit in Xq (the layer's token planes) and Hq (a group's H), as moe_bufs sized them.
 
 const MmqPlan& mmq_plan();
@@ -94,12 +102,17 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
 bool fused_layout(size_t T, bool src);
 bool fp4_fused_layout(size_t T, bool src);
+bool e4m3_fused_layout(size_t T, bool src);
+bool fp4_tc_ok();
+bool ada_e4m3_moe_ok();
 bool fp4_pack();
 size_t fp4_x_bytes(size_t tokens, int64_t ne);
 size_t fp4_h_bytes(size_t rows);
 bool fp4_every_layer();
+bool e4m3_every_layer();
 size_t group_rows_cap(size_t T);
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert);
 Fp4FusedPtrs fp4_fused_ptrs(void* xq, void* hq, void* gu, int64_t T, int64_t n_expert);
+E4m3FusedPtrs e4m3_fused_ptrs(void* xq, void* hq, void* h, void* gu, int64_t T, int64_t n_expert);
 
 }  // namespace basalt::prefill::detail

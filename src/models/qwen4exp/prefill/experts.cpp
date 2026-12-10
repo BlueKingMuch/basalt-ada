@@ -14,6 +14,8 @@ bool Prefill::Run::Chunk::Experts::execute() {
         if (!fused()) return false;
     } else if (fp4_fused_l) {
         if (!fp4_fused()) return false;
+    } else if (e4m3_fused_l) {
+        if (!e4m3_fused()) return false;
     } else {
         Group group(*this);
         if (!group.execute()) {

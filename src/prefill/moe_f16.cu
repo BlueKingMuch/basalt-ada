@@ -1346,10 +1346,54 @@ void tokens_e4m3(const float* x, int64_t rows, int64_t cols, int64_t ld, uint8_t
     const unsigned blocks = (unsigned) ((rows + 3) / 4);
     cudaStream_t s = (cudaStream_t) stream;
     if (cols == 2304) tokens_e4m3_fast_kernel<2304><<<blocks, 128, 0, s>>>(x, rows, ld, xq, xs);
+    else if (cols == 2048) tokens_e4m3_fast_kernel<2048><<<blocks, 128, 0, s>>>(x, rows, ld, xq, xs);
+    else if (cols == 2560) tokens_e4m3_fast_kernel<2560><<<blocks, 128, 0, s>>>(x, rows, ld, xq, xs);
     else if (cols == 1152) tokens_e4m3_fast_kernel<1152><<<blocks, 128, 0, s>>>(x, rows, ld, xq, xs);
+    else if (cols == 640) tokens_e4m3_fast_kernel<640><<<blocks, 128, 0, s>>>(x, rows, ld, xq, xs);
+    else if (cols == 512) tokens_e4m3_fast_kernel<512><<<blocks, 128, 0, s>>>(x, rows, ld, xq, xs);
     else tokens_e4m3_gen_kernel<<<blocks, 128, 0, s>>>(x, rows, cols, ld, xq, xs);
     ck(cudaGetLastError(), "tokens_e4m3");
 }
+
+namespace {
+struct PtrTableArg {
+    unsigned long long ptr[kMaxPtrTable];
+};
+
+__global__ void put_ptr_table_kernel(unsigned long long* __restrict__ dst, int n, PtrTableArg arg) {
+    const int i = (int) threadIdx.x;
+    if (i < n) dst[i] = arg.ptr[i];
+}
+
+__global__ void tokens_e4m3_f16_span_kernel(const __half* __restrict__ x, const int32_t* __restrict__ bounds, int n,
+                                            int64_t cols, int64_t ld, uint8_t* __restrict__ xq, float* __restrict__ xs) {
+    const int64_t r0 = bounds[0], r1 = bounds[n];
+    const int64_t r = r0 + (int64_t) blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (r >= r1) return;
+    const int lane = threadIdx.x & 31;
+    const __half* src = x + r * ld;
+    __half2 hmax = __float2half2_rn(0.0f);
+    for (int64_t c = lane * 4; c < cols; c += 128) {
+        const uint2 v = *reinterpret_cast<const uint2*>(src + c);
+        hmax = __hmax2(hmax, __habs2(*reinterpret_cast<const __half2*>(&v.x)));
+        hmax = __hmax2(hmax, __habs2(*reinterpret_cast<const __half2*>(&v.y)));
+    }
+    float am = fmaxf(__half2float(__low2half(hmax)), __half2float(__high2half(hmax)));
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, off));
+    const float d = am * (1.0f / 448.0f), inv = am > 0.0f ? 448.0f / am : 0.0f;
+    if (lane == 0) xs[r] = d;
+    uint8_t* dst = xq + r * cols;
+    for (int64_t c = lane * 4; c < cols; c += 128) {
+        const uint2 v = *reinterpret_cast<const uint2*>(src + c);
+        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&v.x));
+        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&v.y));
+        const uint32_t lo = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(f0.x * inv, f0.y * inv), __NV_SATFINITE, __NV_E4M3);
+        const uint32_t hi = (uint32_t) __nv_cvt_float2_to_fp8x2(make_float2(f1.x * inv, f1.y * inv), __NV_SATFINITE, __NV_E4M3);
+        *reinterpret_cast<uint32_t*>(dst + c) = lo | (hi << 16);
+    }
+}
+}  // namespace
 
 void tokens_e4m3_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, uint8_t* xq, float* xs, void* stream) {
     if (rows <= 0) return;
@@ -1362,8 +1406,37 @@ void tokens_e4m3_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, 
     cudaStream_t s = (cudaStream_t) stream;
     if (cols == 1152) tokens_e4m3_f16_fast_kernel<1152><<<blocks, 128, 0, s>>>(xh, rows, ld, xq, xs);
     else if (cols == 2304) tokens_e4m3_f16_fast_kernel<2304><<<blocks, 128, 0, s>>>(xh, rows, ld, xq, xs);
+    else if (cols == 2048) tokens_e4m3_f16_fast_kernel<2048><<<blocks, 128, 0, s>>>(xh, rows, ld, xq, xs);
+    else if (cols == 2560) tokens_e4m3_f16_fast_kernel<2560><<<blocks, 128, 0, s>>>(xh, rows, ld, xq, xs);
+    else if (cols == 640) tokens_e4m3_f16_fast_kernel<640><<<blocks, 128, 0, s>>>(xh, rows, ld, xq, xs);
+    else if (cols == 512) tokens_e4m3_f16_fast_kernel<512><<<blocks, 128, 0, s>>>(xh, rows, ld, xq, xs);
     else tokens_e4m3_f16_gen_kernel<<<blocks, 128, 0, s>>>(xh, rows, cols, ld, xq, xs);
     ck(cudaGetLastError(), "tokens_e4m3_f16");
+}
+
+void tokens_e4m3_f16_span(const uint16_t* x, const int32_t* bounds, int n, int64_t max_rows, int64_t cols, int64_t ld,
+                          uint8_t* xq, float* xs, void* stream) {
+    if (n <= 0 || max_rows <= 0) return;
+    if (cols % 16 != 0 || ld % 4 != 0) {
+        basalt::log::error("basalt", "prefill e4m3 f16 span: rows of %lld values (multiple of 16), ld %lld", (long long) cols, (long long) ld);
+        std::exit(1);
+    }
+    const unsigned blocks = (unsigned) ((max_rows + 3) / 4);
+    tokens_e4m3_f16_span_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __half*>(x), bounds, n,
+                                                                           cols, ld, xq, xs);
+    ck(cudaGetLastError(), "tokens_e4m3_f16_span");
+}
+
+void put_ptr_table(unsigned long long* dst, int n, const uint8_t* const* host_ptrs, void* stream) {
+    if (n <= 0) return;
+    if (n > kMaxPtrTable) {
+        basalt::log::error("basalt", "prefill put_ptr_table: %d pointers (max %d)", n, kMaxPtrTable);
+        std::exit(1);
+    }
+    PtrTableArg arg{};
+    for (int i = 0; i < n; ++i) arg.ptr[i] = reinterpret_cast<unsigned long long>(host_ptrs[i]);
+    put_ptr_table_kernel<<<1, (unsigned) ((n + 31) / 32 * 32), 0, (cudaStream_t) stream>>>(dst, n, arg);
+    ck(cudaGetLastError(), "put_ptr_table");
 }
 
 void tokens_e4m3_sub16(const float* x, int64_t rows, int64_t cols, int64_t ld, uint8_t* xq, float* xs, void* stream) {

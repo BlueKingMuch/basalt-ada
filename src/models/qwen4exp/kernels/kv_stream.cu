@@ -133,7 +133,9 @@ __device__ __forceinline__ int block_scan_bool(bool cand, int* warp_sums, int& t
     return excl;
 }
 
-// One map's resolve by the whole block (RT threads): resolve_kernel's body, and each block's of resolve_seg_kernel.
+// One owner's solo resolve by the whole block (RT threads): resolve_kernel's body.
+// When backed by a shared multi-owner pool (`m.slot_owner != nullptr && m.owner_page_tables != nullptr`),
+// evicting a physical slot owned by another slot updates `owner_page_tables[old_owner][old_block] = -1`.
 __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_t* __restrict__ ids,
                                               const int32_t* __restrict__ steps, int n_q, int cap, int page_size,
                                               int sink_blocks, int recent_blocks) {
@@ -143,6 +145,7 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
     const uint32_t u_ps = (uint32_t) page_size;
+    const bool shared_pool = m.slot_owner != nullptr && m.owner_page_tables != nullptr && m.max_owners > 0;
     // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
@@ -168,9 +171,9 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    //    When pinning is active (sink_blocks + recent_blocks <= n / 4), resident blocks in Sink [0, sink_blocks)
-    //    or Recent [total_blocks - recent_blocks, total_blocks) are shielded from eviction unless unpinned victims
-    //    are completely exhausted (fallback pass prevents overflow).
+    //    When pinning is active (sink_blocks + recent_blocks <= n / 4), resident blocks of this owner in Sink
+    //    [0, sink_blocks) or Recent [total_blocks - recent_blocks, total_blocks) are shielded from eviction unless
+    //    unpinned victims are completely exhausted (fallback pass prevents overflow).
     const int raw_need = s_nmiss, n = (int) m.n_slots;
     const int need = raw_need < n ? raw_need : n;
     const int n_kv = n_q > 0 ? steps[(n_q - 1) * kStepCount + kStepNKv] : 0;
@@ -187,7 +190,8 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
         const bool mine = m.slot_stamp[j] == epoch;
         const int blk = m.slot_block[j];
         const bool enforce_pin = pin_active && (scanned < 3 * n);
-        const bool pinned = enforce_pin && blk >= 0 &&
+        const bool owner_pin = !shared_pool || m.slot_owner[j] == m.owner_id;
+        const bool pinned = enforce_pin && owner_pin && blk >= 0 &&
                             (blk < pin_sink || (blk >= pin_recent_lo && blk < total_blocks));
         const bool cand = !mine && !pinned && (blk < 0 || m.slot_ref[j] == 0);
         int total = 0;
@@ -210,15 +214,26 @@ __device__ __forceinline__ void resolve_block(const KvStreamMap& m, const int32_
         hand = (int) nh;
         __syncthreads();
     }
-    // 3. re-point the table; the copy kernel fills the slots
+    // 3. re-point the table(s); the copy kernel fills the slots
     const int placed = got < need ? got : need;
     for (int k = (int) threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
         if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
-        if (old >= 0) m.page_table[old] = -1;
+        if (old >= 0) {
+            if (shared_pool) {
+                const int old_ow = m.slot_owner[sl];
+                if (old_ow >= 0 && old_ow < m.max_owners) {
+                    int32_t* old_pt = global_ptr(m.owner_page_tables[old_ow]);
+                    if (old_pt != nullptr) old_pt[old] = -1;
+                }
+            } else {
+                m.page_table[old] = -1;
+            }
+        }
         m.slot_block[sl] = b;
+        if (shared_pool) m.slot_owner[sl] = m.owner_id;
         m.slot_stamp[sl] = epoch;
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
@@ -263,54 +278,286 @@ __device__ __forceinline__ void copy_misses(const KvStreamMap& m, const Runs& r,
 
 __global__ void copy_kernel(KvStreamMap m, const __grid_constant__ Runs r) { copy_misses(m, r, blockIdx.x, gridDim.x); }
 
-// Block j: segment j's rows resolve into its slot's map.  A segment without a slot or rows, or a resident slot (null
-// map), does nothing.  The segments name distinct slots, so no two blocks touch one map.
+// Single-CTA (<<<1, RT>>>) multi-segment resolve over one shared Tier-1 VRAM CLOCK pool.
+// All active streamed segments in `t.segs[0 .. t.n_seg)` resolve together in one shared `epoch = ctl[0] + 1`,
+// guaranteeing that no active segment evicts a page needed by any other active segment of the same window (`!mine`),
+// and updating `owner_page_tables[old_owner][old_block] = -1` even when `old_owner` is not in the current window.
 __global__ void __launch_bounds__(RT) resolve_seg_kernel(QsaSegTable t, const int32_t* __restrict__ ids,
                                                          const int32_t* __restrict__ steps, int cap, int page_size,
                                                          int sink_blocks, int recent_blocks) {
-    const QsaSeg sg = t.segs[blockIdx.x];
-    if (sg.slot < 0 || sg.len <= 0) return;
-    KvStreamMap m = t.slots[sg.slot].map;   // its pointers global ones: read from the table they are generic
-    if (m.ctl == nullptr) return;
-    m.page_table = global_ptr(m.page_table); m.slot_block = global_ptr(m.slot_block); m.slot_stamp = global_ptr(m.slot_stamp);
-    m.slot_ref = global_ptr(m.slot_ref); m.ctl = global_ptr(m.ctl); m.miss_block = global_ptr(m.miss_block);
-    m.miss_slot = global_ptr(m.miss_slot);
-    resolve_block(m, ids + (size_t) (uint32_t) sg.first * (uint32_t) cap,
-                  steps + (size_t) (uint32_t) sg.first * (uint32_t) kStepCount, sg.len, cap, page_size,
-                  sink_blocks, recent_blocks);
-}
+    __shared__ KvStreamMap s_map;
+    __shared__ int s_found, s_first_seg, s_last_seg, s_active_owners;
+    __shared__ int s_nmiss, s_lookups, s_cut;
+    __shared__ int s_owner_total_blocks[kKvStreamMaxOwners];
+    __shared__ int warp_sums[32];
 
-// Grid (copy blocks, segments): segment blockIdx.y's misses into its slot's pool.
-__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
-    const QsaSeg sg = t.segs[blockIdx.y];
-    if (sg.slot < 0 || sg.len <= 0) return;
-    const QsaSegSlot& sl = t.slots[sg.slot];
-    KvStreamMap m = sl.map;
-    if (m.ctl == nullptr) return;
-    m.ctl = global_ptr(m.ctl);
-    m.miss_block = global_ptr(m.miss_block);
-    m.miss_slot = global_ptr(m.miss_slot);
-    Runs r = runs_of_slot(sl, s);
-#pragma unroll
-    for (int a = 0; a < 4; ++a) {
-        r.src[a] = global_ptr(r.src[a]);
-        r.dst[a] = global_ptr(r.dst[a]);
+    const uint32_t u_ps = (uint32_t) page_size;
+    for (int i = (int) threadIdx.x; i < kKvStreamMaxOwners; i += RT) s_owner_total_blocks[i] = -1;
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        s_found = 0;
+        s_first_seg = t.n_seg;
+        s_last_seg = -1;
+        s_active_owners = 0;
+        s_nmiss = 0;
+        s_lookups = 0;
+        for (int j = 0; j < t.n_seg; ++j) {
+            const QsaSeg sg = t.segs[j];
+            if (sg.slot < 0 || sg.len <= 0) continue;
+            const KvStreamMap sm = t.slots[sg.slot].map;
+            if (sm.ctl == nullptr) continue;
+            if (!s_found) {
+                s_map = sm;
+                s_found = 1;
+            }
+            if (j < s_first_seg) s_first_seg = j;
+            if (j > s_last_seg) s_last_seg = j;
+            const int last_row = sg.first + sg.len - 1;
+            const int n_kv = steps[last_row * kStepCount + kStepNKv];
+            const int tb = n_kv > 0 ? (int) (((uint32_t) n_kv + u_ps - 1u) / u_ps) : 0;
+            if (sm.owner_id >= 0 && sm.owner_id < kKvStreamMaxOwners) {
+                if (s_owner_total_blocks[sm.owner_id] < 0) ++s_active_owners;
+                if (tb > s_owner_total_blocks[sm.owner_id]) s_owner_total_blocks[sm.owner_id] = tb;
+            }
+        }
     }
-    copy_misses(m, r, blockIdx.x, gridDim.x);
+    __syncthreads();
+    if (!s_found) return;
+
+    int32_t* const slot_block = global_ptr(s_map.slot_block);
+    int32_t* const slot_owner = global_ptr(s_map.slot_owner);
+    int32_t* const slot_stamp = global_ptr(s_map.slot_stamp);
+    int32_t* const slot_ref   = global_ptr(s_map.slot_ref);
+    int32_t* const ctl        = global_ptr(s_map.ctl);
+    int32_t* const miss_block = global_ptr(s_map.miss_block);
+    int32_t* const miss_slot  = global_ptr(s_map.miss_slot);
+    int32_t* const miss_owner = global_ptr(s_map.miss_owner);
+    int32_t** const owner_pts = global_ptr(s_map.owner_page_tables);
+    const int n = (int) s_map.n_slots;
+    const int max_owners = s_map.max_owners;
+    const bool shared_pool = slot_owner != nullptr && owner_pts != nullptr && max_owners > 0;
+    const int epoch = ctl[0] + 1;
+
+    // 1. Walk all active streamed segments together: hits stamp this shared epoch; misses are claimed atomically.
+    int lookups = 0;
+    for (int j = s_first_seg; j <= s_last_seg; ++j) {
+        const QsaSeg sg = t.segs[j];
+        if (sg.slot < 0 || sg.len <= 0) continue;
+        const QsaSegSlot& slot_entry = t.slots[sg.slot];
+        if (slot_entry.map.ctl == nullptr) continue;
+        int32_t* const pt = global_ptr(slot_entry.page_table);
+        for (int q = 0; q < sg.len; ++q) {
+            const int row = sg.first + q;
+            const int width = steps[row * kStepCount + kStepWidth];
+            const int32_t* qi = ids + (size_t) (uint32_t) row * (uint32_t) cap;
+            for (int i = (int) threadIdx.x; i < width; i += RT) {
+                const uint32_t b_u = (uint32_t) qi[i] / u_ps;
+                if (i > 0 && ((uint32_t) qi[i - 1] / u_ps) == b_u) continue;
+                const int b = (int) b_u;
+                ++lookups;
+                const int sl = pt[b];
+                if (sl >= 0) {
+                    slot_stamp[sl] = epoch;
+                    slot_ref[sl] = 1;
+                } else if (sl == -1 && atomicCAS(&pt[b], -1, -2) == -1) {
+                    const int idx = atomicAdd(&s_nmiss, 1);
+                    if (idx < n) {
+                        miss_block[idx] = b;
+                        if (miss_owner != nullptr) miss_owner[idx] = sg.slot;
+                    } else {
+                        pt[b] = -1;
+                    }
+                }
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+
+    // 2. Single shared CLOCK victim sweep across all misses of this window.
+    const int raw_need = s_nmiss;
+    const int need = raw_need < n ? raw_need : n;
+    const int active_k = s_active_owners > 0 ? s_active_owners : 1;
+    int eff_sink = 0, eff_recent = 0;
+    if ((sink_blocks > 0 || recent_blocks > 0) && active_k * (sink_blocks + recent_blocks) <= (n >> 2)) {
+        eff_sink = sink_blocks;
+        eff_recent = recent_blocks;
+    } else if (sink_blocks > 0 && active_k * sink_blocks <= (n >> 2)) {
+        eff_sink = sink_blocks;
+        eff_recent = 0;
+    }
+    const bool pin_active = (eff_sink > 0 || eff_recent > 0);
+    const int max_scan = pin_active ? 5 * n : 3 * n;
+    int hand = ctl[1], got = 0;
+    const uint32_t u_n = (uint32_t) n;
+    for (int scanned = 0; got < need && scanned < max_scan; scanned += RT) {
+        uint32_t j = (uint32_t) hand + (uint32_t) threadIdx.x;
+        if (j >= u_n) j -= u_n;
+        const bool mine = slot_stamp[j] == epoch;
+        const int blk = slot_block[j];
+        bool pinned = false;
+        if (pin_active && scanned < 3 * n && blk >= 0) {
+            const int ow = shared_pool ? slot_owner[j] : s_map.owner_id;
+            if (ow >= 0 && ow < kKvStreamMaxOwners) {
+                const int tb = s_owner_total_blocks[ow];
+                if (tb >= 0) {
+                    const int recent_lo = tb > eff_recent ? tb - eff_recent : 0;
+                    pinned = (blk < eff_sink) || (eff_recent > 0 && blk >= recent_lo && blk < tb);
+                }
+            }
+        }
+        const bool cand = !mine && !pinned && (blk < 0 || slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan_bool(cand, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = (int) threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            miss_slot[got + rank] = (int) j;
+            slot_stamp[j] = epoch;
+        } else if ((int) threadIdx.x < cut && !mine && !pinned) {
+            slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        uint32_t nh = (uint32_t) hand + (uint32_t) cut;
+        if (nh >= u_n) nh -= u_n;
+        hand = (int) nh;
+        __syncthreads();
+    }
+
+    // 3. Re-point evicted old_owner's page_table -> -1 and new_owner's page_table -> sl.
+    const int placed = got < need ? got : need;
+    for (int k = (int) threadIdx.x; k < need; k += RT) {
+        const int b = miss_block[k];
+        const int seg_slot = miss_owner != nullptr ? miss_owner[k] : t.segs[s_first_seg].slot;
+        const QsaSegSlot& dst_entry = t.slots[seg_slot];
+        int32_t* const new_pt = global_ptr(dst_entry.page_table);
+        if (k >= placed) { new_pt[b] = -1; continue; }
+        const int sl = miss_slot[k];
+        const int old_blk = slot_block[sl];
+        if (old_blk >= 0) {
+            if (shared_pool) {
+                const int old_ow = slot_owner[sl];
+                if (old_ow >= 0 && old_ow < max_owners) {
+                    int32_t* const old_pt = global_ptr(owner_pts[old_ow]);
+                    if (old_pt != nullptr) old_pt[old_blk] = -1;
+                }
+            } else {
+                new_pt[old_blk] = -1;
+            }
+        }
+        slot_block[sl] = b;
+        if (shared_pool) slot_owner[sl] = dst_entry.map.owner_id;
+        slot_stamp[sl] = epoch;
+        slot_ref[sl] = 1;
+        new_pt[b] = sl;
+    }
+    if (threadIdx.x == 0) {
+        ctl[0] = epoch;
+        ctl[1] = hand;
+        ctl[2] = placed;
+        if (placed < raw_need) ctl[3] = 1;
+        unsigned long long* c = reinterpret_cast<unsigned long long*>(ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) s_lookups;
+        c[2] += 1ull;
+    }
 }
 
-__global__ void reset_kernel(KvStreamMap m) {
+// Grid <<<96, 128>>>: copies all `placed = ctl[2]` misses of the window from each miss's owner host pools
+// (`t.slots[miss_owner[k]].host`) into the shared physical slot `miss_slot[k]` (0 stack spills, 0 ABI CALLs).
+__global__ void copy_seg_kernel(QsaSegTable t, QsaShapes s) {
+    __shared__ int s_need, s_fallback_slot;
+    __shared__ const int32_t* s_miss_block;
+    __shared__ const int32_t* s_miss_slot;
+    __shared__ const int32_t* s_miss_owner;
+
+    if (threadIdx.x == 0) {
+        s_need = 0;
+        s_fallback_slot = -1;
+        s_miss_block = nullptr;
+        s_miss_slot = nullptr;
+        s_miss_owner = nullptr;
+        for (int j = 0; j < t.n_seg; ++j) {
+            const QsaSeg sg = t.segs[j];
+            if (sg.slot < 0 || sg.len <= 0) continue;
+            const KvStreamMap sm = t.slots[sg.slot].map;
+            if (sm.ctl == nullptr) continue;
+            const int32_t* const ctl = global_ptr(sm.ctl);
+            s_need = ctl[2];
+            s_fallback_slot = sg.slot;
+            s_miss_block = global_ptr(sm.miss_block);
+            s_miss_slot = global_ptr(sm.miss_slot);
+            s_miss_owner = global_ptr(sm.miss_owner);
+            break;
+        }
+    }
+    __syncthreads();
+    const int need = s_need;
+    if (need <= 0) return;
+
+    const int32_t* const miss_block = s_miss_block;
+    const int32_t* const miss_slot = s_miss_slot;
+    const int32_t* const miss_owner = s_miss_owner;
+    const int fallback_slot = s_fallback_slot;
+
+    for (int k = (int) blockIdx.x; k < need; k += (int) gridDim.x) {
+        const uint64_t b = (uint64_t) (uint32_t) miss_block[k];
+        const uint64_t sl = (uint64_t) (uint32_t) miss_slot[k];
+        const int seg_slot = miss_owner != nullptr ? miss_owner[k] : fallback_slot;
+        const QsaSegSlot& entry = t.slots[seg_slot];
+        Runs r = runs_of_slot(entry, s);
+#pragma unroll
+        for (int a = 0; a < 4; ++a) {
+            if (a < r.n) {
+                const uint8_t* const src_base = global_ptr(r.src[a]);
+                uint8_t* const dst_base = global_ptr(r.dst[a]);
+                const uint32_t len = (uint32_t) r.len[a];
+                const uint4* src = reinterpret_cast<const uint4*>(src_base + b * len);
+                uint4* dst = reinterpret_cast<uint4*>(dst_base + sl * len);
+                const uint32_t n16 = len >> 4;
+                for (uint32_t i = threadIdx.x; i < n16; i += blockDim.x) dst[i] = src[i];
+            }
+        }
+    }
+}
+
+__global__ void reset_all_kernel(KvStreamMap m) {
     const uint32_t i0 = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t st = gridDim.x * blockDim.x;
     const uint32_t n_blocks = m.n_blocks > 0 ? (uint32_t) m.n_blocks : 0u;
     const uint32_t n_slots = m.n_slots > 0 ? (uint32_t) m.n_slots : 0u;
-    for (uint32_t i = i0; i < n_blocks; i += st) m.page_table[i] = -1;
+    if (m.page_table != nullptr)
+        for (uint32_t i = i0; i < n_blocks; i += st) m.page_table[i] = -1;
     for (uint32_t i = i0; i < n_slots; i += st) {
         m.slot_block[i] = -1;
+        if (m.slot_owner != nullptr) m.slot_owner[i] = -1;
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
     }
     if (i0 < (uint32_t) kKvCtlInts) m.ctl[i0] = 0;
+}
+
+__global__ void reset_owner_kernel(KvStreamMap m) {
+    const uint32_t i0 = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t st = gridDim.x * blockDim.x;
+    const uint32_t n_blocks = m.n_blocks > 0 ? (uint32_t) m.n_blocks : 0u;
+    const uint32_t n_slots = m.n_slots > 0 ? (uint32_t) m.n_slots : 0u;
+    if (m.page_table != nullptr)
+        for (uint32_t i = i0; i < n_blocks; i += st) m.page_table[i] = -1;
+    const int32_t ow = m.owner_id;
+    for (uint32_t i = i0; i < n_slots; i += st) {
+        if (m.slot_owner[i] == ow) {
+            m.slot_owner[i] = -1;
+            m.slot_block[i] = -1;
+            m.slot_stamp[i] = -1;
+            m.slot_ref[i] = 0;
+        }
+    }
 }
 
 __global__ void ring_kernel(int32_t* table, uint32_t n_blocks, uint32_t n_slots) {
@@ -330,9 +577,23 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
                 : rows * (uint64_t) s.head_dim * 2 * 2;
 }
 
+void kv_stream_reset_all(const KvStreamMap& m, void* stream) {
+    reset_all_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    check("reset all");
+}
+
+void kv_stream_reset_owner(const KvStreamMap& m, void* stream) {
+    if (m.slot_owner == nullptr) {
+        kv_stream_reset_all(m, stream);
+        return;
+    }
+    reset_owner_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    check("reset owner");
+}
+
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
-    reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
-    check("reset");
+    if (m.slot_owner != nullptr) kv_stream_reset_owner(m, stream);
+    else kv_stream_reset_all(m, stream);
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
@@ -370,11 +631,12 @@ void kv_stream_resolve_seg(const QsaSegTable& t, const int32_t* ids, const int32
     }
     int sink_blocks = 0, recent_blocks = 0;
     kv_pin_blocks(s, sink_blocks, recent_blocks);
-    // the slots' pool sizes live in the device table: the caller holds every streamed slot to kKvStreamMinSlots
-    resolve_seg_kernel<<<t.n_seg, RT, 0, (cudaStream_t) stream>>>(t, ids, steps, (int) cap, (int) s.page_size,
-                                                                  sink_blocks, recent_blocks);
+    // Single-CTA resolve over all active streamed segments sharing one Tier-1 CLOCK pool,
+    // followed by a single 96-CTA copy pass distributing every miss from its owner's host pools.
+    resolve_seg_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(t, ids, steps, (int) cap, (int) s.page_size,
+                                                            sink_blocks, recent_blocks);
     check("resolve seg");
-    copy_seg_kernel<<<dim3(96, (unsigned) t.n_seg), 128, 0, (cudaStream_t) stream>>>(t, s);
+    copy_seg_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(t, s);
     check("copy seg");
 }
 

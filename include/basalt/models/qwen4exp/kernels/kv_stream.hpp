@@ -47,26 +47,46 @@ struct KvHostPools {
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)
 enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvK8V5 = 3 };
 
+/// Maximum number of slot owners registered in one shared Tier-1 CLOCK pool (>= kMaxBatchSlots + 1).
+inline constexpr int kKvStreamMaxOwners = 128;
+
 /// The residency map of a streamed layer, all device memory at fixed addresses (the graphs bake them in).
+/// Multiple slot owners may share one physical VRAM pool (`slot_block`, `slot_owner`, `slot_stamp`, `slot_ref`,
+/// `ctl`, `miss_block`, `miss_slot`, `miss_owner`, `owner_page_tables`), while each owner keeps its own fixed
+/// `page_table` and `owner_id`. Legacy single-owner maps leave `slot_owner == nullptr`.
 struct KvStreamMap {
-    int32_t* page_table = nullptr;  ///< (n_blocks,) block -> slot, or -1
-    int32_t* slot_block = nullptr;  ///< (n_slots,) slot -> block, or -1
-    int32_t* slot_stamp = nullptr;  ///< (n_slots,) the resolve epoch that last used the slot
-    int32_t* slot_ref = nullptr;    ///< (n_slots,) clock reference bit
-    int32_t* ctl = nullptr;         ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
-    int32_t* miss_block = nullptr;  ///< (n_slots,)
-    int32_t* miss_slot = nullptr;   ///< (n_slots,)
+    int32_t* page_table = nullptr;          ///< (n_blocks,) this owner's logical block -> physical slot, or -1
+    int32_t* slot_block = nullptr;          ///< (n_slots,) shared: physical slot -> logical block, or -1
+    int32_t* slot_owner = nullptr;          ///< (n_slots,) shared: physical slot -> owner_id, or -1 (null: single-owner)
+    int32_t* slot_stamp = nullptr;          ///< (n_slots,) shared: the resolve epoch that last used the slot
+    int32_t* slot_ref = nullptr;            ///< (n_slots,) shared: clock reference bit
+    int32_t* ctl = nullptr;                 ///< kKvCtlInts: epoch, hand, misses of the last call, overflow, u64 counters
+    int32_t* miss_block = nullptr;          ///< (n_slots,) shared: missed logical block
+    int32_t* miss_slot = nullptr;           ///< (n_slots,) shared: assigned physical slot
+    int32_t* miss_owner = nullptr;          ///< (n_slots,) shared: QsaSegSlot index of each miss in resolve_seg
+    int32_t** owner_page_tables = nullptr;  ///< (max_owners,) device array: owner_id -> page_table pointer
     int64_t n_blocks = 0;
     int64_t n_slots = 0;
+    int32_t owner_id = 0;                   ///< this owner's index in [0, max_owners)
+    int32_t max_owners = 0;                 ///< entries in owner_page_tables (0: single-owner)
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
 /// The fewest slots a streamed map may have: one step of the resolve's clock sweep (one thread per slot).
 inline constexpr int64_t kKvStreamMinSlots = 1024;
-/// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
-inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
+/// Bytes of the shared map's arrays besides the per-owner page tables: 7 per-slot ints + ctl + owner_page_tables.
+inline uint64_t kv_stream_map_bytes(int64_t n_slots) {
+    return (uint64_t) n_slots * 4 * 7 + kKvCtlInts * 4 + (uint64_t) kKvStreamMaxOwners * sizeof(int32_t*);
+}
 
-/// Every block evicted: page table all -1, slots free, counters zero.
+/// Full pool reset (initial pool setup or standalone single-owner map): page table all -1, all slots free, counters zero.
+void kv_stream_reset_all(const KvStreamMap& m, void* stream);
+
+/// Owner-local reset: sets this owner's page_table to -1 and frees ONLY shared pool slots owned by `m.owner_id`,
+/// preserving all other owners' resident pages and shared `ctl` counters. Falls back to full reset if unshared.
+void kv_stream_reset_owner(const KvStreamMap& m, void* stream);
+
+/// Safe reset: owner-local when `m` is backed by a shared pool (`m.slot_owner != nullptr`), full reset otherwise.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from

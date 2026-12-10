@@ -259,31 +259,6 @@ struct StreamSlotFixture {
         return h;
     }
 
-    k::QsaSegSlot seg_slot() const {
-        k::QsaSegSlot sl{};
-        sl.page_table = page_table.ptr;
-        if (fmt == k::kKvK8V5) {
-            sl.k_q80 = vram[0].ptr; sl.v_q51 = vram[1].ptr;
-        } else if (fmt == kFmtK8V4) {
-            sl.k_q = reinterpret_cast<int8_t*>(vram[0].ptr);
-            sl.k_scale = reinterpret_cast<uint16_t*>(vram[1].ptr);
-            sl.v_q4 = vram[2].ptr;
-        } else if (fmt == k::kKvQ4) {
-            sl.k_q4 = vram[0].ptr; sl.v_q4 = vram[1].ptr; sl.kv_fp4 = true;
-        } else if (fmt == k::kKvInt8) {
-            sl.k_q = reinterpret_cast<int8_t*>(vram[0].ptr);
-            sl.v_q = reinterpret_cast<int8_t*>(vram[1].ptr);
-            sl.k_scale = reinterpret_cast<uint16_t*>(vram[2].ptr);
-            sl.v_scale = reinterpret_cast<uint16_t*>(vram[3].ptr);
-        } else {
-            sl.k_pool = reinterpret_cast<uint16_t*>(vram[0].ptr);
-            sl.v_pool = reinterpret_cast<uint16_t*>(vram[1].ptr);
-        }
-        sl.host = host_pools();
-        sl.map = map;
-        return sl;
-    }
-
     // Verifies map bijection invariant and bit-exact slot contents against host copy for all `expected_blocks`.
     bool verify_blocks(const std::set<int32_t>& expected_blocks, const char* tag) const {
         std::vector<int32_t> pt((size_t) n_blocks), sb((size_t) n_slots);
@@ -393,66 +368,282 @@ void test_single_slot_formats() {
     }
 }
 
-void test_multi_slot_segments() {
-    const k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t n_blocks = 2200, n_slots = k::kKvStreamMinSlots;
-    const int64_t n_kv = n_blocks * s.page_size;
-    constexpr int NS = 4;
-    constexpr int MAX_ROWS = 16;
-    const int64_t cap = 1024;
+// Shared physical Tier-1 VRAM pool fixture with `n_owners` simultaneous slot owners sharing one VRAM K/V pool
+// and one CLOCK residency map, while each owner keeps its own fixed page_table and pinned host copy.
+struct SharedPoolFixture {
+    int fmt = 0;
+    int n_owners = 0;
+    int64_t n_blocks = 0;
+    int64_t n_slots = 0;
+    FormatRuns fr{};
+    std::array<DevBuf<uint8_t>, 4> vram;                    // ONE shared physical VRAM pool across all owners
+    DevBuf<int32_t> slot_block, slot_owner, slot_stamp, slot_ref, miss_block, miss_slot, miss_owner, ctl;
+    DevBuf<int32_t*> owner_page_tables;
+    std::vector<DevBuf<int32_t>> page_tables;               // per-owner fixed page_table
+    std::vector<std::array<PinnedMappedBuf<uint8_t>, 4>> hosts;   // per-owner authoritative host pools
+    std::vector<k::KvStreamMap> maps;
 
-    // Pass 0: all 4 public formats in one QsaSegTable (fp16, int8, q4_0/nvfp4, k8v5)
-    // Pass 1: hybrid k8v4 + fp16 + resident-only (null map, skipped) + k8v5
-    const int pass_fmts[2][NS] = {
-        {k::kKvF16, k::kKvInt8, k::kKvQ4, k::kKvK8V5},
-        {kFmtK8V4,  k::kKvF16,  k::kKvInt8, k::kKvK8V5},
-    };
-    const bool pass_res[2][NS] = {
-        {false, false, false, false},
-        {false, false, true,  false},
-    };
+    void init(int format, int owners, int64_t blocks, int64_t slots, const k::QsaShapes& s, uint32_t seed) {
+        fmt = format;
+        n_owners = owners;
+        n_blocks = blocks;
+        n_slots = slots;
+        fr = format_runs(fmt, s);
+        for (int a = 0; a < fr.n; ++a)
+            vram[a] = DevBuf<uint8_t>((size_t) slots * fr.len[a]);
+        slot_block = DevBuf<int32_t>((size_t) slots);
+        slot_owner = DevBuf<int32_t>((size_t) slots);
+        slot_stamp = DevBuf<int32_t>((size_t) slots);
+        slot_ref   = DevBuf<int32_t>((size_t) slots);
+        miss_block = DevBuf<int32_t>((size_t) slots);
+        miss_slot  = DevBuf<int32_t>((size_t) slots);
+        miss_owner = DevBuf<int32_t>((size_t) slots);
+        ctl        = DevBuf<int32_t>(k::kKvCtlInts);
+        owner_page_tables = DevBuf<int32_t*>(k::kKvStreamMaxOwners);
 
-    DevBuf<int32_t> d_ids((size_t) (MAX_ROWS * cap)), d_steps((size_t) (MAX_ROWS * k::kStepCount));
-    DevBuf<k::QsaSegSlot> d_slots(NS);
-    DevBuf<k::QsaSeg> d_segs(MAX_ROWS);
+        page_tables.resize((size_t) owners);
+        hosts.resize((size_t) owners);
+        maps.resize((size_t) owners);
+        std::vector<int32_t*> h_pts(k::kKvStreamMaxOwners, nullptr);
 
-    for (int pass = 0; pass < 2; ++pass) {
-        for (int pin = 0; pin <= 1; ++pin) {
-            basalt::core::diagnostics().exp["kv_pin"] = (double) pin;
-            std::vector<StreamSlotFixture> slots(NS);
-            std::vector<k::QsaSegSlot> h_slots(NS);
-            for (int i = 0; i < NS; ++i) {
-                slots[i].init(pass_fmts[pass][i], n_blocks, n_slots, s,
-                              500u + (uint32_t) pass * 100u + (uint32_t) i * 19u + (uint32_t) pin,
-                              pass_res[pass][i]);
-                h_slots[i] = slots[i].seg_slot();
+        for (int ow = 0; ow < owners; ++ow) {
+            page_tables[(size_t) ow] = DevBuf<int32_t>((size_t) blocks);
+            h_pts[(size_t) ow] = page_tables[(size_t) ow].ptr;
+            for (int a = 0; a < fr.n; ++a) {
+                hosts[(size_t) ow][a] = PinnedMappedBuf<uint8_t>((size_t) blocks * fr.len[a]);
+                fill_host_pattern(hosts[(size_t) ow][a].host, blocks, fr.len[a],
+                                  seed + (uint32_t) ow * 7919u + (uint32_t) a * 1009u);
             }
-            ck(cudaMemcpy(d_slots.ptr, h_slots.data(), NS * sizeof(k::QsaSegSlot), cudaMemcpyHostToDevice), "seg slots");
+            k::KvStreamMap m{};
+            m.page_table        = page_tables[(size_t) ow].ptr;
+            m.slot_block        = slot_block.ptr;
+            m.slot_owner        = slot_owner.ptr;
+            m.slot_stamp        = slot_stamp.ptr;
+            m.slot_ref          = slot_ref.ptr;
+            m.ctl               = ctl.ptr;
+            m.miss_block        = miss_block.ptr;
+            m.miss_slot         = miss_slot.ptr;
+            m.miss_owner        = miss_owner.ptr;
+            m.owner_page_tables = owner_page_tables.ptr;
+            m.n_blocks          = blocks;
+            m.n_slots           = slots;
+            m.owner_id          = ow;
+            m.max_owners        = k::kKvStreamMaxOwners;
+            maps[(size_t) ow]   = m;
+        }
+        ck(cudaMemcpy(owner_page_tables.ptr, h_pts.data(), h_pts.size() * sizeof(int32_t*), cudaMemcpyHostToDevice),
+           "owner_page_tables H2D");
+        k::kv_stream_reset_all(maps[0], nullptr);
+        for (int ow = 1; ow < owners; ++ow) k::kv_stream_reset_owner(maps[(size_t) ow], nullptr);
+        ck(cudaDeviceSynchronize(), "shared init sync");
+    }
 
-            std::mt19937 rng(701u + (uint32_t) pass * 31u + (uint32_t) pin);
+    k::QsaAttnPools attn_pools(int ow) const {
+        k::QsaAttnPools p{};
+        p.page_table = page_tables[(size_t) ow].ptr;
+        if (fmt == k::kKvK8V5) {
+            p.k_q80 = vram[0].ptr; p.v_q51 = vram[1].ptr;
+        } else if (fmt == kFmtK8V4) {
+            p.k_q = reinterpret_cast<const int8_t*>(vram[0].ptr);
+            p.k_scale = reinterpret_cast<const uint16_t*>(vram[1].ptr);
+            p.v_q4 = vram[2].ptr;
+        } else if (fmt == k::kKvQ4) {
+            p.k_q4 = vram[0].ptr; p.v_q4 = vram[1].ptr; p.kv_fp4 = true;
+        } else if (fmt == k::kKvInt8) {
+            p.k_q = reinterpret_cast<const int8_t*>(vram[0].ptr);
+            p.v_q = reinterpret_cast<const int8_t*>(vram[1].ptr);
+            p.k_scale = reinterpret_cast<const uint16_t*>(vram[2].ptr);
+            p.v_scale = reinterpret_cast<const uint16_t*>(vram[3].ptr);
+        } else {
+            p.k_pool = reinterpret_cast<const uint16_t*>(vram[0].ptr);
+            p.v_pool = reinterpret_cast<const uint16_t*>(vram[1].ptr);
+        }
+        return p;
+    }
+
+    k::KvHostPools host_pools(int ow) const {
+        k::KvHostPools h{};
+        if (fmt == k::kKvK8V5) {
+            h.k_q80 = hosts[(size_t) ow][0].dev; h.v_q51 = hosts[(size_t) ow][1].dev;
+        } else if (fmt == kFmtK8V4) {
+            h.k_q = reinterpret_cast<int8_t*>(hosts[(size_t) ow][0].dev);
+            h.k_scale = reinterpret_cast<uint16_t*>(hosts[(size_t) ow][1].dev);
+            h.v_q4 = hosts[(size_t) ow][2].dev;
+        } else if (fmt == k::kKvQ4) {
+            h.k_q4 = hosts[(size_t) ow][0].dev; h.v_q4 = hosts[(size_t) ow][1].dev;
+        } else if (fmt == k::kKvInt8) {
+            h.k_q = reinterpret_cast<int8_t*>(hosts[(size_t) ow][0].dev);
+            h.v_q = reinterpret_cast<int8_t*>(hosts[(size_t) ow][1].dev);
+            h.k_scale = reinterpret_cast<uint16_t*>(hosts[(size_t) ow][2].dev);
+            h.v_scale = reinterpret_cast<uint16_t*>(hosts[(size_t) ow][3].dev);
+        } else {
+            h.k_pool = reinterpret_cast<uint16_t*>(hosts[(size_t) ow][0].dev);
+            h.v_pool = reinterpret_cast<uint16_t*>(hosts[(size_t) ow][1].dev);
+        }
+        return h;
+    }
+
+    k::QsaSegSlot seg_slot(int ow) const {
+        k::QsaSegSlot sl{};
+        sl.page_table = page_tables[(size_t) ow].ptr;
+        if (fmt == k::kKvK8V5) {
+            sl.k_q80 = vram[0].ptr; sl.v_q51 = vram[1].ptr;
+        } else if (fmt == kFmtK8V4) {
+            sl.k_q = reinterpret_cast<int8_t*>(vram[0].ptr);
+            sl.k_scale = reinterpret_cast<uint16_t*>(vram[1].ptr);
+            sl.v_q4 = vram[2].ptr;
+        } else if (fmt == k::kKvQ4) {
+            sl.k_q4 = vram[0].ptr; sl.v_q4 = vram[1].ptr; sl.kv_fp4 = true;
+        } else if (fmt == k::kKvInt8) {
+            sl.k_q = reinterpret_cast<int8_t*>(vram[0].ptr);
+            sl.v_q = reinterpret_cast<int8_t*>(vram[1].ptr);
+            sl.k_scale = reinterpret_cast<uint16_t*>(vram[2].ptr);
+            sl.v_scale = reinterpret_cast<uint16_t*>(vram[3].ptr);
+        } else {
+            sl.k_pool = reinterpret_cast<uint16_t*>(vram[0].ptr);
+            sl.v_pool = reinterpret_cast<uint16_t*>(vram[1].ptr);
+        }
+        sl.host = host_pools(ow);
+        sl.map = maps[(size_t) ow];
+        return sl;
+    }
+
+    // Verifies GLOBAL bijection across ALL owners (active & inactive!) and bit-exact VRAM contents for every resident
+    // block of every owner, plus verifies that all `expected[ow]` blocks are resident right now.
+    bool verify_all(const std::vector<std::set<int32_t>>& expected, const char* tag) const {
+        std::vector<int32_t> sb((size_t) n_slots), so((size_t) n_slots);
+        ck(cudaMemcpy(sb.data(), slot_block.ptr, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "shared sb");
+        ck(cudaMemcpy(so.data(), slot_owner.ptr, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "shared so");
+        std::vector<std::vector<int32_t>> pts((size_t) n_owners, std::vector<int32_t>((size_t) n_blocks));
+        for (int ow = 0; ow < n_owners; ++ow)
+            ck(cudaMemcpy(pts[(size_t) ow].data(), page_tables[(size_t) ow].ptr, (size_t) n_blocks * 4,
+                          cudaMemcpyDeviceToHost), "shared pt");
+
+        // 1. Forward check: every resident entry in owner ow's page_table points to a unique physical slot owned by (ow, bk)
+        for (int ow = 0; ow < n_owners; ++ow) {
+            for (int64_t bk = 0; bk < n_blocks; ++bk) {
+                const int32_t sl = pts[(size_t) ow][(size_t) bk];
+                if (sl < -1 || sl >= n_slots ||
+                    (sl >= 0 && (so[(size_t) sl] != ow || sb[(size_t) sl] != bk))) {
+                    std::fprintf(stderr, "  FAIL [%s]: owner %d page_table[%lld]=%d breaks bijection (so=%d sb=%d)\n",
+                                 tag, ow, (long long) bk, sl, sl >= 0 && sl < n_slots ? so[(size_t) sl] : -99,
+                                 sl >= 0 && sl < n_slots ? sb[(size_t) sl] : -99);
+                    ++g_fail;
+                    return false;
+                }
+            }
+        }
+        // 2. Reverse check: every occupied physical slot maps back to its owner's page_table
+        for (int64_t sl = 0; sl < n_slots; ++sl) {
+            const int32_t bk = sb[(size_t) sl];
+            const int32_t ow = so[(size_t) sl];
+            if ((bk < 0) != (ow < 0)) {
+                std::fprintf(stderr, "  FAIL [%s]: slot %lld inconsistent state (owner=%d block=%d)\n",
+                             tag, (long long) sl, ow, bk);
+                ++g_fail;
+                return false;
+            }
+            if (bk >= 0) {
+                if (ow < 0 || ow >= n_owners || bk >= n_blocks || pts[(size_t) ow][(size_t) bk] != sl) {
+                    std::fprintf(stderr, "  FAIL [%s]: slot %lld -> (owner=%d, block=%d) missing in page_table\n",
+                                 tag, (long long) sl, ow, bk);
+                    ++g_fail;
+                    return false;
+                }
+            }
+        }
+        // 3. Download shared VRAM pool and verify bit-exact payload for every expected block (and every resident slot)
+        std::array<std::vector<uint8_t>, 4> dl;
+        for (int a = 0; a < fr.n; ++a) {
+            dl[a].resize((size_t) n_slots * fr.len[a]);
+            ck(cudaMemcpy(dl[a].data(), vram[a].ptr, dl[a].size(), cudaMemcpyDeviceToHost), "shared vram d2h");
+        }
+        for (int ow = 0; ow < n_owners && ow < (int) expected.size(); ++ow) {
+            for (int32_t bk : expected[(size_t) ow]) {
+                const int32_t sl = pts[(size_t) ow][(size_t) bk];
+                if (sl < 0) {
+                    std::fprintf(stderr, "  FAIL [%s]: owner %d expected block %d not resident\n", tag, ow, bk);
+                    ++g_fail;
+                    return false;
+                }
+                for (int a = 0; a < fr.n; ++a) {
+                    if (std::memcmp(dl[a].data() + (size_t) sl * fr.len[a],
+                                    hosts[(size_t) ow][a].host + (size_t) bk * fr.len[a], fr.len[a]) != 0) {
+                        std::fprintf(stderr, "  FAIL [%s]: data mismatch owner=%d block=%d slot=%d array=%d\n",
+                                     tag, ow, bk, sl, a);
+                        ++g_fail;
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+};
+
+void test_shared_pool_multi_owner() {
+    const k::QsaShapes s = k::qsa_real_shapes();
+    const int all_fmts[5] = {k::kKvF16, k::kKvInt8, k::kKvQ4, k::kKvK8V5, kFmtK8V4};
+    const int owner_counts[2] = {4, 16};
+    const int64_t cap = 2048;
+
+    for (int oc_i = 0; oc_i < 2; ++oc_i) {
+        const int n_owners = owner_counts[oc_i];
+        const int64_t n_blocks = 1400;
+        const int64_t n_slots = k::kKvStreamMinSlots;   // 1024 shared slots across 4 or 16 owners -> heavy cross-owner eviction!
+        const int64_t n_kv = n_blocks * s.page_size;
+        const int blks_per_row = n_owners == 4 ? 120 : 35;   // total distinct blocks per window < 1024
+        const int max_rows = n_owners * 2;
+
+        DevBuf<int32_t> d_ids((size_t) (max_rows * cap)), d_steps((size_t) (max_rows * k::kStepCount));
+        // Reserve n_owners + 1 QsaSegSlot entries (last one is a resident-only null-map slot to ensure skipped cleanly)
+        DevBuf<k::QsaSegSlot> d_slots((size_t) (n_owners + 1));
+        DevBuf<k::QsaSeg> d_segs((size_t) (n_owners + 4));
+
+        for (int fi = 0; fi < 5; ++fi) {
+            const int fmt = all_fmts[fi];
+            basalt::core::diagnostics().exp["kv_pin"] = 1.0;
+
+            SharedPoolFixture fix;
+            fix.init(fmt, n_owners, n_blocks, n_slots, s, 5000u + (uint32_t) oc_i * 400u + (uint32_t) fi * 53u);
+
+            std::vector<k::QsaSegSlot> h_slots((size_t) (n_owners + 1));
+            for (int ow = 0; ow < n_owners; ++ow) h_slots[(size_t) ow] = fix.seg_slot(ow);
+            h_slots[(size_t) n_owners] = k::QsaSegSlot{};   // resident-only (map.ctl == nullptr), must be skipped
+            ck(cudaMemcpy(d_slots.ptr, h_slots.data(), h_slots.size() * sizeof(k::QsaSegSlot), cudaMemcpyHostToDevice),
+               "shared seg slots");
+
+            std::mt19937 rng(20261210u + (uint32_t) oc_i * 97u + (uint32_t) fi * 13u);
             std::uniform_int_distribution<int32_t> dist(0, (int32_t) (n_blocks - 1));
-            std::array<uint64_t, NS> exp_calls{}, exp_lookups{};
 
+            uint64_t exp_lookups = 0;
             constexpr int kWins = 6;
-            for (int w = 0; w < kWins; ++w) {
-                std::vector<int> order = {0, 1, 2, 3};
-                std::shuffle(order.begin(), order.end(), rng);
-                std::vector<k::QsaSeg> h_segs(MAX_ROWS, k::QsaSeg{-1, 0, 0, 0});
-                std::vector<int32_t> h_ids((size_t) (MAX_ROWS * cap), 0);
-                std::vector<int32_t> h_steps((size_t) (MAX_ROWS * k::kStepCount), 0);
-                std::array<std::set<int32_t>, NS> seg_union;
+            std::vector<std::set<int32_t>> last_expected((size_t) n_owners);
 
-                int row = 0;
-                for (int j = 0; j < NS; ++j) {
-                    const int sl = order[j];
-                    const int len = 1 + (int) (rng() % 3);   // 1..3 rows per segment
-                    h_segs[j] = {sl, row, len, 0};
-                    if (!pass_res[pass][sl]) ++exp_calls[sl];
+            for (int w = 0; w < kWins; ++w) {
+                // Alternate between all owners active (w even) and a subset active (w odd) to exercise eviction of
+                // INACTIVE owners' pages (owner_page_tables[old_owner][old_block] = -1)!
+                std::vector<int> active;
+                for (int ow = 0; ow < n_owners; ++ow)
+                    if ((w % 2 == 0) || (ow % 2 == (w / 2) % 2)) active.push_back(ow);
+                std::shuffle(active.begin(), active.end(), rng);
+
+                std::vector<k::QsaSeg> h_segs((size_t) (n_owners + 4), k::QsaSeg{-1, 0, 0, 0});
+                std::vector<int32_t> h_ids((size_t) (max_rows * cap), 0);
+                std::vector<int32_t> h_steps((size_t) (max_rows * k::kStepCount), 0);
+                std::vector<std::set<int32_t>> expected((size_t) n_owners);
+
+                int row = 0, seg_i = 0;
+                // Insert skipped resident-only segment at index 0 on odd windows to test s_first_seg skipping
+                if (w % 2 == 1) h_segs[seg_i++] = {n_owners, 0, 1, 0};
+                for (int ow : active) {
+                    const int len = (n_owners == 4) ? (1 + (int) (rng() % 2)) : 1;
+                    h_segs[seg_i++] = {ow, row, len, 0};
                     for (int t = 0; t < len; ++t) {
                         std::set<int32_t> qblks;
-                        while ((int) qblks.size() < 160) qblks.insert(dist(rng));
-                        if (!pass_res[pass][sl]) exp_lookups[sl] += qblks.size();
-                        seg_union[sl].insert(qblks.begin(), qblks.end());
+                        while ((int) qblks.size() < blks_per_row) qblks.insert(dist(rng));
+                        exp_lookups += qblks.size();
+                        expected[(size_t) ow].insert(qblks.begin(), qblks.end());
                         const std::vector<int32_t> cells = make_sorted_cells(qblks, (int) s.page_size);
                         std::copy(cells.begin(), cells.end(), h_ids.begin() + (size_t) (row + t) * (size_t) cap);
                         int32_t* st = h_steps.data() + (row + t) * k::kStepCount;
@@ -463,39 +654,86 @@ void test_multi_slot_segments() {
                     }
                     row += len;
                 }
-                // Trailing unused segment slot=-1 is exercised via n_seg = NS + 2
-                ck(cudaMemcpy(d_ids.ptr, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "seg ids");
-                ck(cudaMemcpy(d_steps.ptr, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "seg steps");
-                ck(cudaMemcpy(d_segs.ptr, h_segs.data(), h_segs.size() * sizeof(k::QsaSeg), cudaMemcpyHostToDevice), "segs");
+                ck(cudaMemcpy(d_ids.ptr, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice), "shared ids");
+                ck(cudaMemcpy(d_steps.ptr, h_steps.data(), h_steps.size() * 4, cudaMemcpyHostToDevice), "shared steps");
+                ck(cudaMemcpy(d_segs.ptr, h_segs.data(), h_segs.size() * sizeof(k::QsaSeg), cudaMemcpyHostToDevice),
+                   "shared segs");
 
                 k::QsaSegTable tab{};
                 tab.slots = d_slots.ptr;
                 tab.rows = d_segs.ptr;
                 tab.segs = d_segs.ptr;
                 tab.n_rows = row;
-                tab.n_seg = NS + 2;
+                tab.n_seg = (int) h_segs.size();
                 k::kv_stream_resolve_seg(tab, d_ids.ptr, d_steps.ptr, cap, s, nullptr);
-                ck(cudaDeviceSynchronize(), "seg sync");
+                ck(cudaDeviceSynchronize(), "shared seg sync");
 
-                for (int sl = 0; sl < NS; ++sl) {
-                    if (pass_res[pass][sl]) continue;
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "shared(%d) %-10s win=%d", n_owners, format_name(fmt), w);
+                if (!fix.verify_all(expected, tag)) break;
+                last_expected = expected;
+            }
+
+            // Verify kv_stream_reset_owner(owner=1): clears ONLY owner 1 while preserving owners 0, 2, 3.. and ctl!
+            const k::KvStreamCounters before_reset = k::kv_stream_counters(fix.maps[0]);
+            k::kv_stream_reset_owner(fix.maps[1], nullptr);
+            ck(cudaDeviceSynchronize(), "reset_owner sync");
+            const k::KvStreamCounters after_reset = k::kv_stream_counters(fix.maps[0]);
+            if (after_reset.calls != before_reset.calls || after_reset.lookups != before_reset.lookups ||
+                after_reset.misses != before_reset.misses || after_reset.overflow != before_reset.overflow) {
+                fail_msg("kv_stream_reset_owner modified shared ctl counters");
+            }
+            // Check owner 1 has 0 resident blocks in page_table and slot_owner
+            {
+                std::vector<int32_t> pt1((size_t) n_blocks), so((size_t) n_slots);
+                ck(cudaMemcpy(pt1.data(), fix.page_tables[1].ptr, (size_t) n_blocks * 4, cudaMemcpyDeviceToHost), "pt1");
+                ck(cudaMemcpy(so.data(), fix.slot_owner.ptr, (size_t) n_slots * 4, cudaMemcpyDeviceToHost), "so1");
+                for (int32_t v : pt1)
+                    if (v != -1) { fail_msg("kv_stream_reset_owner left non -1 entry in owner 1 page_table"); break; }
+                for (int32_t v : so)
+                    if (v == 1) { fail_msg("kv_stream_reset_owner left owner 1 in slot_owner"); break; }
+            }
+            // All other owners' blocks from the last window must still be 100% resident and bit-exact!
+            last_expected[1].clear();
+            {
+                char tag[96];
+                std::snprintf(tag, sizeof tag, "shared(%d) %-10s after reset_owner(1)", n_owners, format_name(fmt));
+                fix.verify_all(last_expected, tag);
+            }
+
+            // Verify solo kv_stream_resolve on owner 0 safely evicts other owners' pages in the shared pool!
+            {
+                std::set<int32_t> solo_blks;
+                while ((int) solo_blks.size() < 400) solo_blks.insert(dist(rng));
+                const std::vector<int32_t> cells = make_sorted_cells(solo_blks, (int) s.page_size);
+                std::vector<int32_t> h_ids((size_t) cap, 0);
+                std::copy(cells.begin(), cells.end(), h_ids.begin());
+                const int32_t h_st[k::kStepCount] = {
+                    (int32_t) (n_kv - 1), (int32_t) n_kv, (int32_t) (n_kv / s.idx_block), (int32_t) cells.size()
+                };
+                ck(cudaMemcpy(d_ids.ptr, h_ids.data(), (size_t) cap * 4, cudaMemcpyHostToDevice), "solo cross ids");
+                ck(cudaMemcpy(d_steps.ptr, h_st, sizeof h_st, cudaMemcpyHostToDevice), "solo cross steps");
+                // For k8v4 solo resolve isn't a public KvFormat enum; test solo cross-owner eviction for all 4 public formats.
+                if (fmt != kFmtK8V4) {
+                    k::kv_stream_resolve(fix.maps[0], fix.attn_pools(0), fix.host_pools(0), fmt,
+                                         d_ids.ptr, d_steps.ptr, 1, cap, s, nullptr);
+                    ck(cudaDeviceSynchronize(), "solo cross sync");
+                    exp_lookups += solo_blks.size();
+                    std::vector<std::set<int32_t>> solo_exp((size_t) n_owners);
+                    solo_exp[0] = solo_blks;
                     char tag[96];
-                    std::snprintf(tag, sizeof tag, "seg pass=%d slot=%d(%s) pin=%d win=%d",
-                                  pass, sl, format_name(pass_fmts[pass][sl]), pin, w);
-                    if (!slots[sl].verify_blocks(seg_union[sl], tag)) break;
+                    std::snprintf(tag, sizeof tag, "shared(%d) %-10s solo cross-owner", n_owners, format_name(fmt));
+                    fix.verify_all(solo_exp, tag);
                 }
             }
 
-            for (int sl = 0; sl < NS; ++sl) {
-                if (pass_res[pass][sl]) continue;
-                const k::KvStreamCounters c = k::kv_stream_counters(slots[sl].map);
-                std::printf("  seg pass=%d slot=%d %-10s pin=%d: calls=%llu lookups=%llu misses=%llu overflow=%d\n",
-                            pass, sl, format_name(pass_fmts[pass][sl]), pin,
-                            (unsigned long long) c.calls, (unsigned long long) c.lookups,
-                            (unsigned long long) c.misses, (int) c.overflow);
-                if (c.overflow || c.calls != exp_calls[sl] || c.lookups != exp_lookups[sl] || c.misses == 0)
-                    fail_msg("multi-slot segment counter mismatch");
-            }
+            const k::KvStreamCounters c = k::kv_stream_counters(fix.maps[0]);
+            const uint64_t exp_calls = (uint64_t) kWins + (fmt != kFmtK8V4 ? 1ull : 0ull);
+            std::printf("  shared(%2d) %-10s: calls=%llu lookups=%llu misses=%llu overflow=%d\n",
+                        n_owners, format_name(fmt), (unsigned long long) c.calls,
+                        (unsigned long long) c.lookups, (unsigned long long) c.misses, (int) c.overflow);
+            if (c.overflow || c.calls != exp_calls || c.lookups != exp_lookups || c.misses == 0)
+                fail_msg("shared-pool counter mismatch");
         }
     }
 }
@@ -602,9 +840,9 @@ void test_ring_table_32bit() {
 }  // namespace
 
 int main() {
-    std::printf("kv_stream_resolve_test: multi-format resolve/seg + CLOCK pinning + ring\n");
+    std::printf("kv_stream_resolve_test: single-slot + shared-pool (4 & 16 owners) + CLOCK pinning + ring\n");
     test_single_slot_formats();
-    test_multi_slot_segments();
+    test_shared_pool_multi_owner();
     test_clock_pinning_thrash();
     test_ring_table_32bit();
     // Restore default flag

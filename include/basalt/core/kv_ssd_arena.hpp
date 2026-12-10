@@ -257,6 +257,10 @@ public:
     /// Atomic multi-extent + multi-record park batch (1 data phase + fdatasync + 1 journal phase + fdatasync).
     KvSsdBatchResult commit_batch(const KvSsdBatch& batch);
 
+    /// Records `count` already-sealed extents skipped on the caller's `clean_on_nvme` fast path without submitting
+    /// a write (keeps `stats().clean_skips` accurate under `strict` write-once mode).
+    void note_clean_skips(uint64_t count);
+
     /// Reads an extent into `out`, verifying header CRC64 and payload XXH64. On corruption, drops the extent (and any
     /// referencing records), frees its unit, and returns false.
     bool read_extent(uint64_t key, std::vector<uint8_t>& out, KvSsdExtentInfo* info, std::string& err);

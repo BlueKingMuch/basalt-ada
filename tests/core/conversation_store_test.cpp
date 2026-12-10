@@ -6,6 +6,7 @@
 // written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
 #include "basalt/core/conversation_store.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
+#include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
@@ -1293,6 +1294,346 @@ void test_arena_edge_cases(const std::string& base_dir) {
     remove_dir(dir);
 }
 
+// Direct Zero-Copy Tier-2 <-> Tier-3 (put_arena_direct / load_arena_direct) + clean_on_nvme bitmap test (strict=true):
+// 1) Direct-Park 3200 tokens (3 sealed 1024-cell extents + 128-cell tail) from 4096 B-aligned host buffers.
+// 2) Reopen arena -> Direct-Zero-Copy-Resume via PREADV (zero_copy_extents == 3) -> bit-exact K/V + pooled + state.
+// 3) Re-Park at 3400 tokens (0 new sealed extents, CLEAN [0..2]) under strict=true -> 0 extent bytes, +3 clean_skips,
+//    read_pooled never called for CLEAN extents!
+// 4) Append to 4400 tokens (1 new sealed extent [3], CLEAN [0..2]) -> exact 1 extent written, +3 clean_skips.
+// 5) Rewind to 2500 tokens (inside extent 2 -> CLEAN truncated to [0..1]) + diverge -> 2 extents written, +2 clean_skips.
+// 6) Mid-extent cut resume (P=1500) -> zero_copy_extents == 1 + partial fallback for extent 1 -> bit-exact.
+// 7) Local prepare refusal preserves healthy NVMe record; corrupt extent byte drops record fail-closed.
+void test_arena_direct_zerocopy(const std::string& base_dir) {
+    const std::string dir = base_dir + "-direct-zc";
+    remove_dir(dir);
+    constexpr uint64_t kId = 424242;
+    constexpr uint64_t kArenaBytes = 128ull << 20;
+    constexpr uint64_t kUnitBytes = 2ull << 20;
+    constexpr uint32_t kE = 1024;
+    constexpr int64_t kIb = 16;
+    constexpr int64_t kPg = 4;
+    constexpr size_t kLayers = 2;
+    constexpr int64_t kMaxCells = 6144;
+    constexpr int64_t kH = 2, kD = 128, kIdDim = 128;
+    constexpr uint64_t kRateKV = (uint64_t) kH * (uint64_t) kD;          // 256 B/cell (1024*256 = 256 KiB, 4K-aligned)
+    constexpr uint64_t kRateSc = (uint64_t) kH * (uint64_t) (kD / 64) * 2; // 8 B/cell (1024*8 = 8 KiB, 4K-aligned)
+    constexpr uint64_t kRateRow = (uint64_t) kIdDim * 4;                 // 512 B/row (64*512 = 32 KiB, 4K-aligned)
+
+    struct AlignedHost {
+        void* p = nullptr;
+        size_t bytes = 0;
+        explicit AlignedHost(size_t n) : p(basalt::platform::DirectFile::alloc_aligned(n)), bytes(n) {
+            if (p) std::memset(p, 0, n);
+        }
+        ~AlignedHost() { basalt::platform::DirectFile::free_aligned(p); }
+        AlignedHost(const AlignedHost&) = delete;
+        AlignedHost& operator=(const AlignedHost&) = delete;
+        uint8_t* data() const { return static_cast<uint8_t*>(p); }
+    };
+    struct LayerBufs {
+        AlignedHost k{(size_t) kMaxCells * kRateKV};
+        AlignedHost v{(size_t) kMaxCells * kRateKV};
+        AlignedHost ks{(size_t) kMaxCells * kRateSc};
+        AlignedHost vs{(size_t) kMaxCells * kRateSc};
+        std::vector<uint8_t> pooled;
+        LayerBufs() : pooled((size_t) (kMaxCells / kIb + 1) * kRateRow, 0) {}
+        uint8_t* ptr(int kind) const {
+            if (kind == 0) return k.data();
+            if (kind == 1) return v.data();
+            if (kind == 2) return ks.data();
+            return vs.data();
+        }
+    };
+
+    std::vector<std::unique_ptr<LayerBufs>> src_layers;
+    for (size_t i = 0; i < kLayers; ++i) {
+        auto lb = std::make_unique<LayerBufs>();
+        for (int k = 0; k < 4; ++k) {
+            const size_t n = (k < 2 ? kRateKV : kRateSc) * (size_t) kMaxCells;
+            uint8_t* p = lb->ptr(k);
+            for (size_t j = 0; j < n; ++j) p[j] = (uint8_t) ((j * 131 + i * 37 + (size_t) k * 19 + 7) & 0xFFu);
+        }
+        for (size_t j = 0; j < lb->pooled.size(); ++j)
+            lb->pooled[j] = (uint8_t) ((j * 73 + i * 41 + 11) & 0xFFu);
+        src_layers.push_back(std::move(lb));
+    }
+
+    std::vector<int32_t> master_ids((size_t) kMaxCells);
+    for (size_t i = 0; i < master_ids.size(); ++i) master_ids[i] = (int32_t) (2000 + i * 29);
+
+    auto make_ck = [&](const std::vector<int32_t>& ids, size_t len, Src src_kind, uint8_t tag) {
+        ConversationCheckpoint c;
+        c.ids.assign(ids.begin(), ids.begin() + (std::ptrdiff_t) len);
+        c.source = src_kind;
+        c.state_a.assign(65536, tag);
+        for (size_t j = 0; j < 256; ++j) c.state_a[j] = (uint8_t) ((len + j * 13 + tag) & 0xFFu);
+        return c;
+    };
+    auto build_direct_layers = [&](const std::vector<std::unique_ptr<LayerBufs>>& bufs, int64_t tokens) {
+        std::vector<ConversationStore::DirectKvLayer> out(kLayers);
+        const int64_t cells = ((tokens + kPg - 1) / kPg) * kPg;
+        const int64_t rows = tokens / kIb + 1;
+        for (size_t i = 0; i < kLayers; ++i) {
+            auto& dl = out[i];
+            dl.format = 1;
+            dl.cells = cells;
+            dl.heads = kH;
+            dl.head_dim = kD;
+            dl.page_size = kPg;
+            dl.pooled_rows = rows;
+            dl.idx_dim = kIdDim;
+            dl.rate_cell[0] = kRateKV;
+            dl.rate_cell[1] = kRateKV;
+            dl.rate_cell[2] = kRateSc;
+            dl.rate_cell[3] = kRateSc;
+            dl.rate_row = kRateRow;
+            dl.host_ptr[0] = bufs[i]->k.data();
+            dl.host_ptr[1] = bufs[i]->v.data();
+            dl.host_ptr[2] = bufs[i]->ks.data();
+            dl.host_ptr[3] = bufs[i]->vs.data();
+        }
+        return out;
+    };
+
+    std::string bka_path;
+    std::string err;
+    std::vector<uint64_t> clean_ekeys;
+    uint64_t one_extent_bytes = 0;
+    const ConversationCheckpoint ck_root = make_ck(master_ids, 1500, Src::kRoot, 0x11);
+    const ConversationCheckpoint ck_t1 = make_ck(master_ids, 3200, Src::kTurnEnd, 0x22);
+
+    // Step 1: Direct-Park Turn 1 (3200 tokens -> 3 sealed extents + 128-cell tail) with strict=true.
+    {
+        ConversationStore st;
+        st.set_row_cells(kIb);
+        CHECK(open_store(st, true, dir, kId, 0, kArenaBytes, kUnitBytes, err, kE, /*strict=*/true));
+        bka_path = st.arena_path();
+
+        ConversationStore::DirectArenaPark req;
+        req.cvec = true;
+        req.live = ck_t1;
+        req.checkpoints = {ck_root, ck_t1};
+        req.layers = build_direct_layers(src_layers, 3200);
+        req.read_pooled = [&](size_t li, int64_t r0, int64_t rc, uint8_t* dst, std::string&) {
+            std::memcpy(dst, src_layers[li]->pooled.data() + (size_t) r0 * kRateRow, (size_t) rc * kRateRow);
+            return true;
+        };
+        CHECK(st.put_arena_direct(std::move(req), &clean_ekeys, err));
+        CHECK(clean_ekeys.size() == 3);
+        const KvSsdArenaStats ast = st.arena_stats();
+        CHECK(ast.extent_count == 3 && ast.written_extent > 0 && ast.clean_skips == 0);
+        one_extent_bytes = ast.written_extent / 3;
+        CHECK(one_extent_bytes * 3 == ast.written_extent);
+    }
+
+    // Step 2: Reopen arena -> Direct-Zero-Copy-Resume (PREADV) -> bit-exact verification.
+    std::vector<std::unique_ptr<LayerBufs>> dst_layers;
+    for (size_t i = 0; i < kLayers; ++i) dst_layers.push_back(std::make_unique<LayerBufs>());
+    {
+        ConversationStore st;
+        st.set_row_cells(kIb);
+        CHECK(open_store(st, true, bka_path, kId, 0, 0, kUnitBytes, err, kE, /*strict=*/true));
+        CHECK(st.stats().files == 1);
+
+        std::vector<int32_t> prompt(master_ids.begin(), master_ids.begin() + 3300);
+        prompt.push_back(-7);
+        const auto m = st.best(prompt.data(), prompt.size(), {}, true);
+        CHECK(m.tokens == 3200);
+
+        // Step 7a: Local prepare refusal must NOT drop the healthy NVMe record.
+        {
+            ConversationStore::DirectArenaResume fail_req;
+            fail_req.prepare = [](int64_t, const ConversationCheckpoint&, const ConversationCheckpoint*,
+                                  const std::vector<ConversationStore::DirectKvLayer>&,
+                                  std::vector<ConversationStore::DirectKvLayer>&, std::string& pe) {
+                pe = "simulated local KV refusal";
+                return false;
+            };
+            fail_req.write_pooled = [](size_t, int64_t, int64_t, const uint8_t*, std::string&) { return true; };
+            CHECK(!st.load_arena_direct(m, fail_req, err));
+            CHECK(st.stats().files == 1 && st.stats().dropped == 0);
+        }
+
+        ConversationStore::DirectArenaResume res;
+        res.prepare = [&](int64_t positions, const ConversationCheckpoint& live_ck, const ConversationCheckpoint* root_ck,
+                          const std::vector<ConversationStore::DirectKvLayer>& meta,
+                          std::vector<ConversationStore::DirectKvLayer>& targets, std::string&) {
+            CHECK(positions == 3200);
+            CHECK(same_state(live_ck, ck_t1));
+            CHECK(root_ck != nullptr && root_ck->ids.size() == 1500 && same_state(*root_ck, ck_root));
+            CHECK(meta.size() == kLayers);
+            targets = build_direct_layers(dst_layers, positions);
+            return true;
+        };
+        res.write_pooled = [&](size_t li, int64_t r0, int64_t rc, const uint8_t* src, std::string&) {
+            std::memcpy(dst_layers[li]->pooled.data() + (size_t) r0 * kRateRow, src, (size_t) rc * kRateRow);
+            return true;
+        };
+        CHECK(st.load_arena_direct(m, res, err));
+        CHECK(res.zero_copy_extents == 3);
+        CHECK(res.loaded_ekeys == clean_ekeys);
+        CHECK(res.live.ids.size() == 3200 && same_state(res.live, ck_t1));
+        for (size_t i = 0; i < kLayers; ++i) {
+            for (int k = 0; k < 4; ++k) {
+                const size_t n = (k < 2 ? kRateKV : kRateSc) * 3200u;
+                CHECK(std::memcmp(dst_layers[i]->ptr(k), src_layers[i]->ptr(k), n) == 0);
+            }
+            const size_t pn = (3200u / (size_t) kIb + 1u) * (size_t) kRateRow;
+            CHECK(std::memcmp(dst_layers[i]->pooled.data(), src_layers[i]->pooled.data(), pn) == 0);
+        }
+
+        // Copy tail cells [3200..4400) into dst_layers to simulate Turn 2 (+200) and Turn 3 (+1000) continuation.
+        for (size_t i = 0; i < kLayers; ++i) {
+            for (int k = 0; k < 4; ++k) {
+                const uint64_t rate = k < 2 ? kRateKV : kRateSc;
+                std::memcpy(dst_layers[i]->ptr(k) + 3200u * rate, src_layers[i]->ptr(k) + 3200u * rate,
+                            (size_t) (kMaxCells - 3200) * (size_t) rate);
+            }
+            std::memcpy(dst_layers[i]->pooled.data() + (3200u / (size_t) kIb) * (size_t) kRateRow,
+                        src_layers[i]->pooled.data() + (3200u / (size_t) kIb) * (size_t) kRateRow,
+                        dst_layers[i]->pooled.size() - (3200u / (size_t) kIb) * (size_t) kRateRow);
+        }
+
+        // Step 3: Re-Park at 3400 tokens (still 3 sealed extents) with clean_ekeys under strict=true -> 0 extent writes!
+        const uint64_t ext_before_t2 = st.arena_stats().written_extent;
+        const uint64_t skips_before_t2 = st.arena_stats().clean_skips;
+        int64_t min_pooled_row_read = std::numeric_limits<int64_t>::max();
+        const ConversationCheckpoint ck_t2 = make_ck(master_ids, 3400, Src::kTurnEnd, 0x33);
+        {
+            ConversationStore::DirectArenaPark req2;
+            req2.cvec = true;
+            req2.live = ck_t2;
+            req2.checkpoints = {ck_root, ck_t1, ck_t2};
+            req2.layers = build_direct_layers(dst_layers, 3400);
+            req2.clean_ekeys = &res.loaded_ekeys;
+            req2.read_pooled = [&](size_t li, int64_t r0, int64_t rc, uint8_t* dst, std::string&) {
+                min_pooled_row_read = std::min(min_pooled_row_read, r0);
+                std::memcpy(dst, dst_layers[li]->pooled.data() + (size_t) r0 * kRateRow, (size_t) rc * kRateRow);
+                return true;
+            };
+            std::vector<uint64_t> ek2;
+            CHECK(st.put_arena_direct(std::move(req2), &ek2, err));
+            CHECK(ek2 == clean_ekeys);
+            const KvSsdArenaStats ast2 = st.arena_stats();
+            CHECK(ast2.written_extent == ext_before_t2);
+            CHECK(ast2.clean_skips - skips_before_t2 == 3);
+            CHECK(min_pooled_row_read >= 3072 / kIb);   // CLEAN extents [0..2] had 0 pooled D2H reads!
+        }
+
+        // Step 4: Append to 4400 tokens (extent 3 newly sealed, [0..2] CLEAN) -> exactly 1 extent written!
+        const uint64_t ext_before_t3 = st.arena_stats().written_extent;
+        const uint64_t skips_before_t3 = st.arena_stats().clean_skips;
+        int64_t min_pooled_row_t3 = std::numeric_limits<int64_t>::max();
+        const ConversationCheckpoint ck_t3 = make_ck(master_ids, 4400, Src::kTurnEnd, 0x44);
+        std::vector<uint64_t> ek3;
+        {
+            ConversationStore::DirectArenaPark req3;
+            req3.cvec = true;
+            req3.live = ck_t3;
+            req3.checkpoints = {ck_root, ck_t1, ck_t2, ck_t3};
+            req3.layers = build_direct_layers(dst_layers, 4400);
+            req3.clean_ekeys = &clean_ekeys;
+            req3.read_pooled = [&](size_t li, int64_t r0, int64_t rc, uint8_t* dst, std::string&) {
+                min_pooled_row_t3 = std::min(min_pooled_row_t3, r0);
+                std::memcpy(dst, dst_layers[li]->pooled.data() + (size_t) r0 * kRateRow, (size_t) rc * kRateRow);
+                return true;
+            };
+            CHECK(st.put_arena_direct(std::move(req3), &ek3, err));
+            CHECK(ek3.size() == 4);
+            const KvSsdArenaStats ast3 = st.arena_stats();
+            CHECK(ast3.written_extent - ext_before_t3 == one_extent_bytes);
+            CHECK(ast3.clean_skips - skips_before_t3 == 3);
+            CHECK(min_pooled_row_t3 >= 3072 / kIb);
+        }
+
+        // Step 5: Mid-extent cut resume at root checkpoint P=1500 (extent 0 zero-copy, extent 1 partial fallback).
+        {
+            std::vector<std::unique_ptr<LayerBufs>> cut_layers;
+            for (size_t i = 0; i < kLayers; ++i) cut_layers.push_back(std::make_unique<LayerBufs>());
+            std::vector<int32_t> pcut(master_ids.begin(), master_ids.begin() + 1800);
+            pcut.push_back(-99);
+            const auto mcut = st.best(pcut.data(), pcut.size(), {}, true);
+            CHECK(mcut.tokens == 1500);
+            ConversationStore::DirectArenaResume rcut;
+            rcut.prepare = [&](int64_t positions, const ConversationCheckpoint&, const ConversationCheckpoint*,
+                               const std::vector<ConversationStore::DirectKvLayer>&,
+                               std::vector<ConversationStore::DirectKvLayer>& targets, std::string&) {
+                CHECK(positions == 1500);
+                targets = build_direct_layers(cut_layers, positions);
+                return true;
+            };
+            rcut.write_pooled = [&](size_t li, int64_t r0, int64_t rc, const uint8_t* src, std::string&) {
+                std::memcpy(cut_layers[li]->pooled.data() + (size_t) r0 * kRateRow, src, (size_t) rc * kRateRow);
+                return true;
+            };
+            CHECK(st.load_arena_direct(mcut, rcut, err));
+            CHECK(rcut.zero_copy_extents == 1);
+            CHECK(rcut.loaded_ekeys.size() == 1 && rcut.loaded_ekeys[0] == clean_ekeys[0]);
+            for (size_t i = 0; i < kLayers; ++i) {
+                for (int k = 0; k < 4; ++k) {
+                    const size_t n = (k < 2 ? kRateKV : kRateSc) * 1500u;
+                    CHECK(std::memcmp(cut_layers[i]->ptr(k), src_layers[i]->ptr(k), n) == 0);
+                }
+                const size_t pn = (1500u / (size_t) kIb + 1u) * (size_t) kRateRow;
+                CHECK(std::memcmp(cut_layers[i]->pooled.data(), src_layers[i]->pooled.data(), pn) == 0);
+            }
+        }
+
+        // Step 6: Rewind to 2500 (invalidates extents >= 2) and diverge -> extents [0..1] CLEAN, [2..3] written!
+        {
+            std::vector<int32_t> div_ids(master_ids.begin(), master_ids.begin() + 4400);
+            for (size_t i = 2500; i < div_ids.size(); ++i) div_ids[i] = 700000 + (int32_t) i;
+            std::vector<uint64_t> clean_after_rewind(ek3.begin(), ek3.begin() + 2);
+            const ConversationCheckpoint ck_div = make_ck(div_ids, 4400, Src::kTurnEnd, 0x55);
+            const uint64_t ext_before_div = st.arena_stats().written_extent;
+            const uint64_t skips_before_div = st.arena_stats().clean_skips;
+            ConversationStore::DirectArenaPark req_div;
+            req_div.cvec = true;
+            req_div.live = ck_div;
+            req_div.checkpoints = {ck_root, ck_div};
+            req_div.layers = build_direct_layers(dst_layers, 4400);
+            req_div.clean_ekeys = &clean_after_rewind;
+            req_div.read_pooled = [&](size_t li, int64_t r0, int64_t rc, uint8_t* dst, std::string&) {
+                std::memcpy(dst, dst_layers[li]->pooled.data() + (size_t) r0 * kRateRow, (size_t) rc * kRateRow);
+                return true;
+            };
+            std::vector<uint64_t> ek_div;
+            CHECK(st.put_arena_direct(std::move(req_div), &ek_div, err));
+            CHECK(ek_div.size() == 4 && ek_div[0] == ek3[0] && ek_div[1] == ek3[1] && ek_div[2] != ek3[2]);
+            const KvSsdArenaStats ast_div = st.arena_stats();
+            CHECK(ast_div.written_extent - ext_before_div == 2 * one_extent_bytes);
+            CHECK(ast_div.clean_skips - skips_before_div == 2);
+        }
+    }
+
+    // Step 7b: Corrupt an extent byte on disk -> load_arena_direct fails closed and drops corrupt records.
+    CHECK(corrupt_arena_unit(bka_path, 0));
+    {
+        ConversationStore st;
+        st.set_row_cells(kIb);
+        CHECK(open_store(st, true, bka_path, kId, 0, 0, kUnitBytes, err, kE, /*strict=*/true));
+        std::vector<int32_t> prompt(master_ids.begin(), master_ids.begin() + 4400);
+        prompt.push_back(-7);
+        const auto m = st.best(prompt.data(), prompt.size(), {}, true);
+        CHECK(m.tokens == 4400);
+        ConversationStore::DirectArenaResume res;
+        res.prepare = [&](int64_t positions, const ConversationCheckpoint&, const ConversationCheckpoint*,
+                          const std::vector<ConversationStore::DirectKvLayer>&,
+                          std::vector<ConversationStore::DirectKvLayer>& targets, std::string&) {
+            targets = build_direct_layers(dst_layers, positions);
+            return true;
+        };
+        res.write_pooled = [&](size_t li, int64_t r0, int64_t rc, const uint8_t* src, std::string&) {
+            std::memcpy(dst_layers[li]->pooled.data() + (size_t) r0 * kRateRow, src, (size_t) rc * kRateRow);
+            return true;
+        };
+        CHECK(!st.load_arena_direct(m, res, err));
+        CHECK(st.arena_stats().corrupt_drops >= 1);
+    }
+
+    remove_dir(dir);
+}
+
 int main() {
     const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
                             std::to_string((long long) basalt::platform::process_id());
@@ -1300,6 +1641,7 @@ int main() {
     run_backend_suite(true, dir + "-arena");
     test_arena_ten_turn_append_tbw(dir);
     test_arena_edge_cases(dir);
+    test_arena_direct_zerocopy(dir);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

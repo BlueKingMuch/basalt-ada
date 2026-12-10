@@ -112,6 +112,71 @@ public:
     /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
     bool put(SavedConversation&& image, uint64_t queue_cap);
 
+    /// Descriptor of one K/V layer's 4096 B-aligned Tier-2 host buffers for zero-copy Arena park and resume.
+    struct DirectKvLayer {
+        int32_t format = 0;
+        int64_t cells = 0;         ///< padded cell count for the conversation length (multiple of page_size)
+        int64_t heads = 0;
+        int64_t head_dim = 0;
+        int64_t page_size = 1;
+        int64_t pooled_rows = 0;   ///< valid pooled indexer rows (0 if the layer has no indexer)
+        int64_t idx_dim = 0;
+        uint64_t rate_cell[4] = {0, 0, 0, 0};  ///< bytes per cell for k, v, k_scale, v_scale
+        uint64_t rate_row = 0;                 ///< bytes per pooled indexer row (0 if none)
+        /// Pinned 4096 B-aligned Tier-2 host base pointers for [0]=k, [1]=v, [2]=k_scale, [3]=v_scale (null if unused).
+        void* host_ptr[4] = {nullptr, nullptr, nullptr, nullptr};
+    };
+
+    /// Inputs and callbacks for synchronous zero-copy Tier-2 -> Tier-3 park directly from `st.host` (no SavedConversation copy).
+    struct DirectArenaPark {
+        std::array<int64_t, 18> geometry{};
+        int64_t layer_lo = 0, layer_hi = 0;
+        bool cvec = true;
+        ConversationCheckpoint live;
+        std::vector<ConversationCheckpoint> checkpoints;
+        std::vector<DirectKvLayer> layers;
+        /// Optional per-extent CLEAN keys known by the slot (`(*clean_ekeys)[e] == ekey` => already sealed on NVMe).
+        const std::vector<uint64_t>* clean_ekeys = nullptr;
+        /// Copies `row_count` pooled indexer rows starting at `row0` of `layer_idx` into 4K-aligned host `dst`.
+        std::function<bool(size_t layer_idx, int64_t row0, int64_t row_count, uint8_t* dst, std::string& err)> read_pooled;
+        /// Optional fallback when `layers[layer_idx].host_ptr[kind] == nullptr`.
+        std::function<bool(size_t layer_idx, int kind, int64_t cell0, int64_t cell_count, uint8_t* dst, std::string& err)> read_kv_fallback;
+    };
+
+    /// Inputs, callbacks and outputs for synchronous zero-copy Tier-3 -> Tier-2 resume directly into `st.host` (PREADV).
+    struct DirectArenaResume {
+        /// Called after reading and validating the Conversation & State records, BEFORE writing any K/V bytes.
+        /// Receives the matched token count `positions`, loaded `live` state and optional `root` checkpoint (so the
+        /// caller can validate running-state byte sizes before backing/overwriting the slot), and the on-disk layer
+        /// geometry `meta`. Must back the slot for `positions` and populate `targets[i].host_ptr[0..3]`.
+        /// Returning false aborts locally without dropping the healthy NVMe record.
+        std::function<bool(int64_t positions, const ConversationCheckpoint& live, const ConversationCheckpoint* root,
+                           const std::vector<DirectKvLayer>& meta, std::vector<DirectKvLayer>& targets,
+                           std::string& err)> prepare;
+        /// Uploads `row_count` pooled indexer rows starting at `row0` of `layer_idx` from host `src` to device.
+        std::function<bool(size_t layer_idx, int64_t row0, int64_t row_count, const uint8_t* src, std::string& err)> write_pooled;
+        /// Optional fallback when `targets[layer_idx].host_ptr[kind] == nullptr`.
+        std::function<bool(size_t layer_idx, int kind, int64_t cell0, int64_t cell_count, const uint8_t* src, std::string& err)> write_kv_fallback;
+
+        std::array<int64_t, 18> geometry{};
+        int64_t layer_lo = 0, layer_hi = 0;
+        bool cvec = true;
+        ConversationCheckpoint live;
+        std::vector<ConversationCheckpoint> checkpoints;
+        /// Full sealed extent keys [0, n_full_extents) loaded cleanly from NVMe (slot marks these CLEAN).
+        std::vector<uint64_t> loaded_ekeys;
+        uint64_t zero_copy_extents = 0;
+    };
+
+    /// Synchronous zero-copy direct park from Tier-2 host buffers into KvSsdArena (skips CLEAN extents with 0 NVMe writes).
+    /// Returns false on refusal/error (never mutates `entries_` on failure). On success, `sealed_ekeys_out` receives all
+    /// sealed extent keys [0, nb) so the caller can mark them CLEAN on the slot.
+    bool put_arena_direct(DirectArenaPark&& req, std::vector<uint64_t>* sealed_ekeys_out, std::string& error);
+
+    /// Synchronous zero-copy direct resume from KvSsdArena into Tier-2 host buffers via PREADV (`read_extent_into`).
+    /// Corrupt on-disk records/extents are dropped fail-closed; local `prepare`/`write_pooled` failures preserve the record.
+    bool load_arena_direct(const Match& m, DirectArenaResume& req, std::string& error);
+
     /// Whether an image with these live tokens is stored or queued.
     bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const;
 

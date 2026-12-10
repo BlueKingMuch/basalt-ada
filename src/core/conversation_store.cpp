@@ -549,7 +549,9 @@ struct Rate {
 constexpr char kArenaExtentMagic[4] = {'B', 'C', 'S', 'X'};
 constexpr char kArenaStateMagic[4]  = {'B', 'C', 'S', 'S'};
 constexpr char kArenaConvMagic[4]   = {'B', 'C', 'S', 'C'};
+constexpr uint32_t kArenaExtentFormat = 3;   // 4096 B-aligned extent header+directory for O_DIRECT PREADV/PWRITEV
 constexpr size_t kArenaMaxExtentsPerBatch = 32;
+constexpr size_t kArenaDirectExtentsPerBatch = 8;
 
 uint64_t arena_conv_key(uint64_t identity, uint64_t conv_key) {
     const uint64_t salt[2] = {identity, 0x434F4E5653544F52ull};
@@ -579,6 +581,10 @@ struct ArenaExtentHead {
     uint32_t pad;
 };
 static_assert(sizeof(ArenaExtentHead) == 64, "ArenaExtentHead must be 64 bytes");
+
+inline uint64_t arena_extent_dir_aligned(size_t n_kv) {
+    return align_up(sizeof(ArenaExtentHead) + (uint64_t) n_kv * 5 * sizeof(uint64_t), kKvSsdPageBytes);
+}
 
 struct ArenaStateHead {
     char magic[4];
@@ -645,7 +651,7 @@ void compute_kv_layout(const SavedConversation& img, int64_t block_cells, int64_
     nb = blocky ? n_ids / block_cells : 0;
     extent_payload_bytes = 0;
     if (nb > 0) {
-        uint64_t tot = sizeof(ArenaExtentHead) + (uint64_t) img.kv.size() * 5 * sizeof(uint64_t);
+        uint64_t tot = arena_extent_dir_aligned(img.kv.size());
         for (size_t i = 0; i < img.kv.size(); ++i) {
             for (int k = 0; k < 4; ++k) {
                 uint64_t part = 0;
@@ -1808,12 +1814,13 @@ bool ConversationStore::load_arena(const Match& m, SavedConversation& out, std::
         if (!arena_.read_extent(parsed.extent_keys[(size_t) b], ext_raw, &einfo, rerr)) return fail(rerr);
 
         const uint64_t dir_bytes = (uint64_t) n_kv * 5 * sizeof(uint64_t);
-        if (ext_raw.size() < sizeof(ArenaExtentHead) + dir_bytes) return fail("truncated extent payload");
+        const uint64_t hdr_aligned = arena_extent_dir_aligned(n_kv);
+        if (ext_raw.size() < hdr_aligned) return fail("truncated extent payload");
         ArenaExtentHead eh{};
         std::memcpy(&eh, ext_raw.data(), sizeof eh);
         const uint64_t expect_pkey = key_of(all_ids.data(), (size_t) ((b + 1) * E), all_imgs, img.cvec);
         if (std::memcmp(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic) != 0 ||
-            eh.version != kConversationFormat || eh.identity != identity_ || eh.prefix_key != expect_pkey ||
+            eh.version != kArenaExtentFormat || eh.identity != identity_ || eh.prefix_key != expect_pkey ||
             eh.cells_from != c0 || eh.extent_cells != E || eh.row_cells != ib || eh.n_kv != (int64_t) n_kv ||
             (eh.cvec != 0) != img.cvec) {
             return fail("extent header mismatch");
@@ -1821,7 +1828,7 @@ bool ConversationStore::load_arena(const Match& m, SavedConversation& out, std::
 
         std::vector<uint64_t> lens(n_kv * 5, 0);
         if (dir_bytes > 0) std::memcpy(lens.data(), ext_raw.data() + sizeof(ArenaExtentHead), (size_t) dir_bytes);
-        uint64_t data_off = sizeof(ArenaExtentHead) + dir_bytes;
+        uint64_t data_off = hdr_aligned;
         for (size_t i = 0; i < n_kv; ++i) {
             const ArenaKvMeta& km = parsed.kv_meta[i];
             const ConversationKv& k = img.kv[i];
@@ -2491,10 +2498,10 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
 
     auto serialize_extent = [&](int64_t b, uint64_t pkey, std::vector<uint8_t>& buf) {
         const int64_t c0 = b * E;
-        buf.resize((size_t) extent_payload_bytes);
+        buf.assign((size_t) extent_payload_bytes, 0);
         ArenaExtentHead eh{};
         std::memcpy(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic);
-        eh.version = kConversationFormat;
+        eh.version = kArenaExtentFormat;
         eh.identity = identity_;
         eh.prefix_key = pkey;
         eh.cells_from = c0;
@@ -2505,7 +2512,7 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
         std::memcpy(buf.data(), &eh, sizeof eh);
 
         const size_t dir_off = sizeof(ArenaExtentHead);
-        size_t data_off = dir_off + img.kv.size() * 5 * sizeof(uint64_t);
+        size_t data_off = (size_t) arena_extent_dir_aligned(img.kv.size());
         for (size_t i = 0; i < img.kv.size(); ++i) {
             const ConversationKv& kv = img.kv[i];
             const ConversationBuffer* bufs[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
@@ -2550,7 +2557,7 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
                 ep.geom_hash = geom_hash;
                 ep.cells_from = c0;
                 ep.n_cells = (uint32_t) E;
-                ep.user_meta[0] = kConversationFormat;
+                ep.user_meta[0] = kArenaExtentFormat;
                 ep.user_meta[1] = pkey;
                 ep.user_meta[2] = (uint64_t) img.kv.size();
                 ep.user_meta[3] = (uint64_t) ib;
@@ -2755,7 +2762,7 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
             ep.geom_hash = geom_hash;
             ep.cells_from = ne.idx * E;
             ep.n_cells = (uint32_t) E;
-            ep.user_meta[0] = kConversationFormat;
+            ep.user_meta[0] = kArenaExtentFormat;
             ep.user_meta[1] = ne.pkey;
             ep.user_meta[2] = (uint64_t) img.kv.size();
             ep.user_meta[3] = (uint64_t) ib;
@@ -2786,7 +2793,7 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
         ep.geom_hash = geom_hash;
         ep.cells_from = ne.idx * E;
         ep.n_cells = (uint32_t) E;
-        ep.user_meta[0] = kConversationFormat;
+        ep.user_meta[0] = kArenaExtentFormat;
         ep.user_meta[1] = ne.pkey;
         ep.user_meta[2] = (uint64_t) img.kv.size();
         ep.user_meta[3] = (uint64_t) ib;
@@ -2822,6 +2829,969 @@ bool ConversationStore::write_job_arena(Job& job, uint64_t& wrote, uint64_t& who
         return false;
     }
     wrote += br.bytes_written_extent + br.bytes_written_record + br.bytes_written_journal;
+    return true;
+}
+
+bool ConversationStore::put_arena_direct(DirectArenaPark&& req, std::vector<uint64_t>* sealed_ekeys_out,
+                                         std::string& error) {
+    if (!open_ || backend_ != Backend::Arena) {
+        error = "conversation store: direct arena park requires an open KvSsdArena";
+        return false;
+    }
+    if (req.live.ids.empty() || req.layers.empty()) {
+        error = "conversation store: empty direct park request";
+        return false;
+    }
+    keep_stored_checkpoints(req.checkpoints);
+    for (const auto& c : req.checkpoints) {
+        if (c.ids.size() > req.live.ids.size() || !std::equal(c.ids.begin(), c.ids.end(), req.live.ids.begin()) ||
+            c.imgs != imgs_below(req.live.imgs, (int64_t) c.ids.size()) || !c.stage_parts.empty()) {
+            error = "conversation store: inconsistent checkpoint prefix";
+            return false;
+        }
+    }
+
+    size_t deepest = 0;
+    for (const auto& c : req.checkpoints) deepest = std::max(deepest, c.ids.size());
+    if (deepest >= 2 && deepest < req.live.ids.size() && req.live.ids.size() - deepest <= (size_t) kLiveSlack) {
+        req.live.ids.resize(deepest);
+        req.live.imgs = imgs_below(req.live.imgs, (int64_t) deepest);
+        req.live.state_a = {};
+        req.live.state_b = {};
+        req.live.state_c = {};
+        req.live.state_d = {};
+        req.live.state_e = {};
+    }
+
+    const int64_t n_ids = (int64_t) req.live.ids.size();
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t E = (int64_t) extent_cells_;
+    const size_t n_kv = req.layers.size();
+
+    std::vector<Rate> rates(n_kv);
+    bool blocky = E > 0 && E % ib == 0;
+    for (size_t i = 0; i < n_kv; ++i) {
+        DirectKvLayer& kl = req.layers[i];
+        if (kl.page_size <= 0 || kl.cells < n_ids) {
+            error = "conversation store: invalid direct K/V layer shape";
+            return false;
+        }
+        kl.cells = ((n_ids + kl.page_size - 1) / kl.page_size) * kl.page_size;
+        kl.pooled_rows = kl.pooled_rows > 0 ? (n_ids / ib + 1) : 0;
+        for (int k = 0; k < 4; ++k) rates[i].cell[k] = kl.rate_cell[k];
+        rates[i].row = kl.rate_row;
+        if (E % kl.page_size != 0) blocky = false;
+        if (kl.pooled_rows > 0 && !req.read_pooled) {
+            error = "conversation store: direct park missing read_pooled callback";
+            return false;
+        }
+    }
+
+    const int64_t nb = blocky ? n_ids / E : 0;
+    const int64_t tail_from = nb * E;
+    const uint64_t hdr_aligned = arena_extent_dir_aligned(n_kv);
+    uint64_t extent_payload_bytes = 0;
+    uint64_t pooled_bytes_per_ext = 0;
+    std::vector<uint64_t> pooled_ext_off(n_kv, 0);
+    std::vector<uint64_t> pooled_ext_len(n_kv, 0);
+    if (nb > 0) {
+        uint64_t tot = hdr_aligned;
+        for (size_t i = 0; i < n_kv; ++i) {
+            for (int k = 0; k < 4; ++k) {
+                uint64_t part = 0;
+                if (!mul_u64(rates[i].cell[k], (uint64_t) E, part) || !add_u64(tot, part, tot)) {
+                    error = "conversation store: extent size overflow";
+                    return false;
+                }
+            }
+            uint64_t ppart = 0;
+            if (!mul_u64(rates[i].row, (uint64_t) (E / ib), ppart) || !add_u64(tot, ppart, tot)) {
+                error = "conversation store: extent pooled size overflow";
+                return false;
+            }
+            pooled_ext_off[i] = pooled_bytes_per_ext;
+            pooled_ext_len[i] = ppart;
+            if (!add_u64(pooled_bytes_per_ext, ppart, pooled_bytes_per_ext)) {
+                error = "conversation store: pooled staging overflow";
+                return false;
+            }
+        }
+        extent_payload_bytes = tot;
+        if (extent_payload_bytes > arena_.max_extent_payload_bytes()) {
+            error = "extent payload (" + std::to_string(extent_payload_bytes) + " B) exceeds unit capacity (" +
+                    std::to_string(arena_.max_extent_payload_bytes()) + " B)";
+            return false;
+        }
+    }
+
+    // Drain any queued async SavedConversation writes before mutating entries_ / arena_ directly.
+    flush();
+
+    uint64_t geom_hash = conversation_store_hash(req.geometry.data(), req.geometry.size() * sizeof(int64_t), 19);
+    const int64_t layer_bounds[3] = {req.layer_lo, req.layer_hi, (int64_t) n_kv};
+    geom_hash = conversation_store_hash(layer_bounds, sizeof layer_bounds, geom_hash);
+    for (const Rate& r : rates) geom_hash = conversation_store_hash(&r, sizeof r, geom_hash);
+
+    const uint64_t conv_key = key_of(req.live.ids, req.live.imgs, req.cvec);
+    const uint64_t arena_rec_key = arena_conv_key(identity_, conv_key);
+
+    // 1. Classify sealed extents: skip CLEAN / already-present extents with 0 D2H, 0 serialization, 0 NVMe writes.
+    struct NewExt {
+        int64_t idx = 0;
+        uint64_t key = 0;
+        uint64_t pkey = 0;
+    };
+    std::vector<uint64_t> blocks;
+    blocks.reserve((size_t) nb);
+    std::vector<NewExt> new_extents;
+    uint64_t clean_skips = 0;
+    uint64_t whole = 0, wrote = 0;
+    const uint64_t ext_disk_bytes =
+        kKvSsdPageBytes + ((extent_payload_bytes + kKvSsdPageBytes - 1) / kKvSsdPageBytes) * kKvSsdPageBytes;
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const int64_t c0 = b * E;
+        const uint64_t pkey = key_of(req.live.ids.data(), (size_t) (c0 + E), req.live.imgs, req.cvec);
+        const uint64_t ekey = arena_extent_key(identity_, pkey, c0 + E);
+        blocks.push_back(ekey);
+        whole += ext_disk_bytes;
+
+        const bool hint_clean =
+            req.clean_ekeys != nullptr && (size_t) b < req.clean_ekeys->size() && (*req.clean_ekeys)[(size_t) b] == ekey;
+        if (arena_.has_extent(ekey)) {
+            (void) hint_clean;
+            ++clean_skips;
+            continue;
+        }
+        new_extents.push_back({b, ekey, pkey});
+    }
+
+    // 2. Serialize new checkpoint State records.
+    std::vector<uint64_t> check_keys;
+    check_keys.reserve(req.checkpoints.size());
+    uint64_t check_state_bytes = 0;
+    std::unordered_set<uint64_t> batch_state_keys;
+    std::vector<std::vector<uint8_t>> state_bufs;
+    std::vector<KvSsdRecordPut> state_puts;
+    for (const auto& c : req.checkpoints) {
+        const uint64_t pkey = key_of(req.live.ids.data(), c.ids.size(), req.live.imgs, req.cvec);
+        const uint64_t skey = arena_state_key(identity_, pkey, (int64_t) c.ids.size());
+        check_keys.push_back(skey);
+
+        const uint64_t sizes[5] = {c.state_a.size(), c.state_b.size(), c.state_c.size(), c.state_d.size(),
+                                   c.state_e.size()};
+        const uint64_t total_s = sizeof(ArenaStateHead) + sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
+        whole += total_s;
+        check_state_bytes = std::max(check_state_bytes, total_s);
+
+        if (!arena_.has_record(skey) && batch_state_keys.insert(skey).second) {
+            std::vector<uint8_t> sbuf((size_t) total_s);
+            ArenaStateHead sh{};
+            std::memcpy(sh.magic, kArenaStateMagic, sizeof kArenaStateMagic);
+            sh.version = kConversationFormat;
+            sh.identity = identity_;
+            sh.prefix_key = pkey;
+            sh.position = (int64_t) c.ids.size();
+            sh.cvec = req.cvec ? 1u : 0u;
+            std::memcpy(sh.sizes, sizes, sizeof sizes);
+            std::memcpy(sbuf.data(), &sh, sizeof sh);
+            size_t off = sizeof(ArenaStateHead);
+            const CheckpointBytes* fields[5] = {&c.state_a, &c.state_b, &c.state_c, &c.state_d, &c.state_e};
+            for (int k = 0; k < 5; ++k) {
+                if (sizes[k] > 0) std::memcpy(sbuf.data() + off, fields[k]->data(), (size_t) sizes[k]);
+                off += (size_t) sizes[k];
+            }
+            state_bufs.push_back(std::move(sbuf));
+
+            KvSsdRecordPut rp;
+            rp.kind = KvSsdRecordKind::State;
+            rp.key = skey;
+            rp.identity = identity_;
+            rp.user_meta[0] = kConversationFormat;
+            rp.user_meta[1] = pkey;
+            rp.user_meta[2] = (uint64_t) c.ids.size();
+            rp.user_meta[3] = req.cvec ? 1u : 0u;
+            state_puts.push_back(std::move(rp));
+        }
+    }
+
+    // 3. Serialize Conversation record (header, tokens, imgs, checkpoint refs, extent refs, K/V meta, live state, tail).
+    bool live_checked = false;
+    for (const auto& c : req.checkpoints) live_checked = live_checked || (int64_t) c.ids.size() == n_ids;
+
+    ArenaConvHead ch{};
+    std::memcpy(ch.magic, kArenaConvMagic, sizeof kArenaConvMagic);
+    ch.version = kConversationFormat;
+    ch.identity = identity_;
+    ch.conv_key = conv_key;
+    std::copy(req.geometry.begin(), req.geometry.end(), ch.geometry);
+    ch.layer_lo = req.layer_lo;
+    ch.layer_hi = req.layer_hi;
+    ch.n_ids = n_ids;
+    ch.n_imgs = (int64_t) req.live.imgs.size();
+    ch.n_checks = (int64_t) req.checkpoints.size();
+    ch.n_kv = (int64_t) n_kv;
+    ch.extent_cells = nb > 0 ? E : 0;
+    ch.n_extents = nb;
+    ch.row_cells = ib;
+    ch.cvec = req.cvec ? 1u : 0u;
+    ch.has_live_state = live_checked ? 0u : 1u;
+
+    uint64_t live_state_bytes = 0;
+    if (!live_checked) {
+        ch.live_state_sizes[0] = req.live.state_a.size();
+        ch.live_state_sizes[1] = req.live.state_b.size();
+        ch.live_state_sizes[2] = req.live.state_c.size();
+        ch.live_state_sizes[3] = req.live.state_d.size();
+        ch.live_state_sizes[4] = req.live.state_e.size();
+        for (int k = 0; k < 5; ++k) live_state_bytes += ch.live_state_sizes[k];
+    }
+
+    std::vector<ArenaCheckMeta> ck_meta(req.checkpoints.size());
+    for (size_t j = 0; j < req.checkpoints.size(); ++j) {
+        ck_meta[j].tokens = (int64_t) req.checkpoints[j].ids.size();
+        ck_meta[j].n_imgs = (int64_t) req.checkpoints[j].imgs.size();
+        ck_meta[j].state_key = check_keys[j];
+        ck_meta[j].source = (uint8_t) req.checkpoints[j].source;
+    }
+
+    std::vector<ArenaKvMeta> arena_kv(n_kv);
+    uint64_t tail_total = 0;
+    for (size_t i = 0; i < n_kv; ++i) {
+        const DirectKvLayer& kl = req.layers[i];
+        ArenaKvMeta& km = arena_kv[i];
+        km.format = kl.format;
+        km.cells = kl.cells;
+        km.heads = kl.heads;
+        km.head_dim = kl.head_dim;
+        km.page_size = kl.page_size;
+        km.pooled_rows = kl.pooled_rows;
+        km.idx_dim = kl.idx_dim;
+        for (int k = 0; k < 4; ++k) km.rate_cell[k] = rates[i].cell[k];
+        km.rate_row = rates[i].row;
+        const int64_t tail_cells = kl.cells > tail_from ? (kl.cells - tail_from) : 0;
+        const int64_t tail_rows = kl.pooled_rows > tail_from / ib ? (kl.pooled_rows - tail_from / ib) : 0;
+        for (int k = 0; k < 4; ++k) {
+            km.tail_bytes[k] = rates[i].cell[k] * (uint64_t) tail_cells;
+            tail_total += km.tail_bytes[k];
+        }
+        km.tail_bytes[4] = rates[i].row * (uint64_t) tail_rows;
+        tail_total += km.tail_bytes[4];
+    }
+
+    const uint64_t ids_b = req.live.ids.size() * sizeof(int32_t);
+    const uint64_t imgs_b = req.live.imgs.size() * sizeof(ConversationImageKey);
+    const uint64_t checks_b = ck_meta.size() * sizeof(ArenaCheckMeta);
+    const uint64_t ext_refs_b = blocks.size() * sizeof(uint64_t);
+    const uint64_t kv_meta_b = arena_kv.size() * sizeof(ArenaKvMeta);
+    const uint64_t conv_total =
+        sizeof(ArenaConvHead) + ids_b + imgs_b + checks_b + ext_refs_b + kv_meta_b + live_state_bytes + tail_total;
+
+    std::vector<uint8_t> conv_buf((size_t) conv_total);
+    size_t off = 0;
+    auto put_bytes = [&](const void* p, size_t n) {
+        if (n > 0) std::memcpy(conv_buf.data() + off, p, n);
+        off += n;
+    };
+    put_bytes(&ch, sizeof ch);
+    put_bytes(req.live.ids.data(), (size_t) ids_b);
+    put_bytes(req.live.imgs.data(), (size_t) imgs_b);
+    put_bytes(ck_meta.data(), (size_t) checks_b);
+    put_bytes(blocks.data(), (size_t) ext_refs_b);
+    put_bytes(arena_kv.data(), (size_t) kv_meta_b);
+    if (!live_checked) {
+        const CheckpointBytes* fields[5] = {&req.live.state_a, &req.live.state_b, &req.live.state_c,
+                                            &req.live.state_d, &req.live.state_e};
+        for (int k = 0; k < 5; ++k) put_bytes(fields[k]->data(), fields[k]->size());
+    }
+    for (size_t i = 0; i < n_kv; ++i) {
+        const DirectKvLayer& kl = req.layers[i];
+        const int64_t tail_cells = kl.cells > tail_from ? (kl.cells - tail_from) : 0;
+        const int64_t tail_rows = kl.pooled_rows > tail_from / ib ? (kl.pooled_rows - tail_from / ib) : 0;
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t n = arena_kv[i].tail_bytes[k];
+            if (n == 0) continue;
+            if (kl.host_ptr[k] != nullptr) {
+                const uint64_t base = rates[i].cell[k] * (uint64_t) tail_from;
+                std::memcpy(conv_buf.data() + off, static_cast<const uint8_t*>(kl.host_ptr[k]) + base, (size_t) n);
+            } else if (req.read_kv_fallback) {
+                if (!req.read_kv_fallback(i, k, tail_from, tail_cells, conv_buf.data() + off, error)) return false;
+            } else {
+                error = "conversation store: direct park missing K/V host pointer for tail";
+                return false;
+            }
+            off += (size_t) n;
+        }
+        const uint64_t pn = arena_kv[i].tail_bytes[4];
+        if (pn > 0) {
+            if (!req.read_pooled(i, tail_from / ib, tail_rows, conv_buf.data() + off, error)) return false;
+            off += (size_t) pn;
+        }
+    }
+    whole += conv_total;
+
+    // Pre-check total units required against arena capacity.
+    const uint64_t chunk_cap = arena_.max_record_chunk_bytes();
+    uint64_t total_units_need = new_extents.size();
+    for (const auto& sb : state_bufs) total_units_need += sb.empty() ? 1ull : (sb.size() + chunk_cap - 1) / chunk_cap;
+    total_units_need += conv_buf.empty() ? 1ull : (conv_buf.size() + chunk_cap - 1) / chunk_cap;
+    if (total_units_need > arena_.n_units()) {
+        error = "conversation requires " + std::to_string(total_units_need) + " units (arena has " +
+                std::to_string(arena_.n_units()) + ")";
+        return false;
+    }
+
+    // Helper: prepare one DIRTY sealed extent as zero-copy multi-segment PWRITEV (or flat fallback if unaligned).
+    struct DirectExtentBuf {
+        std::unique_ptr<Aligned> hdr;
+        std::unique_ptr<Aligned> pooled;
+        std::vector<uint8_t> flat;
+    };
+    auto build_extent_put = [&](const NewExt& ne, DirectExtentBuf& eb, KvSsdExtentPut& ep) -> bool {
+        const int64_t c0 = ne.idx * E;
+        eb.hdr = std::make_unique<Aligned>((size_t) hdr_aligned);
+        if (!eb.hdr || eb.hdr->p == nullptr) {
+            error = "conversation store: failed to allocate aligned extent header";
+            return false;
+        }
+        std::memset(eb.hdr->data(), 0, (size_t) hdr_aligned);
+        ArenaExtentHead eh{};
+        std::memcpy(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic);
+        eh.version = kArenaExtentFormat;
+        eh.identity = identity_;
+        eh.prefix_key = ne.pkey;
+        eh.cells_from = c0;
+        eh.extent_cells = E;
+        eh.row_cells = ib;
+        eh.n_kv = (int64_t) n_kv;
+        eh.cvec = req.cvec ? 1u : 0u;
+        std::memcpy(eb.hdr->data(), &eh, sizeof eh);
+
+        size_t seg_count = 1;
+        bool can_zc = ((hdr_aligned % kKvSsdPageBytes) == 0);
+        for (size_t i = 0; i < n_kv; ++i) {
+            const DirectKvLayer& kl = req.layers[i];
+            for (int k = 0; k < 5; ++k) {
+                const uint64_t len = k < 4 ? (rates[i].cell[k] * (uint64_t) E) : pooled_ext_len[i];
+                std::memcpy(eb.hdr->data() + sizeof(ArenaExtentHead) + (i * 5 + (size_t) k) * sizeof(uint64_t),
+                            &len, sizeof len);
+                if (len == 0) continue;
+                ++seg_count;
+                if ((len % kKvSsdPageBytes) != 0) can_zc = false;
+                if (k < 4) {
+                    if (kl.host_ptr[k] == nullptr) {
+                        can_zc = false;
+                    } else {
+                        const uintptr_t addr = (uintptr_t) (static_cast<const uint8_t*>(kl.host_ptr[k]) +
+                                                            (uint64_t) c0 * rates[i].cell[k]);
+                        if ((addr % kKvSsdPageBytes) != 0) can_zc = false;
+                    }
+                }
+            }
+        }
+        if (seg_count > kKvSsdMaxExtentSegments) can_zc = false;
+
+        if (pooled_bytes_per_ext > 0) {
+            const size_t palloc = (size_t) align_up(pooled_bytes_per_ext, kKvSsdPageBytes);
+            eb.pooled = std::make_unique<Aligned>(palloc);
+            if (!eb.pooled || eb.pooled->p == nullptr) {
+                error = "conversation store: failed to allocate aligned pooled staging";
+                return false;
+            }
+            for (size_t i = 0; i < n_kv; ++i) {
+                if (pooled_ext_len[i] == 0) continue;
+                if (!req.read_pooled(i, c0 / ib, E / ib, eb.pooled->data() + pooled_ext_off[i], error)) return false;
+                if ((((uintptr_t) (eb.pooled->data() + pooled_ext_off[i])) % kKvSsdPageBytes) != 0) can_zc = false;
+            }
+        }
+
+        ep = KvSsdExtentPut{};
+        ep.key = ne.key;
+        ep.identity = identity_;
+        ep.geom_hash = geom_hash;
+        ep.cells_from = c0;
+        ep.n_cells = (uint32_t) E;
+        ep.user_meta[0] = kArenaExtentFormat;
+        ep.user_meta[1] = ne.pkey;
+        ep.user_meta[2] = (uint64_t) n_kv;
+        ep.user_meta[3] = (uint64_t) ib;
+
+        if (can_zc) {
+            ep.segments.reserve(seg_count);
+            ep.segments.push_back(KvSsdExtentSegment{eb.hdr->data(), (size_t) hdr_aligned, false});
+            for (size_t i = 0; i < n_kv; ++i) {
+                const DirectKvLayer& kl = req.layers[i];
+                for (int k = 0; k < 4; ++k) {
+                    const uint64_t len = rates[i].cell[k] * (uint64_t) E;
+                    if (len == 0) continue;
+                    const uint8_t* ptr = static_cast<const uint8_t*>(kl.host_ptr[k]) + (uint64_t) c0 * rates[i].cell[k];
+                    ep.segments.push_back(KvSsdExtentSegment{ptr, (size_t) len, false});
+                }
+                if (pooled_ext_len[i] > 0) {
+                    ep.segments.push_back(
+                        KvSsdExtentSegment{eb.pooled->data() + pooled_ext_off[i], (size_t) pooled_ext_len[i], false});
+                }
+            }
+        } else {
+            eb.flat.assign((size_t) extent_payload_bytes, 0);
+            std::memcpy(eb.flat.data(), eb.hdr->data(), (size_t) hdr_aligned);
+            size_t cursor = (size_t) hdr_aligned;
+            for (size_t i = 0; i < n_kv; ++i) {
+                const DirectKvLayer& kl = req.layers[i];
+                for (int k = 0; k < 4; ++k) {
+                    const uint64_t len = rates[i].cell[k] * (uint64_t) E;
+                    if (len == 0) continue;
+                    if (kl.host_ptr[k] != nullptr) {
+                        const uint8_t* ptr =
+                            static_cast<const uint8_t*>(kl.host_ptr[k]) + (uint64_t) c0 * rates[i].cell[k];
+                        std::memcpy(eb.flat.data() + cursor, ptr, (size_t) len);
+                    } else if (req.read_kv_fallback) {
+                        if (!req.read_kv_fallback(i, k, c0, E, eb.flat.data() + cursor, error)) return false;
+                    } else {
+                        error = "conversation store: direct park missing K/V source";
+                        return false;
+                    }
+                    cursor += (size_t) len;
+                }
+                if (pooled_ext_len[i] > 0) {
+                    std::memcpy(eb.flat.data() + cursor, eb.pooled->data() + pooled_ext_off[i],
+                                (size_t) pooled_ext_len[i]);
+                    cursor += (size_t) pooled_ext_len[i];
+                }
+            }
+            ep.data = eb.flat.data();
+            ep.bytes = eb.flat.size();
+        }
+        return true;
+    };
+
+    // 4. Commit intermediate DIRTY extent chunks (bounded transient pooled staging <= 8 * 1.5 MiB = 12 MiB).
+    size_t ext_cursor = 0;
+    while (new_extents.size() - ext_cursor > kArenaDirectExtentsPerBatch) {
+        const size_t take = std::min<size_t>(kArenaDirectExtentsPerBatch, new_extents.size() - ext_cursor);
+        std::vector<DirectExtentBuf> bufs(take);
+        KvSsdBatch chunk_batch;
+        chunk_batch.extents.reserve(take);
+        for (size_t j = 0; j < take; ++j) {
+            KvSsdExtentPut ep;
+            if (!build_extent_put(new_extents[ext_cursor + j], bufs[j], ep)) return false;
+            chunk_batch.extents.push_back(std::move(ep));
+        }
+        const KvSsdBatchResult cr = arena_.commit_batch(chunk_batch);
+        if (!kv_ssd_put_ok(cr.status)) {
+            error = cr.error.empty() ? "arena extent batch commit failed" : cr.error;
+            return false;
+        }
+        wrote += cr.bytes_written_extent + cr.bytes_written_record + cr.bytes_written_journal;
+        ext_cursor += take;
+    }
+
+    // 5. Final atomic commit: remaining DIRTY extents + new State records + Conversation record.
+    const size_t rem_ext = new_extents.size() - ext_cursor;
+    std::vector<DirectExtentBuf> final_bufs(rem_ext);
+    KvSsdBatch batch;
+    batch.extents.reserve(rem_ext);
+    for (size_t j = 0; j < rem_ext; ++j) {
+        KvSsdExtentPut ep;
+        if (!build_extent_put(new_extents[ext_cursor + j], final_bufs[j], ep)) return false;
+        batch.extents.push_back(std::move(ep));
+    }
+    batch.records.reserve(state_puts.size() + 1);
+    for (size_t j = 0; j < state_puts.size(); ++j) {
+        state_puts[j].data = state_bufs[j].data();
+        state_puts[j].bytes = state_bufs[j].size();
+        batch.records.push_back(std::move(state_puts[j]));
+    }
+    KvSsdRecordPut conv_put;
+    conv_put.kind = KvSsdRecordKind::Conversation;
+    conv_put.key = arena_rec_key;
+    conv_put.identity = identity_;
+    conv_put.user_meta[0] = kConversationFormat;
+    conv_put.user_meta[1] = conv_key;
+    conv_put.user_meta[2] = (uint64_t) n_ids;
+    conv_put.user_meta[3] = req.cvec ? 1u : 0u;
+    conv_put.data = conv_buf.data();
+    conv_put.bytes = conv_buf.size();
+    conv_put.ref_extents = blocks;
+    conv_put.ref_states = check_keys;
+    batch.records.push_back(std::move(conv_put));
+
+    const KvSsdBatchResult br = arena_.commit_batch(batch);
+    if (!kv_ssd_put_ok(br.status)) {
+        error = br.error.empty() ? "arena commit failed" : br.error;
+        return false;
+    }
+    wrote += br.bytes_written_extent + br.bytes_written_record + br.bytes_written_journal;
+    if (clean_skips > 0) arena_.note_clean_skips(clean_skips);
+
+    // 6. Update in-memory index and drop superseded predecessors AFTER commit_batch pinned all shared extents.
+    std::vector<uint64_t> to_drop;
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
+            if ((size_t) len > req.live.ids.size() ||
+                std::memcmp(eids.data(), req.live.ids.data(), (size_t) len * 4) != 0)
+                return false;
+            if ((size_t) len == req.live.ids.size()) return true;
+            for (const auto& c : req.checkpoints)
+                if ((int64_t) c.ids.size() == len) return true;
+            return false;
+        };
+        for (size_t i = 0; i < entries_.size();) {
+            Entry& e = *entries_[i];
+            int64_t entry_deepest = 0;
+            for (int64_t c : e.checks) entry_deepest = std::max(entry_deepest, c);
+            const bool same = e.mine && e.key == conv_key;
+            const bool superseded = e.mine && e.cvec == req.cvec && entry_deepest > 0 && held(e.ids, entry_deepest) &&
+                                    imgs_below(e.imgs, entry_deepest) == imgs_below(req.live.imgs, entry_deepest);
+            if (same || superseded) {
+                if (!same) ++stats_.dropped;
+                if (e.arena_record_key != 0 && e.arena_record_key != arena_rec_key) {
+                    to_drop.push_back(e.arena_record_key);
+                }
+                entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
+                continue;
+            }
+            ++i;
+        }
+        auto ne = std::make_unique<Entry>();
+        ne->id = ++next_id_;
+        ne->name = conversation_name(identity_, conv_key);
+        ne->key = conv_key;
+        ne->arena_record_key = arena_rec_key;
+        ne->bytes = conv_total;
+        ne->used = ++clock_;
+        ne->mine = true;
+        ne->cvec = req.cvec;
+        ne->ids = req.live.ids;
+        ne->imgs = req.live.imgs;
+        for (const auto& c : req.checkpoints) {
+            ne->checks.push_back((int64_t) c.ids.size());
+            ne->sources.push_back((uint8_t) c.source);
+        }
+        ne->check_keys = std::move(check_keys);
+        ne->blocks = blocks;
+        ne->arena_kv = std::move(arena_kv);
+        ne->arena_live_state_bytes = live_state_bytes;
+        ne->arena_check_state_bytes = check_state_bytes;
+        ne->arena_extent_cells = nb > 0 ? E : 0;
+        ne->arena_row_cells = ib;
+        entries_.push_back(std::move(ne));
+        ++stats_.written;
+        stats_.written_bytes += wrote;
+        stats_.whole_bytes += whole;
+        sync_arena_entries_locked(false);
+        cb = on_write_complete_;
+    }
+    for (uint64_t dk : to_drop) {
+        if (arena_.has_record(dk)) {
+            std::string ign;
+            (void) arena_.drop_record(dk, ign);
+        }
+    }
+    if (cb) cb();
+    if (sealed_ekeys_out != nullptr) *sealed_ekeys_out = std::move(blocks);
+    return true;
+}
+
+bool ConversationStore::load_arena_direct(const Match& m, DirectArenaResume& req, std::string& error) {
+    if (!open_ || backend_ != Backend::Arena) {
+        error = "conversation store: direct arena resume requires an open KvSsdArena";
+        return false;
+    }
+    if (!req.prepare) {
+        error = "conversation store: direct resume missing prepare callback";
+        return false;
+    }
+
+    uint64_t arena_rec_key = 0;
+    std::string name;
+    std::vector<int32_t> all_ids;
+    std::vector<ConversationImageKey> all_imgs;
+    std::vector<int64_t> checks;
+    std::vector<uint64_t> check_keys, blocks;
+    std::vector<uint8_t> kinds;
+    bool entry_cvec = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        const Entry* ep = m.tokens > 0 ? find_entry_locked(m) : nullptr;
+        if (ep == nullptr) {
+            error = "conversation store: no such entry";
+            return false;
+        }
+        const Entry& e = *ep;
+        arena_rec_key = e.arena_record_key;
+        name = e.name;
+        all_ids = e.ids;
+        all_imgs = e.imgs;
+        checks = e.checks;
+        check_keys = e.check_keys;
+        kinds = e.sources;
+        blocks = e.blocks;
+        entry_cvec = e.cvec;
+    }
+
+    const uint64_t read_before = arena_.stats().read_bytes;
+    auto fail_corrupt = [&](const std::string& why) {
+        error = "conversation store: " + name + ": " + why;
+        if (arena_.has_record(arena_rec_key)) {
+            std::string ign;
+            (void) arena_.drop_record(arena_rec_key, ign);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        const size_t before_n = entries_.size();
+        sync_arena_entries_locked(true);
+        if (entries_.size() == before_n) ++stats_.dropped;
+        return false;
+    };
+    auto fail_local = [&](const std::string& why) {
+        error = "conversation store: " + name + ": " + why;
+        return false;
+    };
+
+    std::vector<uint8_t> conv_raw;
+    std::string rerr;
+    if (!arena_.read_record(arena_rec_key, conv_raw, nullptr, rerr)) return fail_corrupt(rerr);
+    ParsedArenaConv parsed;
+    if (!parse_arena_conv(conv_raw, identity_, parsed, rerr)) return fail_corrupt(rerr);
+    if (parsed.ids != all_ids || parsed.imgs != all_imgs || (parsed.head.cvec != 0) != entry_cvec ||
+        parsed.extent_keys != blocks) {
+        return fail_corrupt("changed in arena");
+    }
+
+    const int64_t P = m.tokens;
+    const Cut cut = plan_cut(checks, P);
+    if (P != parsed.head.n_ids && cut.live < 0) return fail_corrupt("no state at the match");
+
+    ConversationCheckpoint live_ck, root_ck, at_ck;
+    live_ck.ids.assign(all_ids.begin(), all_ids.begin() + (size_t) P);
+    live_ck.imgs = imgs_below(all_imgs, P);
+    const bool cvec = parsed.head.cvec != 0;
+
+    if (cut.live < 0) {
+        if (parsed.head.has_live_state == 0) return fail_corrupt("no state at the match");
+        CheckpointBytes* fields[5] = {&live_ck.state_a, &live_ck.state_b, &live_ck.state_c,
+                                      &live_ck.state_d, &live_ck.state_e};
+        size_t off = parsed.live_state_off;
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t sz = parsed.head.live_state_sizes[k];
+            fields[k]->resize(sz);
+            if (sz > 0) std::memcpy(fields[k]->data(), conv_raw.data() + off, (size_t) sz);
+            off += (size_t) sz;
+        }
+    } else {
+        std::vector<uint8_t> st_raw;
+        if (!arena_.read_record(check_keys[(size_t) cut.live], st_raw, nullptr, rerr)) return fail_corrupt(rerr);
+        const uint64_t pkey = key_of(all_ids.data(), (size_t) checks[(size_t) cut.live], all_imgs, cvec);
+        if (!unpack_arena_state(st_raw, identity_, pkey, checks[(size_t) cut.live], cvec, live_ck, rerr))
+            return fail_corrupt(rerr);
+    }
+
+    if (cut.root >= 0) {
+        root_ck.ids.assign(live_ck.ids.begin(), live_ck.ids.begin() + checks[(size_t) cut.root]);
+        root_ck.imgs = imgs_below(live_ck.imgs, checks[(size_t) cut.root]);
+        std::vector<uint8_t> rt_raw;
+        if (!arena_.read_record(check_keys[(size_t) cut.root], rt_raw, nullptr, rerr)) return fail_corrupt(rerr);
+        const uint64_t rkey = key_of(all_ids.data(), (size_t) checks[(size_t) cut.root], all_imgs, cvec);
+        if (!unpack_arena_state(rt_raw, identity_, rkey, checks[(size_t) cut.root], cvec, root_ck, rerr))
+            return fail_corrupt(rerr);
+    }
+
+    const int64_t ib = std::max<int64_t>(1, row_cells_);
+    const int64_t E = parsed.head.extent_cells;
+    const int64_t n_ext = parsed.head.n_extents;
+    if (n_ext > 0) {
+        if (E <= 0 || E % ib != 0 || (int64_t) parsed.extent_keys.size() != n_ext ||
+            n_ext > std::numeric_limits<int64_t>::max() / E) {
+            return fail_corrupt("inconsistent extents");
+        }
+    }
+    const int64_t tail_from = n_ext > 0 ? n_ext * E : 0;
+    if (tail_from > parsed.head.n_ids) return fail_corrupt("inconsistent extents");
+
+    const size_t n_kv = parsed.kv_meta.size();
+    std::vector<DirectKvLayer> meta(n_kv);
+    std::vector<std::array<uint64_t, 5>> want_bytes(n_kv);
+    std::vector<std::array<uint64_t, 5>> covered_bytes(n_kv);
+    for (size_t i = 0; i < n_kv; ++i) {
+        const ArenaKvMeta& km = parsed.kv_meta[i];
+        DirectKvLayer& dl = meta[i];
+        dl.format = km.format;
+        dl.heads = km.heads;
+        dl.head_dim = km.head_dim;
+        dl.page_size = km.page_size;
+        dl.idx_dim = km.idx_dim;
+        if (dl.page_size <= 0 || km.cells < tail_from || km.pooled_rows < 0 || dl.idx_dim < 0 ||
+            P > std::numeric_limits<int64_t>::max() - (dl.page_size - 1)) {
+            return fail_corrupt("bad K/V extents");
+        }
+        dl.cells = (P + dl.page_size - 1) / dl.page_size * dl.page_size;
+        dl.pooled_rows = km.pooled_rows > 0 ? P / ib + 1 : 0;
+        if (dl.cells > km.cells || dl.pooled_rows > km.pooled_rows) return fail_corrupt("K/V shorter than the match");
+        for (int k = 0; k < 4; ++k) dl.rate_cell[k] = km.rate_cell[k];
+        dl.rate_row = km.rate_row;
+
+        covered_bytes[i] = {0, 0, 0, 0, 0};
+        for (int k = 0; k < 4; ++k) {
+            if (!mul_u64(km.rate_cell[k], (uint64_t) dl.cells, want_bytes[i][(size_t) k]))
+                return fail_corrupt("K/V size overflows");
+        }
+        if (!mul_u64(km.rate_row, (uint64_t) dl.pooled_rows, want_bytes[i][4]))
+            return fail_corrupt("K/V size overflows");
+        if (dl.pooled_rows > 0 && !req.write_pooled) return fail_local("direct resume missing write_pooled callback");
+    }
+
+    // Let the caller validate state sizes, back the slot for P, and supply 4K-aligned Tier-2 host pointers.
+    std::vector<DirectKvLayer> targets;
+    if (!req.prepare(P, live_ck, cut.root >= 0 ? &root_ck : nullptr, meta, targets, rerr)) {
+        return fail_local(rerr);
+    }
+    if (targets.size() != n_kv) return fail_local("direct resume prepare returned wrong layer count");
+
+    req.loaded_ekeys.clear();
+    req.zero_copy_extents = 0;
+
+    const uint64_t dir_bytes = (uint64_t) n_kv * 5 * sizeof(uint64_t);
+    const uint64_t hdr_aligned = arena_extent_dir_aligned(n_kv);
+
+    uint64_t pooled_ext_total = 0;
+    std::vector<uint64_t> pooled_ext_off(n_kv, 0);
+    std::vector<uint64_t> pooled_ext_len(n_kv, 0);
+    uint64_t expected_ext_payload = hdr_aligned;
+    if (n_ext > 0) {
+        for (size_t i = 0; i < n_kv; ++i) {
+            for (int k = 0; k < 4; ++k) {
+                uint64_t part = 0;
+                if (!mul_u64(meta[i].rate_cell[k], (uint64_t) E, part) ||
+                    !add_u64(expected_ext_payload, part, expected_ext_payload)) {
+                    return fail_corrupt("extent size overflows");
+                }
+            }
+            uint64_t ppart = 0;
+            if (!mul_u64(meta[i].rate_row, (uint64_t) (E / ib), ppart) ||
+                !add_u64(expected_ext_payload, ppart, expected_ext_payload)) {
+                return fail_corrupt("extent pooled size overflows");
+            }
+            pooled_ext_off[i] = pooled_ext_total;
+            pooled_ext_len[i] = ppart;
+            pooled_ext_total += ppart;
+        }
+    }
+
+    Aligned hdr_buf(n_ext > 0 ? (size_t) hdr_aligned : 0);
+    Aligned pooled_stage(n_ext > 0 && pooled_ext_total > 0 ? (size_t) align_up(pooled_ext_total, kKvSsdPageBytes) : 0);
+    if (n_ext > 0 && (!hdr_buf.p || (pooled_ext_total > 0 && !pooled_stage.p))) {
+        return fail_local("out of memory allocating direct resume staging buffers");
+    }
+
+    auto account_and_write = [&](size_t i, int kind, int64_t from_unit, int64_t to_unit, const uint8_t* src,
+                                 uint64_t src_bytes, bool& local_err_out) -> bool {
+        local_err_out = false;
+        const uint64_t unit = kind < 4 ? meta[i].rate_cell[kind] : meta[i].rate_row;
+        if (to_unit <= from_unit || unit == 0) return true;
+        uint64_t need = 0, base = 0;
+        if (!mul_u64((uint64_t) (to_unit - from_unit), unit, need) ||
+            !mul_u64((uint64_t) from_unit, unit, base) || need > src_bytes) {
+            return false;
+        }
+        const uint64_t total = want_bytes[i][(size_t) kind];
+        if (base > total || need > total - base) return false;
+        uint64_t next_covered = 0;
+        if (!add_u64(covered_bytes[i][(size_t) kind], need, next_covered) || next_covered > total) return false;
+        covered_bytes[i][(size_t) kind] = next_covered;
+
+        if (kind < 4) {
+            if (targets[i].host_ptr[kind] != nullptr) {
+                std::memcpy(static_cast<uint8_t*>(targets[i].host_ptr[kind]) + base, src, (size_t) need);
+                return true;
+            }
+            if (req.write_kv_fallback) {
+                if (!req.write_kv_fallback(i, kind, from_unit, to_unit - from_unit, src, rerr)) {
+                    local_err_out = true;
+                    return false;
+                }
+                return true;
+            }
+            local_err_out = true;
+            rerr = "direct resume missing K/V target pointer";
+            return false;
+        }
+        if (!req.write_pooled(i, from_unit, to_unit - from_unit, src, rerr)) {
+            local_err_out = true;
+            return false;
+        }
+        return true;
+    };
+
+    // Stream sealed extents overlapping [0, P): zero-copy PREADV directly into Tier-2 st.host for all full extents.
+    for (int64_t b = 0; b < n_ext; ++b) {
+        const int64_t c0 = b * E;
+        bool needed = false;
+        bool full_extent = true;
+        for (size_t i = 0; i < n_kv; ++i) {
+            const DirectKvLayer& dl = meta[i];
+            needed = needed || c0 < dl.cells || (dl.pooled_rows > 0 && c0 / ib < dl.pooled_rows);
+            if (c0 + E > dl.cells || (dl.pooled_rows > 0 && (c0 + E) / ib > dl.pooled_rows)) full_extent = false;
+        }
+        if (!needed) break;
+
+        const uint64_t ekey = parsed.extent_keys[(size_t) b];
+        const uint64_t expect_pkey = key_of(all_ids.data(), (size_t) ((b + 1) * E), all_imgs, cvec);
+
+        bool can_zc = full_extent && ((hdr_aligned % kKvSsdPageBytes) == 0);
+        std::vector<basalt::platform::IoVec> iovs;
+        if (can_zc) {
+            iovs.push_back(basalt::platform::IoVec{hdr_buf.data(), (size_t) hdr_aligned});
+            for (size_t i = 0; i < n_kv && can_zc; ++i) {
+                for (int k = 0; k < 4; ++k) {
+                    const uint64_t len = meta[i].rate_cell[k] * (uint64_t) E;
+                    if (len == 0) continue;
+                    if (targets[i].host_ptr[k] == nullptr || (len % kKvSsdPageBytes) != 0) {
+                        can_zc = false;
+                        break;
+                    }
+                    uint8_t* dst = static_cast<uint8_t*>(targets[i].host_ptr[k]) + (uint64_t) c0 * meta[i].rate_cell[k];
+                    if (((uintptr_t) dst % kKvSsdPageBytes) != 0) {
+                        can_zc = false;
+                        break;
+                    }
+                    iovs.push_back(basalt::platform::IoVec{dst, (size_t) len});
+                }
+                if (can_zc && pooled_ext_len[i] > 0) {
+                    uint8_t* pdst = pooled_stage.data() + pooled_ext_off[i];
+                    if ((pooled_ext_len[i] % kKvSsdPageBytes) != 0 || ((uintptr_t) pdst % kKvSsdPageBytes) != 0) {
+                        can_zc = false;
+                    } else {
+                        iovs.push_back(basalt::platform::IoVec{pdst, (size_t) pooled_ext_len[i]});
+                    }
+                }
+            }
+            if (iovs.size() + 1 > basalt::platform::DirectFile::max_iovecs()) can_zc = false;
+        }
+
+        if (can_zc) {
+            KvSsdExtentInfo einfo;
+            if (!arena_.read_extent_into(ekey, iovs.data(), iovs.size(), &einfo, rerr)) return fail_corrupt(rerr);
+            if (einfo.payload_bytes != expected_ext_payload) return fail_corrupt("extent payload size mismatch");
+
+            ArenaExtentHead eh{};
+            std::memcpy(&eh, hdr_buf.data(), sizeof eh);
+            if (std::memcmp(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic) != 0 ||
+                eh.version != kArenaExtentFormat || eh.identity != identity_ || eh.prefix_key != expect_pkey ||
+                eh.cells_from != c0 || eh.extent_cells != E || eh.row_cells != ib || eh.n_kv != (int64_t) n_kv ||
+                (eh.cvec != 0) != cvec) {
+                return fail_corrupt("extent header mismatch");
+            }
+            std::vector<uint64_t> lens(n_kv * 5, 0);
+            if (dir_bytes > 0) std::memcpy(lens.data(), hdr_buf.data() + sizeof(ArenaExtentHead), (size_t) dir_bytes);
+            for (size_t i = 0; i < n_kv; ++i) {
+                for (int k = 0; k < 5; ++k) {
+                    const uint64_t expect_len = k < 4 ? (meta[i].rate_cell[k] * (uint64_t) E) : pooled_ext_len[i];
+                    if (lens[i * 5 + (size_t) k] != expect_len) return fail_corrupt("extent layer shape mismatch");
+                    uint64_t next_cov = 0;
+                    if (!add_u64(covered_bytes[i][(size_t) k], expect_len, next_cov) ||
+                        next_cov > want_bytes[i][(size_t) k]) {
+                        return fail_corrupt("extent copy out of bounds");
+                    }
+                    covered_bytes[i][(size_t) k] = next_cov;
+                }
+                if (pooled_ext_len[i] > 0) {
+                    if (!req.write_pooled(i, c0 / ib, E / ib, pooled_stage.data() + pooled_ext_off[i], rerr)) {
+                        return fail_local(rerr);
+                    }
+                }
+            }
+            req.loaded_ekeys.push_back(ekey);
+            ++req.zero_copy_extents;
+        } else {
+            // Partial boundary extent (mid-extent prefix cut) or unaligned/VRAM-only fallback layer.
+            std::vector<uint8_t> ext_raw;
+            KvSsdExtentInfo einfo;
+            if (!arena_.read_extent(ekey, ext_raw, &einfo, rerr)) return fail_corrupt(rerr);
+            if (ext_raw.size() < hdr_aligned) return fail_corrupt("truncated extent payload");
+            ArenaExtentHead eh{};
+            std::memcpy(&eh, ext_raw.data(), sizeof eh);
+            if (std::memcmp(eh.magic, kArenaExtentMagic, sizeof kArenaExtentMagic) != 0 ||
+                eh.version != kArenaExtentFormat || eh.identity != identity_ || eh.prefix_key != expect_pkey ||
+                eh.cells_from != c0 || eh.extent_cells != E || eh.row_cells != ib || eh.n_kv != (int64_t) n_kv ||
+                (eh.cvec != 0) != cvec) {
+                return fail_corrupt("extent header mismatch");
+            }
+            std::vector<uint64_t> lens(n_kv * 5, 0);
+            if (dir_bytes > 0) std::memcpy(lens.data(), ext_raw.data() + sizeof(ArenaExtentHead), (size_t) dir_bytes);
+            uint64_t data_off = hdr_aligned;
+            for (size_t i = 0; i < n_kv; ++i) {
+                for (int k = 0; k < 5; ++k) {
+                    const uint64_t slen = lens[i * 5 + (size_t) k];
+                    const uint64_t expect_len = k < 4 ? (meta[i].rate_cell[k] * (uint64_t) E) : pooled_ext_len[i];
+                    if (slen != expect_len || slen > ext_raw.size() - data_off)
+                        return fail_corrupt("extent layer shape mismatch");
+                    bool local_err = false;
+                    const bool ok =
+                        k < 4 ? account_and_write(i, k, c0, std::min<int64_t>(meta[i].cells, c0 + E),
+                                                  ext_raw.data() + data_off, slen, local_err)
+                              : account_and_write(i, k, c0 / ib, std::min<int64_t>(meta[i].pooled_rows, (c0 + E) / ib),
+                                                  ext_raw.data() + data_off, slen, local_err);
+                    if (!ok) return local_err ? fail_local(rerr) : fail_corrupt("extent copy out of bounds");
+                    data_off += slen;
+                }
+            }
+            if (data_off != ext_raw.size()) return fail_corrupt("extent payload size mismatch");
+            if (full_extent) req.loaded_ekeys.push_back(ekey);
+        }
+    }
+
+    // Unpack K/V tail from the conversation record directly into Tier-2 st.host & device idx_pooled.
+    size_t tail_cursor = parsed.tail_off;
+    for (size_t i = 0; i < n_kv; ++i) {
+        const ArenaKvMeta& km = parsed.kv_meta[i];
+        for (int k = 0; k < 5; ++k) {
+            const uint64_t tlen = km.tail_bytes[k];
+            bool local_err = false;
+            const bool ok = k < 4
+                                ? account_and_write(i, k, tail_from, meta[i].cells, conv_raw.data() + tail_cursor, tlen,
+                                                    local_err)
+                                : account_and_write(i, k, tail_from / ib, meta[i].pooled_rows,
+                                                    conv_raw.data() + tail_cursor, tlen, local_err);
+            if (!ok) return local_err ? fail_local(rerr) : fail_corrupt("K/V tail sizes do not line up");
+            tail_cursor += (size_t) tlen;
+        }
+    }
+
+    for (size_t i = 0; i < n_kv; ++i)
+        for (int k = 0; k < 5; ++k)
+            if (covered_bytes[i][(size_t) k] != want_bytes[i][(size_t) k])
+                return fail_corrupt("K/V extents do not cover the match");
+
+    auto source_of = [&](int j) {
+        return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
+                                                   : ConversationCheckpoint::kTurnEnd;
+    };
+    root_ck.source = source_of(cut.root);
+    at_ck.source = source_of(cut.live);
+    req.checkpoints.clear();
+    if (cut.root >= 0) req.checkpoints.push_back(std::move(root_ck));
+    if (cut.live >= 0) {
+        at_ck.ids = live_ck.ids;
+        at_ck.imgs = live_ck.imgs;
+        at_ck.state_a = live_ck.state_a;
+        at_ck.state_b = live_ck.state_b;
+        at_ck.state_c = live_ck.state_c;
+        at_ck.state_d = live_ck.state_d;
+        at_ck.state_e = live_ck.state_e;
+        req.checkpoints.push_back(std::move(at_ck));
+    }
+    std::copy(std::begin(parsed.head.geometry), std::end(parsed.head.geometry), req.geometry.begin());
+    req.layer_lo = parsed.head.layer_lo;
+    req.layer_hi = parsed.head.layer_hi;
+    req.cvec = cvec;
+    req.live = std::move(live_ck);
+
+    const uint64_t read_after = arena_.stats().read_bytes;
+    std::lock_guard<std::mutex> lk(mu_);
+    ++stats_.restored;
+    if (read_after > read_before) stats_.read_bytes += (read_after - read_before);
     return true;
 }
 

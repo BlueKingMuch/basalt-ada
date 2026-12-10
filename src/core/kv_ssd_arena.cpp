@@ -3194,6 +3194,12 @@ KvSsdBatchResult KvSsdArena::commit_batch(const KvSsdBatch& batch) {
     return std::move(job.batch_result);
 }
 
+void KvSsdArena::note_clean_skips(uint64_t count) {
+    if (count == 0 || !impl_->open) return;
+    std::lock_guard<std::mutex> lk(impl_->index_mu);
+    impl_->clean_skips += count;
+}
+
 bool KvSsdArena::read_extent(uint64_t key, std::vector<uint8_t>& out, KvSsdExtentInfo* info, std::string& err) {
     if (!impl_->open) {
         err = "kv_ssd: arena not open";

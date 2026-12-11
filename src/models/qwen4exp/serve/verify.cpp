@@ -221,6 +221,11 @@ int QfnEngine::init_verify() {
 int QfnEngine::capture_windows() {
 
     ver.graph_room = [this](uint64_t bytes, std::string& e) { return graph_room(bytes, e); };
+    // a batch window's graphs cost nothing in free VRAM above the reserve, or in a cache tail whose experts the windows
+    // do not route to (expert_tail_ms); anywhere else a row count that has not run lately gives its graphs up instead
+    ver.graph_room_free = [this](uint64_t bytes) {
+        return room_above_reserve() >= (int64_t) bytes || expert_tail_ms(bytes, true) <= 0.0;
+    };
     // every solo window width's graph is captured before READY, not by the first request that needs it
     if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());

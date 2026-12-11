@@ -109,8 +109,9 @@ void QfnEngine::warm_batch_graphs() {
     size_t f0 = 0, f1 = 0, total_b = 0;
     cudaDeviceSynchronize();
     basalt::core::gpu_mem_info(&f0, &total_b);
-    // the graphs take at most the VRAM the start set aside for them (Options::window_graph_bytes), and leave the reserve
-    // and the pool's graph headroom free
+    // the graphs leave the reserve and the pool's graph headroom free.  While the cache holds every expert the VRAM left
+    // has no other use, so every row count is captured while it fits; with experts outside the cache the graphs take at
+    // most the VRAM the start set aside for them (Options::window_graph_bytes), which no expert slot was sized into
     const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
     int64_t step = 8ll << 20;   // the next count's graphs: the largest so far
     int n = 0, last = 0;
@@ -119,7 +120,8 @@ void QfnEngine::warm_batch_graphs() {
         if (R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
         size_t fr = 0;
         basalt::core::gpu_mem_info(&fr, &total_b);
-        if ((int64_t) fr < keep + step || (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
+        if ((int64_t) fr < keep + step) break;
+        if (!every_expert_vram() && (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
         if (!ver.capture_batch_rows(R, err)) {
             basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
                                  "capture on first use", R, err.c_str());

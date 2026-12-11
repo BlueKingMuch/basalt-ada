@@ -117,6 +117,8 @@ public:
     /// Called before a batch window's graphs are captured (they take device memory): the engine makes `bytes` of room above
     /// its reserve, as the elastic KV does, or says why not. Null: no room is made.
     std::function<bool(uint64_t bytes, std::string& err)> graph_room;
+    /// Whether `bytes` for a batch window's graphs come without cost to the windows (free VRAM, or an unrouted cache tail).
+    std::function<bool(uint64_t bytes)> graph_room_free;
     Verifier() = default;
     ~Verifier();
     Verifier(const Verifier&) = delete;

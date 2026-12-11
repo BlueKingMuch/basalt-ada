@@ -170,7 +170,10 @@ bool Verifier::evict_batch_graph(int keep) {
     auto c = commit_bm_.find(victim);
     if (c != commit_bm_.end()) { if (c->second != nullptr) cudaGraphExecDestroy(c->second); commit_bm_.erase(c); }
     bm_used_.erase(victim);
-    basalt::log::info("basalt verify", "the device is full: the %d-row batch window's graphs are given up for the %d-row one's", victim, keep);
+    size_t free_b = 0, total_b = 0;
+    if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+    basalt::log::info("basalt verify", "the device is full: the %d-row batch window's graphs are given up for the %d-row one's "
+                      "(%.0f MiB free)", victim, keep, (double) free_b / 1048576.0);
     return true;
 }
 

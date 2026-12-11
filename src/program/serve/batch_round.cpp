@@ -728,7 +728,13 @@ bool Runtime::batch_round() {
                 double all = 1.0;
                 for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = dcost.shares(joint, most, cap * n_local / std::max(1, total_act));
+            std::vector<SlotOffer> offer((size_t) n_local);
+            for (int i = 0; i < n_local; ++i) {
+                offer[(size_t) i].most = most;
+                offer[(size_t) i].joint = std::move(joint[(size_t) i]);
+            }
+            const std::vector<int> share = plan_rows(dcost, offer, cap * n_local / std::max(1, total_act),
+                                                     slot_session(slots_in[0]).batch_rows(), basalt::kernels::kWindowSegsMax, {}).rows;
             per_slot_cap = most;
             for (int i = 0; i < n_local; ++i) {
                 wins[(size_t) i].confident = true;
@@ -1027,9 +1033,12 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    if (draft_cost_on()) {
+    if (draft_cost_on() && !dcost.ready()) {
+        basalt::model::VerifyCostPrior prior;
         const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
-        dcost.set_experts(ex.first, ex.second);
+        prior.n_expert = ex.first;
+        prior.k_expert = ex.second;
+        dcost.set_prior(prior);
     }
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
@@ -1161,7 +1170,7 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (draft_cost_on() && !group_busy_reading(group)) dcost.observe(group_rows, win_ms);
+        if (draft_cost_on() && !group_busy_reading(group)) dcost.observe_window({(double) group.size(), (double) group_rows, 0.0, 0.0}, win_ms);
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -1221,7 +1230,7 @@ bool Runtime::batch_round() {
     if (clean_round && measured && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (clean_round && measured) spolicy.observe(round_tokens, round_ms);
-    if (clean_round && draft_cost_on() && round_draft_ms > 0.0) dcost.observe_draft(round_draft_ms);
+    if (clean_round && draft_cost_on() && round_draft_ms > 0.0) dcost.observe_rest(n_act, 0.0, round_draft_ms);
     return true;
 }
 

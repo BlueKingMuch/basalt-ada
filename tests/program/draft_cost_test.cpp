@@ -1,7 +1,7 @@
 // tests/program/draft_cost_test.cpp - a round's draft rows by what a row costs (CPU): the cost fit against windows a
 // known cost made, from a physical prior, and the rows that give the most expected tokens a ms, across a resident MoE, a
 // slot state read every window, experts served off the card, a dense model past its matrix ridge, long contexts and
-// prior-only (reproducible) rounds.
+// prior-only rounds (before any window is timed).
 #include "program/serve/draft_cost.hpp"
 
 #include <cmath>
@@ -330,7 +330,7 @@ void floor_and_ceiling() {
 }
 
 void prior_only() {
-    // --reproducible: no window timed, the prior alone prices the rows, the same every time
+    // no window timed yet: the prior alone prices the rows, the same every time
     DraftCost a, b;
     a.set_prior(resident_prior());
     b.set_prior(resident_prior());

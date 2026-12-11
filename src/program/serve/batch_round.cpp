@@ -1049,11 +1049,14 @@ bool Runtime::batch_round() {
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
-    // a model that states its verify cost plans its rounds' draft rows by it, a lone slot's (the model's solo path) by its
-    // own fit; --reproducible: by the prior alone, as the first round stated it
-    if (basalt::model::VerifyCostPrior prior; spec && slot_session(act[0]).verify_cost_prior(prior)) {
+    // a model that states its verify cost plans its rounds' draft rows by the cost fitted from the rounds' times, a lone
+    // slot's (the model's solo path) by its own fit. Where the widths must not follow timing (--reproducible, a lone slot
+    // of a model with untimed windows) the drafter's own rule and the fixed policies plan them: the prior alone prices a
+    // window's fixed cost and a sequence's shared experts too coarsely to plan by
+    if (basalt::model::VerifyCostPrior prior; spec && !o.reproducible && (n_act > 1 || slot_session(act[0]).timed_windows()) &&
+                                             slot_session(act[0]).verify_cost_prior(prior)) {
         cost = n_act == 1 ? &dcost_solo : &dcost;
-        if (!o.reproducible || !cost->ready()) cost->set_prior(prior);
+        cost->set_prior(prior);
     }
     std::vector<SlotWin> wins;
     std::vector<int> rows;
@@ -1198,7 +1201,7 @@ bool Runtime::batch_round() {
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
         // a window that captured a graph, ran uncaptured or read prompt rows is not what its shape costs
-        if (cost != nullptr && !o.reproducible && !group_busy_reading(group) && ss[0]->compile_events() == comp_g &&
+        if (cost != nullptr && !group_busy_reading(group) && ss[0]->compile_events() == comp_g &&
             !(group.size() == 1 && ss[0]->window_cold()))
             cost->observe_window(shape, win_ms);
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
@@ -1261,7 +1264,7 @@ bool Runtime::batch_round() {
     if (clean_round && measured && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (clean_round && measured) spolicy.observe(round_tokens, round_ms);
-    if (cost != nullptr && clean_round && !o.reproducible && !any_reading) {   // the round's time outside its windows
+    if (cost != nullptr && clean_round && !any_reading) {   // the round's time outside its windows
         int depth = 0;
         for (const int r : rows) depth = std::max(depth, r - 1);
         cost->observe_rest(n_act, cost->chain() ? depth : 0, std::max(0.0, round_ms - round_win_ms));

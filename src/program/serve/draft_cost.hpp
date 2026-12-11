@@ -20,7 +20,7 @@
 // whatever the other axes leave. Rounds price a prefix's rows beyond their own one standard error above the fit and
 // below it in turn (never below the round without drafts): where the windows have not shown what a row costs, the rounds
 // run narrower and wider windows around the fit's choice, which shows it; once known, both price alike. Before any
-// window, and under --reproducible, the prior alone prices the rows.
+// window the prior alone prices the rows.
 // The least-squares fit follows NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp.
 #pragma once
 

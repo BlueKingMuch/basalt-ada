@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -220,6 +221,9 @@ public:
     model::Result draft(Dflash2Hook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    /// The free VRAM the model holds back (InklingModel::held_free): the batch draft graphs of each set of sessions stay
+    /// while the card keeps it, and the least recently used set gives its graphs up only below it.
+    void set_graph_keep(std::function<uint64_t()> keep) { graph_keep_ = std::move(keep); }
 
 private:
     void* dev(size_t bytes, bool& ok);
@@ -257,8 +261,11 @@ private:
         cudaGraphExec_t pre[kDf2MaxLayers] = {};
         cudaGraphExec_t post[kDf2MaxLayers] = {};
         cudaGraphExec_t head = nullptr;
+        uint64_t bytes = 0;   // the device memory its captures took
     };
     std::vector<BatchGraphEntry> bgraphs_;
+    std::function<uint64_t()> graph_keep_;
+    uint64_t bgraph_bytes_ = 0;   // the most device memory one set's graphs took
     uint64_t bgraph_tick_ = 0;
     bool bgraphs_on_ = true;
     void* sync_stream_ = nullptr;

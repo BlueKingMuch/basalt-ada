@@ -1599,8 +1599,15 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
                 if (e.key == key) { ge = &e; break; }
             }
             if (ge == nullptr) {
-                constexpr size_t kMaxBatchGraphs = 32;
-                if (bgraphs_.size() >= kMaxBatchGraphs) {
+                // a new set of sessions' graphs take free VRAM while the card keeps what the model holds back (and one more
+                // set's graphs); below that the least recently used set gives its graphs up and this set takes its place
+                bool short_room = false;
+                if (graph_keep_ && !bgraphs_.empty()) {
+                    size_t free_b = 0, total_b = 0;
+                    short_room = cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < graph_keep_() + bgraph_bytes_;
+                    (void) cudaGetLastError();
+                }
+                if (short_room) {
                     (void) cudaStreamSynchronize(st);
                     auto victim = std::min_element(bgraphs_.begin(), bgraphs_.end(),
                                                    [](const BatchGraphEntry& a, const BatchGraphEntry& b) { return a.last_use < b.last_use; });
@@ -1624,6 +1631,8 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
         auto exec_or_capture = [&](cudaGraphExec_t& gx, auto&& fn) {
             if (!cap_allowed || ge == nullptr || !bgraphs_on_) { fn(); return; }
             if (gx == nullptr) {
+                size_t free0 = 0, free1 = 0, total_b = 0;
+                if (cudaMemGetInfo(&free0, &total_b) != cudaSuccess) (void) cudaGetLastError();
                 cudaGraph_t graph = nullptr;
                 if (cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
                     (void) cudaGetLastError();
@@ -1642,6 +1651,11 @@ model::Result Dflash2Batch::draft(Dflash2Hook* const* hooks, const int32_t* anch
                     basalt::log::warn("basalt inkling2", "dflash2: batch draft graph failed (%s); running without graphs",
                                       cudaGetErrorString(ci));
                     return;
+                }
+                if (cudaMemGetInfo(&free1, &total_b) != cudaSuccess) (void) cudaGetLastError();
+                if (ge != nullptr && free0 > free1) {
+                    ge->bytes += free0 - free1;
+                    bgraph_bytes_ = std::max(bgraph_bytes_, ge->bytes);
                 }
             }
             if (cudaGraphLaunch(gx, st) != cudaSuccess) {

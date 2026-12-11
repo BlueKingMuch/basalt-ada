@@ -219,6 +219,7 @@ struct Shared {
             ds_batch = std::make_unique<DsparkBatch>();
             if (!ds_batch->init(m.dspark(), m.sessions(), max_rows, max_rows, tap, m.context(), err))
                 return false;
+            ds_batch->set_graph_keep([&m] { return m.held_free(m.elastic_keep()); });
         }
         prompt = make_prompt(m, stream, err);   // PROMPT HOOK
         return prompt != nullptr || err.empty();

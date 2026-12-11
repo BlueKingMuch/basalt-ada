@@ -48,6 +48,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -314,13 +315,15 @@ public:
     model::Result draft(DsparkHook* const* hooks, const int32_t* anchors, const int64_t* pos, const int* n, int count,
                         void* stream);
     model::Result take(int slot, int pending, int32_t* ids, float* conf, int max_n, int& n);
+    /// The free VRAM the model holds back, for the DFlash 2 batch draft graphs (Dflash2Batch::set_graph_keep).
+    void set_graph_keep(std::function<uint64_t()> keep);
 
 private:
     void* dev(size_t bytes, bool& ok);
     const DsparkWeights* w_ = nullptr;
     std::unique_ptr<Dflash2Batch> df2_;
     std::vector<void*> allocs_, pinned_;
-    // the head's draft rows a pass holds: every slot at kBatchDrafts drafts, or kMaxDraftSessions at a whole block's
+    // the head's draft rows a pass holds: every slot at a whole block's drafts, or at kBatchDrafts
     static constexpr int kBatchDrafts = 4;
     int max_sessions_ = 0, max_all_sessions_ = 0, max_dr_rows_ = 0, max_rows_ = 0, tap_rows_ = 0;
     int64_t att_cells_ = 0;
@@ -330,7 +333,6 @@ private:
     void* c_act_ = nullptr;
     // block chunk scratch: kChunkSlots * kDsBlock rows, whole blocks of 8 slots or shorter blocks of more
     static constexpr int kChunkSlots = 8;
-    static constexpr int kMaxDraftSessions = 16;
     float *x_ = nullptr, *h_ = nullptr, *q_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *qr_ = nullptr, *attn_ = nullptr;
     float* att_scr_ = nullptr;
     void *act_a_ = nullptr, *act_h_ = nullptr;

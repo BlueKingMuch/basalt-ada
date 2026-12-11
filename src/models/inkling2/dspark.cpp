@@ -1246,8 +1246,9 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     }
     const DsparkGeometry& d = w->geo;
     const size_t E = kE, V = (size_t) w->n_vocab, ff = (size_t) d.n_ff;
-    const int S = std::min(max_sessions, kMaxDraftSessions);
-    const int S_all = std::max(S, std::min(max_sessions, (int) bk::kWindowSegsMax));
+    // every slot a window holds drafts its whole block in one pass: the scratch follows the slots, not a fixed count
+    const int S_all = std::min(max_sessions, (int) bk::kWindowSegsMax);
+    const int S = S_all;
     const int max_dr_rows = std::max(S * kDsDrafts, S_all * kBatchDrafts);
     const int CR = 64;
     bool ok = true;
@@ -1316,6 +1317,10 @@ bool DsparkBatch::init(const DsparkWeights* w, int max_sessions, int max_rows, i
     }
     w_ = w;
     return true;
+}
+
+void DsparkBatch::set_graph_keep(std::function<uint64_t()> keep) {
+    if (df2_) df2_->set_graph_keep(std::move(keep));
 }
 
 void DsparkBatch::commit(DsparkHook* const* hooks, int n_seg, const bk::WindowSegs* at_d, const int32_t* pos_d, int rows,

@@ -24,6 +24,41 @@ int main() {
         !gdn_promotion_pays(4, 1, 24, 9) || gdn_promotion_pays(4, 3, 1, 9) ||
         !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
 
+    {   // Drafting is sampled first, then plain rounds; the faster kind wins once it stands out of the noise, and
+        // both kinds are sampled again after as many rounds as the decision took, that span doubling while it holds.
+        DraftEvidence ev;
+        for (int j = 0; j < 2; ++j) {
+            if (ev.choose(0.0) != DraftChoice::Draft) return 1;
+            ev.observe(true, 30.0 + j, 20.0);   // ~1.5 tokens/ms with drafts
+        }
+        for (int j = 0; j < 2; ++j) {
+            if (ev.choose(0.0) != DraftChoice::SamplePlain) return 1;
+            ev.observe(false, 8.0 + j, 12.0);   // ~0.7 tokens/ms without
+        }
+        if (ev.choose(0.0) != DraftChoice::Draft || ev.probe_period != 4) return 1;
+        // an expert tail that eats the drafts' gain turns the choice
+        if (ev.choose(40.0) != DraftChoice::Plain) return 1;
+        int plain = 0;
+        DraftChoice c = DraftChoice::Plain;
+        while ((c = ev.choose(40.0)) == DraftChoice::Plain) ++plain;
+        if (c != DraftChoice::Draft || plain + 1 != 4 || ev.draft.rounds != 0 || ev.plain.rounds != 0) return 1;
+        for (int j = 0; j < 2; ++j) ev.observe(true, 30.0 + j, 20.0), ev.observe(false, 8.0 + j, 12.0);
+        plain = 0;
+        while ((c = ev.choose(40.0)) == DraftChoice::Plain) ++plain;
+        if (plain + 1 != 8) return 1;
+        // rates within their noise keep both kinds sampled, the less certain first
+        DraftEvidence close;
+        for (double k : {10.0, 14.0}) close.observe(true, k, 10.0);
+        for (double k : {11.0, 12.0}) close.observe(false, k, 10.0);
+        if (close.choose(0.0) != DraftChoice::Draft || close.winner != -1) return 1;
+        // a drift in the winner's own rounds turns the choice without waiting for the next sample
+        DraftEvidence drift;
+        for (int j = 0; j < 2; ++j) drift.observe(true, 30.0 + j, 20.0), drift.observe(false, 8.0 + j, 12.0);
+        if (drift.choose(0.0) != DraftChoice::Draft) return 1;
+        for (int j = 0; j < 40; ++j) drift.observe(true, 4.0 + (j % 2), 20.0);
+        if (drift.choose(0.0) != DraftChoice::Plain) return 1;
+    }
+
     const PrefillCost resident{6.0, 0.105}, offload{820.0, 0.36};
     if (!verify_read_pays(8, 8, 5.0, resident) || verify_read_pays(32, 8, 5.0, resident) ||
         !verify_read_pays(448, 8, 17.0, offload) || verify_read_pays(480, 8, 17.0, offload) ||

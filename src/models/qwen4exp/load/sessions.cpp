@@ -356,8 +356,28 @@ int sessions(Context& context) {
                                    : basalt::kernels::kVerifyDmMaxT;
             const int min_vram = std::max(dm_est, 8);
             const int64_t exp_ov = basalt::core::exp_flag("gdn_vram_slots", -1);
-            if (exp_ov >= 0) k_gdn_vram = (int) std::clamp<int64_t>(exp_ov, 1, o.batch);
-            else k_gdn_vram = o.kv_resident_auto ? 1 : std::min(o.batch, min_vram);
+            if (exp_ov >= 0) {
+                k_gdn_vram = (int) std::clamp<int64_t>(exp_ov, 1, o.batch);
+            } else if (o.kv_resident_auto) {
+                // VRAM first: a slot's recurrent state stays in VRAM while every expert still fits beside all the slots'
+                // states, above the reserve.  Past that the slots that do not fit start in the host tier, and the planner
+                // moves a slot between the tiers by what its ring costs a window against the experts its VRAM would take
+                // (plan_decode_round).  A Tier-2 slot reads a prompt one row a window and does not draft until promoted.
+                size_t free_b = 0, total_b = 0;
+                if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
+                const int64_t cells = slot_cap.size() > 1 ? slot_cap[1] : o.max_context;
+                const uint64_t tier1 = basalt::core::slot_state_bytes(g, cells, 0, -1, false);
+                const uint64_t tier2 = basalt::core::slot_state_bytes(g, cells, 0, -1, true);
+                const int64_t per_slot = (int64_t) (tier1 > tier2 ? tier1 - tier2 : 1);
+                const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) -
+                                     (int64_t) *context.expert_total_bytes;
+                k_gdn_vram = (int) std::clamp<int64_t>(1 + std::max<int64_t>(0, room) / per_slot, 1, o.batch);
+                basalt::log::info("basalt generate", "GDN tiers: %d of %d slots in VRAM (%.2f GiB free beside the experts, "
+                                  "%.1f MiB a slot's state)", k_gdn_vram, o.batch, (double) std::max<int64_t>(0, room) / 1073741824.0,
+                                  (double) per_slot / 1048576.0);
+            } else {
+                k_gdn_vram = std::min(o.batch, min_vram);
+            }
         }
         int fit = o.batch;   // the slots every stage could carve
         for (size_t k = 0; k < bslot_ss.size(); ++k) {

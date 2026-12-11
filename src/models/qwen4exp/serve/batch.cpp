@@ -36,6 +36,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         quantum_group_.clear();
         quantum_left_ = quantum_size_ = quantum_width_ = 0;
         live_draft_ = true;
+        plain_sample_ = false;
         if (o.kv_resident_auto && !o.reproducible && !plan_clock(0, 0.0, true, e)) return false;
         if (regrow_due_ && (!kv_drain(e) || !cache_regrow(e))) return false;
         regrow_due_ = false;
@@ -78,10 +79,12 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         bt_run = bt_commit = bt_draft = bt_gap = bt_up = 0;
     }
     slots_running_ = running;
+    ++rounds_since_plan_;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
-    // Entering 1-row/slot co-batch mode (running >= dm under offloading): detach non-slot-0 DFlash2 rings back to the
-    // free list and return unused ring VRAM to the expert cache before room_take() runs.
-    const bool sampling_plain_window = !live_draft_ && nondraft_rate_ == 0.0 && quantum_width_ == 0;
+    // Entering 1-row/slot co-batch mode (running >= dm under offloading, or rounds measured faster without drafts):
+    // detach non-slot-0 DFlash2 rings back to the free list.  Their VRAM goes back to the expert cache only when the
+    // cache is short of its full set: with every expert resident the pooled rings stay for the next draft sample.
+    const bool sampling_plain_window = plain_sample_ && quantum_width_ == 0;
     if (df_on && df_cobatch_no_draft() && !sampling_plain_window) {
         const int keep = live_draft_ ? 1 : 0;
         if (dflash2.active_rings() > keep) {
@@ -90,7 +93,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
             for (int b = keep; b < n_b; ++b)
                 if (dflash2.has_rings(b) && !dflash2.detach_rings(b, e)) return false;
         }
-        if (dflash2.free_rings() > 0 && (!live_draft_ || (xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()))) {
+        if (dflash2.free_rings() > 0 && xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()) {
             const size_t freed = dflash2.trim_free_rings(0);
             if (freed > 0) {
                 basalt::log::info("basalt dflash2", "one-row windows for %d slots: freed %zu pooled rings (%.0f MiB)",
@@ -160,8 +163,11 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
     if (df_on && !df_cobatch_no_draft()) {
-        for (int i = 0; i < n; ++i)
-            if (!df_rings_optional(ss[i]->b_, reqs[i].pos, e)) return false;
+        for (int i = 0; i < n; ++i) {
+            bool fresh = false;
+            if (!df_rings_optional(ss[i]->b_, reqs[i].pos, e, &fresh)) return false;
+            round_dirty_ = round_dirty_ || fresh;   // a ring bound now drafts from a restored context: not yet evidence
+        }
     }
     for (int i = 0; i < n; ++i) {
         const basalt::model::DecodeRequest& r = reqs[i];
@@ -284,6 +290,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         }
     }
     const Clock::time_point w0 = Clock::now();
+    const uint64_t captures0 = ver.batch_captures();
     const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();
@@ -298,7 +305,10 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     win_segs = n;
     measure_link();
     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w0).count();
-    if (drive.d.live_pcie_fraction >= 0.0) {
+    // a window that captured its graphs times the capture, not the window: it is no sample of the step time
+    const bool captured = ver.batch_captures() != captures0;
+    round_dirty_ = round_dirty_ || captured;
+    if (drive.d.live_pcie_fraction >= 0.0 && !captured) {
         int tier2 = 0;
         for (int i = 0; i < n; ++i) tier2 += slot_state(slots[i]).gdn_tier2 ? 1 : 0;
         observe_decode_window(R, n, tier2, ms);

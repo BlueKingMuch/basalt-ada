@@ -284,6 +284,7 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
         return cache_regrow(err);
     }
     if (add == 0 && !cache_regrow(err)) return false;
+    round_dirty_ = true;
     basalt::log::info("basalt resource", "QSA CLOCK %d -> %lld slots, miss %.2f ms/window, expert tail %.2f ms/window",
                       live, (long long) arena.cells(), qsa_ms, clock_price_ms_);
     return true;
@@ -307,19 +308,26 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     const bool changed = planned_slots_ != slots;
     planned_slots_ = slots;
     if (df_on || mtp_on) {
-        if (changed) {
-            live_draft_ = false;
-            nondraft_rate_ = 0.0;
-        } else if (draft_round_ms_ > 0.0 && draft_round_kept_ > 0) {
-            if (nondraft_rate_ <= 0.0 && draft_round_offered_ == 0) {
-                nondraft_rate_ = draft_round_kept_ / draft_round_ms_;
-                live_draft_ = true;
-            } else if (draft_round_offered_ > 0) {
-                const uint64_t ring_bytes = df_on ? dflash2.ring_set_bytes() * slots.size() : 0;
-                live_draft_ = draft_pays((double) draft_round_kept_, draft_round_ms_,
-                                         expert_tail_ms(ring_bytes, false), nondraft_rate_);
-            }
-        }
+        // The last round scores its width when it ran alone since that plan, captured no graph and moved no state:
+        // a capture, a migration or a fresh drafter ring is a one-off cost, not what drafting costs a round.
+        const int n = (int) slots.size();
+        if (draft_evidence_.size() <= (size_t) std::max(n, evidence_slots_))
+            draft_evidence_.resize((size_t) std::max(n, evidence_slots_) + 1);
+        const bool clean = rounds_since_plan_ == 1 && !round_dirty_ && ver.batch_captures() == evidence_captures_;
+        if (clean && evidence_slots_ > 0 && draft_round_ms_ > 0.0 && draft_round_kept_ > 0 &&
+            evidence_drafts_ == (draft_round_offered_ > 0))
+            draft_evidence_[(size_t) evidence_slots_].observe(evidence_drafts_, (double) draft_round_kept_, draft_round_ms_);
+        DraftEvidence& ev = draft_evidence_[(size_t) n];
+        const uint64_t ring_bytes = df_on ? dflash2.ring_set_bytes() * slots.size() : 0;
+        const double tail = ev.draft.sampled() && ev.plain.sampled() ? expert_tail_ms(ring_bytes, false) : 0.0;
+        const DraftChoice choice = ev.choose(tail);
+        live_draft_ = choice == DraftChoice::Draft;
+        plain_sample_ = choice == DraftChoice::SamplePlain;
+        evidence_slots_ = n;
+        evidence_drafts_ = live_draft_;
+        evidence_captures_ = ver.batch_captures();
+        rounds_since_plan_ = 0;
+        round_dirty_ = false;
         draft_round_ms_ = 0.0;
         draft_round_kept_ = draft_round_offered_ = 0;
     }
@@ -403,6 +411,7 @@ bool QfnEngine::migrate_gdn(int b, bool tier2, std::string& err) {
     solo_leave(err);
     double copy_ms = 0.0;
     if (!basalt::core::slot_gdn_migrate(s, tier2, adapt_stream, copy_ms, err)) return false;
+    round_dirty_ = true;
     if (copy_ms > 0.0) {
         const uint64_t bytes = s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
         observe(tier2 ? gdn_d2h_gbps_ : gdn_h2d_gbps_, bytes / (copy_ms * bytes_per_gbps_ms));

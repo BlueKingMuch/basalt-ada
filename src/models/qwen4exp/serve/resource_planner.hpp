@@ -20,6 +20,68 @@ inline bool draft_pays(double kept, double window_ms, double expert_ms, double p
     return window_ms > 0.0 && kept > (window_ms + expert_ms) * plain_tokens_per_ms;
 }
 
+// The rate (kept tokens per ms) of the clean decode rounds of one kind, with its spread (Welford's running variance),
+// so a choice between two kinds waits until their difference stands out of the rounds' own noise.
+struct RoundRate {
+    int rounds = 0;
+    double mean = 0.0;      // tokens per ms
+    double m2 = 0.0;        // sum of squared deviations from the mean
+    double round_ms = 0.0;  // mean wall time of a round
+
+    void add(double round_kept, double ms) {
+        if (ms <= 0.0) return;
+        const double rate = round_kept / ms;
+        ++rounds;
+        const double d = rate - mean;
+        mean += d / rounds;
+        m2 += d * (rate - mean);
+        round_ms += (ms - round_ms) / rounds;
+    }
+    bool sampled() const { return rounds >= 2; }   // a spread needs two rounds
+    double mean_var() const { return rounds >= 2 ? m2 / (rounds - 1) / rounds : INFINITY; }
+};
+
+enum class DraftChoice { Draft, Plain, SamplePlain };
+
+// Whether the rounds of one width draft. Drafting is sampled first (it is the configured default), then plain rounds,
+// and the kinds alternate until the drafts' rate, their expert tail charged to each round, differs from the plain rate
+// by more than two standard errors.  The faster kind then runs; both kinds are sampled afresh after as many rounds as
+// the last decision took, the span doubling each time the same kind wins again, so a sample taken in a transient (a
+// capture, a burst of rejected drafts) never decides for good.
+struct DraftEvidence {
+    RoundRate draft;
+    RoundRate plain;
+    int winner = -1;        // 1 drafts, 0 plain, -1 undecided
+    int since_probe = 0;
+    int probe_period = 0;
+
+    void observe(bool drafted, double kept, double ms) { (drafted ? draft : plain).add(kept, ms); }
+
+    DraftChoice choose(double expert_ms) {
+        if (!draft.sampled()) return DraftChoice::Draft;
+        if (!plain.sampled()) return DraftChoice::SamplePlain;
+        const double drafted = draft.mean * draft.round_ms / (draft.round_ms + std::max(0.0, expert_ms));
+        const double se = std::sqrt(draft.mean_var() + plain.mean_var());
+        if (std::abs(drafted - plain.mean) <= 2.0 * se) {   // within the noise: sample the less certain kind
+            if (winner >= 0) return winner == 1 ? DraftChoice::Draft : DraftChoice::Plain;
+            return draft.mean_var() >= plain.mean_var() ? DraftChoice::Draft : DraftChoice::SamplePlain;
+        }
+        const int now = drafted > plain.mean ? 1 : 0;
+        if (now != winner) {
+            probe_period = draft.rounds + plain.rounds;
+            winner = now;
+            since_probe = 0;
+        } else if (++since_probe >= probe_period) {
+            probe_period *= 2;
+            since_probe = 0;
+            draft = RoundRate{};
+            plain = RoundRate{};
+            return DraftChoice::Draft;
+        }
+        return now == 1 ? DraftChoice::Draft : DraftChoice::Plain;
+    }
+};
+
 struct PrefillCost {
     double fixed_ms;
     double token_ms;

@@ -725,7 +725,13 @@ private:
     bool clock_retry_ = true;
     bool clock_warming_ = false;
     bool live_draft_ = true;
-    double nondraft_rate_ = 0.0;
+    bool plain_sample_ = false;   ///< this round samples plain windows for the draft decision: the slots keep their rings
+    std::vector<DraftEvidence> draft_evidence_;   ///< by the number of slots in the round
+    int evidence_slots_ = 0;      ///< the width and kind of the round planned last, which the next plan scores
+    bool evidence_drafts_ = false;
+    uint64_t evidence_captures_ = 0;
+    int rounds_since_plan_ = 0;
+    bool round_dirty_ = false;    ///< the round moved state or bound a fresh drafter ring: not evidence
     double draft_round_ms_ = 0.0;
     int64_t draft_round_kept_ = 0;
     int64_t draft_round_offered_ = 0;

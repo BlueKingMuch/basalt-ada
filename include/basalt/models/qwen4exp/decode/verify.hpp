@@ -619,7 +619,9 @@ private:
     int last_nseg_ = 0, last_seg_slot_[basalt::kernels::kVerifyMaxT] = {}, last_seg_len_[basalt::kernels::kVerifyMaxT] = {};   ///< its segments
     std::chrono::steady_clock::time_point commit_t0_;   ///< commit_slots_begin
     std::vector<int> commit_next_keep_;                 ///< its counts, for the next stage
-    uint64_t bkey(int S) const { return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull); }
+    uint64_t bkey(int S) const {
+        return (uint64_t) S << 32 | (ar_off_ ? (1ull << 63) : 0ull) | (batch_stream_ && stream_one_wave_ ? (1ull << 62) : 0ull);
+    }
     /// Instantiates a finished batch capture as the executable of a new key.
     bool instantiate_batch(cudaGraphExec_t& ex, cudaGraph_t graph, std::string& err, bool priority = false);
     std::vector<basalt::kernels::SamplerParams> slot_sp_;
@@ -649,6 +651,7 @@ private:
     float* ple_work_ = nullptr;            ///< each row's PLE history while the window runs
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
+    bool stream_one_wave_ = false;         ///< this window's streamed rows resolve and attend in one wave (stage_batch)
     int gdn_tier2_count_ = 0;              ///< number of Tier-2 host-backed GDN overflow slots in slots_
     int gdn_ring_backed_ = 0;              ///< overflow slots currently VMM-backed in gdn_ring_arena_
     size_t gdn_ring_layer_bytes_ = 0;      ///< bytes of one GDN layer's S matrix (gdn_rec_bytes)

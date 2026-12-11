@@ -330,7 +330,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
             const int max_blocks_per_row = (int) kv_stream_row_pages(s, v_.cap_);
             const int64_t avail_slots = st.clock_min_slots > 0 ? st.clock_min_slots
                                                               : std::max<int64_t>(max_blocks_per_row, st.n_slots - 256);
-            const int sub_w = std::max(1, (int) (avail_slots / max_blocks_per_row));
+            // (one wave when the live pool holds every page the window's slots can select: Verifier::stage_batch)
+            const int sub_w = v_.stream_one_wave_ ? n : std::max(1, (int) (avail_slots / max_blocks_per_row));
             const int waves = n > sub_w ? (n + sub_w - 1) / sub_w : 1;
             if (waves > v_.qsa_subslices_) v_.qsa_subslices_ = waves;
             if (n > sub_w) {

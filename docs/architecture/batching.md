@@ -50,7 +50,9 @@ row counts. A model captures one graph per composition and keeps the most recent
 ### Scheduling slots x draft rows
 
 The shared engine schedules; a model only states its cap and its most slots (`ModelAdapter::max_slots`, the segments of one
-window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. Each round, every busy slot drafts its next window. With no more
+window): a start asking for more slots (`--max-running`) is refused, naming the model and the limit. Each round, every busy slot drafts its next window. A model
+stating its verify cost (`verify_cost_prior`) shares the rows by it (`plan_rows`, `draft_cost.hpp`: p0 + p_slot N + p_row R +
+p_moe U(R) + reads, fitted from a physical prior), drafts by chance a ms while tokens a ms rise. Else, with no more
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
 while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A

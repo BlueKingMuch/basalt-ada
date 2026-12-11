@@ -27,7 +27,7 @@ public:
     bool measured_rounds() const override;
     uint64_t compile_events() const override { return e_.ver.batch_captures(); }
     bool full_draft_windows() const override { return true; }
-    std::pair<int, int> routed_experts() const override;
+    bool verify_cost_prior(basalt::model::VerifyCostPrior& p) override { return e_.verify_cost_prior(b_, p); }
     basalt::model::Result round_begin(int running) override;
     basalt::model::Result prepare_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining) override;
     basalt::model::Result decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) override;

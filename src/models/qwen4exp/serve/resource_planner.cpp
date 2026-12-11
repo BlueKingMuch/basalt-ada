@@ -220,6 +220,44 @@ double QfnEngine::expert_tail_ms(uint64_t bytes, bool more) {
     return hits * miss_ms_;
 }
 
+// A verify window's physics: the dense weights once, each slot's GDN state read by the window and read and written by its
+// commit, each row's activations and logits, the routed experts by where they are served (an off-card one at the measured
+// price of a miss), and each row's QSA reads: the K and V of the cells it selects and the pooled indexer keys of the whole
+// context. The block drafter reads each drafting slot's rings once a pass.
+bool QfnEngine::verify_cost_prior(int b, basalt::model::VerifyCostPrior& p) {
+    if (!batch_spec) return false;
+    prepare_prefill_rates();
+    if (!(prefill_vram_gbps_ > 0.0)) return false;
+    p = {};
+    p.dram_bytes_ms = prefill_vram_gbps_ * 1e6;
+    p.fixed_bytes = (double) prefill_dense_weight_bytes;
+    p.slot_bytes = 3.0 * (double) g.n_gdn_layers() * (double) basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
+    p.row_bytes = 4.0 * (double) g.n_layers * (double) g.hc_dim() * sizeof(float) + 2.0 * (double) n_vocab * sizeof(float);
+    if (!g.dense()) {
+        const auto& layout = basalt::kernels::cpu::expert_layout();
+        p.n_expert = (int) g.n_expert;
+        p.k_expert = (int) g.n_expert_used;
+        for (int64_t l = 0; l < g.n_layers; ++l) p.expert_bytes += (double) layout.blob_bytes(l);
+        if (!every_expert_vram()) {
+            const basalt::program::serve::LookupCounts c = lookup_counts();
+            p.expert_card_share = c.lookups > 0 ? (double) c.hits / (double) c.lookups
+                                                : (double) xcache.slots() / (double) (g.n_layers * g.n_expert);
+            p.expert_off_ms = (double) g.n_layers * (miss_ms_ > 0.0 ? miss_ms_ : transfer_ms(layout.max_blob, decode_link_gbps()));
+        }
+    }
+    const basalt::core::SessionState& u = slot_state(b);
+    const int64_t cells = int64_t{1} << 16;
+    uint64_t kv = 0;
+    for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
+        if (const basalt::core::KvArena* a = u.qsa_states[u.qsa_ord0 + j].kv_arena) kv += a->bytes_for(cells);
+    p.kv_row_bytes = kv > 0 ? (double) kv / (double) cells : 2.0 * (double) (g.n_qsa_layers() * g.n_head_kv * g.head_dim);
+    p.kv_row_cells = g.idx_top_k + g.idx_block - 1;
+    p.kv_scan_bytes = (double) (g.n_qsa_layers() * g.idx_key_dim) * sizeof(float) / (double) g.idx_block;
+    p.draft_chain = mtp_on && !df_on;
+    if (df_on) p.draft_slot_bytes = (double) dflash2.ring_set_bytes();
+    return true;
+}
+
 bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, std::string& err) {
     if (ss.qsa_states == nullptr || ss.qsa_alloc == 0) return true;
     auto& main = ss.qsa_states[ss.qsa_primary()];

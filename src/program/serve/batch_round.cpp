@@ -17,13 +17,12 @@
 
 namespace basalt::program::serve {
 
-// A/B switch while the draft cost model is measured: BASALT_EXP_DRAFT_COST=1 prices a round's draft rows (DraftCost)
-static bool draft_cost_on() {
-    static const bool on = [] {
-        const char* v = std::getenv("BASALT_EXP_DRAFT_COST");
-        return v != nullptr && v[0] == '1';
-    }();
-    return on;
+int Runtime::slot_window_most(int b, int limit) {
+    const BSlot& sl = bs[(size_t) b];
+    basalt::model::ModelSession& s = slot_session(b);
+    const int own_limit = s.window_limit(sl.p);
+    return (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
+                                    own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
 }
 
 // A slot's window of one round: what it feeds, what it drew, and the penalty history rows of its draws.
@@ -50,6 +49,7 @@ struct SlotWin {
     bool reading = false;    // the rows are prompt tokens the slot reads (BSlot::pend)
     bool emitted = false;    // the window's tokens are written (slot_window_emit)
     bool confident = false;   // a batch round's window of stated-chance drafts: the rows batch_confident_shares gave it
+    bool planned = false;     // a cost-planned round's window: the rows plan_rows gave it, whatever the drafter's own rule
     // the decode gap warnings: the window's Scope time and the model's parts over it
     double win_ms = 0;
     bool have_parts = false;
@@ -81,12 +81,11 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         sl.pen_ring_synced = false;
         return;
     }
-    const int own_limit = s.window_limit(sl.p);
-    const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit,
-                                              own_limit > 0 ? (int64_t) own_limit : INT64_MAX});
-    const int own = s.own_window(sl.dprob, sl.n_dr);
+    const int most = slot_window_most(b, limit);
+    const int own = w.planned ? 0 : s.own_window(sl.dprob, sl.n_dr);
     const bool is_tree = sl.n_dr > 0 && sl.dprob[0] > 1.5f;
-    w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
+    w.T = std::max(1, std::min(is_tree || w.planned ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr),
+                               most));
     w.from_sfx = false;
     w.from_grammar = false;
     w.n_neural = 0;
@@ -96,7 +95,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
         w.match = sl.sfx->last_match();
         const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
+            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree || w.planned ? bpolicy->choose(w.T, k, w.match)
                                                            : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
@@ -711,6 +710,10 @@ bool Runtime::batch_round() {
         std::printf("ERR %s\n", m.c_str());
         return false;
     };
+    // a cost-planned round (the model states its verify cost): the draft cost model it plans by and the windows plan_rows
+    // chose to run its rows in
+    DraftCost* cost = nullptr;
+    int plan_groups = 1;
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
                                   std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
         const int n_local = (int) slots_in.size();
@@ -719,26 +722,37 @@ bool Runtime::batch_round() {
         wins.resize(slots_in.size());
         rows.resize(slots_in.size());
         confident = false;
-        if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
-            // the draft rows the windows' cost model prices best, taken in order of their chance
-            const int most = std::max(1, slot_session(slots_in[0]).max_window());
-            std::vector<std::vector<double>> joint(slots_in.size());
-            for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
-                double all = 1.0;
-                for (int k = 0; k < std::min(sl.n_dr, most - 1); ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
-            }
+        if (cost != nullptr) {
+            // the rows the windows' fitted cost prices best: every slot's drafts by their calibrated chances (a prompt
+            // read's forced rows and a tree's window whole), the round's rows within `cap`, a group's within batch_rows()
+            basalt::model::ModelSession& s0 = slot_session(slots_in[0]);
+            const basalt::model::VerifyCostPrior& prior = cost->prior();
             std::vector<SlotOffer> offer((size_t) n_local);
             for (int i = 0; i < n_local; ++i) {
-                offer[(size_t) i].most = most;
-                offer[(size_t) i].joint = std::move(joint[(size_t) i]);
+                const int b = slots_in[(size_t) i];
+                const BSlot& sl = bs[(size_t) b];
+                SlotOffer& o = offer[(size_t) i];
+                o.kv_seg = prior.kv_segment(sl.p);
+                o.kv_row = prior.kv_row(sl.p);
+                if (!sl.pend.empty()) {
+                    o.rows = o.most = (int) std::min<int64_t>((int64_t) slot_session(b).max_window(), (int64_t) sl.pend.size());
+                    continue;
+                }
+                o.most = slot_window_most(b, cap);
+                if (sl.n_dr > 0 && sl.dprob[0] > 1.5f) {
+                    o.rows = std::min(sl.n_dr + 1, o.most);
+                    continue;
+                }
+                double all = 1.0;
+                for (int k = 0; k < std::min(sl.n_dr, o.most - 1); ++k) o.joint.push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
             }
-            const std::vector<int> share = plan_rows(dcost, offer, cap * n_local / std::max(1, total_act),
-                                                     slot_session(slots_in[0]).batch_rows(), basalt::kernels::kWindowSegsMax, {}).rows;
-            per_slot_cap = most;
+            const RowPlan plan = plan_rows(*cost, offer, cap, s0.batch_rows(), basalt::kernels::kWindowSegsMax,
+                                           [&s0](int r) { return s0.window_rows_class(r); }, cost->next_side());
+            plan_groups = plan.groups;
+            per_slot_cap = s0.max_window();
             for (int i = 0; i < n_local; ++i) {
-                wins[(size_t) i].confident = true;
-                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
+                wins[(size_t) i].planned = true;
+                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], plan.rows[(size_t) i]);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
         } else if (slot_session(slots_in[0]).full_draft_windows()) {   // every slot its whole window, within the round's rows
@@ -1033,15 +1047,14 @@ bool Runtime::batch_round() {
     // the rounds measured more without drafts; the groups take up to batch_cap rows, so a slot reading its prompt's forced
     // rows is not held to a draft share
     const bool measured = slot_session(act[0]).measured_rounds() && !o.reproducible;   // --reproducible: the fixed rules
-    if (draft_cost_on() && !dcost.ready()) {
-        basalt::model::VerifyCostPrior prior;
-        const std::pair<int, int> ex = slot_session(act[0]).routed_experts();
-        prior.n_expert = ex.first;
-        prior.k_expert = ex.second;
-        dcost.set_prior(prior);
-    }
     const bool spec = !measured || slot_session(act[0]).full_draft_windows() || spolicy.draft(n_act);
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
+    // a model that states its verify cost plans its rounds' draft rows by it, a lone slot's (the model's solo path) by its
+    // own fit; --reproducible: by the prior alone, as the first round stated it
+    if (basalt::model::VerifyCostPrior prior; spec && slot_session(act[0]).verify_cost_prior(prior)) {
+        cost = n_act == 1 ? &dcost_solo : &dcost;
+        if (!o.reproducible || !cost->ready()) cost->set_prior(prior);
+    }
     std::vector<SlotWin> wins;
     std::vector<int> rows;
     int spec_cap = 0, per_slot_cap = 0;
@@ -1079,8 +1092,12 @@ bool Runtime::batch_round() {
         }
     }
 
+    int planned_rows = 0;
+    for (const int r : rows) planned_rows += r;
     const std::vector<std::vector<size_t>> groups =
-        measured ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax) : batch_groups(rows, batch_cap);
+        cost != nullptr ? batch_groups(rows, std::min(batch_cap, (planned_rows + plan_groups - 1) / plan_groups))
+        : measured      ? gpolicy.groups(rows, batch_cap, basalt::kernels::kWindowSegsMax)
+                        : batch_groups(rows, batch_cap);
     // each group's rows down to a count whose graphs the model captured ahead: the longest decoding windows give up their
     // last draft rows first (a slot keeps its row; a slot reading its prompt is not trimmed)
     for (const std::vector<size_t>& group : groups) {
@@ -1107,9 +1124,10 @@ bool Runtime::batch_round() {
     if (measured && n_act > 1 && ++gp_rounds_ % 256 == 0)
         basalt::log::info("basalt batch", "round groups: %s; tokens a ms by slot class with drafts and without:%s",
                           gpolicy.describe().c_str(), spolicy.describe().c_str());
-    if (draft_cost_on() && ++dc_rounds_ % 256 == 0) basalt::log::info("basalt batch", "draft cost: %s", dcost.describe().c_str());
+    if (cost != nullptr && ++dc_rounds_ % 256 == 0)
+        basalt::log::info("basalt batch", "draft cost: %s; a lone slot's: %s", dcost.describe().c_str(), dcost_solo.describe().c_str());
     int round_tokens = 0;
-    double round_win_ms = 0.0, round_draft_ms = 0.0;
+    double round_win_ms = 0.0;
     int round_win_rows = 0;
     const auto group_busy_reading = [&](const std::vector<size_t>& group) {
         for (const size_t i : group)
@@ -1126,6 +1144,14 @@ bool Runtime::batch_round() {
         double win_ms = 0;
         int group_rows = 0;
         for (const size_t i : group) group_rows += rows[i];
+        // the window as the cost model sees it (its slots' positions before it runs), and whether it captures
+        WindowShape shape{(double) group.size(), (double) group_rows, 0.0, 0.0};
+        if (cost != nullptr)
+            for (const size_t i : group) {
+                shape.kv_seg += cost->prior().kv_segment(bs[(size_t) act[i]].p);
+                shape.kv_row += rows[i] * cost->prior().kv_row(bs[(size_t) act[i]].p);
+            }
+        const uint64_t comp_g = ss[0]->compile_events();
         const Clock::time_point tw0 = Clock::now();
         Clock::time_point tw1;   // set inside the Owner block below: the per-slot loop after it reads it
         for (size_t gi = 0; gi < group.size(); ++gi) {
@@ -1133,7 +1159,8 @@ bool Runtime::batch_round() {
             const int mw = ss[gi]->max_window();
             if (mw > 1 && wins[i].d.fast_path && !bs[(size_t) act[i]].sfx) {
                 int want = drafts_ahead(wins[i].T, mw);
-                if (confident && want > 0) want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
+                if (wins[i].planned) want = cost->chain() ? want : mw - 1;   // a block drafter makes its whole block
+                else if (confident && want > 0) want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
                 else want = std::min(want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
                 wins[i].d.auto_draft = want > 0;
                 wins[i].d.auto_draft_n = want;
@@ -1170,7 +1197,10 @@ bool Runtime::batch_round() {
         if (have_parts) gap_offload_ms += std::min(win_ms, std::max(0.0, gp.cpu_offload_ms));
         round_win_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         round_win_rows += group_rows;
-        if (draft_cost_on() && !group_busy_reading(group)) dcost.observe_window({(double) group.size(), (double) group_rows, 0.0, 0.0}, win_ms);
+        // a window that captured a graph, ran uncaptured or read prompt rows is not what its shape costs
+        if (cost != nullptr && !o.reproducible && !group_busy_reading(group) && ss[0]->compile_events() == comp_g &&
+            !(group.size() == 1 && ss[0]->window_cold()))
+            cost->observe_window(shape, win_ms);
         // every slot's tokens and the rows each keeps, then the group's drafts as one pass, then each slot's tokens out
         // and drafts read
         std::vector<int> kept;
@@ -1189,7 +1219,9 @@ bool Runtime::batch_round() {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
-            if (confident && wins[i].want > 0)
+            if (wins[i].planned) {   // the next round's plan takes what pays of them; a block drafter makes its whole block
+                if (wins[i].want > 0 && !cost->chain()) wins[i].want = slot_session(act[i]).max_window() - 1;
+            } else if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else
                 wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
@@ -1215,7 +1247,6 @@ bool Runtime::batch_round() {
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
-            round_draft_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
@@ -1230,7 +1261,11 @@ bool Runtime::batch_round() {
     if (clean_round && measured && n_act > 1 && !any_reading) gpolicy.observe_round(round_win_rows, round_win_ms);
     const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
     if (clean_round && measured) spolicy.observe(round_tokens, round_ms);
-    if (clean_round && draft_cost_on() && round_draft_ms > 0.0) dcost.observe_rest(n_act, 0.0, round_draft_ms);
+    if (cost != nullptr && clean_round && !o.reproducible && !any_reading) {   // the round's time outside its windows
+        int depth = 0;
+        for (const int r : rows) depth = std::max(depth, r - 1);
+        cost->observe_rest(n_act, cost->chain() ? depth : 0, std::max(0.0, round_ms - round_win_ms));
+    }
     return true;
 }
 

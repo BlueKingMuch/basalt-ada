@@ -15,6 +15,7 @@
 #include "basalt/model/peer_hooks.hpp"
 #include "basalt/model/prefill_yield.hpp"
 #include "basalt/model/rope_flags.hpp"
+#include "basalt/model/verify_cost.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/program/gpu_select.hpp"
 #include "basalt/program/grammar/reply_form.hpp"
@@ -233,8 +234,11 @@ public:
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no
     /// round without drafts, no per-slot or per-round draft share below what round_rows() holds.
     virtual bool full_draft_windows() const { return false; }
-    /// The routed experts a layer has and a token picks (0, 0: a dense model), for the round's draft cost model.
-    virtual std::pair<int, int> routed_experts() const { return {0, 0}; }
+    /// What a verify window of this model costs by physics (model/verify_cost.hpp), now: its weights, slot state, rows,
+    /// routed experts where they are served, cached keys and values, and its drafter. True: the batch rounds share their
+    /// rows among the slots' drafts by a cost fitted from it (program/serve/draft_cost.hpp), past the drafter's own
+    /// length rule. False: the rounds keep the fixed draft rules.
+    virtual bool verify_cost_prior(VerifyCostPrior& p) { (void) p; return false; }
     /// The windows reqs[0..n) of the distinct sessions[0..n) (sessions of one model, this one among them) as one batch, the
     /// model's weights read once: each session ends as after its own decode_window(reqs[i]). The windows' rows total at most
     /// batch_rows().

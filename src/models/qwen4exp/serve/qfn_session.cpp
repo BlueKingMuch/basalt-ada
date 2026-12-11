@@ -70,10 +70,6 @@ bool QfnSession::measured_rounds() const {
     return basalt::core::exp_flag("qfn_ar_measured", 0) != 0;
 }
 
-std::pair<int, int> QfnSession::routed_experts() const {
-    return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
-}
-
 // a window whose experts the host plans holds at most kVerifyHostMaxT rows (the host dispatch's tables)
 int QfnSession::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;

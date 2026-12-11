@@ -702,6 +702,8 @@ private:
     int quantum_width_ = 0;
     bool plan_clock(int64_t working_pages, double qsa_ms, bool changed, std::string& e);
     double expert_tail_ms(uint64_t bytes, bool more);
+    /// What slot b's verify window costs by physics (model/verify_cost.hpp); false when the slots draft nothing.
+    bool verify_cost_prior(int b, basalt::model::VerifyCostPrior& p);
     double decode_link_gbps() const { return link_gbps_ > 0.0 ? link_gbps_ : drive.d.bus_gbps; }
     double miss_ms_ = 0.0;
     double misses_per_window_ = 0.0;

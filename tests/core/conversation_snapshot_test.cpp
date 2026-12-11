@@ -292,6 +292,29 @@ void elastic_backing() {
 }
 }
 
+void packed_clock_snapshot() {
+    Fixture f(kKvInt8, 1);
+    auto& st = f.state;
+    auto& map = st.map;
+    st.clock_min_slots = 2;
+    map.slot_ref = nullptr;
+    std::string err;
+    ConversationKv snap;
+    check(!conversation_kv_save(snap, st, f.g, 65, true, err), "packed CLOCK requires owner storage");
+    f.alloc(map.slot_owner, st.n_slots * sizeof(int32_t));
+    f.fill(17);
+    check(conversation_kv_save(snap, st, f.g, 65, true, err), "save with reference bit packed into CLOCK owner");
+    f.fill(81);
+    const std::array<int32_t, 4> owners{0, 1, -1, -1};
+    cuda_check(cudaMemcpy(map.slot_owner, owners.data(), sizeof(owners), cudaMemcpyHostToDevice));
+    check(conversation_kv_restore(snap, st, f.g, 65, true, err), "restore packed CLOCK snapshot");
+    uint64_t fingerprint = 0;
+    check(conversation_kv_verify(snap, st, f.g, 65, true, fingerprint, err), "restored authoritative pools are byte-exact");
+    std::array<int32_t, 4> after{};
+    cuda_check(cudaMemcpy(after.data(), map.slot_owner, sizeof(after), cudaMemcpyDeviceToHost));
+    check(after == std::array<int32_t, 4>{-1, 1, -1, -1}, "restore evicts only its own CLOCK pages");
+}
+
 int main() {
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
@@ -401,5 +424,6 @@ int main() {
         full_session(5,0,experts);
         full_session(5,1,experts);
     }
+    packed_clock_snapshot();
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

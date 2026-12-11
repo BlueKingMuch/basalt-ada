@@ -114,8 +114,10 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
     }
     if (st.kv_mode == 1) {
         const auto& m = st.map;
+        // Elastic CLOCK stores the reference bit in the owner entry.
+        const bool ref_storage = st.clock_min_slots > 0 ? m.slot_owner != nullptr : m.slot_ref != nullptr;
         if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
-            !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
+            !m.slot_stamp || !ref_storage || !m.ctl || !m.miss_block || !m.miss_slot) {
             error = "conversation snapshot: invalid streaming map";
             return false;
         }

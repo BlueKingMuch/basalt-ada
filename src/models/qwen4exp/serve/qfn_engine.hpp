@@ -676,7 +676,9 @@ private:
     double prefill_copy_ms(int64_t rows, int64_t end);
     bool auto_short_read(int64_t pos, int64_t rows, bool tier2);
     int64_t prefill_read_cap(int64_t rows, int64_t pos, bool interleaved);
-    PrefillCost prefill_cost(bool history) const;
+    enum class PrefillRead { Cold, Cached, Interleaved };
+    PrefillCost prefill_cost(PrefillRead read) const;
+    void observe_prefill_read(const basalt::model::PrefillRequest& r, bool resident, int64_t chunks, double ms);
     double prefill_refill_ms(uint64_t bytes) const;
     double refill_ms_per_byte_ = 0.0;
     double loan_layout_ms_ = 0.0;
@@ -689,7 +691,7 @@ private:
     double prefill_sm_hz_ = 0.0;
     double prefill_vram_gbps_ = 0.0;
     double verify_read_ms_[2]{};
-    PrefillTiming prefill_timing_[2][2];  ///< expert residency, historical KV
+    PrefillTiming prefill_timing_[2][3];  ///< expert residency, prefill read type
     int64_t qsa_working_pages_ = 0;
     std::array<double, basalt::kernels::kMaxBatchSlots + 1> decode_step_ms_{};
     std::vector<int> quantum_fifo_;

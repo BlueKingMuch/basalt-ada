@@ -65,9 +65,8 @@ python3 tools/greedy_identity.py --slots bin/basalt --model PACK.basalt -- --exp
 ```
 
 A row's bits do not depend on its slot, its place in the window or the window's width, solo or batched. What can differ
-is the prompt read: a solo request reads a part of up to `--short-read` tokens through decode windows, a slot reads it
-batched, and the two are different computations ([prefill](qwen38-flash-next.md#prefill)). The check therefore runs
-with `--short-read 0`.
+is the prompt read. Decode windows and batched prefill use different computations ([prefill](qwen38-flash-next.md#prefill)).
+The check runs with `--short-read 0` to use batched prefill.
 
 ## Wikitext KLD
 

@@ -99,6 +99,14 @@ void prompt_windows() {
               "active batch uses tighter window_rows with between=true and no wasted lookahead");
     }
     {
+        const PromptGridSlice b = plan_prompt_grid(9723, 25000, true, true, 2304, 0, kInf, false);
+        check(b.end == 12027 && b.between && b.next_n == 0,
+              "an adaptive grid spends its full selected chunk from a cached prefix");
+        const PromptGridSlice rest = plan_prompt_grid(12027, 12207, true, true, 0, 0, kInf, false);
+        check(rest.end == 12207 && rest.grid == 0,
+              "a qualifying short read keeps its entire contiguous delta");
+    }
+    {
         // Models that read beside windows keep beside=true and window_rows without lookahead.
         const PromptGridSlice bs = plan_prompt_grid(0, 25000, true, true, 4096, 4096, 64);
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,

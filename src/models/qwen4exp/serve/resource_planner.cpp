@@ -30,7 +30,7 @@ bool QfnEngine::online_prefill() const {
     return o.prefill_auto_fit && basalt::core::exp_flag("b7b_legacy_prefill", 0) == 0;
 }
 
-PrefillCost QfnEngine::prefill_cost(bool history) const {
+PrefillCost QfnEngine::prefill_cost(PrefillRead read) const {
     const bool resident = every_expert_vram();
     const auto& layout = basalt::kernels::cpu::expert_layout();
     uint64_t all_bytes = 0;
@@ -49,9 +49,17 @@ PrefillCost QfnEngine::prefill_cost(bool history) const {
                                                   4.0 * g.n_embd);
     const double token_ms = work / (std::max(1.0, prefill_sm_hz_) * 64e-3);
     const double prior_ms = verify > 0.0 ? std::min(token_ms, verify) : token_ms;
-    const auto& local = prefill_timing_[!resident][history];
-    const auto& fallback = prefill_timing_[!resident][!history];
-    return (local.rows > 0.0 ? local : fallback).estimate({std::max(streamed_ms, cpu_ms), prior_ms});
+    const auto& local = prefill_timing_[!resident][(int) read];
+    const auto& cold = prefill_timing_[!resident][(int) PrefillRead::Cold];
+    return (local.rows > 0.0 ? local : cold).estimate({std::max(streamed_ms, cpu_ms), prior_ms});
+}
+
+void QfnEngine::observe_prefill_read(const basalt::model::PrefillRequest& r, bool resident, int64_t chunks, double ms) {
+    // A continuation that leaves more contiguous text spans the same routing and KV work as the
+    // other body chunks. Short cached tool results touch a different set of experts and fit separately.
+    const auto read = r.pos == 0 ? PrefillRead::Cold : r.text_remaining > r.n_tokens ? PrefillRead::Interleaved
+                                                                                    : PrefillRead::Cached;
+    prefill_timing_[!resident][(int) read].observe((double) r.n_tokens / chunks, ms / chunks);
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
@@ -65,14 +73,14 @@ double QfnEngine::verify_read_ms(bool tier2) const {
     const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
                                            decode_link_gbps()) : 0.0;
     const double routed_fraction = g.dense() ? 0.0 : (double) g.n_expert_used / g.n_expert;
-    const auto prior = prefill_cost(false);
+    const auto prior = prefill_cost(PrefillRead::Cold);
     const double routed = prior.fixed_ms * std::min(1.0, segment * routed_fraction);
     return std::max(prior.token_ms * segment, transfer_ms(weights, prefill_vram_gbps_)) + routed + gdn;
 }
 
 bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2) {
     prepare_prefill_rates();
-    auto cost = prefill_cost(pos != 0);
+    auto cost = prefill_cost(pos == 0 ? PrefillRead::Cold : PrefillRead::Cached);
     if (!pf_parts.empty() && pf_parts[0].first >= 0)
         cost.fixed_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
     return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost);

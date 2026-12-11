@@ -1864,9 +1864,11 @@ Flow SessionRequest::read_to(int64_t to) {
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
+            const bool gridded = (rt_.batch_on() || runtime_.admit_slot > 0) && idle();
+            const bool running = rt_.batch_running();
+            const int window_rows = gridded && running ? rt_.session().prefill_window_rows(at, text_end - at) : 0;
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end, (rt_.batch_on() || runtime_.admit_slot > 0) && idle(), rt_.batch_running(),
-                rt_.session().prefill_window_rows(at, text_end - at), rt_.session().prefill_alone_rows(),
+                at, text_end, gridded, running, window_rows, rt_.session().prefill_alone_rows(),
                 rt_.session().prefill_beside_rows(), rt_.session().prefill_window_absolute());
             const int grid = gs.grid;
             const int64_t end = gs.end;

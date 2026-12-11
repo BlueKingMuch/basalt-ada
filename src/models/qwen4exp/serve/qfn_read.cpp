@@ -124,7 +124,7 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
     if (basalt::core::exp_flag("b7b_legacy_prefill", 0) != 0) return std::min<int64_t>(cap, 1024);
     if (!online_prefill()) return cap;
     prepare_prefill_rates();
-    const auto cost = prefill_cost(pos != 0);
+    const auto cost = prefill_cost(pos == 0 ? PrefillRead::Cold : PrefillRead::Interleaved);
     const int active = std::clamp(slots_running_, 1, (int) decode_step_ms_.size() - 1);
     const double decode_ms = std::max(step_ms(active), verify_read_ms(false) / S);
     if (pf_parts.size() != 1 || pf_parts[0].first < 0)

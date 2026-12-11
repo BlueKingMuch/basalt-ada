@@ -41,7 +41,12 @@ takes an unowned one first; with every slot owned, the session's own least recen
 
 ### Prompts beside decoding slots
 
-A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
+Flash-Next and Qwen4 interleave prompt chunks with decode rounds on the serving thread. With `--prefill auto`,
+the engine sizes each chunk from measured setup and per-token costs, the decode cadence and available memory.
+A numeric `--prefill` sets the chunk limit. Prompt buffers can use free VRAM and reclaim unused elastic CLOCK
+capacity before borrowing ExpertCache slots.
+
+For models that run prefill concurrently with decode, a prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
 while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
 When the card has free memory for the read's buffers, the read keeps them outside the expert cache, which leaves the
 decoding slots' experts where they are, so it does not change their replies. On a card without that room the read

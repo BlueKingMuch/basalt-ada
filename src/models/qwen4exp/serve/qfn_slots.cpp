@@ -809,8 +809,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         const auto count = sp.stats().chunks - chunks;
         if (ok && count > 0 && !multi_gpu) {
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            prefill_timing_[!resident][r.pos > 0].observe((double) r.n_tokens / count,
-                                                         (wall - rd.loan_layout_ms - rd.refill_ms) / count);
+            observe_prefill_read(r, resident, count, wall - rd.loan_layout_ms - rd.refill_ms);
             basalt::log::info("basalt resource", "batched read pos=%lld rows=%d chunks=%lld ms=%.3f",
                               (long long) r.pos, r.n_tokens, (long long) count, wall);
         }

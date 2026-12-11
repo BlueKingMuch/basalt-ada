@@ -54,7 +54,7 @@ Sizes are on the card. The layout, and how to build a pack: [model file](../mode
   from RAM, or the cards run in `gpu-mode peer` or a layer split, it is 65,536 (16,384 for experts under 1.5 MiB), since every
   chunk streams the experts again. What the expert cache can lend a chunk can lower it. The CPU computes 0.6 of the prompt
   experts that stream (`--prefill-cpu-share`).
-- A fresh part of 64 tokens or fewer goes through decode windows (`--short-read`).
+- `--short-read auto` uses decode windows when they cost less than batched prefill. A numeric limit overrides the choice.
 - With `gpu-mode peer`, a long prompt is read as a pipeline over the cards ([GPUs](../configuration/gpus.md#peer-mode)).
 - Prompts beside decoding slots: [running](../running.md#prompts-beside-decoding-slots).
 

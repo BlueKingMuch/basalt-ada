@@ -4,6 +4,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_stream.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/kernels/gdn_window.hpp"
@@ -256,11 +257,34 @@ bool Verifier::warm_session(SessionState* s, std::string& err, bool fresh) {
     return ok;
 }
 
+bool Verifier::solo_wave_fits(int T, int64_t pos0) const {
+    if (T < 2 || ss_ == nullptr) return false;   // (one row is one wave either way)
+    int64_t pool = -1;
+    for (int64_t j = 0; j < ss_->qsa_alloc; ++j) {
+        const QsaState& st = ss_->qsa_states[ss_->qsa_ord0 + j];
+        if (st.kv_mode != 1 || st.clock_min_slots <= 0) continue;
+        const int64_t live = st.clock_arena != nullptr ? st.clock_arena->cells() : st.n_slots;
+        pool = pool < 0 ? live : std::min(pool, live);
+    }
+    if (pool <= 0) return false;
+    const basalt::kernels::QsaShapes sh = shapes_of(*g_);
+    const int64_t need = std::min<int64_t>((pos0 + T + sh.page_size - 1) / sh.page_size + 2,
+                                           T * basalt::kernels::kv_stream_row_pages(sh, cap_));
+    return need <= pool;
+}
+
 bool Verifier::warm_graphs(std::string& err) {
     refresh_ar();
     if (!capture_commit(err)) return false;
     for (int T = 1; T <= solo_max_t(); ++T)
         if (!capture(T, err)) return false;
+    // with streamed K/V the one-wave variants of the multi-row windows too, so a short context never captures mid-reply
+    if (solo_wave_fits(2, 0)) {
+        solo_one_wave_ = true;
+        for (int T = 2; T <= solo_max_t(); ++T)
+            if (!capture(T, err)) { solo_one_wave_ = false; return false; }
+        solo_one_wave_ = false;
+    }
     // the batch windows' graphs, one per row count, are captured by their first window (stage_batch), their room made
     // from the expert cache then, so a start holds none of them
     return true;

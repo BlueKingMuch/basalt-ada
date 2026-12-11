@@ -361,7 +361,8 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
-    const int sub_w = st.clock_min_slots > 0 ? 1 : n;
+    // (one wave when the live pool holds every page the window can select: Verifier::solo_wave_fits)
+    const int sub_w = st.clock_min_slots > 0 && !v_.solo_one_wave_ ? 1 : n;
     const QsaAttnPools pools = qsa_attn_pools(st);
     const bool rot_out = st.kv_rot || st.kv_hybrid;
     // staged chunks (or tensor-core verify_attn) and the gate in the merge; rotated caches (k8v5 / k8v4 / q4_0 / nvfp4)

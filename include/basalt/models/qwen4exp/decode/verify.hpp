@@ -766,6 +766,10 @@ private:
     bool ple_side_ = false;          // the window's graph computes them there (the host raises h_flag_[8] with the rows)
     cudaGraphExec_t exec_[basalt::kernels::kVerifyMaxT + 1] = {};
     cudaGraphExec_t exec_nr_[basalt::kernels::kVerifyMaxT + 1] = {};   // the doorbell variant of a stage that is all-resident otherwise
+    // the solo windows that attend streamed K/V in one wave (solo_one_wave_), each graph variant's
+    cudaGraphExec_t exec_1w_[basalt::kernels::kVerifyMaxT + 1] = {};
+    cudaGraphExec_t exec_nr_1w_[basalt::kernels::kVerifyMaxT + 1] = {};
+    bool solo_one_wave_ = false;   ///< this solo window's streamed rows resolve and attend in one wave (run_begin)
     cudaGraphExec_t commit_exec_ = nullptr;
     SessionState* home_ss_ = nullptr;
     struct SoloBound {
@@ -785,6 +789,17 @@ private:
         return {s.gdn_state, s.gdn_conv, s.qsa_states, s.ple.hist, s.gdn_bf16, true};
     }
     SoloBound exec_bound_[basalt::kernels::kVerifyMaxT + 1] = {}, exec_nr_bound_[basalt::kernels::kVerifyMaxT + 1] = {}, commit_bound_{};
+    SoloBound exec_1w_bound_[basalt::kernels::kVerifyMaxT + 1] = {}, exec_nr_1w_bound_[basalt::kernels::kVerifyMaxT + 1] = {};
+    /// The T-row solo window's graph and its binding, for the variant the window runs (doorbell, one wave).
+    cudaGraphExec_t& solo_exec(int T) {
+        return solo_one_wave_ ? (ar_off_ ? exec_nr_1w_[T] : exec_1w_[T]) : (ar_off_ ? exec_nr_[T] : exec_[T]);
+    }
+    SoloBound& solo_bound(int T) {
+        return solo_one_wave_ ? (ar_off_ ? exec_nr_1w_bound_[T] : exec_1w_bound_[T]) : (ar_off_ ? exec_nr_bound_[T] : exec_bound_[T]);
+    }
+    /// Whether a T-row solo window from pos0 attends its streamed K/V in one wave: every QSA layer's CLOCK pool, at its
+    /// live size, holds the pages its rows can select (its cells after the window, or the rows' selection width).
+    bool solo_wave_fits(int T, int64_t pos0) const;
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

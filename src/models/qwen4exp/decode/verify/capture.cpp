@@ -40,8 +40,8 @@ void Verifier::pick_ple_dev() {
 
 bool Verifier::capture(int T, std::string& err) {
     pick_ple_dev();
-    cudaGraphExec_t& exec_t = ar_off_ ? exec_nr_[T] : exec_[T];
-    SoloBound& bound_t = ar_off_ ? exec_nr_bound_[T] : exec_bound_[T];
+    cudaGraphExec_t& exec_t = solo_exec(T);
+    SoloBound& bound_t = solo_bound(T);
     const SoloBound want = bound_of(*ss_);
     if (exec_t != nullptr && bound_t == want) return true;
     const bool updated = exec_t != nullptr;

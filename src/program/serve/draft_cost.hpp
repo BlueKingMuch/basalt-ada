@@ -17,9 +17,10 @@
 // Both fits are non-negative least squares on relative errors, older windows fading, drawn toward the prior scaled to the
 // windows' measured level, each term of which is known to within a window's whole time: a cost axis the windows do not
 // vary (the slots and rows rising together, a context that stays short) keeps the prior's proportions instead of taking
-// whatever the other axes leave. A prefix's rows beyond the round's own are priced one standard error above the fit:
-// where the windows have not shown what a row costs, the round takes fewer of them, its rows then vary with its drafts'
-// chances, and the windows show it. Before any window, and under --reproducible, the prior alone prices the rows.
+// whatever the other axes leave. Rounds price a prefix's rows beyond their own one standard error above the fit and
+// below it in turn (never below the round without drafts): where the windows have not shown what a row costs, the rounds
+// run narrower and wider windows around the fit's choice, which shows it; once known, both price alike. Before any
+// window, and under --reproducible, the prior alone prices the rows.
 // The least-squares fit follows NInfer (Apache-2.0), src/models/common/speculative/cost_model.cpp.
 #pragma once
 
@@ -251,6 +252,8 @@ public:
     }
     const PriorFit<6>& window_fit() const { return win_; }
     const PriorFit<3>& rest_fit() const { return rest_; }
+    /// The side of the fit a round prices its extra rows on: above and below in turn once windows were measured, else 0.
+    int next_side() { return win_.windows() == 0 ? 0 : (++sides_ & 1) ? 1 : -1; }
     std::string describe() const {
         char b[600];
         std::snprintf(b, sizeof b,
@@ -271,6 +274,7 @@ private:
     int e_ = 0, k_ = 0;
     double lq_ = 0.0;
     bool chain_ = false, set_ = false;
+    int64_t sides_ = 0;
 };
 
 /// A slot's window before the round's rows are shared out.
@@ -291,9 +295,10 @@ struct RowPlan {
 /// The rows of every slot's window that give the round the most expected tokens a ms (each base row counts one token, a
 /// draft row the chance that it and the drafts before it are kept), within `cap` rows in all, `group_rows` rows and
 /// `group_segs` windows a group. With one group the round's total is a row count the model runs as it stands
-/// (`row_class(R) == R`); with more, groups split the rows evenly.
+/// (`row_class(R) == R`); with more, groups split the rows evenly. `side`: the rows beyond the round's own priced at the
+/// fit (0), a standard error above it (1) or below it (-1).
 inline RowPlan plan_rows(const DraftCost& cost, const std::vector<SlotOffer>& slots, int cap, int group_rows, int group_segs,
-                         const std::function<int(int)>& row_class) {
+                         const std::function<int(int)>& row_class, int side = 0) {
     RowPlan best;
     const int n = (int) slots.size();
     best.rows.resize((size_t) n);
@@ -320,6 +325,7 @@ inline RowPlan plan_rows(const DraftCost& cost, const std::vector<SlotOffer>& sl
     best.groups = g_lo;
     best.tokens = base;
     best.ms = cost.windows_ms(base_shape, g_lo) + rest0;
+    const double base_ms = best.ms;
     double best_rate = best.ms > 0.0 ? best.tokens / best.ms : 0.0;
     bool have = g_lo > 1 || !row_class || row_class(base) == base;
     std::vector<int> rows((size_t) n), order;
@@ -336,8 +342,12 @@ inline RowPlan plan_rows(const DraftCost& cost, const std::vector<SlotOffer>& sl
         const auto consider = [&](int prefix) {
             const bool fits = g > 1 || !row_class || row_class(r) == r;
             if (!fits || now <= 0.0) return;
-            // what the rows and windows beyond the round's own add, priced a standard error above the fit
-            const double ms = now + cost.windows_sd(base_shape, g_lo, {(double) n, (double) r, kv_seg, kv_row}, g);
+            // what the rows and windows beyond the round's own add, priced on the round's side of the fit
+            double ms = now;
+            if (side != 0) {
+                const double sd = cost.windows_sd(base_shape, g_lo, {(double) n, (double) r, kv_seg, kv_row}, g);
+                ms = side > 0 ? now + sd : std::max(base_ms, now - sd);
+            }
             const double rate = tok / ms;
             if (!have || rate > best_rate) {
                 have = true;

@@ -85,7 +85,7 @@ void closed_loop(DraftCost& dc, const Truth& t, int n, int rounds, int cap, int 
             o.most = most;
             o.joint = joint_of(0.5 + 0.35 * (double) (lcg() % 1000u) / 1000.0, most - 1);
         }
-        const RowPlan p = plan_rows(dc, s, cap, group, 64, {});
+        const RowPlan p = plan_rows(dc, s, cap, group, 64, {}, dc.next_side());
         int rows = 0;
         for (const int r : p.rows) rows += r;
         const double g = p.groups;
@@ -306,6 +306,29 @@ void long_context() {
     check(drafts_per_slot(d) >= drafts_per_slot(c), "long context, reads per segment: slots at 128K draft at least as deep as at 4K");
 }
 
+void floor_and_ceiling() {
+    // a lone slot whose first windows had no drafts (one row each): the rounds still learn what a draft row costs and draft
+    Truth t = resident_truth();
+    DraftCost dc;
+    dc.set_prior(resident_prior());
+    for (int w = 0; w < 8; ++w) dc.observe_window({1, 1, 0, 0}, t.window({1, 1, 0, 0}) * jitter());
+    closed_loop(dc, t, 1, 200, 256, 256, 8);
+    const auto solo = offers(1, 0.75, 8);
+    const RowPlan p = plan_rows(dc, solo, 256, 256, 64, {});
+    check(p.rows[0] >= 4 && true_rate(t, solo, p.rows, 1) >= 0.97 * best_uniform(t, solo, 8, 256, 256),
+          "floor: a lone slot timed only without drafts learns its drafts pay");
+    // 48 slots whose prior takes a row for free while each costs 0.2 ms: the rounds leave the row cap and find the cost
+    Truth dear = resident_truth();
+    dear.row = 0.20;
+    DraftCost dd;
+    dd.set_prior(resident_prior());
+    closed_loop(dd, dear, 48, 400, 256, 256, 8);
+    const auto many = offers(48, 0.69, 8);
+    const RowPlan q = plan_rows(dd, many, 256, 256, 64, {});
+    check(std::fabs(dd.window_fit().coef(2) - 0.20) < 0.04 && true_rate(dear, many, q.rows, 1) >= 0.97 * best_uniform(dear, many, 8, 256, 256),
+          "ceiling: rounds held at the row cap by a cheap prior learn a row's real cost");
+}
+
 void prior_only() {
     // --reproducible: no window timed, the prior alone prices the rows, the same every time
     DraftCost a, b;
@@ -432,6 +455,7 @@ int run_draft_cost_test() {
     offloaded_moe();
     dense_ridge();
     long_context();
+    floor_and_ceiling();
     prior_only();
     groups_and_classes();
     chain_drafter();

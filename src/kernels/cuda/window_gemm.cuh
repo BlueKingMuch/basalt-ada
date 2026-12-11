@@ -17,12 +17,16 @@
 #pragma once
 
 #include "basalt/kernels/narrow_bf16.cuh"
+#if BASALT_NARROW_SOFT
+#include "basalt/kernels/q8_1_finite.hpp"
+#endif
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/window_gemm.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 namespace basalt::kernels::wgemm::detail {
 
@@ -85,6 +89,35 @@ __device__ __forceinline__ void mma(float (&d)[4], unsigned a0, unsigned a1, uns
                  : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
+#if BASALT_NARROW_SOFT
+// Only normal f16 values and signed zero use f16 MMA. The two unsigned additions operate
+// independently on the magnitudes because neither 16-bit sum can carry into the next half.
+__device__ __forceinline__ unsigned outside_f16_normals(unsigned x) {
+    const unsigned m = x & 0x7fff7fffu;
+    const unsigned in = (m + 0x47804780u) ^ (m + 0x38803880u);  // sign bits for [0x3880, 0x4780)
+    return ~in & (m + 0x7fff7fffu);                            // signed zero is exact too
+}
+
+__device__ __forceinline__ unsigned bf16x2_to_f16x2(unsigned x) {
+    unsigned h;
+    asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(h) : "f"(__uint_as_float(x & 0xffff0000u)), "f"(__uint_as_float(x << 16)));
+    return h;
+}
+
+__device__ __forceinline__ void e2m1x8_f16x2_scaled(unsigned w, unsigned sc, unsigned (&h)[4]) {
+    e2m1x8_f16x2_soft(w, h);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) asm("mul.rn.f16x2 %0, %0, %1;" : "+r"(h[i]) : "r"(sc));
+}
+
+__device__ __forceinline__ void mma_f16(float (&d)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3,
+                                        unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+                 "{%0, %1, %2, %3};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+#endif
 // two int8 (the low 16 bits of x, the low byte the lower half) as bf16x2, exact
 __device__ __forceinline__ unsigned s8x2_bf16(unsigned x) {
     const float f0 = __int_as_float(0x4B000000 | ((x ^ 0x80u) & 0xffu)) - 8388736.0f;
@@ -219,6 +252,9 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
             for (int t = 0; t < NT; ++t) acc[mt][t][0] = acc[mt][t][1] = acc[mt][t][2] = acc[mt][t][3] = 0.0f;
 
         // the activations of chunk i + 1 load while chunk i computes (NT <= 2), per-chunk (NT == 4), or per-subchunk (NT == 8)
+#if BASALT_NARROW_SOFT
+        auto consume = [&](auto narrow) {
+#endif
         constexpr bool kAhead = NT <= 2;
         constexpr int kHoldB = NT <= 4 ? KB : 1;
         uint4 na[kHoldB][NT], nb[kHoldB][NT];
@@ -297,12 +333,27 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                         const uint8_t* ss = sm + RS * C::CB + b * RS * 4;
                         const unsigned s0 = ss[(r0l & 31) * C::kScalePiece + (r0l >> 5) * 4 + c];
                         const unsigned s1 = ss[(r1l & 31) * C::kScalePiece + (r1l >> 5) * 4 + c];
-                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         unsigned h0[8], h1[8];
+#if BASALT_NARROW_SOFT
+                        const unsigned sc0 = e4m3x2_f16x2(s0 | (s0 << 8)), sc1 = e4m3x2_f16x2(s1 | (s1 << 8));
+                        e2m1x8_f16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
+                        e2m1x8_f16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
+                        e2m1x8_f16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
+                        e2m1x8_f16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+                        if constexpr (!decltype(narrow)::value) {
+#pragma unroll
+                            for (int j = 0; j < 8; ++j) {
+                                h0[j] = f16x2_bf16x2(h0[j]);
+                                h1[j] = f16x2_bf16x2(h1[j]);
+                            }
+                        }
+#else
+                        const unsigned sc0 = e4m3x2_bf16x2(s0 | (s0 << 8)), sc1 = e4m3x2_bf16x2(s1 | (s1 << 8));
                         e2m1x8_bf16x2_scaled(w0.x, sc0, *reinterpret_cast<unsigned(*)[4]>(h0));
                         e2m1x8_bf16x2_scaled(w0.y, sc0, *reinterpret_cast<unsigned(*)[4]>(h0 + 4));
                         e2m1x8_bf16x2_scaled(w1.x, sc1, *reinterpret_cast<unsigned(*)[4]>(h1));
                         e2m1x8_bf16x2_scaled(w1.y, sc1, *reinterpret_cast<unsigned(*)[4]>(h1 + 4));
+#endif
 #pragma unroll
                         for (int s = 0; s < 4; ++s) {
                             a0[s] = h0[2 * s];
@@ -324,13 +375,42 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                     for (int t = 0; t < NT; ++t) {
                         const unsigned xw[8] = {xa[bi][t].x, xa[bi][t].y, xa[bi][t].z, xa[bi][t].w,
                                                 xb[bi][t].x, xb[bi][t].y, xb[bi][t].z, xb[bi][t].w};
+#if BASALT_NARROW_SOFT
+                        if constexpr (decltype(narrow)::value) {
 #pragma unroll
-                        for (int s = 0; s < 4; ++s) mma(acc[mt][t], a0[s], a1[s], a2[s], a3[s], xw[2 * s], xw[2 * s + 1]);
+                            for (int s = 0; s < 4; ++s) {
+                                mma_f16(acc[mt][t], a0[s], a1[s], a2[s], a3[s],
+                                        bf16x2_to_f16x2(xw[2 * s]), bf16x2_to_f16x2(xw[2 * s + 1]));
+                            }
+                        } else
+#endif
+                        {
+#pragma unroll
+                            for (int s = 0; s < 4; ++s)
+                                mma(acc[mt][t], a0[s], a1[s], a2[s], a3[s], xw[2 * s], xw[2 * s + 1]);
+                        }
                     }
                 }
             }
             __syncthreads();
         }
+#if BASALT_NARROW_SOFT
+        };
+        if constexpr (F == (int) Format::Nvfp4 && NT == 1) {
+            // A single row can use fp16 without rounding when every nonzero bf16 activation
+            // in the K slice is a normal half. Larger windows amortize the weight conversion.
+            if (T == 1) {
+                unsigned outside = 0;
+                for (int j = threadIdx.x; j < n * (CH / 8); j += kThreads) {
+                    const uint4 v = ld_nc16(a.act + (int64_t) c0 * a.K + k0 + j * 8);
+                    outside |= outside_f16_normals(v.x) | outside_f16_normals(v.y) |
+                               outside_f16_normals(v.z) | outside_f16_normals(v.w);
+                }
+                if (__syncthreads_and((outside & 0x80008000u) == 0)) consume(std::true_type{});
+                else consume(std::false_type{});
+            } else consume(std::false_type{});
+        } else consume(std::false_type{});
+#endif
         // (dependents were started at the top: see the trigger before the wait)
 
         // ---- the item's epilogue: its slice's sums to the workspace, the last slice of the tile adds them in order
@@ -410,7 +490,11 @@ __global__ void __launch_bounds__(Cfg<F, RS, NM, CH, ST>::kThreads * CS / MW, 1)
                             const int rl = (rw * MW + mt) * 16 + g + 8 * (j >> 1);
                             if (col >= T || row0 + rl >= rows) continue;
                             const float gv = acc[mt][t][j] * sg, uv = xchg[rl * kRows + col];
+#if BASALT_NARROW_SOFT
+                            const float hv = q8_1_fdiv_rn(gv, 1.0f + expf(-gv)) * uv;
+#else
                             const float hv = gv / (1.0f + expf(-gv)) * uv;
+#endif
                             const int64_t cg = c0 + col;
                             if (a.y[0]) a.y[0][cg * a.ld_y[0] + row0 + rl] = hv;
                             if (a.act_out) a.act_out[cg * rows + row0 + rl] = __bfloat16_as_ushort(__float2bfloat16_rn(hv));

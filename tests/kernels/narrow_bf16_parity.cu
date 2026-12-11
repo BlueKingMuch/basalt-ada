@@ -42,11 +42,18 @@ __global__ void e2m1(unsigned* got, unsigned* alt) {
     bk::e2m1x8_bf16x2_scaled(e2m1_word(i), sc, h);
     bk::e2m1x8_bf16x2_via_f16(e2m1_word(i), t);
     for (int k = 0; k < 4; ++k) {
-        unsigned d;
-        asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(t[k]), "r"(bk::e4m3x2_bf16x2_via_f16(s | (s << 8))));
+        const unsigned d = bk::bf16x2_mul_exact(t[k], bk::e4m3x2_bf16x2_via_f16(s | (s << 8)));
         got[4 * i + k] = h[k];
         alt[4 * i + k] = d;
     }
+}
+
+// Every 16-bit code pair occurs in both halves, with the upper half inverted to expose byte-order mistakes.
+__global__ void e2m1_f16(unsigned* got) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned h[4];
+    bk::e2m1x8_f16x2_soft(i | (~i << 16), h);
+    for (int k = 0; k < 4; ++k) got[4 * i + k] = h[k];
 }
 
 float e4m3f(unsigned b) {
@@ -112,8 +119,18 @@ int main() {
                 check("e2m1x8 scaled", i, half, g[4 * i + k], a[4 * i + k], e2m1f(w >> (8 * k + 4 * half)) * sc);
     }
 
-    std::printf("%s (%s): %d failures\n", fails ? "FAIL" : "OK",
-                BASALT_CVT_BF16X2_NARROW ? "the direct cvt against the f16 route" : "the f16 route on both sides",
-                fails);
+    e2m1_f16<<<kN / 256, 256>>>(got);
+    if (cudaMemcpy(g.data(), got, 4 * kN * sizeof(unsigned), cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
+    for (unsigned i = 0; i < kN; ++i) {
+        const unsigned w = i | (~i << 16);
+        for (int j = 0; j < 8; ++j) {
+            const unsigned v = (g[4 * i + j / 2] >> (16 * (j & 1))) & 0xffffu;
+            const unsigned expected = __half_as_ushort(__float2half_rn(e2m1f(w >> (4 * j))));
+            if (v != expected && fails++ < 8) std::printf("FAIL f16 codes %04x nibble %d: %04x vs %04x\n", i, j, v, expected);
+        }
+    }
+    cudaFree(got);
+    cudaFree(alt);
+    std::printf("%s: %d failures\n", fails ? "FAIL" : "OK", fails);
     return fails ? 1 : 0;
 }

@@ -1601,14 +1601,14 @@ struct Experts {
     std::vector<uint8_t> blobs;
     std::vector<std::vector<float>> wg, wu, wd;
     std::vector<float> tail;   // [n][4]
-    void make(int type, int n, int F) {
+    void make(int type, int n, int F, size_t read_past = 0) {
         const auto* tr = ggml_get_type_traits((ggml_type) type);
         L = bk::native_expert_layout(type, type, E, F);
         L.gate_softcap = 4.f;
         L.up_softcap = 25.f;
         const size_t unit = type == 40 ? 144 : 272;
         stride = (L.bytes + unit - 1) / unit * unit;
-        blobs.assign((size_t) n * stride, 0);
+        blobs.assign((size_t) n * stride + read_past, 0);
         wg.resize(n);
         wu.resize(n);
         wd.resize(n);
@@ -1645,7 +1645,9 @@ struct Experts {
 void test_experts(int type) {
     const int NE = 128, K = 8, F = 1152, R = 256, P = R * K;
     Experts ex;
-    ex.make(type, NE, F);
+    // The last MMQ down tile may read beyond the final expert, as in the resident model buffer.
+    const size_t past = std::max<size_t>(16, std::max(mmq::read_past_bytes(type, E), mmq::read_past_bytes(type, F)));
+    ex.make(type, NE, F, past);
     std::vector<int32_t> ids((size_t) P);
     std::vector<int> perm(NE);
     std::iota(perm.begin(), perm.end(), 0);
@@ -2054,13 +2056,11 @@ void test_experts(int type) {
     {   // Experts read where they lie (mmq::Product::w_table, SwigluForm::tail_table), as the elastic spill's card copies are:
         // every third expert and the last one as copies in another buffer, in another order, each with zeroed bytes behind
         // it; their own places in the blobs hold 0xFF (NaN scales, were they read) behind a zeroed head. The same bits.
-        const size_t past = std::max<size_t>(16, std::max(mmq::read_past_bytes(type, E), mmq::read_past_bytes(type, F)));
         const size_t room = (ex.stride + past + 255) / 256 * 256;
         std::vector<int> moved;
         for (int e = NE - 1; e >= 0; --e)
             if (e % 3 == 1 || e == NE - 1) moved.push_back(e);
         std::vector<uint8_t> left(ex.blobs), away(moved.size() * room, 0);
-        left.resize(ex.blobs.size() + past, 0);   // the last expert's own guard
         for (size_t i = 0; i < moved.size(); ++i) {
             const size_t at = (size_t) moved[i] * ex.stride;
             std::memcpy(&away[i * room], &ex.blobs[at], ex.stride);

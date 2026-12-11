@@ -240,6 +240,43 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
     }
 }
 
+#if BASALT_NARROW_SOFT
+// Compact plans usually have at most TT entries in each group. All threads check that
+// while coalescing the starts into the first pipeline stage, still unused here.
+template<int TT, int NT>
+__device__ __forceinline__ void find_tile_ada(const Plan& P, int tile, int* s_t, int* starts) {
+    const int ng = *P.n_groups, tid = threadIdx.x;
+    bool single = true;
+    for (int gi = tid; gi < ng; gi += NT) {
+        const int e0 = P.start[gi], end = P.start[gi + 1];
+        starts[gi] = e0;
+        if (gi + 1 == ng) starts[ng] = end;
+        single &= end > e0 && end - e0 <= TT;
+    }
+    const bool direct = __syncthreads_and(single);
+    if (tid != 0) return;
+    s_t[0] = -1;
+    if (direct) {
+        if (tile >= ng) return;
+        s_t[0] = tile;
+        s_t[1] = starts[tile];
+        s_t[2] = starts[tile + 1] - starts[tile];
+        return;
+    }
+    for (int gi = 0; gi < ng; ++gi) {
+        const int e0 = starts[gi], count = starts[gi + 1] - e0;
+        const int tiles = (count + TT - 1) / TT;
+        if (tile < tiles) {
+            s_t[0] = gi;
+            s_t[1] = e0 + tile * TT;
+            s_t[2] = min(TT, count - tile * TT);
+            return;
+        }
+        tile -= tiles;
+    }
+}
+#endif
+
 /// The work of one item: the staged chunks' products, kept in acc. GU: smem rows [0, ROWS / 2) are gate rows i0.., the
 /// rest the same up rows; the thread's A rows g and g + 8 are gate and up row i0 + 8 w + g. Down: smem row r is output
 /// channel n0 + r; A rows g and g + 8 are channels n0 + 16 w + 2 g and the next.
@@ -357,7 +394,12 @@ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertL
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
     pdl_wait();   // the plan
     pdl_launch_dependents();
+#if BASALT_NARROW_SOFT
+    static_assert(C::SLOT >= (kMaxGroups + 1) * sizeof(int), "first stage holds group starts");
+    find_tile_ada<C::TT, C::NT>(P, tile, s_t, reinterpret_cast<int*>(smem));
+#else
     if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);
+#endif
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -434,7 +476,12 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     const int tid = threadIdx.x;
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
-    if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);   // the plan came before gate/up
+#if BASALT_NARROW_SOFT
+    static_assert(C::SLOT >= (kMaxGroups + 1) * sizeof(int), "first stage holds group starts");
+    find_tile_ada<C::TT, C::NT>(P, tile, s_t, reinterpret_cast<int*>(smem));
+#else
+    if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);
+#endif
     __syncthreads();
     const int gi = s_t[0];
     if (gi < 0) return;
@@ -485,6 +532,19 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     static_assert(C::TT <= 32, "an item's entries fit a warp");
     __threadfence();
     __syncthreads();
+#if BASALT_NARROW_SOFT
+    // Reuse the activation row indices after their last load. A segment's head counts
+    // consecutive entries in shared memory without a lane-dependent warp collective.
+    if (tid < n) s_arow[tid] = f.seg(P.tok[e0 + tid]);
+    if (tid == 0) s_nfin = 0;
+    __syncthreads();
+    if (tid < n) {
+        const int sg = s_arow[tid];
+        if (tid == 0 || sg != s_arow[tid - 1]) {
+            int end = tid + 1;
+            while (end < n && s_arow[end] == sg) ++end;
+            const int m = end - tid;
+#else
     if ((threadIdx.x >> 5) == 0) {
         const int lane = tid;
         const int sg = lane < n ? f.seg(P.tok[e0 + lane]) : -1;
@@ -496,6 +556,7 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
         if (head) {
             const unsigned later = heads & ~((2u << lane) - 1u);
             const int m = (later ? __ffs((int) later) - 1 : n) - lane;
+#endif
             const int tgt = f.target(sg);
             for (int cb = n0 / kTicketCh; cb < (n0 + C::ROWS) / kTicketCh; ++cb) {
                 const int old = atomicAdd(&f.tickets[sg * ncb + cb], m);
@@ -505,10 +566,16 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
                 }
             }
         }
+#if !BASALT_NARROW_SOFT
         ptx_syncwarp();
         if (lane == 0 && s_nfin) __threadfence();
+#endif
     }
     __syncthreads();
+#if BASALT_NARROW_SOFT
+    if (tid == 0 && s_nfin) __threadfence();
+    __syncthreads();
+#endif
     const int nf = s_nfin;
     if (nf) run_finishes(f, s_fin, nf, tid, C::NT);
 #else

@@ -531,14 +531,40 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
 }
 
 constexpr int kFastMoeRows = 32;
-constexpr int kFastMoeCols = 16;
-constexpr int kFastMoeCTiles = kFastMoeCols / 8;
-constexpr int kFastGuWords = 72 * 9;            // 648 words per 2304-dim q8_1 entry
-constexpr int kFastGuStride = kFastGuWords + 1; // 649 words (odd -> bank-conflict-free B loads)
-constexpr int kFastDnWords = 36 * 9;            // 324 words per 1152-dim q8_1 entry
-constexpr int kFastDnStride = kFastDnWords + 1; // 325 words (odd -> bank-conflict-free B loads)
+// A short decode group uses one eight-column tile. Its aligned q8_1 rows enter SMEM in 16-byte copies.
+// GU's 648-word rows need four words of padding to spread the eight column starts across the banks.
+// The 16-column stage uses the original odd stride.
+template<int COLS, int WORDS>
+constexpr int kGroupedQ8Stride = COLS == 8 ? (WORDS / 8) * 8 + 4 : WORDS + 1;
+
+template<int WORDS>
+__device__ __forceinline__ void grouped_load_q8_async(uint32_t* dst, const block_q8_1* x, const int32_t* tok, int e, int ne, int tid) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int stride = kGroupedQ8Stride<8, WORDS>;
+    for (int idx = tid; idx < ne * (WORDS / 4); idx += 256) {
+        const int c = idx / (WORDS / 4), p = idx - c * (WORDS / 4);
+        const int row = tok[e + c];
+        const auto* src = reinterpret_cast<const uint4*>(x + (size_t) row * (WORDS / 9)) + p;
+        const uint32_t addr = (uint32_t) __cvta_generic_to_shared(dst + c * stride + 4 * p);
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"(addr), "l"(src) : "memory");
+    }
+    asm volatile("cp.async.commit_group;\n cp.async.wait_group 0;" ::: "memory");
+#endif
+}
+
+// Keep the narrow tile's partial sums in registers without exposing every K step at once.
+template<int COLS, int STEPS, class Step>
+__device__ __forceinline__ void grouped_k_steps(Step step) {
+    if constexpr (COLS == 8) {
+#pragma unroll 1
+        for (int m = 0; m < STEPS; ++m) step(m);
+    } else {
+        for (int m = 0; m < STEPS; ++m) step(m);
+    }
+}
 
 // Ada / Ampere (sm_80..sm_89) grouped NVFP4 stage kernels: int8 s8 MMA without WGMMA/Hopper smem requirements.
+template<int COLS>
 __device__ __forceinline__ void native_gu_nvfp4_mma_stage(dim3 block_idx, dim3 grid_dim, int tid,
                                                           const unsigned long long* __restrict__ grp_ptr,
                                                           const int32_t* __restrict__ grp_start,
@@ -552,7 +578,8 @@ __device__ __forceinline__ void native_gu_nvfp4_mma_stage(dim3 block_idx, dim3 g
     const int ng = *n_groups;
     if (ng <= (int) grid_dim.y) pdl_launch_dependents();
     if ((int) block_idx.y >= ng) return;
-    __shared__ __align__(16) uint32_t s_x[kFastMoeCols * kFastGuStride];
+    constexpr int kFastGuWords = 72 * 9, kFastGuStride = kGroupedQ8Stride<COLS, kFastGuWords>;
+    __shared__ __align__(16) uint32_t s_x[COLS * kFastGuStride];
     float* s_part = reinterpret_cast<float*>(s_x);
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r_sub_off = tid >> 3, t_sub = tid & 7;
@@ -571,31 +598,35 @@ __device__ __forceinline__ void native_gu_nvfp4_mma_stage(dim3 block_idx, dim3 g
         const uint8_t* wrb0 = wra0 + 8 * L.gu_row;
         const uint8_t* wra1 = wra0 + 16 * L.gu_row;
         const uint8_t* wrb1 = wra0 + 24 * L.gu_row;
-        for (int e = e0; e < e1; e += kFastMoeCols) {
-            const int ne = min(kFastMoeCols, e1 - e);
+        for (int e = e0; e < e1; e += COLS) {
+            const int ne = min(COLS, e1 - e);
             if (ne <= 2) {
                 const uint8_t* wr_sub = blob + sub_off;
                 if (ne == 1) {
                     const int off1[1] = { ent_tok[e] * 72 };
                     float s1[1];
-                    row_dot_sub8<40, 1, true, 144>(wr_sub, xq, off1, 1, 144, t_sub, s1);
+                    row_dot_sub8<40, 1, true, COLS == 8 ? -1 : 144>(wr_sub, xq, off1, 1, 144, t_sub, s1);
                     if (t_sub == 0) dst[(size_t) e * L.n_ff + r0 + r_sub_off] = __fmul_rn(s1[0], sc);
                 } else {
                     const int off2[2] = { ent_tok[e] * 72, ent_tok[e + 1] * 72 };
                     float s2[2];
-                    row_dot_sub8<40, 2, true, 144>(wr_sub, xq, off2, 2, 144, t_sub, s2);
+                    row_dot_sub8<40, 2, true, COLS == 8 ? -1 : 144>(wr_sub, xq, off2, 2, 144, t_sub, s2);
                     if (t_sub < 2) dst[(size_t) (e + t_sub) * L.n_ff + r0 + r_sub_off] = __fmul_rn(t_sub == 0 ? s2[0] : s2[1], sc);
                 }
                 continue;
             }
             __syncthreads();
-            for (int idx = tid; idx < ne * kFastGuWords; idx += 256) {
-                const int c = idx / kFastGuWords, rem = idx - c * kFastGuWords;
-                s_x[c * kFastGuStride + rem] = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * 72)[rem];
+            if constexpr (COLS == 8) {
+                grouped_load_q8_async<kFastGuWords>(s_x, xq, ent_tok, e, ne, tid);
+            } else {
+                for (int idx = tid; idx < ne * kFastGuWords; idx += 256) {
+                    const int c = idx / kFastGuWords, rem = idx - c * kFastGuWords;
+                    s_x[c * kFastGuStride + rem] = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * 72)[rem];
+                }
             }
             __syncthreads();
-            float acc[2][kFastMoeCTiles][4][4] = {};
-            for (int m = 0; m < 5; ++m) {
+            float acc[2][(COLS / 8)][4][4] = {};
+            grouped_k_steps<COLS, 5>([&](int m) {
 #pragma unroll
                 for (int s = 0; s < 4; ++s) {
                     if (m == 4 && s >= 2) break;
@@ -612,7 +643,7 @@ __device__ __forceinline__ void native_gu_nvfp4_mma_stage(dim3 block_idx, dim3 g
                     const int yb = k >> 1;
                     const int a_off = 1 + 4 * (iqs & 1) + t;
 #pragma unroll
-                    for (int ct = 0; ct < kFastMoeCTiles; ++ct) {
+                    for (int ct = 0; ct < (COLS / 8); ++ct) {
                         if (8 * ct >= ne) break;
                         const int cg = 8 * ct + g, c0 = 8 * ct + 2 * t, c1 = c0 + 1;
                         const uint32_t b0 = cg < ne ? s_x[cg * kFastGuStride + 9 * yb + a_off] : 0u;
@@ -631,12 +662,12 @@ __device__ __forceinline__ void native_gu_nvfp4_mma_stage(dim3 block_idx, dim3 g
                         acc[1][ct][s][3] += d8_1 * d4b1 * (float) si1[3];
                     }
                 }
-            }
+            });
             __syncthreads();
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-                for (int ct = 0; ct < kFastMoeCTiles; ++ct) {
+                for (int ct = 0; ct < (COLS / 8); ++ct) {
                     if (8 * ct >= ne) break;
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {
@@ -668,7 +699,7 @@ __device__ __forceinline__ void native_gu_nvfp4_mma_stage(dim3 block_idx, dim3 g
 #endif
 }
 
-template<bool DEP = false>
+template<bool DEP>
 __device__ __forceinline__ void native_down_nvfp4_mma_stage(dim3 block_idx, dim3 grid_dim, int tid,
                                                             const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
@@ -684,7 +715,8 @@ __device__ __forceinline__ void native_down_nvfp4_mma_stage(dim3 block_idx, dim3
     }
     const int ng = *n_groups;
     if ((int) block_idx.y >= ng) return;
-    __shared__ __align__(16) uint32_t s_x[kFastMoeCols * kFastDnStride];
+    constexpr int COLS = 16, kFastDnWords = 36 * 9, kFastDnStride = kFastDnWords + 1;
+    __shared__ __align__(16) uint32_t s_x[COLS * kFastDnStride];
     float* s_part = reinterpret_cast<float*>(s_x);
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int r_sub_off = tid >> 3, t_sub = tid & 7;
@@ -699,8 +731,8 @@ __device__ __forceinline__ void native_down_nvfp4_mma_stage(dim3 block_idx, dim3
         const uint8_t* wrb0 = wra0 + 8 * L.d_row;
         const uint8_t* wra1 = wra0 + 16 * L.d_row;
         const uint8_t* wrb1 = wra0 + 24 * L.d_row;
-        for (int e = e0; e < e1; e += kFastMoeCols) {
-            const int ne = min(kFastMoeCols, e1 - e);
+        for (int e = e0; e < e1; e += COLS) {
+            const int ne = min(COLS, e1 - e);
             if (ne <= 2) {
                 const uint8_t* wr_sub = blob + sub_off;
                 if (ne == 1) {
@@ -722,8 +754,8 @@ __device__ __forceinline__ void native_down_nvfp4_mma_stage(dim3 block_idx, dim3
                 s_x[c * kFastDnStride + rem] = reinterpret_cast<const uint32_t*>(hq + (size_t) (e + c) * 36)[rem];
             }
             __syncthreads();
-            float acc[2][kFastMoeCTiles][4][4] = {};
-            for (int m = 0; m < 3; ++m) {
+            float acc[2][(COLS / 8)][4][4] = {};
+            grouped_k_steps<COLS, 3>([&](int m) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (m == 2 && i > 0) break;
@@ -740,7 +772,7 @@ __device__ __forceinline__ void native_down_nvfp4_mma_stage(dim3 block_idx, dim3
                     const int yb = k >> 1;
                     const int a_off = 1 + 4 * (iqs & 1) + t;
 #pragma unroll
-                    for (int ct = 0; ct < kFastMoeCTiles; ++ct) {
+                    for (int ct = 0; ct < (COLS / 8); ++ct) {
                         if (8 * ct >= ne) break;
                         const int cg = 8 * ct + g, c0 = 8 * ct + 2 * t, c1 = c0 + 1;
                         const uint32_t b0 = cg < ne ? s_x[cg * kFastDnStride + 9 * yb + a_off] : 0u;
@@ -759,12 +791,12 @@ __device__ __forceinline__ void native_down_nvfp4_mma_stage(dim3 block_idx, dim3
                         acc[1][ct][i][3] += d8_1 * d4b1 * (float) si1[3];
                     }
                 }
-            }
+            });
             __syncthreads();
 #pragma unroll
             for (int mt = 0; mt < 2; ++mt) {
 #pragma unroll
-                for (int ct = 0; ct < kFastMoeCTiles; ++ct) {
+                for (int ct = 0; ct < (COLS / 8); ++ct) {
                     if (8 * ct >= ne) break;
 #pragma unroll
                     for (int q = 0; q < 4; ++q) {

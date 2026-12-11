@@ -17,7 +17,7 @@
 #endif
 
 // Ada (sm_89) converts E4M3 in hardware only to f16x2 and has no E2M1 conversion (sm_100a / sm_120a) and no bf16 mul
-// (sm_90): there the E2M1 codes are placed as f16 bits and scaled by 2^14, and a bf16 product is an fma with -0. Both
+// (sm_90): there the E2M1 codes index their exact f16 bits, and a bf16 product is an fma with -0. Both
 // give the bits of the instructions they replace.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 1000
 #define BASALT_NARROW_SOFT 1
@@ -43,24 +43,29 @@ __device__ __forceinline__ unsigned f16x2_bf16x2(unsigned f) {
     return h;
 }
 
-/// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
-__device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
-    unsigned f;
-    const unsigned short v = (unsigned short) x;
-    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(f) : "h"(v));
-    return f16x2_bf16x2(f);
+/// Two E4M3 bytes (low byte first) converted exactly to f16.
+__device__ __forceinline__ unsigned e4m3x2_f16x2(unsigned x) {
+    unsigned d;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(d) : "h"((unsigned short) x));
+    return d;
 }
 
-/// the four bytes of w, each two E2M1 codes (the low nibble the lower half), as f16x2 without a conversion instruction: a
-/// code's magnitude bits at f16 bits 11..9 and its sign at bit 15 are its value times 2^-14 (0.5 a subnormal), and the
-/// product with 2^14 is exact; the bits of cvt.rn.f16x2.e2m1x2, -0 included
+/// two E4M3 bytes (the low 16 bits of x, the low byte the lower half) as bf16x2 through f16x2
+__device__ __forceinline__ unsigned e4m3x2_bf16x2_via_f16(unsigned x) {
+    return f16x2_bf16x2(e4m3x2_f16x2(x));
+}
+
+/// The high bytes of the eight f16 magnitudes of E2M1. Their low bytes are all zero.
 __device__ __forceinline__ void e2m1x8_f16x2_soft(unsigned w, unsigned (&f)[4]) {
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const unsigned b = w >> (8 * i);
-        const unsigned p = ((b & 0x7u) << 9) | ((b & 0x8u) << 12) | ((b & 0x70u) << 21) | ((b & 0x80u) << 24);
-        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(f[i]) : "r"(p), "r"(0x74007400u));
-    }
+    const unsigned low = 0x3e3c3800u, high = 0x46444240u;
+    const unsigned signs_lo = __byte_perm(w << 4, w, 0x5140);
+    const unsigned signs_hi = __byte_perm(w << 4, w, 0x7362);
+    const unsigned lo = __byte_perm(low, high, w & 0x7777) | (signs_lo & 0x80808080u);
+    const unsigned hi = __byte_perm(low, high, (w >> 16) & 0x7777) | (signs_hi & 0x80808080u);
+    f[0] = __byte_perm(0, lo, 0x5040);
+    f[1] = __byte_perm(0, lo, 0x7060);
+    f[2] = __byte_perm(0, hi, 0x5040);
+    f[3] = __byte_perm(0, hi, 0x7060);
 }
 
 /// bf16x2 a * b (exact products only: the codes times their scales)
@@ -78,7 +83,13 @@ __device__ __forceinline__ unsigned bf16x2_mul_exact(unsigned a, unsigned b) {
 __device__ __forceinline__ void e2m1x8_bf16x2_via_f16(unsigned w, unsigned (&h)[4]) {
     unsigned f[4];
 #if BASALT_NARROW_SOFT
-    e2m1x8_f16x2_soft(w, f);
+    // The bf16 compatibility route expands each magnitude through a scaled half.
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const unsigned b = w >> (8 * i);
+        const unsigned p = ((b & 0x7u) << 9) | ((b & 0x8u) << 12) | ((b & 0x70u) << 21) | ((b & 0x80u) << 24);
+        asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(f[i]) : "r"(p), "r"(0x74007400u));
+    }
 #else
     asm("{\n"
         ".reg .b8 b0, b1, b2, b3;\n"

@@ -12,6 +12,7 @@
 // its own (attn_q4_mma_kernel, below; k8v4 on a card with clusters keeps the split kernel), merged by a combine kernel
 // that also turns the values back out of their rotation.
 #include "basalt/kernels/kv_fp4.cuh"
+#include "basalt/kernels/ptx_shfl.cuh"
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/log.hpp"
@@ -66,14 +67,22 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string("inkling2 ") + what + ": " + cudaGetErrorString(e));
 }
 
+template <bool FullWarp = false>
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) {
+        if constexpr (FullWarp) v += ptx_shfl_xor_sync(0xffffffffu, v, m);
+        else v += __shfl_xor_sync(0xffffffffu, v, m);
+    }
     return v;
 }
+template <bool FullWarp = false>
 __device__ __forceinline__ float warp_max(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    for (int m = 16; m; m >>= 1) {
+        if constexpr (FullWarp) v = fmaxf(v, ptx_shfl_xor_sync(0xffffffffu, v, m));
+        else v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    }
     return v;
 }
 
@@ -518,7 +527,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
     bk::pdl_wait();
     bk::pdl_launch_dependents();
 
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int tid = threadIdx.x, warp = ptx_uniform_i32(tid >> 5), lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int kvh = blockIdx.y, s = blockIdx.z;
     const bk::WindowSegs& at = seg_table(a.seg);
     const bool segmented = at.n > 0;
@@ -550,6 +559,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
             lo_min = min(lo_min, rlo[i]);
         }
     }
+    p_max = ptx_uniform_i32(p_max);
+    lo_min = ptx_uniform_i32(lo_min);
     if (p_max < 0) return;
 
     const int n_chunks = (p_max + 1 + CHUNK - 1) / CHUNK;
@@ -586,6 +597,35 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
 #pragma unroll
         for (int n = 0; n < NT; ++n) acc[t][n][0] = acc[t][n][1] = acc[t][n][2] = acc[t][n][3] = 0.0f;
 
+    const auto finish_chunk = [&](int last) {
+        if (last) {
+#pragma unroll
+            for (int t = 0; t < MT; ++t) {
+#pragma unroll
+                for (int hr = 0; hr < 2; ++hr) {
+                    const int i = t * 16 + g + 8 * hr, m = m0 + i;
+                    if (m >= M) continue;
+                    const int r = row0 + m / kGroup, h = m % kGroup;
+                    const size_t slot = ((size_t) r * kHeads + (size_t) kvh * kGroup + h) * z_stride + s;
+                    if (warp == 0 && c == 0) {
+                        part_ml[slot * 2] = rm[i] == -INFINITY ? -INFINITY : rm[i] * kLn2;
+                        part_ml[slot * 2 + 1] = rl[i];
+                    }
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) {
+                        const int d = warp * (HD / 4) + n * 8 + 2 * c;
+                        const float v0 = rm[i] == -INFINITY ? 0.0f : acc[t][n][2 * hr] + 0.0f;
+                        const float v1 = rm[i] == -INFINITY ? 0.0f : acc[t][n][2 * hr + 1] + 0.0f;
+                        part_acc[slot * HD + d] = v0;
+                        part_acc[slot * HD + d + 1] = v1;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+        // Every thread has the same final chunk. Exit together after the stores and the tile-reuse barrier.
+        asm volatile("{ .reg .pred p; setp.ne.u32 p, %0, 0; @p exit; }" :: "r"(last) : "memory");
+    };
     if constexpr (KH == 64) {
         uint4 pk[NI], pv[NI];
         uint2 ksc[NI], vsc[NI];
@@ -631,8 +671,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                 const int cell = idx / (HD / kElems), d0 = (idx - cell * (HD / kElems)) * kElems;
                 if constexpr (NVFP4) {
                     const int q = idx & 3, base_lane = lane & ~3;
-                    const uint32_t sx = __shfl_sync(0xffffffffu, sc_raw[j].x, base_lane);
-                    const uint32_t sy = __shfl_sync(0xffffffffu, sc_raw[j].y, base_lane);
+                    const uint32_t sx = ptx_shfl_sync(0xffffffffu, sc_raw[j].x, base_lane);
+                    const uint32_t sy = ptx_shfl_sync(0xffffffffu, sc_raw[j].y, base_lane);
                     const uint32_t sc2 = ((q & 2) ? sy : sx) >> (16 * (q & 1));
                     uint4 w0 = make_uint4(0, 0, 0, 0), w1 = make_uint4(0, 0, 0, 0);
                     uint4 w2 = make_uint4(0, 0, 0, 0), w3 = make_uint4(0, 0, 0, 0);
@@ -666,7 +706,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
         fetch(first_chunk * CHUNK);
         __syncthreads();
 
-        for (int chunk = first_chunk; chunk < n_chunks; chunk += z) {
+        for (int chunk = first_chunk;; chunk += z) {
             const int c0 = chunk * CHUNK;
             commit_buf(pk, ksc);
             __syncthreads();
@@ -693,7 +733,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
             commit_buf(pv, vsc);
             if (chunk + z < n_chunks) fetch((chunk + z) * CHUNK);
 
-            for (int i = warp; i < BM; i += 4) {
+            for (int row = 0; row < BM / 4; ++row) {
+                const int i = warp + 4 * row;
                 const int p = rpos[i], lo = rlo[i];
                 const bool maybe_rel = p >= 0 && (p - c0) < (kExtent + CHUNK);
                 float pv_row[CHUNK / 32], mx = -INFINITY;
@@ -717,8 +758,10 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     pv_row[u] = val;
                     mx = fmaxf(mx, val);
                 }
-                mx = warp_max(mx);
+                mx = warp_max<true>(mx);
                 const float mold = rm[i], mnew = fmaxf(mold, mx);
+                // All lanes finish reading the scores and old maximum before overwriting either.
+                ptx_syncwarp();
                 float l = 0.0f;
 #pragma unroll
                 for (int u = 0; u < CHUNK / 32; ++u) {
@@ -726,7 +769,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     sp[i].p[lane + 32 * u] = __float2half_rn(pr);
                     l += pr;
                 }
-                l = warp_sum(l);
+                l = warp_sum<true>(l);
                 if (lane == 0) {
                     const float alpha = mx == -INFINITY ? 1.0f : (mold == -INFINITY ? 0.0f : exp2f(mold - mnew));
                     ra[i] = alpha;
@@ -762,7 +805,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     for (int n = 0; n < NT; ++n) mma16816(acc[t][n], a0, a1, a2, a3, b0[n], b1[n]);
                 }
             }
-            __syncthreads();
+            finish_chunk(chunk + z >= n_chunks);
         }
     } else {
         uint4 pbuf[NI];
@@ -840,7 +883,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
         fetch_half(kbase, first_chunk * CHUNK);
         __syncthreads();
 
-        for (int chunk = first_chunk; chunk < n_chunks; chunk += z) {
+        for (int chunk = first_chunk;; chunk += z) {
             const int c0 = chunk * CHUNK;
             commit_buf();
             __syncthreads();
@@ -855,7 +898,8 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
             __syncthreads();
 
             commit_buf();
-            for (int i = warp; i < BM; i += 4) {
+            for (int row = 0; row < BM / 4; ++row) {
+                const int i = warp + 4 * row;
                 const int p = rpos[i], lo = rlo[i];
                 const bool maybe_rel = p >= 0 && (p - c0) < (kExtent + CHUNK);
                 const int m = m0 + i;
@@ -886,8 +930,10 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     pv_row[u] = val;
                     mx = fmaxf(mx, val);
                 }
-                mx = warp_max(mx);
+                mx = warp_max<true>(mx);
                 const float mold = rm[i], mnew = fmaxf(mold, mx);
+                // All lanes finish reading the scores and old maximum before overwriting either.
+                ptx_syncwarp();
                 float l = 0.0f;
 #pragma unroll
                 for (int u = 0; u < CHUNK / 32; ++u) {
@@ -895,7 +941,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
                     sp[i].p[lane + 32 * u] = __float2half_rn(pr);
                     l += pr;
                 }
-                l = warp_sum(l);
+                l = warp_sum<true>(l);
                 if (lane == 0) {
                     const float alpha = mx == -INFINITY ? 1.0f : (mold == -INFINITY ? 0.0f : exp2f(mold - mnew));
                     ra[i] = alpha;
@@ -926,30 +972,7 @@ attn_mma_kernel(AttnArgs a, int total_rows, int tiles_per_seg, int z, int z_stri
             __syncthreads();
             if (chunk + z < n_chunks) fetch_half(kbase, (chunk + z) * CHUNK);
             pv_half(KH);
-            __syncthreads();
-        }
-    }
-
-#pragma unroll
-    for (int t = 0; t < MT; ++t) {
-#pragma unroll
-        for (int hr = 0; hr < 2; ++hr) {
-            const int i = t * 16 + g + 8 * hr, m = m0 + i;
-            if (m >= M) continue;
-            const int r = row0 + m / kGroup, h = m % kGroup;
-            const size_t slot = ((size_t) r * kHeads + (size_t) kvh * kGroup + h) * z_stride + s;
-            if (warp == 0 && c == 0) {
-                part_ml[slot * 2] = rm[i] == -INFINITY ? -INFINITY : rm[i] * kLn2;
-                part_ml[slot * 2 + 1] = rl[i];
-            }
-#pragma unroll
-            for (int n = 0; n < NT; ++n) {
-                const int d = warp * (HD / 4) + n * 8 + 2 * c;
-                const float v0 = rm[i] == -INFINITY ? 0.0f : acc[t][n][2 * hr] + 0.0f;
-                const float v1 = rm[i] == -INFINITY ? 0.0f : acc[t][n][2 * hr + 1] + 0.0f;
-                part_acc[slot * HD + d] = v0;
-                part_acc[slot * HD + d + 1] = v1;
-            }
+            finish_chunk(chunk + z >= n_chunks);
         }
     }
 }

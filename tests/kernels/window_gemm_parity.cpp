@@ -522,6 +522,87 @@ void parity_row_scales(int64_t rows, int64_t K) {
     cudaFree(d_w); cudaFree(d_x); cudaFree(d_rs); cudaFree(d_sc); cudaFree(d_rs1); cudaFree(act); cudaFree(d_y); cudaFree(d_y2);
 }
 
+// The first eight columns use only exact, normal half values, the next eight force the
+// wider exponent range. Dense random weights exercise cancellation and accumulation.
+void parity_nvfp4_columns() {
+    constexpr int rows = 128, K = 2304, T = 16;
+    const auto m = make_mat(wg::Format::Nvfp4, rows, K);
+    std::vector<uint16_t> act(T * K);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; ++k) {
+            const unsigned v = rng();
+            act[t * K + k] = (uint16_t) ((v & 0x807fu) | ((114 + (v >> 8) % 25) << 7));
+        }
+        if (t >= 8) {
+            act[t * K + 31] = 0x8805;
+            act[t * K + 256] = 0x4800;
+        }
+    }
+    auto* weights = up(m.bytes);
+    auto* packed = up(act);
+    auto* result = up(std::vector<float>((size_t) T * rows));
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = K;
+    c.m[0] = {weights, rows, nullptr, result, rows};
+    need(c);
+    wg::gemm(c, packed, T, ws, nullptr);
+    const auto expected = down(result, T * rows);
+    size_t errors = 0;
+    for (int t = 0; t < T; ++t) {
+        wg::gemm(c, packed + t * K, 1, ws, nullptr);
+        const auto got = down(result, rows);
+        for (int r = 0; r < rows; ++r)
+            errors += std::memcmp(&got[r], &expected[t * rows + r], sizeof(float)) != 0;
+    }
+    std::printf("NVFP4 dense columns across activation ranges: %zu mismatches\n", errors);
+    if (errors) ++fails;
+    cudaFree(result);
+    cudaFree(packed);
+    cudaFree(weights);
+}
+
+// One unit weight in each row selects an activation exactly. Values beside it can select
+// different operand widths for the same (row, column) as the window grows.
+void parity_nvfp4_range() {
+    constexpr int rows = 128, K = 256, T = 65;
+    Mat m{wg::Format::Nvfp4, rows, K, std::vector<uint8_t>(np::bytes(rows, K), 0)};
+    std::fill(m.bytes.begin() + np::scale_offset(rows, K), m.bytes.end(), 0x38); // UE4M3 1
+    for (int r = 0; r < rows; ++r) {
+        const int col = 2 * r + (r & 1);
+        m.bytes[(size_t) r * (K / 2) + col / 2] = (uint8_t) (2u << (4 * (col & 1)));
+    }
+    const uint16_t values[] = {0, 0x8000, 0x0080, 0x8881, 0x2d0b, 0xb300, 0x387f, 0xb880,
+                               0x3f80, 0xbf81, 0x477f, 0xc780, 0x7a10, 0xfa2e};
+    std::vector<uint16_t> act((size_t) T * K);
+    for (int t = 0; t < T; ++t)
+        for (int k = 0; k < K; ++k)
+            act[(size_t) t * K + k] = t % 8 == 0 ? (uint16_t) (0x3e00u + k % 512)
+                                                  : values[(k + t) % (sizeof(values) / sizeof(values[0]))];
+    auto* weights = up(m.bytes);
+    auto* packed = up(act);
+    auto* result = up(std::vector<float>((size_t) T * rows));
+    wg::Call c;
+    c.fmt = wg::Format::Nvfp4;
+    c.K = K;
+    c.m[0] = {weights, rows, nullptr, result, rows};
+    need(c, (T + R - 1) / R);
+    size_t errors = 0;
+    for (int n : {1, 2, 8, 9, 16, 32, 64, T}) {
+        cudaMemset(result, 0xff, (size_t) n * rows * sizeof(float));
+        wg::gemm(c, packed, n, ws, nullptr);
+        auto got = down(result, (size_t) n * rows);
+        for (int t = 0; t < n; ++t)
+            for (int r = 0; r < rows; ++r)
+                errors += got[(size_t) t * rows + r] != bf16f(act[(size_t) t * K + 2 * r + (r & 1)]);
+    }
+    std::printf("NVFP4 mixed activation ranges: %zu mismatches\n", errors);
+    if (errors) ++fails;
+    cudaFree(result);
+    cudaFree(packed);
+    cudaFree(weights);
+}
+
 // NVFP4 planes of more rows than the product reads (padded_rows, as Inkling's DFlash 2 head over its vocabulary): the first
 // `rows` alone, their scale plane named, bitwise the rows of the planes' full product (the same row tiles, so the same
 // slices), nothing past `rows` written, and the full product against the double reference
@@ -878,6 +959,8 @@ int main(int argc, char** argv) {
     parity_drafter_rounding(2048, 6144, "drafter down 2048x6144");
     parity_drafter_ffn(2048, 6144);
     parity_packs();
+    parity_nvfp4_range();
+    parity_nvfp4_columns();
     std::printf("%s\n", fails ? "FAILED" : "all passed");
     return fails ? 1 : 0;
 }

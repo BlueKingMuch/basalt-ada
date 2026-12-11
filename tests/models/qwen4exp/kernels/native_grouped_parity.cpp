@@ -248,8 +248,9 @@ struct Setup {
         ck(cudaMemcpy(dst, ds_all.data(), ds_all.size() * 4, cudaMemcpyHostToDevice), "dst");
         ck(cudaMemcpy(tok, tk_all.data(), tk_all.size() * 4, cudaMemcpyHostToDevice), "tok");
     }
-    void call(int64_t grid_groups, cudaStream_t s) {   // the groups at most as the engines bound them: the entries, or the experts
-        k::native_expert_grouped(L, ptr, start, n, dst, tok, std::min(cap, n_blobs), cap, xq, scr, out, s, grid_groups);
+    void call(int64_t grid_groups, cudaStream_t s, const void* input = nullptr, void* scratch = nullptr) {
+        k::native_expert_grouped(L, ptr, start, n, dst, tok, std::min(cap, n_blobs), cap,
+                                 input ? input : xq, scratch ? scratch : scr, out, s, grid_groups);
     }
     // `out` after one call from the NaN pattern, the scratch holding `junk` (what earlier calls left there)
     std::vector<uint32_t> result(bool v1, int64_t grid_groups, int junk, cudaStream_t s) {
@@ -327,14 +328,17 @@ double diff_over_rms(const std::vector<uint32_t>& ref, const std::vector<uint32_
 // entries. Every entry's output row must be BITWISE the same as when it runs alone (one group of one entry) and when the
 // pairs are grouped another way (each group reversed, from a later entry on, the groups in reverse order); against v1 it must
 // agree within float rounding (the RMS of the difference over the RMS of v1's output).
-void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s, std::mt19937& rng) {
-    constexpr int kTop = 8, kBlobs = 24;
+void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s, std::mt19937& rng, int kBlobs = 24) {
+    constexpr int kTop = 8;
     Setup S(type, type, H, FF, tokens, kTop + 1, kBlobs, rng, s);   // room for the regrouped call's leading entries
     const int pairs = tokens * kTop;
     std::vector<int> ids((size_t) pairs), ord(kBlobs);
     for (int r = 0; r < tokens; ++r) {
         std::iota(ord.begin(), ord.end(), 0);
         std::shuffle(ord.begin(), ord.end(), rng);
+        // Force one hot expert to span multiple eight-entry tiles in the decode case.
+        if (kBlobs == 128 && r < 19)
+            std::iter_swap(ord.begin(), std::find(ord.begin(), ord.end(), 0));
         for (int j = 0; j < kTop; ++j) ids[(size_t) r * kTop + j] = ord[(size_t) j];
     }
     // groups in expert order, entries by token; pair i = token i / 8, destination row i
@@ -346,10 +350,10 @@ void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s
             if (ids[(size_t) i] == e) { tk.push_back(i / kTop); ds.push_back(i); ++m; }
         if (m) { blob.push_back(e); sizes.push_back(m); }
     }
-    const auto run = [&](bool v1) {
+    const auto run = [&](bool v1, const void* input = nullptr, void* scratch = nullptr) {
         ck(cudaMemset(S.out, 0xFF, S.out_floats * 4), "memset");
         k::native_grouped_set_v1(v1);
-        S.call(0, s);
+        S.call(0, s, input, scratch);
         k::native_grouped_set_v1(false);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<uint32_t> o(S.out_floats);
@@ -360,6 +364,21 @@ void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s
     const auto ref = run(true), got = run(false);
     const double rel = diff_over_rms(ref, got, (size_t) pairs * (size_t) H);
     int bad = rel > 1e-4 || !std::isfinite(rel);
+    if (type == 8 && std::memcmp(ref.data(), got.data(), (size_t) pairs * H * sizeof(float))) ++bad;
+    if (type == 40 && kBlobs == 128) {
+        // The narrow gate/up stage uses aligned 16-byte copies. Check its fallback and
+        // the four-byte scratch alignment supported by the down stage, separately and together.
+        const size_t x_bytes = (size_t) tokens * (size_t) (H / 32) * 36;   // q8_1 activation rows
+        auto* x = dalloc<uint8_t>(x_bytes + 4);
+        auto* scratch = dalloc<uint8_t>(S.scr_bytes + 4);
+        ck(cudaMemcpy(x + 4, S.xq, x_bytes, cudaMemcpyDeviceToDevice), "offset q8_1 rows");
+        for (int mask : {1, 2, 3}) {
+            const auto checked = run(false, (mask & 1) ? x + 4 : S.xq, (mask & 2) ? scratch + 4 : S.scr);
+            if (checked != got) { std::printf("  offset buffers %d: different output FAIL\n", mask); ++bad; }
+        }
+        cudaFree(scratch);
+        cudaFree(x);
+    }
     // regrouped: each group reversed, in reverse order, from entry `tokens` on (the call writes the same destinations)
     {
         std::vector<int> b2(blob.rbegin(), blob.rend()), s2(sizes.rbegin(), sizes.rend());
@@ -396,6 +415,16 @@ void check_invariant(int type, int64_t H, int64_t FF, int tokens, cudaStream_t s
                 name_of(type), name_of(type), (long long) H, (long long) FF, tokens, sizes.size(), rel, alone,
                 bad ? "FAIL" : "bitwise equal");
     g_fail += bad;
+}
+
+// Inkling mixes NVFP4 experts and Q8_0 experts. Its Q8_0 down kernel uses the same
+// sub-warp dot with both independent and programmatically dependent launches.
+void check_inkling_decode(cudaStream_t s, std::mt19937& rng) {
+    check_invariant(40, 2304, 1152, 39, s, rng, 128);
+    for (int gu2 : {0, 2}) {
+        k::native_grouped_set_gu2(gu2);
+        check_invariant(8, 2304, 1152, 3, s, rng);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ --bench
@@ -739,6 +768,7 @@ void glue_bench(cudaStream_t s, std::mt19937& rng, int gu, int dt, int ff, int T
 }  // namespace
 
 int main(int argc, char** argv) {
+    bool nvfp4_decode_only = false;
     bool do_bench = false, gu2 = false, do_glue = false, glue_one = false, a3b_only = false;
     int glue_t = 3, glue_pool = 22, wide = 0, wide_type = 40, wide_phase = 0;
     BenchOptions bo;
@@ -747,7 +777,8 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto num = [&](int& dst) { if (i + 1 < argc) dst = std::atoi(argv[++i]); };
-        if (a == "--bench") do_bench = true;
+        if (a == "--nvfp4-decode") nvfp4_decode_only = true;
+        else if (a == "--bench") do_bench = true;
         else if (a == "--a3b") a3b_only = true;
         else if (a == "--wide") num(wide);
         else if (a == "--wide-type") num(wide_type);   // 40 NVFP4, 46 MXFP8
@@ -770,7 +801,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-sizes" && i + 1 < argc) bo.sizes = argv[++i];
         else if (a == "--bench-ab" && i + 1 < argc) bo.ab = argv[++i];
         else {
-            std::printf("usage: native_grouped_parity [--wide ROWS [--wide-type 40|46] [--wide-phase 1|2]] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
+            std::printf("usage: native_grouped_parity [--nvfp4-decode] [--wide ROWS [--wide-type 40|46] [--wide-phase 1|2]] [--gu2] [--glue [--glue-t N] [--glue-pool N]] [--bench [--bench-gu N] "
                         "[--bench-down N] [--bench-ff N] [--bench-t N] [--bench-gy N] [--bench-phase N] [--bench-sizes LIST] [--bench-ab gu2]]\n");
             return 2;
         }
@@ -778,6 +809,12 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
+    if (nvfp4_decode_only) {
+        check_inkling_decode(s, rng);
+        cudaStreamDestroy(s);
+        std::printf("native_grouped_parity: %d failures\n", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (a3b_only) {
         check(23, 12, 512, 256, s, rng);
         check(23, 12, 2048, 512, s, rng, 6);
@@ -827,6 +864,7 @@ int main(int argc, char** argv) {
             check(22, 20, 2560, 512, s, rng, 3);
         }
     }
+    check_inkling_decode(s, rng);
     if (do_bench) bench(s, rng, bo);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

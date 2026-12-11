@@ -2468,7 +2468,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 // and t + 24 of row_dot_multi, each one's calls lane-strided by 32 and summed in the same order, then warp_sum's tree:
 // the xor-16 and xor-8 steps inside the lane, the last three across the eight.  The same bits as row_dot_multi with
 // every lane busy (a K of 72, n_ff 2304, leaves 24 of 32 lanes idle in row_dot_multi's third pass).
-// KC > 0: K == KC at compile time (unrolled, as row_dot_multi's KC).
+// KC > 0 unrolls a fixed K. KC < 0 keeps the K loop rolled to bound the number of live weight and activation words.
 template<int TY, int NC, bool EXACT_N = false, int KC = 0, typename S = Split<TY>, bool PRE = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                              int K, int t, float (&s)[NC], const typename S::W* pw = nullptr) {
@@ -2488,6 +2488,9 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
         if constexpr (KC > 0) {
 #pragma unroll
             for (int k = t + 8 * i; k < KC; k += 32) call(k);
+        } else if constexpr (KC < 0) {
+#pragma unroll 1
+            for (int k = t + 8 * i; k < K; k += 32) call(k);
         } else {
             for (int k = t + 8 * i; k < K; k += 32) call(k);
         }
@@ -3629,6 +3632,7 @@ namespace {
 // gate/up runs CT 2 from kStreamWide entries (the per-tile kernels are as fast below, with the same bits); NVFP4 down and
 // MXFP8 at every row count (their bits are these kernels').
 constexpr int64_t kStreamWide = 160;
+template<int COLS>
 __global__ void __launch_bounds__(256, 1) native_gu_nvfp4_mma_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                                      const int32_t* __restrict__ grp_start,
                                                                      const int32_t* __restrict__ n_groups,
@@ -3637,7 +3641,7 @@ __global__ void __launch_bounds__(256, 1) native_gu_nvfp4_mma_kernel(const unsig
                                                                      NativeExpertLayout L,
                                                                      float* __restrict__ gate,
                                                                      float* __restrict__ up) {
-    native_gu_nvfp4_mma_stage(blockIdx, gridDim, (int) threadIdx.x, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up);
+    native_gu_nvfp4_mma_stage<COLS>(blockIdx, gridDim, (int) threadIdx.x, grp_ptr, grp_start, n_groups, ent_tok, xq, L, gate, up);
 }
 
 template<bool DEP = false>
@@ -3651,20 +3655,28 @@ __global__ void __launch_bounds__(256, 2) native_down_nvfp4_mma_kernel(const uns
     native_down_nvfp4_mma_stage<DEP>(blockIdx, gridDim, (int) threadIdx.x, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 
-bool stream_usable() {
-    static int usable[64] = {};   // 0 unset, 1 no (< sm_90), 2 yes (>= sm_90)
+int grouped_device_cc() {
     int dev = 0;
-    cudaGetDevice(&dev);
-    if (dev < 0 || dev >= 64) {
-        int major = 0;
-        return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9;
-    }
-    if (usable[dev] == 0) {
-        int major = 0;
-        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major >= 9;
-        usable[dev] = ok ? 2 : 1;
-    }
-    return usable[dev] == 2;
+    if (cudaGetDevice(&dev) != cudaSuccess) return 0;
+    static std::atomic<int> cc[64]{};   // multiple sessions can initialize different devices concurrently
+    const bool cached = dev >= 0 && dev < 64;
+    const int known = cached ? cc[dev].load(std::memory_order_relaxed) : 0;
+    if (known) return known;
+    int major = 0, minor = 0;
+    if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) return 0;
+    const int value = major * 10 + minor;
+    if (cached) cc[dev].store(value, std::memory_order_relaxed);
+    return value;
+}
+
+bool stream_usable() { return grouped_device_cc() >= 90; }
+
+// Short decode windows average at most four entries per available expert. The stage keeps
+// one eight-entry s8 MMA tile live and iterates over further tiles for larger groups.
+bool narrow_nvfp4_window(const NativeExpertLayout& L, int64_t entries, int64_t groups, const void* input) {
+    return L.n_embd == 2304 && L.n_ff == 1152 && entries >= 39 * 8 && entries <= 64 * 8 &&
+           entries <= 4 * groups && (reinterpret_cast<uintptr_t>(input) & 15u) == 0 && grouped_device_cc() == 89;
 }
 
 template<int TY, int CT>
@@ -4112,7 +4124,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         launch_gu_stream<40, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= 160 && L.n_embd == 2304 && L.n_ff % 16 == 0 && !stream_usable()) {
         const dim3 gm((unsigned) (2 * L.n_ff / kFastMoeRows), (unsigned) std::min<int64_t>(gy, 192));
-        native_gu_nvfp4_mma_kernel<<<gm, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        const auto kernel = narrow_nvfp4_window(L, cap_entries, cap_groups, X) ? native_gu_nvfp4_mma_kernel<8> : native_gu_nvfp4_mma_kernel<16>;
+        kernel<<<gm, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0 && stream_usable()) {
         gu_stream<46>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else if (!v1 && !g_old_kernels && L.gu_type == 23 && L.up_type == 23 && L.n_embd == 2048 && L.n_ff % kGx4Rows == 0 &&

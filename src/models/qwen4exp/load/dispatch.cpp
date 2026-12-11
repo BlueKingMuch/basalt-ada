@@ -24,6 +24,7 @@ int dispatch(Context& context) {
     auto& profile_loaded = *context.profile_loaded;
     auto& pf_borrow = *context.pf_borrow;
     auto& wt = *context.wt;
+    const uint64_t prefill_dense_weight_bytes = context.prefill_dense_weight_bytes;
     auto& d_mrope = *context.d_mrope;
     auto& mrope_host = *context.mrope_host;
     auto& cvec_summary = *context.cvec_summary;
@@ -166,7 +167,7 @@ int dispatch(Context& context) {
             .profile_loaded = profile_loaded,
             .pf_borrow = pf_borrow,
             .wt = wt,
-            .prefill_dense_weight_bytes = context.prefill_dense_weight_bytes,
+            .prefill_dense_weight_bytes = prefill_dense_weight_bytes,   // (not context.: that is the object being initialized)
             .d_mrope = d_mrope,
             .mrope_host = mrope_host,
             .cvec_summary = cvec_summary,

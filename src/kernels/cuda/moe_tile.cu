@@ -65,11 +65,13 @@ constexpr int kWideDown = 1024;
 #else
 // Ada sm_89: Inkling 2 Mini's cp.async + software E2M1 unpack tile tiers (expert_tile.cuh) at 2048 x 512, producing
 // bitwise-identical W4A16 outputs to expert_tma.cuh across every window width.
+// Gate/up from kSmallPairs pairs on: 16-entry tiles on 64-row items (four warps) over five stages. Items of 128 rows
+// (eight warps) over three stages, or 32 entries over two, stalled on the shared-memory queue (ncu at 32 rows: MIO
+// throttle, 56 % of DRAM peak); the smaller items keep more of the 2048-long K in flight.
 constexpr int kNarrowPairs = 24, kSmallPairs = 256, kWidePairs = 1024;
 using CpGuNarrow = xt::Cfg<xt::kNvfp4, kHidden, 8, 64, 3>;
 using CpGuSmall = xt::Cfg<xt::kNvfp4, kHidden, 8, 64, 6>;
-using CpGuMid = xt::Cfg<xt::kNvfp4, kHidden, 16, 128, 3>;
-using CpGuWide = xt::Cfg<xt::kNvfp4, kHidden, 32, 128, 2>;
+using CpGuMid = xt::Cfg<xt::kNvfp4, kHidden, 16, 64, 5>;
 using CpDnSmall = xt::Cfg<xt::kNvfp4, kFf, 8, 64, 3>;
 using CpDnMid = xt::Cfg<xt::kNvfp4, kFf, 16, 128, 2>;
 using CpDnWide = xt::Cfg<xt::kNvfp4, kFf, 32, 128, 2>;
@@ -188,8 +190,7 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     launch_pdl(rows_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words, reinterpret_cast<uint32_t*>(xh));
     if (p.pairs < kNarrowPairs) gate_up_cp<CpGuNarrow>(e, p, xh, h, s);
     else if (p.pairs < kSmallPairs) gate_up_cp<CpGuSmall>(e, p, xh, h, s);
-    else if (p.pairs < kWidePairs) gate_up_cp<CpGuMid>(e, p, xh, h, s);
-    else gate_up_cp<CpGuWide>(e, p, xh, h, s);
+    else gate_up_cp<CpGuMid>(e, p, xh, h, s);
 #endif
     check("moe gate_up_tile");
 }

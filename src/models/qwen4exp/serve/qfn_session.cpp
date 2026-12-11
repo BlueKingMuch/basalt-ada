@@ -70,10 +70,6 @@ bool QfnSession::measured_rounds() const {
     return basalt::core::exp_flag("qfn_ar_measured", 0) != 0;
 }
 
-int QfnSession::short_spec_cap(int cap) const {
-    return e_.ver.zero_doorbell() ? cap : std::min(cap, 16);
-}
-
 std::pair<int, int> QfnSession::routed_experts() const {
     return e_.g.dense() ? std::pair<int, int>{0, 0} : std::pair<int, int>{(int) e_.g.n_expert, (int) e_.g.n_expert_used};
 }

@@ -206,7 +206,6 @@ int run_batch_plan_test() {
     prompt_windows();
     prompt_yield();
     using basalt::program::serve::batch_groups;
-    using basalt::program::serve::batch_fair_shares;
     using basalt::program::serve::batch_shares;
     using basalt::program::serve::drafts_ahead;
     using Joint = std::vector<std::vector<double>>;
@@ -245,32 +244,6 @@ int run_batch_plan_test() {
     check(batch_confident_shares({{0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}, {0.9, 0.8, 0.7}}, 3, 7) == Rows{3, 2, 2},
           "then a row at a time from the slot with most, the later slot first");
     check(batch_confident_shares(Joint(20), 20, 16) == Rows(20, 16), "more slots than rows: each may take the cap");
-
-    check(batch_fair_shares({3}, 8) == Rows{3}, "one slot keeps its window");
-    check(batch_fair_shares({3, 5}, 8) == Rows{3, 5}, "windows that fit together keep their rows");
-    check(batch_fair_shares({3, 7}, 8) == Rows{3, 5}, "the window wanting less is served in full, the other takes the rest");
-    check(batch_fair_shares({8, 8}, 8) == Rows{4, 4}, "equal wants split evenly");
-    check(batch_fair_shares({8, 8, 8}, 8) == Rows{3, 3, 2}, "a remainder row goes to the earlier slot");
-    check(batch_fair_shares({1, 8, 2, 8}, 8) == Rows{1, 3, 2, 2}, "small windows in full, the rest split what is left");
-    bool filled = true, fair = true;
-    for (int n = 1; n <= 16; ++n) {
-        Rows want((size_t) n);
-        for (int i = 0; i < n; ++i) want[(size_t) i] = 1 + (i * 7) % 16;
-        const Rows r = batch_fair_shares(want, 16);
-        int sum = 0, wsum = 0, lo = 99, hi = 0;
-        for (int i = 0; i < n; ++i) {
-            sum += r[(size_t) i];
-            wsum += want[(size_t) i];
-            if (r[(size_t) i] < want[(size_t) i]) lo = std::min(lo, r[(size_t) i]);
-            hi = std::max(hi, r[(size_t) i]);
-            fair = fair && r[(size_t) i] >= 1 && r[(size_t) i] <= want[(size_t) i];
-        }
-        filled = filled && sum == std::min(16, wsum);
-        fair = fair && (lo == 99 || hi <= lo + 1);   // a window held short is within a row of the largest share
-    }
-    check(filled, "with no more slots than rows the shares fill the pass or every window, so one pass serves all");
-    check(fair, "every share is 1 to the window's rows, a held window within a row of the largest share");
-    check(batch_fair_shares(Rows(20, 3), 16) == Rows(20, 16), "more slots than rows: each may take the cap");
 
     check(batch_groups({8, 8}, 16) == Groups{{0, 1}}, "two halves run as one batch");
     check(batch_groups({6, 5, 5}, 16) == Groups{{0, 1, 2}}, "three shares run as one batch");

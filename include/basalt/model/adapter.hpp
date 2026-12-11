@@ -228,8 +228,6 @@ public:
     /// main's rounds: one group up to batch_rows(), the cheapest a row where one wide window reads the weights once, and
     /// drafts every round (a model whose windows' bits depend on its drafter having seen every window keeps false).
     virtual bool measured_rounds() const { return false; }
-    /// Short-context (< 4096 tokens) batch speculative row cap for drafters with own_window() > 0.
-    virtual int short_spec_cap(int cap) const { return std::min(cap, 16); }
     /// Monotonic count of lazy graph/kernel compilations inside decode_batch (rounds that compiled are excluded from bandit stats).
     virtual uint64_t compile_events() const { return 0; }
     /// A model whose batch rounds always draft and give every slot its whole draft window within round_rows(): no

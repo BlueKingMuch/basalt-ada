@@ -54,9 +54,8 @@ window): a start asking for more slots (`--max-running`) is refused, naming the 
 slots than rows one pass serves every slot (`batch_confident_shares`, after ingine-batch): each slot verifies its leading drafts
 while the joint of their calibrated chances stays above half the busy share of the slots, at least 2 and at most 4; past the cap
 the least likely drafts beyond each slot's first 2 come off first. A lone slot takes the policy's window (`batch_shares`). A
-drafter that sets its own windows' length (`own_window`: a stop rule in its chain) states no chances to weigh: each window
-takes the rows it would take alone, shared max-min fairly when they do not fit (`batch_fair_shares`: the windows wanting
-least served in full, the others splitting what is left), and the policy only weighs a lookup proposal against its drafts.
+drafter that sets its own windows' length (`own_window`: a stop rule in its chain) gives every slot its whole window within
+the round's rows (`full_draft_windows`), and the policy only weighs a lookup proposal against its drafts.
 With more slots than rows each may take the cap and the windows are packed first fit into passes of at most `cap` rows
 (`batch_groups`). A lone window runs as `decode_window`, the solo path. The engine keeps one draft policy for solo windows and
 one for batch windows, whose rounds cost differently. A runtime may hold a slot out of a round (`slot_ready`, Flash-Next's
@@ -236,8 +235,8 @@ How each model sits on the driver: its state, the kernels that read it, its cap 
 - **On the driver:** a slot is a `QfnSlotSession` (`serve/slot_session.cpp`), `batch_captured` false (the host serves each
   layer's CPU experts). `batch_forward` runs the window on the verifier, which draws every row with its slot's sampling, and
   `batch_draw` hands back the picks. A window's kept rows are committed at `decode_kept`, beside the drafts when drafts
-  follow. `draft_batch` runs the draft chain of each slot that goes on, stopped by its own length rule (`own_window`, so the
-  windows take max-min fair shares); when the window holds as many rows as slots, the slots likeliest to use drafts make
+  follow. `draft_batch` runs the draft chain of each slot that goes on, stopped by its own length rule (`own_window`);
+  when the window holds as many rows as slots, the slots likeliest to use drafts make
   them and the others only advance their draft K/V. Between rounds the runtime backs each slot's next cells (a slot whose
   cells wait for a prompt read beside it sits the round out, `slot_ready`) and steps the adaptive tier. The runtime's own
   serving (prompt split, peer tier, conversation cache, the solo loop) stays its own.

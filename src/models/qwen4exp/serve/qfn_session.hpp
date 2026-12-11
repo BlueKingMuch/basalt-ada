@@ -25,7 +25,6 @@ public:
     int window_rows_class(int rows) const override;
     bool timed_windows() const override { return false; }
     bool measured_rounds() const override;
-    int short_spec_cap(int cap) const override;
     uint64_t compile_events() const override { return e_.ver.batch_captures(); }
     bool full_draft_windows() const override { return true; }
     std::pair<int, int> routed_experts() const override;

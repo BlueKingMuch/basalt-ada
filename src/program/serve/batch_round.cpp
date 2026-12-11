@@ -712,20 +712,13 @@ bool Runtime::batch_round() {
         return false;
     };
     const auto plan_windows = [&](const std::vector<int>& slots_in, int total_act, int cap, std::vector<SlotWin>& wins,
-                                  std::vector<int>& rows, int& spec_cap, int& row_cap, int& per_slot_cap,
-                                  bool& confident, bool& own_win) {
-        constexpr int kShortSpecCap = 16;
-        constexpr int kLongSpecCap = 96;
+                                  std::vector<int>& rows, int& spec_cap, int& per_slot_cap, bool& confident) {
         const int n_local = (int) slots_in.size();
-        const int slot_cap_by_n = total_act >= 24 ? 2 : total_act >= 6 ? 3 : total_act >= 3 ? 5 : total_act == 2 ? 7 : cap;
         spec_cap = cap;
-        row_cap = cap;
-        per_slot_cap = std::min(cap, slot_cap_by_n);
+        per_slot_cap = cap;
         wins.resize(slots_in.size());
         rows.resize(slots_in.size());
         confident = false;
-        own_win = false;
-        const BSlot& s0 = bs[(size_t) slots_in[0]];
         if (slot_session(slots_in[0]).full_draft_windows() && draft_cost_on() && total_act > 1) {
             // the draft rows the windows' cost model prices best, taken in order of their chance
             const int most = std::max(1, slot_session(slots_in[0]).max_window());
@@ -748,26 +741,6 @@ bool Runtime::batch_round() {
                 slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], per_slot_cap);
                 rows[(size_t) i] = wins[(size_t) i].T;
             }
-        } else if (slot_session(slots_in[0]).own_window(s0.dprob, s0.n_dr) > 0) {
-            // Drafters with their own length rule can take uneven shares up to row_cap; batch_fair_shares bounds contention.
-            own_win = true;
-            int64_t max_pos = 0;
-            for (int i = 0; i < n_local; ++i) max_pos = std::max(max_pos, bs[(size_t) slots_in[(size_t) i]].p);
-            const int short_cap = slot_session(slots_in[0]).short_spec_cap(cap);
-            spec_cap = max_pos >= 4096 ? std::min(cap, kLongSpecCap) : std::min(cap, short_cap);
-            row_cap = std::min(cap, std::max(n_local, spec_cap));
-            const int eff_slot_cap = short_cap > kShortSpecCap ? std::max(slot_cap_by_n, kSpecMax + 4) : slot_cap_by_n;
-            per_slot_cap = std::min(row_cap, total_act == 1 ? row_cap : eff_slot_cap);
-            for (int i = 0; i < n_local; ++i) {
-                slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], row_cap);
-                rows[(size_t) i] = wins[(size_t) i].T;
-            }
-            const std::vector<int> share = batch_fair_shares(rows, row_cap);
-            for (int i = 0; i < n_local; ++i)
-                if (share[(size_t) i] < rows[(size_t) i]) {
-                    slot_window_begin(slots_in[(size_t) i], wins[(size_t) i], share[(size_t) i]);
-                    rows[(size_t) i] = wins[(size_t) i].T;
-                }
         } else {
             confident = total_act > 1;
             if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
@@ -906,10 +879,10 @@ bool Runtime::batch_round() {
             const int total_act = (int) avail.size() + (int) split_pipe_->cur->slots.size();
             std::vector<SlotWin> wins;
             std::vector<int> rows;
-            int spec_cap = 0, row_cap = 0, per_slot_cap = 0;
-            bool confident = false, own_win = false;
+            int spec_cap = 0, per_slot_cap = 0;
+            bool confident = false;
             const int micro_cap = std::max((int) avail.size(), (cap * (int) avail.size() + total_act - 1) / total_act);
-            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, row_cap, per_slot_cap, confident, own_win);
+            plan_windows(avail, total_act, micro_cap, wins, rows, spec_cap, per_slot_cap, confident);
             const std::vector<std::vector<size_t>> groups = batch_groups(rows, cap);
             if (groups.size() == 1) {
                 auto next_job = make_job(avail, wins, groups[0], spec_cap, per_slot_cap, total_act, confident);
@@ -1062,9 +1035,9 @@ bool Runtime::batch_round() {
     const int cap = spec ? slot_session(act[0]).round_rows(n_act) : std::min(batch_cap, n_act);
     std::vector<SlotWin> wins;
     std::vector<int> rows;
-    int spec_cap = 0, row_cap = 0, per_slot_cap = 0;
-    bool confident = false, own_win = false;
-    plan_windows(act, n_act, cap, wins, rows, spec_cap, row_cap, per_slot_cap, confident, own_win);
+    int spec_cap = 0, per_slot_cap = 0;
+    bool confident = false;
+    plan_windows(act, n_act, cap, wins, rows, spec_cap, per_slot_cap, confident);
 
     // Prime the 2-card split pipeline when >= 2 decoding slots can split into two balanced microbatches.
     if (n_act >= 2 && !any_reading && all_act_pipe_ok()) {
@@ -1151,8 +1124,7 @@ bool Runtime::batch_round() {
             const int mw = ss[gi]->max_window();
             if (mw > 1 && wins[i].d.fast_path && !bs[(size_t) act[i]].sfx) {
                 int want = drafts_ahead(wins[i].T, mw);
-                if (own_win) want = std::min(want, std::max(0, row_cap - n_act));
-                else if (confident && want > 0) want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
+                if (confident && want > 0) want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
                 else want = std::min(want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));
                 wins[i].d.auto_draft = want > 0;
                 wins[i].d.auto_draft_n = want;
@@ -1208,9 +1180,7 @@ bool Runtime::batch_round() {
             // bound drafted tokens to what a slot's share of the batch window can verify next round; a confident round's
             // slots draft the most the rule may take, or, when every slot's least drafts pass the cap, the even share
             // batch_confident_shares leaves each
-            if (own_win)
-                wins[i].want = std::min(wins[i].want, std::max(0, row_cap - n_act));
-            else if (confident && wins[i].want > 0)
+            if (confident && wins[i].want > 0)
                 wins[i].want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;
             else
                 wins[i].want = std::min(wins[i].want, std::min(per_slot_cap - 1, std::max(0, (spec_cap + n_act - 1) / n_act - 1)));

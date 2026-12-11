@@ -2777,6 +2777,8 @@ if(BUILD_TESTING)
   target_link_libraries(dec_moe_parity PRIVATE model_qwen4exp_kernels artifact ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME dec_moe_parity_q5_0 COMMAND dec_moe_parity --q5_0)
   basalt_gpu_test(NAME dec_moe_parity_nvfp4 COMMAND dec_moe_parity --nvfp4)   # synthetic experts: no GGUF needed
+  basalt_gpu_test(NAME dec_moe_nvfp4_graph_parity COMMAND dec_moe_parity --nvfp4-graph)
+  set_tests_properties(dec_moe_nvfp4_graph_parity PROPERTIES SKIP_RETURN_CODE 77)
   basalt_gpu_test(NAME dec_moe_parity_a3b COMMAND dec_moe_parity --a3b)   # the same at Qwen4-35B-A3B's widths, CUDA0's tail
   basalt_gpu_test(NAME dec_moe_parity_kq COMMAND dec_moe_parity --kq)   # synthetic K-quant and i-quant experts at the real geometry
   endif()

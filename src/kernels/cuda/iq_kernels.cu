@@ -24,6 +24,7 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "basalt/ggml/ggml_common.h"
+#include "nvfp4_q8.cuh"
 
 #include <algorithm>
 #include <atomic>
@@ -621,14 +622,6 @@ __device__ __forceinline__ float vec_dot_q3_K_q8_1(const void* __restrict__ vbq,
     return q3_K_dot(vl, vh, u, sc, __half2float(bq3_K->d), d8);
 }
 
-// NVFP4's UE4M3 sub-block scale as ggml decodes it (half the value, kvalues_fp4 being doubled; 0 and 0x7F as 0, bit 7
-// ignored), built from its bits: exact, and the same float as the CPU tier's nvfp4_scale.
-__device__ __forceinline__ float nvfp4_scale_dev(uint32_t x) {
-    const uint32_t v = x & 0x7F;
-    const uint32_t e = v >> 3, m = v & 7;
-    const float r = e == 0 ? (float) m * (1.0f / 1024.0f) : __uint_as_float(((e + 119) << 23) | (m << 20));
-    return v == 0x7F ? 0.0f : r;   // v == 0 gives 0 above
-}
 // NVFP4: one call per 16-value sub-block (iqs 0..3).  Sub-block s meets q8_1 block s/2, half s&1; its byte j holds
 // value j (low nibble) and value j + 8 (high nibble), so the low nibbles of a word meet activation word w and the
 // high ones word w + 2.  Integer sum per sub-block, scaled by d8 * d4 in float (the per-expert FP32 scale is applied
@@ -2919,25 +2912,6 @@ __global__ void __launch_bounds__(256, kDownSub8MinBlocks<TD>) native_down_sub8_
 }
 
 // ---------------------------------------------------------------- q8_1 (quantize.cu)
-// value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
-template<bool Q5_DOWN = false>
-__device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* __restrict__ y, const long long i) {
-    float amax = fabsf(xi), sum = xi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-        amax = fmaxf(amax, ptx_shfl_xor_sync(0xffffffffu, amax, o));
-        if constexpr (!Q5_DOWN) sum += ptx_shfl_xor_sync(0xffffffffu, sum, o);
-    }
-    const float d = q8_1_finite(q8_1_fdiv_rn(amax, 127.0f));   // q8_1_finite.hpp - the same bits for every finite block
-    const int8_t q = q8_1_quant(xi, d, amax);
-    const long long ib = i / 32, iqs = i % 32;
-    y[ib].qs[iqs] = q;
-    if constexpr (Q5_DOWN) {
-        const int sumq = __reduce_add_sync(0xffffffffu, (int) q);
-        if (iqs == 0) y[ib].ds = __halves2half2(__float2half(d), __short_as_half((short) sumq));
-    } else if (iqs == 0) y[ib].ds = q8_1_ds(d, sum);
-}
-
 template<bool Q5_DOWN = false>
 __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __restrict__ y, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;

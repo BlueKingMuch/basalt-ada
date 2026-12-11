@@ -68,12 +68,19 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     bool sh_joined = false;
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
     // `gy`: the native launch's groups side by side (0: cap, one block row per possible group).
+    auto project_groups = [&](const NativeExpertLayout& L, const moe::TilePlan& p, const void* input, float* out, int64_t gy) {
+        if (gy == 0 && dec_moe_nvfp4_ok(L)) {
+            dec_moe_nvfp4_grouped(L, p, input, v_.hit_scratch_, out, cs);
+        } else {
+            native_expert_grouped(L, p.ptr, p.start, p.n_groups, p.dst, p.tok, p.pairs, p.pairs,
+                                  input, v_.hit_scratch_, out, cs, gy);
+        }
+    };
     auto grouped = [&](const unsigned long long* gp, const int32_t* gs, const int32_t* gn, int64_t gy, float* dst_buf) {
         // the layer's GGUF formats (i-quant gate/up, Q2_0 / IQ4_NL down)
         const auto& f = lay.fmt[(size_t) l];
         const NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
-        native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
-                              v_.nat_xq_, v_.hit_scratch_, dst_buf, cs, gy);
+        project_groups(L, {gp, gs, gn, p_dst, p_tok, (int) cap}, v_.nat_xq_, dst_buf, gy);
     };
     if (dm) {   // CUDA0's entries straight into their parts rows; the other tiers are read by the combine
         stamp(l, 19);
@@ -148,14 +155,12 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                          (int) cap);
         } else {
             v_.landed_glue_ = false;
-            native_expert_grouped(L, P->ptr, P->start, P->counts, P->dst, P->tok, cap, cap,
-                                  gx, v_.hit_scratch_, parts_out, cs);
+            project_groups(L, {P->ptr, P->start, P->counts, P->dst, P->tok, (int) cap}, gx, parts_out, 0);
         }
         if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || n >= 2)) {   // the staged share, once its copy is in staging
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
-            native_expert_grouped(L, P->sptr, P->sstart, P->scounts, P->sdst, P->stok, cap, cap, gx,
-                                  v_.hit_scratch_, parts_out, cs, kPcieGroupRows);
+            project_groups(L, {P->sptr, P->sstart, P->scounts, P->sdst, P->stok, (int) cap}, gx, parts_out, kPcieGroupRows);
         }
         stamp(l, 20);
         stamp(l, 21);

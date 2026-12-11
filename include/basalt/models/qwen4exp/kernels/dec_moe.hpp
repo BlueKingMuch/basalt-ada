@@ -13,6 +13,7 @@
 
 #include "basalt/kernels/gdn_window.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
+#include "basalt/kernels/moe_ffn.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -135,6 +136,11 @@ struct DmGlueArgs {
 bool dec_moe_glue_ok(const NativeExpertLayout& L);
 /// `scratch` / `out` / `cap` as native_expert_grouped's (entries cap, rows into out at the entry's index).
 void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a, void* scratch, float* out, int cap, void* stream);
+
+/// The grouped NVFP4 products on a precomputed device plan and q8_1 rows.
+bool dec_moe_nvfp4_ok(const NativeExpertLayout& L);
+void dec_moe_nvfp4_grouped(const NativeExpertLayout& L, const moe::TilePlan& P, const void* input,
+                           void* scratch, float* out, void* stream);
 
 /// The peer's key heads of one GDN layer (gdn_head_split.hpp's packed layout): qkv and z rows and the out
 /// projection's columns in native formats (Q4_K, Q5_K, Q6_K, IQ4_XS), and the recurrence's arguments on the slice

@@ -5,6 +5,7 @@
 //     build/dec_moe_parity --a3b [--bench]       (the same NVFP4 experts at Qwen4-35B-A3B's widths: 2048 wide, 512-wide
 //                                                 experts, 256 experts top-8, windows of 1..16 rows; CUDA0's tail only,
 //                                                 the peer and VRAM kernels being built for 640-wide experts)
+//     build/dec_moe_parity --nvfp4-graph          (changed routing on graph replay, both expert widths, 1..72 tokens)
 //     build/dec_moe_parity --q5_0 [--bench]      (only Q5_0-down pairs, widths 1..8)
 //     build/dec_moe_parity --kq [--bench]        (synthetic Q4_K / Q5_K / Q6_K gate/up with Q5_1 / Q8_0 down, and
 //                                                 IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS gate/up with Q5_0 down, and
@@ -63,10 +64,10 @@ void ck(cudaError_t e, const char* what) {
         std::exit(2);
     }
 }
-template<typename T> T* dmal(size_t n) {
+template<typename T> T* dmal(size_t n, size_t padding = 256) {
     T* p = nullptr;
-    ck(cudaMalloc((void**) &p, n * sizeof(T) + 256), "cudaMalloc");
-    ck(cudaMemset(p, 0, n * sizeof(T) + 256), "cudaMemset");
+    ck(cudaMalloc((void**) &p, n * sizeof(T) + padding), "cudaMalloc");
+    ck(cudaMemset(p, 0, n * sizeof(T) + padding), "cudaMemset");
     ck(cudaDeviceSynchronize(), "alloc sync");   // the tests' streams are non-blocking
     return p;
 }
@@ -183,7 +184,7 @@ struct Groups {   // a grouped call's lists on one device
 };
 
 // Compare the persistent kernel against a double-precision expert on the same encoded weights and q8_1 input.
-void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vector<uint8_t>& blobs,
+void check_expert_reference(const K::NativeExpertLayout& layout, const std::vector<uint8_t>& blobs,
                            const std::vector<uint8_t>& xq, const Groups& groups, const std::vector<float>& got,
                            int layer, const uint8_t* device_blobs) {
     const auto* gate_type = ggml_get_type_traits((ggml_type) layout.gu_type);
@@ -208,14 +209,22 @@ void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vecto
             const double d = ggml_fp16_to_fp32(scale);
             for (int i = 0; i < 32; ++i) activation[block * 32 + i] = d * (int8_t) encoded[block * 36 + 4 + i];
         }
+        float scale[4] = {1, 1, 1, 0};
+        if (layout.gu_type == 40) std::memcpy(scale, blob + layout.bytes - sizeof(scale), sizeof(scale));
         for (int64_t i = 0; i < FF; ++i) {
-            const double gate = dot(gate_type, blob + i * layout.gu_row, activation.data(), H);
-            const double up = dot(gate_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
-            hidden[i] = gate / (1.0 + std::exp(-gate)) * up;
+            double gate = scale[0] * dot(gate_type, blob + i * layout.gu_row, activation.data(), H);
+            double up = scale[1] * dot(gate_type, blob + layout.up_off + i * layout.up_row, activation.data(), H);
+            if (layout.swiglu_limit > 0) {
+                gate = std::min<double>(gate, layout.swiglu_limit);
+                up = std::clamp<double>(up, -layout.swiglu_limit, layout.swiglu_limit);
+            }
+            const double linear = layout.gate_softcap > 0 ? layout.gate_softcap * std::tanh(gate / layout.gate_softcap) : gate;
+            if (layout.up_softcap > 0) up = layout.up_softcap * std::tanh(up / layout.up_softcap);
+            hidden[i] = linear / (1.0 + std::exp(-gate)) * up;
         }
         double row_error = 0, row_peak = 0;
         for (int64_t i = 0; i < H; ++i) {
-            const double ref = dot(down_type, blob + layout.down_off + i * layout.d_row, hidden.data(), FF);
+            const double ref = scale[2] * dot(down_type, blob + layout.down_off + i * layout.d_row, hidden.data(), FF);
             const double error = std::fabs(got[(size_t) groups.dst[entry] * H + i] - ref);
             finite = finite && std::isfinite(error);
             row_error = std::max(row_error, error);
@@ -227,7 +236,7 @@ void check_iq_q5_reference(const K::NativeExpertLayout& layout, const std::vecto
     }
     // The device quantizes the SwiGLU result for the down projection; the reference retains it in double.
     const bool ok = finite && max_rel < 3e-2;
-    std::printf("  peer math vs CPU double layer %2d: max abs %.3e, worst row rel %.3e %s\n",
+    std::printf("  expert vs CPU double layer %2d: max abs %.3e, worst row rel %.3e %s\n",
                 layer, max_abs, max_rel, ok ? "ok" : "FAIL");
     if (!ok) ++g_fail;
 }
@@ -560,10 +569,214 @@ void stress(const basalt::GgufFile* gguf, int l, int gt, int dt, int windows, bo
                 windows, aborted, checked, warm_pct);
 }
 
+// Capture once per shape, then change the IDs behind the same pointer on every replay.
+void nvfp4_graph(int width, int hidden) {
+    constexpr int experts = 4, resident = 3, max_tokens = 72;
+    const auto base = K::native_expert_layout(40, 40, width, hidden);
+    H = width;
+    FF = hidden;
+    std::mt19937 rng(4819 + width);
+    auto blobs = nvfp4_blobs(base, resident, rng);
+    std::vector<float> input((size_t) max_tokens * width);
+    std::normal_distribution<float> normal;
+    for (auto& f : input) f = normal(rng);
+
+    auto upload = [](void* dst, const void* src, size_t bytes) {
+        ck(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice), "upload");
+    };
+    cudaStream_t stream;
+    ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "stream");
+    auto* blob = dmal<uint8_t>(blobs.size(), 0);
+    auto* x = dmal<float>(input.size(), 0);
+    const size_t qrow = (size_t) width / 32 * 36;
+    auto* xq = dmal<uint8_t>(max_tokens * qrow, 0);
+    upload(blob, blobs.data(), blobs.size());
+    upload(x, input.data(), input.size() * sizeof(float));
+    K::quantize_q8_1_rows(x, max_tokens, width, xq, stream);
+    ck(cudaStreamSynchronize(stream), "quantize reference");
+    const auto quant = down(xq, max_tokens * qrow);
+    unsigned long long table[experts] = {};
+    int32_t slots[experts] = {0, 1, 2, -1};
+    for (int e = 0; e < resident; ++e) table[e] = (uintptr_t) (blob + (size_t) e * base.bytes);
+    auto* d_table = dmal<unsigned long long>(experts, 0);
+    auto* d_slots = dmal<int32_t>(experts, 0);
+    upload(d_table, table, sizeof table);
+    upload(d_slots, slots, sizeof slots);
+    auto* d_ids = dmal<int32_t>(K::kDmCap, 0);
+    auto* plan = dmal<K::DmPlan>(1, 0);
+    auto* refplan = dmal<K::DmPlan>(1, 0);
+    auto* scratch = dmal<uint8_t>(K::native_expert_scratch_bytes(K::kDmCap, hidden), 0);
+    auto* result = dmal<float>((size_t) K::kDmCap * width, 0);
+    auto* counts = dmal<unsigned int>(3, 0);
+    auto* ring = hmap<K::DmRing>(1);
+    auto* words = hmap<uint32_t>(32);
+    auto* cpu_rows = hmap<float>(input.size());
+    auto* peer_rows = hmap<uint8_t>(quant.size());
+
+    for (int act = 0; act < 3; ++act) {
+        auto layout = base;
+        if (act == 1) layout.swiglu_limit = 0.75f;
+        if (act == 2) { layout.gate_softcap = 1.25f; layout.up_softcap = 0.5f; }
+
+        // Each (expert,token) is computed in a singleton group by the original native kernels.
+        std::vector<std::vector<float>> reference(resident);
+        for (int e = 0; e < resident; ++e) {
+            K::DmPlan rp{};
+            rp.counts[0] = max_tokens;
+            for (int t = 0; t < max_tokens; ++t) {
+                rp.ptr[t] = table[e];
+                rp.start[t] = rp.dst[t] = rp.tok[t] = t;
+            }
+            rp.start[max_tokens] = max_tokens;
+            upload(refplan, &rp, sizeof rp);
+            K::native_expert_grouped(layout, refplan->ptr, refplan->start, refplan->counts, refplan->dst,
+                                     refplan->tok, max_tokens, max_tokens, xq, scratch, result, stream);
+            ck(cudaStreamSynchronize(stream), "singleton reference");
+            reference[e] = down(result, (size_t) max_tokens * width);
+            Groups first;
+            first.ptr = {table[e]};
+            first.start = {0, 1};
+            first.tok = first.dst = {0};
+            check_expert_reference(layout, blobs, quant, first, reference[e], act, blob);
+        }
+
+        const int widths[] = {1, 2, 8, 9, 16, 32, 64, 72};
+        for (int i = 0; i < 8; ++i) {
+            if (i % 3 != act) continue;
+            const int t = widths[i], k = std::min(8, K::kDmCap / t), n = t * k;
+            const size_t bytes = (size_t) K::kDmCap * width * sizeof(float);
+            K::DmGlueArgs a;
+            a.ids = d_ids; a.ptab = d_table; a.n_tok = t; a.k = k; a.n_expert = experts;
+            a.plan = plan; a.xq = xq;
+            auto& r = a.ring;
+            r.ids = d_ids; r.x = x; r.n_tok = t; r.k = k; r.n_embd = width; r.n_expert = experts;
+            r.res0 = d_slots; r.plan = plan; r.ring_m = ring; r.x_m = cpu_rows; r.xq_m = peer_rows;
+            r.host_seq_m = words; r.peer_seq_m = words + 16; r.ring = 3; r.layer = 2;
+            r.mode = 2; r.kinds = true; r.rows = true;
+            if (i % 2 == 0) { r.pub_ctr = counts; r.pub_target = 1; }
+
+            for (bool ring_on : {false, true}) {
+                a.ring_on = ring_on;
+                ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture");
+                ck(cudaMemsetAsync(result, 0xff, bytes, stream), "clear result");
+                ck(cudaMemsetAsync(plan, 0xee, sizeof(*plan), stream), "clear plan");
+                if (r.pub_ctr) ck(cudaMemsetAsync(counts, 1, 3 * sizeof(*counts), stream), "publish input");
+                // This window changes from one scalar group to three dense groups on the same captured graph.
+                // The device selector stores its two counts in the unused float activation slot of the native scratch.
+                const bool check_dispatch = t == 16 && k == 8 && act == 1;
+                const size_t fa = ((size_t) n * hidden * sizeof(float) + 255) & ~(size_t) 255;
+                auto* selected = reinterpret_cast<int32_t*>(scratch + 2 * fa);
+                if (check_dispatch) ck(cudaMemsetAsync(selected, 0xee, 2 * sizeof(*selected), stream), "clear dispatch");
+                K::dec_moe_glue(layout, a, scratch, result, n, stream);
+                cudaGraph_t graph;
+                cudaGraphExec_t exec;
+                ck(cudaStreamEndCapture(stream, &graph), "end capture");
+                ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+                size_t bad = 0;
+                for (int pass = 0; pass < 3; ++pass) {
+                    // One hot expert, several groups with duplicates and CPU misses, then an empty GPU plan.
+                    std::vector<int32_t> ids(n), kinds(n);
+                    std::vector<int> ordered;
+                    std::vector<int> dest[resident];
+                    for (int j = 0; j < n; ++j) {
+                        const int e = pass == 0 ? 0 : pass == 1 ? ((j / k) + j % k + 1) % experts : resident;
+                        ids[j] = e;
+                        const auto begin = ids.begin() + j - j % k;
+                        const bool gpu = e < resident && std::find(begin, ids.begin() + j, e) == ids.begin() + j;
+                        kinds[j] = gpu ? 0 : -1;
+                        if (gpu) {
+                            if (dest[e].empty()) ordered.push_back(e);
+                            dest[e].push_back(j);
+                        }
+                    }
+                    upload(d_ids, ids.data(), ids.size() * sizeof(ids[0]));
+                    *ring = {};
+                    words[0] = words[16] = 0;
+                    std::memset(cpu_rows, 0, (size_t) t * width * sizeof(float));
+                    std::memset(peer_rows, 0, t * qrow);
+                    ck(cudaGraphLaunch(exec, stream), "replay");
+                    ck(cudaStreamSynchronize(stream), "finish replay");
+                    const auto p = down(plan, 1).front();
+                    if (check_dispatch) {
+                        const auto branch = down(selected, 2);
+                        bad += branch[0] != (pass == 0 ? 1 : 0) || branch[1] != (pass == 1 ? 3 : 0);
+                        std::printf("dispatch ff=%d t=%d ring=%d replay=%d scalar_groups=%d mma_groups=%d cpu_entries=%d\n",
+                                    hidden, t, ring_on, pass, branch[0], branch[1], n - p.counts[1]);
+                    }
+                    const auto got = down(result, (size_t) K::kDmCap * width);
+                    const uint32_t sentinel = UINT32_MAX;
+                    for (size_t j = (size_t) n * width; j < got.size(); ++j)
+                        bad += std::memcmp(&got[j], &sentinel, sizeof sentinel) != 0;
+                    int entry = 0;
+                    bad += p.counts[0] != (int) ordered.size();
+                    for (size_t g = 0; g < ordered.size(); ++g) {
+                        const int e = ordered[g];
+                        bad += p.start[g] != entry || p.ptr[g] != table[e];
+                        for (int j : dest[e]) {
+                            bad += p.dst[entry] != j || p.tok[entry] != j / k;
+                            ++entry;
+                        }
+                    }
+                    bad += p.start[ordered.size()] != entry || p.counts[1] != entry;
+                    for (int j = 0; j < n; ++j) {
+                        for (int c = 0; c < width; ++c) {
+                            const float& v = got[(size_t) j * width + c];
+                            if (kinds[j] == 0) {
+                                const float& ref = reference[ids[j]][(size_t) (j / k) * width + c];
+                                bad += !std::isfinite(v) || std::memcmp(&v, &ref, sizeof v) != 0;
+                            } else {
+                                bad += std::memcmp(&v, &sentinel, sizeof v) != 0;
+                            }
+                        }
+                    }
+                    if (ring_on) {
+                        bad += p.counts[2] != 0 || p.counts[3] != n - entry;
+                        bad += !std::equal(kinds.begin(), kinds.end(), p.kind);
+                        bad += ring->n_vram != entry || ring->n_peer != 0 || ring->n_cpu != n - entry;
+                        bad += ring->n_tok != t || ring->layer != r.layer;
+                        bad += !std::equal(ids.begin(), ids.end(), ring->ids) || !std::equal(kinds.begin(), kinds.end(), ring->kind);
+                        bad += words[0] != r.ring || words[16] != (r.ring | (uint32_t) t << 16 | 1u << 29);
+                        bad += std::memcmp(peer_rows, quant.data(), t * qrow) != 0;
+                        if (n > entry || r.pub_ctr)
+                            bad += std::memcmp(cpu_rows, input.data(), (size_t) t * width * sizeof(float)) != 0;
+                        if (r.pub_ctr) bad += down(counts, 3) != std::vector<unsigned int>(3, 0u);
+                    } else {
+                        bad += words[0] != 0 || words[16] != 0;
+                    }
+                }
+                std::printf("graph ff=%d t=%d k=%d ring=%d act=%d: %zu mismatches in three replays\n",
+                            hidden, t, k, ring_on, act, bad);
+                if (bad) ++g_fail;
+                ck(cudaGraphExecDestroy(exec), "destroy graph exec");
+                ck(cudaGraphDestroy(graph), "destroy graph");
+            }
+        }
+    }
+    cudaFreeHost(peer_rows); cudaFreeHost(cpu_rows); cudaFreeHost(words); cudaFreeHost(ring);
+    cudaFree(counts); cudaFree(result); cudaFree(scratch); cudaFree(refplan); cudaFree(plan);
+    cudaFree(d_ids); cudaFree(d_slots); cudaFree(d_table); cudaFree(xq); cudaFree(x); cudaFree(blob);
+    ck(cudaStreamDestroy(stream), "destroy stream");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc == 2 && std::strcmp(argv[1], "--nvfp4-graph") == 0) {
+        int device = 0;
+        cudaDeviceProp prop{};
+        ck(cudaGetDevice(&device), "device");
+        ck(cudaGetDeviceProperties(&prop, device), "architecture");
+        if (prop.major != 8 || prop.minor != 9) {
+            std::puts("NVFP4 decode graph parity requires sm_89");
+            return 77;
+        }
+        K::native_grouped_set_gu2(2);
+        if (!K::dec_moe_nvfp4_ok(K::native_expert_layout(40, 40, 2048, 512))) return 1;
+        nvfp4_graph(2048, 512);
+        nvfp4_graph(2560, 640);
+        return g_fail ? 1 : 0;
+    }
     if (argc < 2) {
         std::fprintf(stderr, "usage: dec_moe_parity <shard1.gguf> [layer,layer,...] [--bench | --stress N [--stress-dup] [--stress-torn] "
                      "[--stress-seed N] [--stress-warm PCT]]\n       dec_moe_parity --nvfp4 [--bench | --stress N]\n       dec_moe_parity --a3b [--bench]\n"
@@ -734,7 +947,7 @@ int main(int argc, char** argv) {
             if (d == 0 && kq && dt == GGML_TYPE_Q5_1 &&
                 (gt == GGML_TYPE_IQ2_S || gt == GGML_TYPE_IQ3_XXS || gt == GGML_TYPE_IQ3_S)) {
                 const auto xq = down(static_cast<const uint8_t*>(dv[d].xq), (size_t) MT * H / 32 * 36);
-                check_iq_q5_reference(L, blobs, xq, G, b, l, dv[d].blob);
+                check_expert_reference(L, blobs, xq, G, b, l, dv[d].blob);
 
                 // Compute the same entries as singleton groups, preserving their activations and destinations.
                 std::vector<unsigned long long> singleton_ptrs(e);

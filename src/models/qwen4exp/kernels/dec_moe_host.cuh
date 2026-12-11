@@ -51,9 +51,55 @@ bool dec_moe_glue_ok(const NativeExpertLayout& L) {
            native_expert_phase() == 0;
 }
 
+namespace {
+// The two blocks publish disjoint portions of the plan. A counted publisher can reset the ring
+// counters as soon as its header is ready: the planning block consumes the completed producer's ids.
+__global__ void dm_nvfp4_plan_kernel(DmGlueArgs a) {
+    const int tid = threadIdx.x;
+    pdl_wait();
+    if (blockIdx.x == 1) {
+        if (a.ring.pub_ctr != nullptr) {
+            __shared__ int32_t res[kDmGlueExperts];
+            dm_glue_ring_pub(a.ring, a.xq, tid, res, true);
+        } else {
+            dm_glue_ring(a.ring, a.xq, tid);
+        }
+        return;
+    }
+    unsigned need = 0, have = 0;
+    if (tid == 0) {
+        dm_landed_read(a, need, have);
+        dm_landed_wait(a, need, have);
+    }
+    __syncthreads();
+    __shared__ int32_t ids[kDmCap], kind[kDmCap], first[kDmCap], counts[kDmCap];
+    __shared__ int32_t group[kDmCap], offset[kDmCap], pos[kDmCap];
+    const int n = a.n_tok * a.k;
+    const int id = tid < n ? a.ids[tid] : -1;
+    unsigned long long ptr = id >= 0 && id < a.n_expert ? a.ptab[id] : 0;
+    for (int j = tid - tid % a.k; ptr && j < tid; ++j)
+        if (a.ids[j] == id) ptr = 0;
+    if (tid < kDmCap) {
+        ids[tid] = id;
+        kind[tid] = ptr != 0;
+    }
+    __syncthreads();
+    DmPlan* P = a.plan;
+    dm_group(ids, kind, n, 1, tid, first, counts, offset, group, pos, P->start, P->counts, P->counts + 1);
+    if (ptr) {
+        if (first[tid]) P->ptr[group[tid]] = ptr;
+        P->tok[pos[tid]] = tid / a.k;
+        P->dst[pos[tid]] = tid;
+    }
+}
+
+}  // namespace
+
 void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scratch, float* out, int cap, void* stream) {
     const DmGlueArgs& a = a_in;
-    if (a.n_tok * a.k > kDmCap || cap < 1 || cap > kDmCap || a.n_tok > kDmGlueTokens || a.n_expert > kDmGlueExperts ||
+    const bool nvfp4 = dec_moe_nvfp4_ok(L);
+    const int max_tokens = nvfp4 ? kDmCap : kDmGlueTokens;
+    if (a.n_tok < 1 || a.k < 1 || a.n_tok * a.k > cap || cap > kDmCap || a.n_tok > max_tokens || a.n_expert > kDmGlueExperts ||
         (a.ring_on && a.ring.pub_ctr != nullptr && 2 * a.n_expert > kDmGlueExperts)) {
         basalt::log::error("basalt", "dec_moe_glue: %d entries, cap %d, %d tokens, %d experts", a.n_tok * a.k, cap, a.n_tok,
                      a.n_expert);
@@ -64,6 +110,14 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     float* gate = (float*) scratch;
     float* up = (float*) ((uint8_t*) scratch + fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    // The existing fused planner is faster on the scattered routing typical of short windows.
+    // It supports plain SwiGLU. The device-planned path also handles clamps and softcaps.
+    if (nvfp4 && (a.n_tok > kDmGlueTokens || L.gate_softcap > 0.0f || L.up_softcap > 0.0f || L.swiglu_limit > 0.0f)) {
+        dm_nvfp4_plan_kernel<<<a.ring_on ? 2 : 1, 256, 0, s>>>(a);
+        const DmPlan* p = a.plan;
+        dec_moe_nvfp4_grouped(L, {p->ptr, p->start, p->counts, p->dst, p->tok, cap}, a.xq, scratch, out, s);
+        return;
+    }
     const int gy = g_dec_gy > 0 ? std::min(cap, g_dec_gy) : cap;
     const int ir = (L.gu_type == 8 || L.gu_type == 40 || L.gu_type == 13 || L.gu_type == 14) ? GU_ROWS : GU2_ROWS;   // rows an item: dm_glue_gu1_kernel's, dm_glue_gu_kernel's
     const int items = (int) ((2 * L.n_ff + ir - 1) / ir) * cap;

@@ -11,23 +11,6 @@ namespace {
 
 // CT: the column tiles of 8 entries a thread holds activations for (a chunk of a group's entries is 8 CT of them)
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ uint32_t nvfp4_frag_s8(const block_nvfp4* b, int iqs, int t) {
-    const uint32_t q4 = (uint32_t) get_int_b4(b->qs, 2 * iqs + (t & 1));
-    const uint32_t nibs = (t & 2) ? ((q4 >> 4) & 0x0F0F0F0Fu) : (q4 & 0x0F0F0F0Fu);
-    const uint32_t sel = (nibs & 0x0Fu) | ((nibs >> 4) & 0xF0u) | ((nibs >> 8) & 0xF00u) | ((nibs >> 12) & 0xF000u);
-    const uint32_t lo = __byte_perm(0x03020100u, 0x0c080604u, sel);
-    const uint32_t hi = __byte_perm(0xfdfeff00u, 0xf4f8fafcu, sel);
-    return __byte_perm(lo, hi, 0x3210u | ((sel & 0x8888u) >> 1));
-}
-
-__device__ __forceinline__ void mma_s8_k16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
-    asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(a0), "r"(a1), "r"(b0), "r"(0));
-}
-#endif
-
 // The stages stream the experts' weights: the work is (group, 16-row tile of its gate and up rows, or of its down
 // rows), group-major, and a block takes one contiguous run of it (the runs split it evenly), so it reads its weights as one
 // stream. The tiles come into shared memory as bulk copies, NS in flight, the next one past them requested into L2. A

@@ -95,6 +95,12 @@ bool device_pci_bus_id(int ordinal, std::string& id) {
 
 DeviceRates device_rates(int ordinal) {
     DeviceRates r;
+    int mem_khz = 0, bus_bits = 0;
+    if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, ordinal) == cudaSuccess &&
+        cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, ordinal) == cudaSuccess)
+        r.mem_bytes = 2.0 * mem_khz * 1e3 * (bus_bits / 8.0);
+    else
+        cudaGetLastError();
     std::string bus;
     int sms = 0;
     if (!device_pci_bus_id(ordinal, bus) || cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, ordinal) != cudaSuccess) {

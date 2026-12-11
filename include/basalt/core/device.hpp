@@ -42,11 +42,13 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 bool device_pci_bus_id(int ordinal, std::string& id);
 
 // Fixed facts of the device for splitting work between cards: its PCIe link's byte rate in one direction (the generation
-// the card and the system reach, the width it runs at, the per-lane rate of that generation) and its SM count times its
-// highest SM clock. Read from the driver, never timed, so a placement prices the same on every start; 0 when unknown.
+// the card and the system reach, the width it runs at, the per-lane rate of that generation), its SM count times its
+// highest SM clock and its memory's byte rate (clock, bus width, two transfers a clock). Read from the driver, never
+// timed, so a placement prices the same on every start; 0 when unknown.
 struct DeviceRates {
     double link_bytes = 0;    // bytes per second
     double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
+    double mem_bytes = 0;     // bytes per second
 };
 DeviceRates device_rates(int ordinal);
 

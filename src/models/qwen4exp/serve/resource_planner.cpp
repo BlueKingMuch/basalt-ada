@@ -98,12 +98,11 @@ void QfnEngine::observe_verify_read(bool tier2, int rows, double ms) {
 
 void QfnEngine::prepare_prefill_rates() {
     if (prefill_sm_hz_ > 0.0) return;
-    int dev = 0, clock = 0, bus = 0;
+    int dev = 0;
     (void) cudaGetDevice(&dev);
-    prefill_sm_hz_ = std::max(1.0, basalt::core::device_rates(dev).sm_hz);
-    if (cudaDeviceGetAttribute(&clock, cudaDevAttrMemoryClockRate, dev) == cudaSuccess &&
-        cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, dev) == cudaSuccess)
-        prefill_vram_gbps_ = 2.0 * clock * (bus / 8.0) / 1e6;
+    const basalt::core::DeviceRates rates = basalt::core::device_rates(dev);
+    prefill_sm_hz_ = std::max(1.0, rates.sm_hz);
+    prefill_vram_gbps_ = rates.mem_bytes / 1e9;
 }
 
 int64_t QfnEngine::prefill_clock_floor() const {

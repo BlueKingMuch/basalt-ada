@@ -14,6 +14,7 @@
 // The layer split (model.hpp card_of): the second card runs its layers' visits on its own scratch and streams, and a window
 // crosses between the cards where walk.hpp's split_walk says, the row buffers the next card reads going through page-locked
 // RAM (consumer cards have no peer access). The whole window, both cards' launches and the crossings, is one graph.
+#include "basalt/core/device.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/graph.hpp"
@@ -1226,6 +1227,39 @@ public:
 
     // DSPARK HOOK: the drafter's windows (the anchor and up to seven drafts) and blocks
     int max_window() const override { return dspark_.on() ? std::clamp(m_.flags().spec, 1, kWindowRows) : 1; }
+    // A verify window's physics on one card: every visit's dense weights (a looped layer's on each pass), a row's activations
+    // and logits, each visit's routed experts by where they are served, and the cached cells a slot's segment reads once
+    // (the attention's row tile shares them): every cell of a full visit, the window of a sliding one. The drafter makes a
+    // slot's whole block in one pass.
+    bool verify_cost_prior(model::VerifyCostPrior& p) override {
+        if (max_window() <= 1 || m_.cards() != 1) return false;
+        if (!rates_read_) {   // the driver's facts, read once (each read opens the management library)
+            rates_ = core::device_rates(m_.card_device(0));
+            rates_read_ = true;
+        }
+        const core::DeviceRates& rates = rates_;
+        if (!(rates.mem_bytes > 0.0)) return false;
+        p = {};
+        p.dram_bytes_ms = rates.mem_bytes / 1e3;
+        const double visits = (double) g_.visits.size();
+        double dense = 0.0;
+        for (const auto& t : m_.pack().tensors) dense += (double) t.second.bytes;
+        p.fixed_bytes = g_.n_layers > 0 ? dense * visits / g_.n_layers : dense;
+        p.row_bytes = visits * g_.n_embd * sizeof(float) * 2.0 * kStreams + 2.0 * g_.n_vocab * sizeof(float);
+        p.n_expert = g_.n_expert;
+        p.k_expert = g_.n_used;
+        int full = 0, slide = 0;
+        for (const Visit& v : g_.visits) {
+            p.expert_bytes += (double) m_.layer(v.layer).blob_bytes;
+            ++(g_.swa[(size_t) v.layer] ? slide : full);
+        }
+        p.expert_card_share = 1.0 - off_card_expert_share();
+        if (rates.link_bytes > 0.0) p.expert_off_ms = p.expert_bytes / (rates.link_bytes / 1e3);
+        p.kv_seg_bytes = full * (double) (cell_bytes() + v_cell_bytes());
+        p.kv_seg_win_bytes = slide * 2.0 * (double) cell_bytes();
+        p.kv_seg_win_cells = g_.window;
+        return true;
+    }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
     int prompt_fold_window() const override { return kWindowRows; }
@@ -2986,6 +3020,8 @@ private:
     const uint32_t* host_yield_d_ = nullptr;
     bool auto_draft_pending_ = false;
     int auto_draft_n_ = 0;
+    core::DeviceRates rates_{};   ///< the card's rates for verify_cost_prior
+    bool rates_read_ = false;
     bool cond_consume_pending_ = false;
     int32_t cond_expect_anchor_ = -1;
     int64_t cond_expect_pos_ = -1;

@@ -57,8 +57,8 @@ double card_softcap(double g, double u) { return kCapG * std::tanh(g / kCapG) / 
 
 // `limited`: the SwiGLU limit at the median |gate/up| of the reference, so about half the values are capped or clamped;
 // `softcap`: the softcapped SwiGLU, its caps near the values' spread so that tanh bends them
+template<int T = 8>
 int check(int n, int rows, bool gate, bool edge_scales, Mode mode, bool limited = false, bool softcap = false) {
-    constexpr int T = 8;
     const bool wide = mode == Mode::Avx512;
     const size_t stride = ggml_row_size(GGML_TYPE_NVFP4, n), up = stride * rows;
     std::vector<uint8_t> weights(up * (gate ? 2 : 1));
@@ -308,6 +308,10 @@ int main() {
         // reference, so the AVX2 builds and the AVX-512 rows agree to twice its tolerance
         bad += check(2048, 96, true, false, m);
         bad += check(512, 130, false, false, m);
+        bad += check<25>(2048, 11, true, true, m);
+        bad += check<25>(512, 13, false, true, m);
+        bad += check<25>(2304, 9, true, true, m);
+        bad += check<25>(1152, 11, false, true, m);
         bad += check_extremes(m);
     }
     bad += check_native_softcap(GGML_TYPE_Q8_0);

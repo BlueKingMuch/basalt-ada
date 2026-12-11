@@ -1,6 +1,7 @@
 // tests/kernels/cpu/avx_bench.cpp - the CPU expert kernels on each instruction set side by side, at the decode geometry.
 //
 //     build/avx_bench [tokens] [threads] [experts] [reps]
+//     build/avx_bench nvfp4 gu|down EMBED FF TOKENS THREADS PASSES
 //
 // Each line is one kernel on one instruction set: weight bytes read per second with the worker threads each taking
 // a slice of the rows of every expert in a working set far larger than the caches (DRAM-bound), and with one
@@ -166,10 +167,59 @@ int pool_bench(int argc, char** argv) {
     return 0;
 }
 
+// Stream a working set larger than cache through one named row kernel at the requested model geometry.
+int nvfp4_bench(int argc, char** argv) {
+    if (argc != 8) {
+        std::puts("usage: avx_bench nvfp4 gu|down EMBED FF TOKENS THREADS PASSES");
+        return 1;
+    }
+    const bool gate = std::string(argv[2]) == "gu";
+    const int embed = std::atoi(argv[3]), ff = std::atoi(argv[4]), nt = std::atoi(argv[5]);
+    const int threads = std::atoi(argv[6]), reps = std::atoi(argv[7]);
+    if ((!gate && std::string(argv[2]) != "down") || embed <= 0 || ff <= 0 || nt < 1 ||
+        threads < 1 || threads > std::min(embed, ff) || reps < 1) return 1;
+    if (!cpu::cpu_avx2_ok()) return 77;
+    if (!cpu::nvfp4_256_fits(embed, ff)) return 1;
+    const int n = gate ? embed : ff, rows = gate ? ff : embed;
+    const size_t row = ggml_row_size(GGML_TYPE_NVFP4, n), up = row * rows;
+    const size_t bytes = gate ? 2 * up : up;
+    const size_t experts = std::max<size_t>(2, ((size_t(256) << 20) + bytes - 1) / bytes);
+    std::vector<uint8_t> weights(experts * bytes);
+    std::vector<uint8_t> example(bytes);
+    fill(example, 40, ggml_type_size(GGML_TYPE_NVFP4), 1234);
+    std::vector<uint8_t*> blobs(experts);
+    for (size_t e = 0; e < experts; ++e) {
+        blobs[e] = weights.data() + e * bytes;
+        std::memcpy(blobs[e], example.data(), bytes);
+    }
+    std::mt19937 rng(5);
+    std::normal_distribution<float> nd;
+    std::vector<float> x(n);
+    std::vector<std::vector<uint8_t>> acts(nt, std::vector<uint8_t>(ggml_row_size(GGML_TYPE_Q8_0, n)));
+    std::vector<std::vector<float>> outputs(nt, std::vector<float>(rows));
+    std::vector<const void*> ap(nt);
+    std::vector<float*> op(nt);
+    for (int t = 0; t < nt; ++t) {
+        for (auto& v : x) v = nd(rng);
+        ggml_get_type_traits_cpu_avx2(GGML_TYPE_Q8_0)->from_float(x.data(), acts[t].data(), n);
+        ap[t] = acts[t].data();
+        op[t] = outputs[t].data();
+    }
+    Op kernel{argv[2], "avx2", bytes, rows, [&](const uint8_t* b, int r0, int r1, int) {
+        if (gate) cpu::nvfp4_256_gu_rows_base(b, row, up, n, 1, 1, {}, ap.data(), nt, op.data(), r0, r1);
+        else cpu::nvfp4_256_down_rows_base(b, row, n, 1, ap.data(), nt, op.data(), r0, r1);
+    }, bytes};
+    const double bw = run_mt(kernel, blobs, threads, reps);
+    std::printf("nvfp4 %s %dx%d nt=%d threads=%d experts=%zu reps=%d %.4f GB/s %.3f us/expert\n",
+                argv[2], embed, ff, nt, threads, experts, reps, bw, bytes / (1e3 * bw));
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && std::string(argv[1]) == "nvfp4") return nvfp4_bench(argc, argv);
     if (argc > 1 && std::string(argv[1]) == "pool") return pool_bench(argc, argv);
     if (argc > 1) NT = std::atoi(argv[1]);
     const int threads = argc > 2 ? std::atoi(argv[2]) : 14;

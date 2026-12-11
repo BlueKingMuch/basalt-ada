@@ -36,6 +36,16 @@ int main() {
     };
     if (chunk(resident, 25.0, 4096) != 256 || chunk(offload, 70.0, 4096) != 2304 ||
         chunk(offload, 70.0, 1024) != 1024) return 1;
+    // A single width determines time at that width, but cannot distinguish the intercept from token work.
+    const PrefillCost vram_prior{28.0, 0.14};
+    PrefillTiming vram;
+    for (int j = 0; j < 8; ++j) vram.observe(256, 58.0);
+    const auto vram_fit = vram.estimate(vram_prior, vram_prior.fixed_ms);
+    if (vram_fit.fixed_ms != 28.0 || vram_fit.ms(256) != 58.0 ||
+        chunk(vram_fit, 1600.0, 4096) != 1280) return 1;
+    vram.observe(1024, 137.0);
+    if (vram.estimate(vram_prior, vram_prior.fixed_ms).fixed_ms < vram_prior.fixed_ms) return 1;
+
     PrefillTiming timing;
     for (int j = 0; j < 80; ++j) {
         const int rows = j % 2 == 0 ? 256 : 4096;

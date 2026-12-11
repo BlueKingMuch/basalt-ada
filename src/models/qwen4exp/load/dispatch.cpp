@@ -166,6 +166,7 @@ int dispatch(Context& context) {
             .profile_loaded = profile_loaded,
             .pf_borrow = pf_borrow,
             .wt = wt,
+            .prefill_dense_weight_bytes = context.prefill_dense_weight_bytes,
             .d_mrope = d_mrope,
             .mrope_host = mrope_host,
             .cvec_summary = cvec_summary,

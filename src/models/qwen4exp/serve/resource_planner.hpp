@@ -32,8 +32,8 @@ inline bool verify_read_pays(int64_t rows, int segment, double verify_ms, Prefil
            (1 + (rows - 1) / segment) * verify_ms <= prefill.ms(rows);
 }
 
-// Fit the elapsed chunk time against its rows. The intercept includes streaming and layout/refill
-// overhead. With one sampled width, keep the prior slope and learn the intercept from that width.
+// Fit elapsed chunk time against its rows. An observed single width cannot distinguish
+// fixed cost from marginal cost. Use the resident bandwidth floor to anchor that fit.
 struct PrefillTiming {
     double rows = 0.0;
     double elapsed = 0.0;
@@ -51,11 +51,17 @@ struct PrefillTiming {
         elapsed += weight * dy;
     }
 
-    PrefillCost estimate(PrefillCost prior) const {
+    PrefillCost estimate(PrefillCost prior, double fixed_floor_ms = 0.0) const {
         if (rows == 0.0) return prior;
         // An affine model learned over very similar sizes should stay close to the physical slope.
         constexpr double grid_variance = 256.0 * 256.0;
         const double slope = (covariance + grid_variance * prior.token_ms) / (row_variance + grid_variance);
+        if (fixed_floor_ms > 0.0) {
+            const double fitted_fixed_ms = std::max(fixed_floor_ms, elapsed - rows * slope);
+            const double confidence = row_variance / (row_variance + grid_variance);
+            const double fixed_ms = std::lerp(prior.fixed_ms, fitted_fixed_ms, confidence);
+            return {fixed_ms, elapsed > fixed_ms ? (elapsed - fixed_ms) / rows : prior.token_ms};
+        }
         const double token_ms = std::clamp(slope, std::min(prior.token_ms, elapsed / rows), elapsed / rows);
         return {std::max(0.0, elapsed - rows * token_ms), token_ms};
     }

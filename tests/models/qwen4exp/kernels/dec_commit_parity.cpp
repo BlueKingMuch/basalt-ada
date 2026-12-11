@@ -254,7 +254,7 @@ bool parity(cudaStream_t s, bool quick = false) {
             CK(cudaMemcpyAsync(st_ref[k], g.state0, NL_S * GDN_FLOATS * 4, cudaMemcpyDeviceToDevice, s));
             CK(cudaMalloc(&d_keep[k], 4));
             CK(cudaMemcpy(d_keep[k], &keeps[k], 4, cudaMemcpyHostToDevice));
-            rows[k] = SegRow{st[k], r0, 0, keeps[k], keeps[k], k, 100, nullptr};
+            rows[k] = SegRow{st[k], nullptr, r0, 0, keeps[k], keeps[k], k, 100, nullptr};
             r0 += keeps[k];
         }
         float* hs = dev_rand<float>(rng, (size_t) NL_S * r0 * C, 0.1f);
@@ -366,7 +366,7 @@ void bench_seg(cudaStream_t s) {
             CK(cudaMalloc(&keep[k], 4));
             const int one = 1;
             CK(cudaMemcpy(keep[k], &one, 4, cudaMemcpyHostToDevice));
-            rows[k] = SegRow{st[k], k, 0, 1, 1, k, 100, nullptr};
+            rows[k] = SegRow{st[k], nullptr, k, 0, 1, 1, k, 100, nullptr};
         }
         SegRow* d_rows = nullptr;
         CK(cudaMalloc(&d_rows, nseg * sizeof(SegRow)));
@@ -427,7 +427,7 @@ void bench_seg(cudaStream_t s) {
         std::vector<SegRow> rows(NSEG3);
         for (int k = 0; k < NSEG3; ++k) {
             st[k] = dev_rand<float>(rng, NL3 * SF3, 0.05f);
-            rows[k] = SegRow{st[k], k * KEEP3, 0, KEEP3, KEEP3, k, 100, nullptr};
+            rows[k] = SegRow{st[k], nullptr, k * KEEP3, 0, KEEP3, KEEP3, k, 100, nullptr};
         }
         SegRow* d_rows = nullptr;
         CK(cudaMalloc(&d_rows, NSEG3 * sizeof(SegRow)));

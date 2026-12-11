@@ -240,6 +240,8 @@ int weights(Context& context) {
     context.cuda0_fixed_bytes = &cuda0_fixed_bytes;
     context.arena = &arena;
     context.wt = &wt;
+    context.prefill_dense_weight_bytes = wt.report().arena_bytes + native_dense.weight_bytes() +
+                                         dense_i8.bytes(0, i8_hi, true);
     context.d_mrope = &d_mrope;
     context.mrope_host = &mrope_host;
     context.cvec_summary = &cvec_summary;

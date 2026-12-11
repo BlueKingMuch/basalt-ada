@@ -51,7 +51,8 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read) const {
     const double prior_ms = verify > 0.0 ? std::min(token_ms, verify) : token_ms;
     const auto& local = prefill_timing_[!resident][(int) read];
     const auto& cold = prefill_timing_[!resident][(int) PrefillRead::Cold];
-    return (local.rows > 0.0 ? local : cold).estimate({std::max(streamed_ms, cpu_ms), prior_ms});
+    const double vram_ms = resident ? transfer_ms(all_bytes + prefill_dense_weight_bytes, prefill_vram_gbps_) : 0.0;
+    return (local.rows > 0.0 ? local : cold).estimate({std::max({streamed_ms, cpu_ms, vram_ms}), prior_ms}, vram_ms);
 }
 
 void QfnEngine::observe_prefill_read(const basalt::model::PrefillRequest& r, bool resident, int64_t chunks, double ms) {
@@ -291,6 +292,7 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
 bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& err) {
     auto& d = drive.d;
     if (bslot_ss.empty()) return true;
+    prefill_decode_remaining_ = remaining.empty() ? 1 : std::max<int64_t>(1, *std::min_element(remaining.begin(), remaining.end()));
     qsa_working_pages_ = 0;
     uint64_t gdn_bus_bytes = 0;
     const size_t page = basalt::kernels::qsa_real_shapes().page_size;

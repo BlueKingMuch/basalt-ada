@@ -911,7 +911,7 @@ int main(int argc, char** argv) {
                     for (size_t sg = 0, r0 = 0; sg < lens.size(); ++sg) {
                         const int n = lens[sg], sl = slots_perm[sg % 4];
                         for (int j = 0; j < n; ++j)
-                            h_segs[r0 + (size_t) j] = K::SegRow{slot_states[sl], (int32_t) r0, j, n, n, sl, (int32_t) (100 * sg + j), nullptr};
+                            h_segs[r0 + (size_t) j] = K::SegRow{slot_states[sl], nullptr, (int32_t) r0, j, n, n, sl, (int32_t) (100 * sg + j), nullptr};
                         r0 += (size_t) n;
                     }
                     CK(cudaMemcpy(d_segs, h_segs.data(), (size_t) T * sizeof(K::SegRow), cudaMemcpyHostToDevice));

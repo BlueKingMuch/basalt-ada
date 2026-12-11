@@ -57,6 +57,7 @@ struct Context {
     uint64_t* cuda0_fixed_bytes = nullptr;
     void ** arena = nullptr;
     basalt::core::WeightTable* wt = nullptr;
+    uint64_t prefill_dense_weight_bytes = 0;
     int32_t ** d_mrope = nullptr;
     std::vector<int32_t>* mrope_host = nullptr;
     std::string* cvec_summary = nullptr;

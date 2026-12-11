@@ -690,6 +690,7 @@ private:
     void prepare_prefill_rates();
     double prefill_sm_hz_ = 0.0;
     double prefill_vram_gbps_ = 0.0;
+    int64_t prefill_decode_remaining_ = 1;
     double verify_read_ms_[2]{};
     PrefillTiming prefill_timing_[2][3];  ///< expert residency, prefill read type
     int64_t qsa_working_pages_ = 0;

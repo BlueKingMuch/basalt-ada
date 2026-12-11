@@ -127,9 +127,14 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
     const auto cost = prefill_cost(pos == 0 ? PrefillRead::Cold : PrefillRead::Interleaved);
     const int active = std::clamp(slots_running_, 1, (int) decode_step_ms_.size() - 1);
     const double decode_ms = std::max(step_ms(active), verify_read_ms(false) / S);
+    // Resident decode is closed-loop: pending tokens do not arrive at the one-window rate during a pause.
+    // Price the delay relative to the shortest remaining decode, shared among the active requests.
+    const double pause_ms = every_expert_vram()
+                                ? decode_ms * std::max(1.0, (double) prefill_decode_remaining_ / active)
+                                : decode_ms;
     if (pf_parts.size() != 1 || pf_parts[0].first < 0)
         return interleaved_prefill_rows(rows, cap, [&](int64_t chunk) {
-            return interleaved_prefill_price(chunk, active, decode_ms, cost);
+            return interleaved_prefill_price(chunk, active, pause_ms, cost);
         });
 
     auto& p = pf_parts[0];
@@ -159,10 +164,7 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
                 if (host_res[j] >= first_loan) hits += decode_usage_[j];
             priced.fixed_ms += prefill_refill_ms(need) + hits * miss_ms_;
         }
-        // With no stream setup, protect the other requests' cadence if the minimum tile allows it.
-        if (every_expert_vram() && padded > 256 && priced.ms(chunk_rows) > 100.0)
-            return INFINITY * 1.0;
-        return interleaved_prefill_price(chunk_rows, active, decode_ms, priced);
+        return interleaved_prefill_price(chunk_rows, active, pause_ms, priced);
     });
     basalt::prefill::Prefill::set_ring_depth(kFullRing);
     basalt::log::info("basalt resource", "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld fixed_ms=%.3f token_ms=%.6f verify_ms=%.3f",

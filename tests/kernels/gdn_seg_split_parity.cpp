@@ -79,7 +79,7 @@ void run(const Geo& g, const std::vector<int>& seg, bool use_dst, GdnGate gate, 
             for (int i = 0; i < seg[k]; ++i) p[i] = i == 0 ? -1 : (int32_t) (rng() % i);
             parents.push_back(par = up(p));
         }
-        first.push_back(SegRow{states.back(), (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, par});
+        first.push_back(SegRow{states.back(), nullptr, (int32_t) r0, 0, seg[k], seg[k], (int32_t) k, 0, par});
     }
     SegRow* d_rows = up(first);
     DecRecArgs a;
@@ -174,7 +174,7 @@ void bench_a3b_c4() {
         const int rows = NSEG * seg_len;
         std::vector<SegRow> h_rows(NSEG);
         for (int sg = 0; sg < NSEG; ++sg)
-            h_rows[sg] = SegRow{slot_st[sg], sg * seg_len, 0, seg_len, seg_len, sg, 0, nullptr};
+            h_rows[sg] = SegRow{slot_st[sg], nullptr, sg * seg_len, 0, seg_len, seg_len, sg, 0, nullptr};
         SegRow* d_rows = up(h_rows);
         DecRecArgs a;
         a.qkv = up(randn((size_t) rows * C, 1.f));

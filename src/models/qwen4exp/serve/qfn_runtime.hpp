@@ -49,6 +49,7 @@ struct Context {
     std::vector<std::pair<int32_t, int32_t>>& profile_loaded;
     const bool& pf_borrow;
     basalt::core::WeightTable& wt;
+    uint64_t prefill_dense_weight_bytes;
     int32_t*& d_mrope;
     std::vector<int32_t>& mrope_host;
     std::string& cvec_summary;

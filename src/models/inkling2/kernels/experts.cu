@@ -172,6 +172,7 @@ xt::Plan plan_of(const ExpertCall& e) {
     p.n_groups = e.n_groups;
     p.dst = e.dst;
     p.tok = e.tok;
+    p.pairs = e.pairs;
     return p;
 }
 

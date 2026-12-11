@@ -188,13 +188,15 @@ __device__ __forceinline__ float swiglu(const NativeExpertLayout& L, float g, fl
 }
 
 /// The call's plan (one group an expert on the card, its entries in row order): ptr[g] the blob, start[g]..start[g + 1]
-/// its entries, dst[e] the output row of entry e (row * k + slot), tok[e] its row.
+/// its entries, dst[e] the output row of entry e (row * k + slot), tok[e] its row. `pairs`: the call's entries at most
+/// (0: not given), which bounds its tiles before the groups are read.
 struct Plan {
     const unsigned long long* ptr = nullptr;
     const int32_t* start = nullptr;
     const int32_t* n_groups = nullptr;
     const int32_t* dst = nullptr;
     const int32_t* tok = nullptr;
+    int pairs = 0;
 };
 
 template<int Delta>
@@ -241,38 +243,49 @@ __device__ __forceinline__ void find_tile(const Plan& P, int tile, int* s_t) {
 }
 
 #if BASALT_NARROW_SOFT
-// Compact plans usually have at most TT entries in each group. All threads check that
-// while coalescing the starts into the first pipeline stage, still unused here.
+// The same item, all of the block's threads at once. A call of P.pairs entries has at most ng + (pairs - ng) / TT tiles
+// (a group's first entry opens one, each TT more another), so an item past that bound (most of the grid's spare items:
+// the grid is sized for every group of one entry) reads n_groups and leaves. The others scan the groups' tile counts: a
+// thread G consecutive groups, a warp's sum by shuffles, the warps' totals in `scratch` (the first pipeline stage, unused
+// yet); the thread whose groups hold the tile writes it. Without the bound (P.pairs 0) every item scans.
 template<int TT, int NT>
-__device__ __forceinline__ void find_tile_ada(const Plan& P, int tile, int* s_t, int* starts) {
-    const int ng = *P.n_groups, tid = threadIdx.x;
-    bool single = true;
-    for (int gi = tid; gi < ng; gi += NT) {
-        const int e0 = P.start[gi], end = P.start[gi + 1];
-        starts[gi] = e0;
-        if (gi + 1 == ng) starts[ng] = end;
-        single &= end > e0 && end - e0 <= TT;
+__device__ __forceinline__ void find_tile_ada(const Plan& P, int tile, int* s_t, int* scratch) {
+    constexpr int G = (kMaxGroups + NT - 1) / NT;
+    static_assert(NT % 32 == 0 && NT * G >= kMaxGroups, "the block's threads cover the groups");
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int ng = *P.n_groups;
+    if (tid == 0) s_t[0] = -1;
+    if (P.pairs > 0 && tile >= ng + (P.pairs - ng) / TT) return;   // the same for every thread
+    const int first = tid * G;
+    int st[G + 1], nt[G], inc = 0;
+#pragma unroll
+    for (int i = 0; i <= G; ++i) st[i] = first + i <= ng ? P.start[first + i] : 0;
+#pragma unroll
+    for (int i = 0; i < G; ++i) {
+        const int cnt = first + i < ng ? st[i + 1] - st[i] : 0;
+        nt[i] = (cnt + TT - 1) / TT;
+        inc += nt[i];
     }
-    const bool direct = __syncthreads_and(single);
-    if (tid != 0) return;
-    s_t[0] = -1;
-    if (direct) {
-        if (tile >= ng) return;
-        s_t[0] = tile;
-        s_t[1] = starts[tile];
-        s_t[2] = starts[tile + 1] - starts[tile];
-        return;
-    }
-    for (int gi = 0; gi < ng; ++gi) {
-        const int e0 = starts[gi], count = starts[gi + 1] - e0;
-        const int tiles = (count + TT - 1) / TT;
-        if (tile < tiles) {
-            s_t[0] = gi;
-            s_t[1] = e0 + tile * TT;
-            s_t[2] = min(TT, count - tile * TT);
+    int sum = inc;
+    { const int v = xt_shfl_up<1>(sum);  if (lane >= 1)  sum += v; }
+    { const int v = xt_shfl_up<2>(sum);  if (lane >= 2)  sum += v; }
+    { const int v = xt_shfl_up<4>(sum);  if (lane >= 4)  sum += v; }
+    { const int v = xt_shfl_up<8>(sum);  if (lane >= 8)  sum += v; }
+    { const int v = xt_shfl_up<16>(sum); if (lane >= 16) sum += v; }
+    if (lane == 31) scratch[w] = sum;
+    __syncthreads();
+    int t = tile - (sum - inc);
+    for (int j = 0; j < w; ++j) t -= scratch[j];
+    if (t < 0 || t >= inc) return;
+#pragma unroll
+    for (int i = 0; i < G; ++i) {
+        if (t < nt[i]) {
+            s_t[0] = first + i;
+            s_t[1] = st[i] + t * TT;
+            s_t[2] = min(TT, st[i + 1] - st[i] - t * TT);
             return;
         }
-        tile -= tiles;
+        t -= nt[i];
     }
 }
 #endif
@@ -395,7 +408,7 @@ __global__ void __launch_bounds__(C::NT, 2) gate_up_kernel(Plan P, NativeExpertL
     pdl_wait();   // the plan
     pdl_launch_dependents();
 #if BASALT_NARROW_SOFT
-    static_assert(C::SLOT >= (kMaxGroups + 1) * sizeof(int), "first stage holds group starts");
+    static_assert(C::SLOT >= C::NT / 32 * (int) sizeof(int), "the first stage holds the warps' tile counts");
     find_tile_ada<C::TT, C::NT>(P, tile, s_t, reinterpret_cast<int*>(smem));
 #else
     if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);
@@ -477,7 +490,7 @@ __global__ void __launch_bounds__(C::NT, 2) down_kernel(Plan P, NativeExpertLayo
     const int nblk = (int) L.n_embd / C::ROWS;
     const int tile = (int) blockIdx.x / nblk, rblk = (int) blockIdx.x - tile * nblk;
 #if BASALT_NARROW_SOFT
-    static_assert(C::SLOT >= (kMaxGroups + 1) * sizeof(int), "first stage holds group starts");
+    static_assert(C::SLOT >= C::NT / 32 * (int) sizeof(int), "the first stage holds the warps' tile counts");
     find_tile_ada<C::TT, C::NT>(P, tile, s_t, reinterpret_cast<int*>(smem));
 #else
     if ((threadIdx.x >> 5) == 0) find_tile<C::TT>(P, tile, s_t);

@@ -89,6 +89,7 @@ xt::Plan plan_of(const TilePlan& p) {
     x.n_groups = p.n_groups;
     x.dst = p.dst;
     x.tok = p.tok;
+    x.pairs = p.pairs;
     return x;
 }
 

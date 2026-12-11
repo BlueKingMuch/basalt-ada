@@ -164,6 +164,9 @@ template<int TY, int K> using Small = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 
 template<int TY, int K> using SmallGu = xt::Cfg<TY, K, 8, TY == xt::kNvfp4 ? 64 : 128, TY == xt::kNvfp4 ? 8 : 3>;
 template<int TY, int K> using Mid = xt::Cfg<TY, K, 16, 128, 2>;
 template<int TY, int K> using Wide = xt::Cfg<TY, K, 32, TY == xt::kNvfp4 ? 128 : 64, 2>;
+// NVFP4 gate/up from kSmallPairs pairs on: 16-entry tiles on 64-row items over five stages (moe_tile.cu's measurement:
+// the 128-row items stall on the shared-memory queue with two chunks in flight).
+using MidGuNvfp4 = xt::Cfg<xt::kNvfp4, kWidth, 16, 64, 5>;
 
 xt::Plan plan_of(const ExpertCall& e) {
     xt::Plan p;
@@ -231,12 +234,12 @@ void experts_gate_up(const ExpertCall& e, void* stream) {
     } else if (e.pairs < kSmallPairs) {
         if (mx) gate_up_one<xt::kMxfp8, SmallGu<xt::kMxfp8, kWidth>>(e, s);
         else gate_up_one<xt::kNvfp4, SmallGu<xt::kNvfp4, kWidth>>(e, s);
+    } else if (!mx) {
+        gate_up_one<xt::kNvfp4, MidGuNvfp4>(e, s);
     } else if (e.pairs < kWidePairs) {
-        if (mx) gate_up_one<xt::kMxfp8, Mid<xt::kMxfp8, kWidth>>(e, s);
-        else gate_up_one<xt::kNvfp4, Mid<xt::kNvfp4, kWidth>>(e, s);
+        gate_up_one<xt::kMxfp8, Mid<xt::kMxfp8, kWidth>>(e, s);
     } else {
-        if (mx) gate_up_one<xt::kMxfp8, Wide<xt::kMxfp8, kWidth>>(e, s);
-        else gate_up_one<xt::kNvfp4, Wide<xt::kNvfp4, kWidth>>(e, s);
+        gate_up_one<xt::kMxfp8, Wide<xt::kMxfp8, kWidth>>(e, s);
     }
     check("experts_gate_up");
 }

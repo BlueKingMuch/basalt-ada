@@ -163,6 +163,18 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
     if (slots > 0 && slots < (int) decode_step_ms_.size() && ms > ring_ms)
         observe(decode_step_ms_[(size_t) slots], (ms - ring_ms) * slots / rows);
     ++measured_windows_;
+    // the peer tiers' copies: a window's ms per row with copies in flight and without, per slot count, and the
+    // flagged windows' time (adapt_peers prices a copy's stall from them)
+    if (peer.valid() && slots > 0 && rows > 0 && ms > ring_ms) {
+        bool copying = peer.has_pending();
+        for (const auto& x : xpeers) copying = copying || (x->valid() && x->has_pending());
+        if (peer_with_.size() <= (size_t) slots) {
+            peer_with_.resize((size_t) slots + 1);
+            peer_without_.resize((size_t) slots + 1);
+        }
+        (copying ? peer_with_ : peer_without_)[(size_t) slots].add((ms - ring_ms) / rows);
+        if (copying) peer_flag_ms_ += ms;
+    }
 
     if (cpu_misses > 0 && cpu_ms > 0.0) observe(cpu_miss_ms_, cpu_ms / cpu_misses);
     if (cpu_misses + bus_misses > 0) observe(misses_per_window_, (double) (cpu_misses + bus_misses));
@@ -331,6 +343,12 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     auto& d = drive.d;
     if (bslot_ss.empty()) return true;
     prefill_decode_remaining_ = remaining.empty() ? 1 : std::max<int64_t>(1, *std::min_element(remaining.begin(), remaining.end()));
+    // the peer planner's horizon: the windows the running requests' remaining tokens take, at the tokens a slot kept a
+    // batch window lately (one when not measured: then an upper bound)
+    const double kept_per_window = bt_slotwin > 0 ? std::max(1.0, (double) bt_tokens / (double) bt_slotwin) : 1.0;
+    peer_horizon_ = remaining.empty() ? 0.0
+                  : (double) std::accumulate(remaining.begin(), remaining.end(), int64_t{0}) / (double) remaining.size() /
+                        kept_per_window;
     qsa_working_pages_ = 0;
     uint64_t gdn_bus_bytes = 0;
     const size_t page = basalt::kernels::qsa_real_shapes().page_size;

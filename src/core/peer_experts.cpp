@@ -79,6 +79,8 @@ void PeerExperts::close() {
         if (go_) cudaFreeHost(go_);
         if (refill_ev_) cudaEventDestroy(refill_ev_);
         if (evict_ev_) cudaEventDestroy(evict_ev_);
+        if (copy_t0_) cudaEventDestroy(copy_t0_);
+        if (copy_t1_) cudaEventDestroy(copy_t1_);
         if (stream_) cudaStreamDestroy(stream_);
         if (refill_) cudaStreamDestroy(refill_);
         for (cudaEvent_t e : marks_) cudaEventDestroy(e);
@@ -103,6 +105,9 @@ void PeerExperts::close() {
     d_q8_ = nullptr;
     stream_ = refill_ = nullptr;
     refill_ev_ = evict_ev_ = nullptr;
+    copy_t0_ = copy_t1_ = nullptr;
+    copy_bytes_ = 0.0;
+    copy_open_ = copy_timed_ = false;
     fsrc_ = nullptr;
     rows_map_ = nullptr;
     meta_map_ = nullptr;
@@ -198,6 +203,8 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
         ck(cudaStreamCreateWithFlags(&refill_, cudaStreamNonBlocking), "refill stream", err) &&
         ck(cudaEventCreateWithFlags(&refill_ev_, cudaEventDisableTiming), "event", err) &&
         ck(cudaEventCreateWithFlags(&evict_ev_, cudaEventDisableTiming), "event", err) &&
+        ck(cudaEventCreate(&copy_t0_), "copy timing event", err) &&
+        ck(cudaEventCreate(&copy_t1_), "copy timing event", err) &&
         ck(cudaHostAlloc((void**) &h_x_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "input staging", err) &&
         ck(cudaHostAlloc((void**) &h_out_, (size_t) g_cap * n_embd * sizeof(float), cudaHostAllocPortable | cudaHostAllocMapped), "result staging", err) &&
         ck(cudaHostAlloc(&h_meta_, sizeof(Meta), cudaHostAllocPortable | cudaHostAllocMapped), "plan staging", err) &&
@@ -621,7 +628,32 @@ bool PeerExperts::finish(float* out, std::string& err) {
     return true;
 }
 
-bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err) {
+void PeerExperts::copy_begin() {
+    if (copy_open_ || copy_timed_ || copy_t0_ == nullptr) return;   // the last timed round is not read yet: this one runs untimed
+    copy_bytes_ = 0.0;
+    copy_open_ = cudaEventRecord(copy_t0_, refill_) == cudaSuccess;
+}
+
+void PeerExperts::copy_end() {
+    if (!copy_open_) return;
+    copy_open_ = false;
+    copy_timed_ = copy_bytes_ > 0.0 && cudaEventRecord(copy_t1_, refill_) == cudaSuccess;
+}
+
+bool PeerExperts::copy_time(double& bytes, double& ms) {
+    if (!copy_timed_) return false;
+    On on(device_);
+    if (cudaEventQuery(copy_t1_) != cudaSuccess) return false;
+    float f = 0.0f;
+    copy_timed_ = false;
+    if (cudaEventElapsedTime(&f, copy_t0_, copy_t1_) != cudaSuccess || !(f > 0.0f)) return false;
+    bytes = copy_bytes_;
+    ms = f;
+    return true;
+}
+
+bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
+                        const std::function<bool(float, float)>& pays) {
     if (!evicting_.empty() || max_swaps <= 0) return true;
     // experts whose refill is still landing are not resident yet: they must not be picked again as candidates
     // (their slots belong to no resident expert, so no victim can collide with them)
@@ -645,7 +677,8 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
                 // A second copy serves no extra routes while another tier covers this expert.
                 if (!hold_[(size_t) (l * n_expert_ + e)]) vict.emplace_back(r0[e] >= 0 ? -1.0f : u[e], e);
             }
-            else if (r0[e] < 0 && u[e] >= 2.0f && (inflight.empty() || !inflight[(size_t) (l * n_expert_ + e)])) cand.emplace_back(u[e], e);
+            else if (r0[e] < 0 && (pays ? u[e] > 0.0f : u[e] >= 2.0f) &&
+                     (inflight.empty() || !inflight[(size_t) (l * n_expert_ + e)])) cand.emplace_back(u[e], e);
         }
         if (cand.empty() || vict.empty()) continue;
         std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
@@ -653,7 +686,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
                           [](auto& a, auto& b) { return a.first < b.first; });
         for (size_t i = 0; i < nc; ++i) {
-            if (cand[i].first < vict[i].first + 1.5f) break;
+            if (pays ? !pays(cand[i].first, vict[i].first) : cand[i].first < vict[i].first + 1.5f) break;
             swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
         }
     }
@@ -672,6 +705,8 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
             if (!fsrc_->has_resident(s.layer, s.out)) {
                 uint8_t* dst = fsrc_->spare_take(s.layer, off);
                 if (dst == nullptr) continue;
+                copy_begin();
+                copy_bytes_ += copy_open_ ? (double) lay.blob_bytes(s.layer) : 0.0;
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
                     fsrc_->spare_return(s.layer, off);
@@ -687,6 +722,8 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
+        copy_begin();
+        copy_bytes_ += copy_open_ ? (double) lay.blob_bytes(s.layer) : 0.0;
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
@@ -694,6 +731,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
+    copy_end();
     return ck(cudaEventRecord(refill_ev_, refill_), "refill event", err);
 }
 
@@ -902,6 +940,7 @@ bool PeerExperts::issue_pending(bool wait) {
     else if (cudaEventQuery(evict_ev_) != cudaSuccess) return false;
     // the victims are in RAM now: they are computed from there while their slots take the incoming experts
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    copy_begin();
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
@@ -914,6 +953,7 @@ bool PeerExperts::issue_pending(bool wait) {
             fsrc_->spare_return(x.layer, x.off);   // the victim got a place meanwhile: try again next round
             continue;
         }
+        copy_bytes_ += copy_open_ ? (double) lay.blob_bytes(x.layer) : 0.0;
         if (b == nullptr ||
             cudaMemcpyAsync(cache_.device_slot(x.slot), b, (size_t) lay.blob_bytes(x.layer), cudaMemcpyHostToDevice,
                             refill_) != cudaSuccess) {
@@ -926,6 +966,7 @@ bool PeerExperts::issue_pending(bool wait) {
         ++swaps_;
     }
     evicting_.clear();
+    copy_end();
     return pending_.empty() || cudaEventRecord(refill_ev_, refill_) == cudaSuccess;
 }
 

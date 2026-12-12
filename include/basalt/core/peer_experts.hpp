@@ -166,8 +166,14 @@ public:
 
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
-    /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
-    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
+    /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.  With `pays` the
+    /// fixed counts give way to it: the most-routed candidate takes the least-used slot while pays(its count, the
+    /// slot's count) holds (a slot whose expert the primary holds too counts -1).
+    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
+               const std::function<bool(float, float)>& pays = {});
+    /// A round's copies once they have landed: their bytes and the ms from the first to the last on the refill stream
+    /// (the rate the link reached beside the windows).  False when no timed round has landed since the last call.
+    bool copy_time(double& bytes, double& ms);
     void apply_pending(bool wait);
     /// The first half of `apply_pending`: once the evictions' copies landed, queue the incoming experts' copies and
     /// return without waiting for them (`apply_pending` then lands them).  False when `wait` is off and they are not done.
@@ -244,6 +250,11 @@ private:
     std::pair<int32_t, int32_t> first_{0, 0};   ///< the fill's first pair, which verify_fill checks
     cudaStream_t stream_ = nullptr, refill_ = nullptr;
     cudaEvent_t refill_ev_ = nullptr;
+    cudaEvent_t copy_t0_ = nullptr, copy_t1_ = nullptr;   ///< a round's copies, timed (copy_time)
+    double copy_bytes_ = 0.0;
+    bool copy_open_ = false, copy_timed_ = false;     ///< copy_t0_ recorded / copy_t1_ recorded and not yet read
+    void copy_begin();
+    void copy_end();
     std::vector<cudaEvent_t> marks_;                  ///< open_plain: mark_in's marks, reused in turn
     int64_t marks_made_ = 0;
     float* h_x_ = nullptr;   float* d_x_ = nullptr;   // n_tok x n_embd

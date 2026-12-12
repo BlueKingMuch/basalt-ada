@@ -110,12 +110,71 @@ void QfnEngine::res_upload() {
 }
 
 // the peer tiers take the next most-routed CPU misses: each passes over what the primary (r0) or another tier
-// holds or takes in this round; with one tier r0 is its whole view
-bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
-    const int swaps_each = o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps;
-    if (xpeers.empty()) return peer.adapt(drive.d.usage.data(), r0.data(), swaps_each, perr);
+// holds or takes in this round; with one tier r0 is its whole view.  A set --peer-adapt-swaps (and --reproducible,
+// whose placements must not follow timing) swaps that many per round by the fixed counts; otherwise each tier's round
+// is planned by physics: the copies it may queue are what its link moves in the cycle beside the windows' own rows
+// (less what is still queued), and a swap is made only when the CPU time it saves over the requests' remaining
+// windows exceeds what its copies cost (resource_planner.hpp: peer_swap_budget, peer_swap_pays), judged on the
+// planner's own counts, whose evidence spans those windows (peer_count_decay).  `decay` is what the round then
+// multiplies the shared usage counts by.
+bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, double decay, std::string& perr) {
     const size_t nt = 1 + xpeers.size();
     auto tier = [&](size_t i) -> basalt::core::PeerExperts& { return i == 0 ? peer : *xpeers[i - 1]; };
+    const bool fixed = o.peer_adapt_swaps >= 0 || o.reproducible;
+    // the round's measurements: the cycle since the last round, the pool's time per expert, the peers' rows
+    const Clock::time_point now = Clock::now();
+    const double cycle_ms = peer_round_t_ == Clock::time_point{} ? 0.0
+                          : std::chrono::duration<double, std::milli>(now - peer_round_t_).count();
+    const double windows = (double) std::max<int64_t>(1, ba_win - peer_round_win_);
+    peer_round_t_ = now;
+    peer_round_win_ = ba_win;
+    const basalt::core::ExpertDispatch& dd = drive.d;
+    if (dd.multi_misses > peer_misses_seen_ && dd.ms_run > peer_run_seen_) {
+        const double sample = (dd.ms_run - peer_run_seen_) / (double) (dd.multi_misses - peer_misses_seen_);
+        peer_cpu_expert_ms_ = peer_cpu_expert_ms_ > 0.0 ? (peer_cpu_expert_ms_ + sample) / 2.0 : sample;
+    }
+    const double cycle_rows = (double) (dd.peer_entries - peer_entries_seen_);
+    peer_misses_seen_ = dd.multi_misses;
+    peer_run_seen_ = dd.ms_run;
+    peer_entries_seen_ = dd.peer_entries;
+    if (peer_link_ms_.size() != nt) {
+        peer_link_ms_.assign(nt, 0.0);
+        for (size_t t = 0; t < nt && t < o.peer_link_gbps.size(); ++t) peer_link_ms_[t] = o.peer_link_gbps[t] * 1e6;
+    }
+    double copied_ms = 0.0;
+    for (size_t t = 0; t < nt; ++t) {   // the rate the last landed round's copies reached
+        double bytes = 0.0, ms = 0.0;
+        if (!tier(t).valid() || !tier(t).copy_time(bytes, ms)) continue;
+        peer_link_ms_[t] = peer_link_ms_[t] > 0.0 ? (peer_link_ms_[t] + bytes / ms) / 2.0 : bytes / ms;
+        copied_ms += ms;
+    }
+    // the copies' share of the time of the windows they were in flight in (a stall measured in those windows is
+    // this share of a copy's time)
+    if (copied_ms > 0.0 && peer_flag_ms_ > 0.0) {
+        const double duty = std::min(1.0, copied_ms / peer_flag_ms_);
+        peer_duty_ = peer_duty_ > 0.0 ? (peer_duty_ + duty) / 2.0 : duty;
+        peer_flag_ms_ = 0.0;
+    }
+    ++peer_rounds_;
+    // the planner's own counts: the round's entries (the shared counts less what their last decay kept), kept over
+    // the horizon's windows
+    if (!fixed) {
+        const std::vector<float>& usage = drive.d.usage;
+        if (peer_counts_.size() != usage.size()) {
+            peer_counts_.assign(usage.size(), 0.0f);
+            peer_usage_prev_.assign(usage.size(), 0.0f);
+        }
+        peer_count_decay_ = peer_count_decay(windows, peer_horizon_, decay);
+        for (size_t i = 0; i < usage.size(); ++i) {
+            const float entries = std::max(0.0f, usage[i] - (float) peer_decay_prev_ * peer_usage_prev_[i]);
+            peer_counts_[i] = (float) peer_count_decay_ * peer_counts_[i] + entries;
+        }
+        peer_usage_prev_ = usage;
+        peer_decay_prev_ = decay;
+    }
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    const double row_bytes = (double) (g.n_embd / 32) * 36.0;   // a q8_1 row, the peer's input per routed entry
+    bool paid = false;
     for (size_t t = 0; t < nt; ++t) {
         if (!tier(t).valid()) continue;
         std::vector<int32_t> seen = r0;
@@ -127,9 +186,68 @@ bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, std::string& perr) {
             for (size_t i : tier(u).incoming())
                 if (i < seen.size()) seen[i] = 0;
         }
-        if (!tier(t).adapt(drive.d.usage.data(), seen.data(), swaps_each, perr)) return false;
+        if (fixed) {
+            if (!tier(t).adapt(drive.d.usage.data(), seen.data(), o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps,
+                               perr)) return false;
+            continue;
+        }
+        PeerSwapInputs in;
+        in.link_bytes_ms = peer_link_ms_[t];
+        in.blob_bytes = (double) lay.max_blob;
+        in.cycle_ms = cycle_ms;
+        // the rows of the cycle's peer entries crossed this tier's link (all of them: one tier's share is not counted apart)
+        in.traffic_ms = in.link_bytes_ms > 0.0 ? cycle_rows * row_bytes / in.link_bytes_ms : 0.0;
+        in.in_flight = (double) tier(t).incoming().size();
+        in.cpu_expert_ms = peer_cpu_expert_ms_;
+        in.horizon_windows = peer_horizon_;
+        in.windows_per_round = windows;
+        in.decay = peer_count_decay_;
+        in.exclusive = t == 0 && peer_excl;
+        // the stall a copy costs, taken at its upper bound (the slowdown of the windows with copies in flight two
+        // standard errors up, per unit of the copies' share of those windows): before batch windows measured both kinds
+        // at this slot count, the whole copy time
+        in.stall = 1.0;
+        const size_t s = (size_t) std::max(0, slots_running_);
+        if (s < peer_with_.size() && s < peer_without_.size() && peer_with_[s].sampled() && peer_without_[s].sampled() &&
+            peer_without_[s].mean > 0.0 && peer_duty_ > 0.0) {
+            const double d = peer_with_[s].mean - peer_without_[s].mean;
+            const double se = std::sqrt(peer_with_[s].mean_var() + peer_without_[s].mean_var());
+            in.stall = std::max(0.0, d + 2.0 * se) / peer_without_[s].mean / peer_duty_;
+        }
+        int budget = peer_swap_budget(in);
+        if (in.exclusive) budget = (int) std::min<int64_t>(budget, src.spares_free());
+        if (t == 0) {
+            peer_last_ = in;
+            peer_last_budget_ = budget;
+        }
+        if (budget <= 0 || in.cpu_expert_ms <= 0.0) continue;
+        if (!tier(t).adapt(peer_counts_.data(), seen.data(), budget, perr,
+                           [&in](float u_in, float u_out) { return peer_swap_pays(u_in, u_out, in); }))
+            return false;
+        const int64_t made = (int64_t) tier(t).incoming().size() - (int64_t) in.in_flight;   // the round's picks
+        if (t == 0) peer_last_swaps_ = (int) std::max<int64_t>(0, made);
+        paid = paid || made > 0;
     }
+    if (paid) ++peer_paid_rounds_;
     return true;
+}
+
+// The peer planner's last round (the first tier's), for the batch report.
+std::string QfnEngine::peer_planner_note() const {
+    if (!peer.valid()) return {};
+    if (o.peer_adapt_swaps >= 0 || o.reproducible)
+        return "peer swaps: " + std::to_string(peer.swaps()) + " (fixed " +
+               std::to_string(o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps) + " a round)";
+    const PeerSwapInputs& in = peer_last_;
+    char s[512];
+    std::snprintf(s, sizeof s, "peer swaps: %lld in %lld of %lld rounds; last round budget %d, %d made (link %.2f GB/s%s, cycle "
+                  "%.1f ms, rows %.1f ms, stall at most %.2f per copy ms%s, pool %.3f ms an expert, horizon %.0f windows, counts "
+                  "decay %.3f a round)",
+                  (long long) peer.swaps(), (long long) peer_paid_rounds_, (long long) peer_rounds_, peer_last_budget_,
+                  peer_last_swaps_, in.link_bytes_ms / 1e6, peer.swaps() > 0 ? " measured" : " probed", in.cycle_ms,
+                  in.traffic_ms, in.stall, peer_duty_ > 0.0 ? "" : " (prior)", in.cpu_expert_ms, peer_swap_horizon(in),
+                  in.decay);
+    return s;
 }
 
 void QfnEngine::apply_pending(bool wait, bool exchanges) {
@@ -362,7 +480,7 @@ bool QfnEngine::adapt() {
         std::vector<int32_t> r0 = host_res;
         for (const auto& [i, slot] : pending) r0[(size_t) i] = slot;   // swapped into the primary already
         std::string perr;
-        if (!adapt_peers(r0, perr)) {
+        if (!adapt_peers(r0, o.adapt_decay, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
             return false;
         }
@@ -478,7 +596,7 @@ bool QfnEngine::xq_round(std::vector<Swap>* ranked) {
             r0[(size_t) x.lout * g.n_expert + x.out] = basalt::core::kNotResident;
         }
         std::string perr;
-        if (!adapt_peers(r0, perr)) {
+        if (!adapt_peers(r0, fast_decay, perr)) {
             basalt::log::error("basalt serve", "%s", perr.c_str());
             rollback_xq();
             return false;

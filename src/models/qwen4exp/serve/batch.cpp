@@ -61,6 +61,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
             bt_ds = n1;
         }
+        if (peer.valid()) basalt::log::info("basalt batch", "%s", peer_planner_note().c_str());
         const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",

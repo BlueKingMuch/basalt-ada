@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <numeric>
 #include <vector>
 
 namespace basalt::models::qwen4exp::serve {
@@ -10,6 +11,92 @@ namespace basalt::models::qwen4exp::serve {
 inline double equilibrium_pcie_fraction(double misses, double cpu_ms, double pcie_ms, double other_bus_ms) {
     if (misses <= 0.0 || cpu_ms <= 0.0 || pcie_ms <= 0.0) return 0.0;
     return std::clamp((misses * cpu_ms - other_bus_ms) / (misses * (cpu_ms + pcie_ms)), 0.0, 1.0);
+}
+
+// A running mean and its spread (Welford), so a difference between two of them is taken only once it stands out of
+// their own noise.
+struct MeanVar {
+    double n = 0.0, mean = 0.0, m2 = 0.0;
+
+    void add(double x) {
+        n += 1.0;
+        const double d = x - mean;
+        mean += d / n;
+        m2 += d * (x - mean);
+    }
+    bool sampled() const { return n >= 2.0; }
+    double mean_var() const { return n >= 2.0 ? m2 / (n - 1.0) / n : INFINITY; }
+};
+
+// A peer tier's adaptation round: what its link and the windows measured.  Times in ms, bytes in bytes.
+struct PeerSwapInputs {
+    double link_bytes_ms = 0.0;       // host -> peer rate the link reaches: the start's probe, then the swaps' own copies
+    double blob_bytes = 0.0;          // one expert
+    double cycle_ms = 0.0;            // wall time from one round to the next
+    double traffic_ms = 0.0;          // the link time the peer's own windows take in a cycle (their rows in)
+    double in_flight = 0.0;           // the tier's copies still queued from earlier rounds
+    double stall = 1.0;               // window ms lost per ms a copy is in flight (its upper bound; 1 until measured)
+    double cpu_expert_ms = 0.0;       // the pool's time for one routed CPU expert of a window (measured)
+    double horizon_windows = 0.0;     // the windows the running requests still decode
+    double windows_per_round = 1.0;   // windows between rounds
+    double decay = 0.0;               // the usage counts' decay after a round
+    bool exclusive = false;           // the evicted expert goes back over the link first (--peer-exclusive)
+};
+
+// One swap's link time: the incoming expert's copy, and with --peer-exclusive the evicted one's copy before it on the
+// same stream.
+inline double peer_swap_link_ms(const PeerSwapInputs& in) {
+    if (in.link_bytes_ms <= 0.0) return INFINITY;
+    return (in.exclusive ? 2.0 : 1.0) * in.blob_bytes / in.link_bytes_ms;
+}
+
+// The copies a round may queue: what the link moves in the cycle beside the windows' own traffic, less what earlier
+// rounds still have queued, so no round's copies are still waiting when the next round plans (0 when one swap's
+// copies outlast the cycle).
+inline int peer_swap_budget(const PeerSwapInputs& in) {
+    const double per = peer_swap_link_ms(in);
+    if (!(per > 0.0) || !std::isfinite(per) || in.cycle_ms <= 0.0) return 0;
+    const double free_ms = in.cycle_ms - std::max(0.0, in.traffic_ms);
+    return (int) std::max(0.0, std::floor(free_ms / per) - std::max(0.0, in.in_flight));
+}
+
+// The routing rate (entries per window) a usage count stands for, taken before its round's decay: a count gains the
+// round's entries and keeps `decay` of itself each round, so in a steady state it is the entries of a round / (1 - decay).
+inline double peer_usage_rate(double u, const PeerSwapInputs& in) {
+    return std::max(0.0, u) * (1.0 - in.decay) / std::max(1.0, in.windows_per_round);
+}
+
+// The decay per round of the peer planner's own routing counts: their evidence spans the windows a swap is to pay back
+// over (the requests' remaining windows), never fewer than the shared counts' (`decay`): a swap whose copy costs many
+// windows' savings is made on as long an evidence.
+inline double peer_count_decay(double windows_per_round, double horizon_windows, double decay) {
+    const double w = std::max(1.0, windows_per_round);
+    if (horizon_windows <= w) return decay;
+    return std::max(decay, 1.0 - w / horizon_windows);
+}
+
+// The windows a swap may count on to pay back: the requests' remaining windows, but no more than the counts' own
+// evidence spans (a count forgets a round's entries by `decay` each round: windows_per_round / (1 - decay)), since a
+// routing seen only over that span may be a passing one.
+inline double peer_swap_horizon(const PeerSwapInputs& in) {
+    const double span = std::max(1.0, in.windows_per_round) / std::max(1.0 - in.decay, 1e-9);
+    return std::min(std::max(0.0, in.horizon_windows), span);
+}
+
+// Whether an expert of count u_in should take the peer slot of one of count u_out (negative: a second copy of an
+// expert CUDA0 holds, serving nothing).  The difference must stand out of the counts' Poisson noise (an entry count of
+// rate r decayed by d each round has variance r / (1 - d^2), its mean r / (1 - d)), and the CPU time the swap saves
+// over its horizon (peer_swap_horizon) must exceed its cost: the windows its copies stall, and the host memory it reads
+// (with --peer-exclusive writes too), each blob at most what the pool takes to read it.  An expert routed in a window
+// costs the pool one expert's time however many of the window's rows route to it: its chance to be routed in a window
+// at rate r is 1 - e^-r.
+inline bool peer_swap_pays(double u_in, double u_out, const PeerSwapInputs& in) {
+    const double a = std::max(0.0, u_in), b = std::max(0.0, u_out);
+    if (a - b <= 2.0 * std::sqrt((a + b) / (1.0 + in.decay))) return false;
+    const double p_in = 1.0 - std::exp(-peer_usage_rate(a, in)), p_out = 1.0 - std::exp(-peer_usage_rate(b, in));
+    const double saved = (p_in - p_out) * in.cpu_expert_ms * peer_swap_horizon(in);
+    const double cost = std::max(0.0, in.stall) * peer_swap_link_ms(in) + (in.exclusive ? 2.0 : 1.0) * in.cpu_expert_ms;
+    return saved > cost;
 }
 
 inline bool gdn_promotion_pays(double transfer_ms, double expert_ms, int64_t remaining, double copy_ms) {

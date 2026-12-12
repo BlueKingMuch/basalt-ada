@@ -499,7 +499,25 @@ private:
     basalt::core::Verifier& stage_verb(int st);
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     void res_upload();
-    bool adapt_peers(const std::vector<int32_t>& r0, std::string& perr);
+    bool adapt_peers(const std::vector<int32_t>& r0, double decay, std::string& perr);
+    // The peer tiers' swap planner (adapt_peers, without a set --peer-adapt-swaps): per tier the rate its own copies
+    // reached on its link (bytes per ms; the start's probe until a round's copies landed), the last round's clock and
+    // window count, the counters a cycle's peer rows and the pool's time per expert are measured from, the requests'
+    // remaining tokens (plan_decode_round), and the batch windows' ms per row with and without peer copies in flight
+    // (per slot count) with the copies' share of the flagged windows' time.
+    std::vector<double> peer_link_ms_;
+    Clock::time_point peer_round_t_{};
+    int64_t peer_round_win_ = 0, peer_entries_seen_ = 0, peer_misses_seen_ = 0;
+    double peer_run_seen_ = 0.0, peer_cpu_expert_ms_ = 0.0, peer_horizon_ = 0.0;
+    std::vector<MeanVar> peer_with_, peer_without_;
+    // the planner's own routing counts (peer_count_decay) and the shared counts at the last round, with their decay
+    std::vector<float> peer_counts_, peer_usage_prev_;
+    double peer_decay_prev_ = 0.0, peer_count_decay_ = 0.0;
+    double peer_flag_ms_ = 0.0, peer_copied_ms_ = 0.0, peer_duty_ = 0.0;
+    int64_t peer_rounds_ = 0, peer_paid_rounds_ = 0;
+    PeerSwapInputs peer_last_{};
+    int peer_last_budget_ = 0, peer_last_swaps_ = 0;
+    std::string peer_planner_note() const;
     void apply_pending(bool wait, bool exchanges = true);
     void rank_swaps(std::vector<Swap>& swaps, bool across);
     void rank_once(std::vector<Swap>& swaps, size_t room);

@@ -851,6 +851,7 @@ basalt_peer_sources(
   src/prefill/moe_mmq.cu
   src/prefill/mmq/mmq_host.cu
   src/prefill/mmq/quantize.cu
+  src/prefill/mmq/quantize_swiglu.cu    # swiglu_clamped_quantize: the prompt chain an older card's parity tests run there
   src/prefill/mmq/instances/mmq_q2_0.cu
   src/prefill/mmq/instances/mmq_iq1_s.cu
   src/prefill/mmq/instances/mmq_iq1_m.cu
@@ -877,6 +878,8 @@ basalt_peer_sources(
   src/kernels/cuda/wait_abort.cu
   src/kernels/cuda/sampler.cu
   src/kernels/cuda/elementwise.cu
+  src/kernels/cuda/gdn_commit.cu         # the GDN mixer split's commit of the peer's heads (qwen4exp, gdn_split)
+  src/kernels/cuda/dense_ops.cu          # swiglu_clamped/swiglu_scaled: the activation of GLM-5.3-Flash's peer prompt share
   src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
   src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
 )
@@ -969,9 +972,11 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-# the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; after the line above,
-# which sets this file's options
-basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu)
+# the head's share of the vocabulary runs on the peer, behind its window: the two-stage head's (q80p_vhead) and the
+# exact split's rows by the head's type (q5k_head_mmvq, q80p_mmvq, native_mmvq); after the line above, which sets these
+# files' options
+basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu src/models/qwen4exp/kernels/q5k_head.cu
+                    src/kernels/cuda/native_mmvq.cu)
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`

@@ -221,8 +221,14 @@ bool QfnEngine::adapt_peers(const std::vector<int32_t>& r0, double decay, std::s
             peer_last_budget_ = budget;
         }
         if (budget <= 0 || in.cpu_expert_ms <= 0.0) continue;
+        // a swap's gain by its own layer's blob (the budget above is the largest layer's)
+        PeerSwapInputs li = in;
         if (!tier(t).adapt(peer_counts_.data(), seen.data(), budget, perr,
-                           [&in](float u_in, float u_out) { return peer_swap_pays(u_in, u_out, in); }))
+                           [&li, &in, &lay](int32_t layer, float u_in, float u_out) {
+                               const double blob = (double) lay.blob_bytes(layer);
+                               li.blob_bytes = blob > 0.0 ? blob : in.blob_bytes;
+                               return peer_swap_net_ms(u_in, u_out, li);
+                           }))
             return false;
         const int64_t made = (int64_t) tier(t).incoming().size() - (int64_t) in.in_flight;   // the round's picks
         if (t == 0) peer_last_swaps_ = (int) std::max<int64_t>(0, made);

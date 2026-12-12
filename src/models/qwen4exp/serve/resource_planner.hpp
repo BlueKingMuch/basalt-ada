@@ -83,20 +83,26 @@ inline double peer_swap_horizon(const PeerSwapInputs& in) {
     return std::min(std::max(0.0, in.horizon_windows), span);
 }
 
-// Whether an expert of count u_in should take the peer slot of one of count u_out (negative: a second copy of an
-// expert CUDA0 holds, serving nothing).  The difference must stand out of the counts' Poisson noise (an entry count of
-// rate r decayed by d each round has variance r / (1 - d^2), its mean r / (1 - d)), and the CPU time the swap saves
-// over its horizon (peer_swap_horizon) must exceed its cost: the windows its copies stall, and the host memory it reads
-// (with --peer-exclusive writes too), each blob at most what the pool takes to read it.  An expert routed in a window
-// costs the pool one expert's time however many of the window's rows route to it: its chance to be routed in a window
-// at rate r is 1 - e^-r.
-inline bool peer_swap_pays(double u_in, double u_out, const PeerSwapInputs& in) {
+// What an expert of count u_in taking the peer slot of one of count u_out (negative: a second copy of an expert CUDA0
+// holds, serving nothing) gains, in ms: the CPU time the swap saves over its horizon (peer_swap_horizon) less its cost,
+// the windows its copies stall and the host memory it reads (with --peer-exclusive writes too), each blob at most what
+// the pool takes to read it.  An expert routed in a window costs the pool one expert's time however many of the
+// window's rows route to it: its chance to be routed in a window at rate r is 1 - e^-r, so a count that is already
+// routed in nearly every window gains little by rising further.  -INFINITY while the difference does not stand out of
+// the counts' Poisson noise (an entry count of rate r decayed by d each round has variance r / (1 - d^2), its mean
+// r / (1 - d)).
+inline double peer_swap_net_ms(double u_in, double u_out, const PeerSwapInputs& in) {
     const double a = std::max(0.0, u_in), b = std::max(0.0, u_out);
-    if (a - b <= 2.0 * std::sqrt((a + b) / (1.0 + in.decay))) return false;
+    if (a - b <= 2.0 * std::sqrt((a + b) / (1.0 + in.decay))) return -INFINITY;
     const double p_in = 1.0 - std::exp(-peer_usage_rate(a, in)), p_out = 1.0 - std::exp(-peer_usage_rate(b, in));
     const double saved = (p_in - p_out) * in.cpu_expert_ms * peer_swap_horizon(in);
     const double cost = std::max(0.0, in.stall) * peer_swap_link_ms(in) + (in.exclusive ? 2.0 : 1.0) * in.cpu_expert_ms;
-    return saved > cost;
+    return saved - cost;
+}
+
+// Whether that swap should be made: its gain is positive.
+inline bool peer_swap_pays(double u_in, double u_out, const PeerSwapInputs& in) {
+    return peer_swap_net_ms(u_in, u_out, in) > 0.0;
 }
 
 inline bool gdn_promotion_pays(double transfer_ms, double expert_ms, int64_t remaining, double copy_ms) {

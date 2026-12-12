@@ -1,3 +1,4 @@
+#include "basalt/core/peer_experts.hpp"
 #include "basalt/core/vmm.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
@@ -269,6 +270,71 @@ int main() {
                         "after 5 rounds -> %.3f\n", s.link_bytes_ms / 1e6, first_round[li], start, early[li], prev);
         }
         if (!(early[0] < early[1]) || final_share[0] > final_share[1]) return 1;
+    }
+
+    {   // A round's one copy (PCIe 2.0 x4, windows of 3 ms) goes to the layer whose swap gains the most time, not to the
+        // one whose counts differ the most.  Two layers of two experts, the peer holding the second of each; counts
+        // over a horizon of 128 windows (a count of 128 is one entry a window).  Layer 0: an expert routed 8 times a
+        // window against a slot routed 1.5 times, which is in most windows already.  Layer 1: one routed twice a window
+        // against a slot never routed.  Both pay; layer 1 saves ~19x the time for the same copy.
+        PeerSwapInputs s;
+        s.link_bytes_ms = 1.6e6;
+        s.blob_bytes = 2764816.0;
+        s.cycle_ms = 3.0;
+        s.traffic_ms = 0.5;
+        s.cpu_expert_ms = 0.075;
+        s.horizon_windows = 128.0;
+        s.windows_per_round = 1.0;
+        s.decay = peer_count_decay(s.windows_per_round, s.horizon_windows, 0.85);
+        s.stall = 1.0;
+        if (peer_swap_budget(s) != 1) return 1;
+        const float counts[4] = {1024.0f, 192.0f, 256.0f, 0.0f};
+        const int32_t res0[4] = {-1, -1, -1, -1}, res1[4] = {-1, 0, -1, 1};
+        if (!peer_swap_pays(counts[0], counts[1], s) || !peer_swap_pays(counts[2], counts[3], s)) return 1;
+        if (!(counts[0] - counts[1] == 832.0f && counts[2] - counts[3] == 256.0f)) return 1;
+        const double net0 = peer_swap_net_ms(counts[0], counts[1], s), net1 = peer_swap_net_ms(counts[2], counts[3], s);
+        if (std::abs(net0 - 0.336) > 1e-3 || std::abs(net1 - 6.498) > 1e-3 || !(net1 > 19.0 * net0)) return 1;
+        // peer_swap_pays is the sign of the gain, and counts within their noise have none
+        if (peer_swap_net_ms(30.0, 25.0, s) != -INFINITY || peer_swap_pays(30.0, 25.0, s)) return 1;
+        PeerSwapInputs jammed = s;
+        jammed.stall = 8.0;
+        if (!(peer_swap_net_ms(counts[2], counts[3], jammed) < 0.0) || peer_swap_pays(counts[2], counts[3], jammed)) return 1;
+        const PeerExperts::NetGain gain = [&s](int32_t, float u_in, float u_out) { return peer_swap_net_ms(u_in, u_out, s); };
+        std::vector<PeerExperts::Swap> pick = PeerExperts::plan_swaps(counts, res0, res1, nullptr, nullptr, 2, 2, 1, gain);
+        if (pick.size() != 1 || pick[0].layer != 1 || pick[0].in != 0 || pick[0].out != 1 || pick[0].gain != net1) return 1;
+        // with room for both, both are made, the larger gain first
+        pick = PeerExperts::plan_swaps(counts, res0, res1, nullptr, nullptr, 2, 2, 2, gain);
+        if (pick.size() != 2 || pick[0].layer != 1 || pick[1].layer != 0 || pick[1].gain != net0) return 1;
+        // without a gain the fixed counts rank by their difference (--peer-adapt-swaps, --reproducible)
+        pick = PeerExperts::plan_swaps(counts, res0, res1, nullptr, nullptr, 2, 2, 1);
+        if (pick.size() != 1 || pick[0].layer != 0 || pick[0].gain != 832.0) return 1;
+        // a layer's gain is taken on its own blob: layer 1's twice as large costs twice the link time, a layer whose
+        // copy outweighs its saving is left out, and a held slot or an expert still landing is not planned
+        const PeerExperts::NetGain sized = [&s](int32_t layer, float u_in, float u_out) {
+            PeerSwapInputs l = s;
+            l.blob_bytes *= layer == 1 ? 2.0 : 1.0;
+            return peer_swap_net_ms(u_in, u_out, l);
+        };
+        pick = PeerExperts::plan_swaps(counts, res0, res1, nullptr, nullptr, 2, 2, 2, sized);
+        if (pick.size() != 2 || pick[0].layer != 1 || std::abs(pick[0].gain - (net1 - peer_swap_link_ms(s))) > 1e-9) return 1;
+        const PeerExperts::NetGain heavy = [&s](int32_t layer, float u_in, float u_out) {
+            PeerSwapInputs l = s;
+            l.blob_bytes *= layer == 1 ? 8.0 : 1.0;
+            return peer_swap_net_ms(u_in, u_out, l);
+        };
+        pick = PeerExperts::plan_swaps(counts, res0, res1, nullptr, nullptr, 2, 2, 2, heavy);
+        if (pick.size() != 1 || pick[0].layer != 0) return 1;
+        const uint8_t hold[4] = {0, 0, 0, 1}, landing[4] = {0, 0, 1, 0};
+        for (const bool held : {true, false}) {
+            pick = PeerExperts::plan_swaps(counts, res0, res1, held ? hold : nullptr, held ? nullptr : landing, 2, 2, 2, gain);
+            if (pick.size() != 1 || pick[0].layer != 0) return 1;
+        }
+        // equal gains (every candidate routed in every window, every slot idle) are made in a fixed order
+        const float sat[4] = {8192.0f, 0.0f, 8192.0f, 0.0f};
+        pick = PeerExperts::plan_swaps(sat, res0, res1, nullptr, nullptr, 2, 2, 1, gain);
+        if (pick.size() != 1 || pick[0].layer != 0) return 1;
+        std::printf("peer swap ranking, one copy a round: layer 0 differs by 832 and gains %.3f ms, layer 1 by 256 and "
+                    "gains %.3f ms\n", net0, net1);
     }
 
     {   // Drafting is sampled first, then plain rounds; the faster kind wins once it stands out of the noise, and

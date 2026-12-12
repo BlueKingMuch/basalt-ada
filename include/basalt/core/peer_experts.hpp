@@ -164,13 +164,25 @@ public:
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
+    /// What a swap in `layer` gains, in ms, by the candidate's count and the slot's (not positive: no swap).
+    using NetGain = std::function<double(int32_t layer, float u_in, float u_out)>;
+    /// One planned swap: `in` takes the slot of `out` in `layer`.  `gain` ranks the swaps of all layers (net_gain_ms's
+    /// ms, or without it the count difference `raw`).
+    struct Swap { double gain; float raw; int32_t layer, in, out; };
+    /// The swaps `adapt` makes, best first, at most `max_swaps`: per layer the most-routed candidates (held by neither
+    /// `res0` nor `res1`, not in `inflight`) against the least-used slots of `res1` (not in `hold`; one whose expert
+    /// `res0` holds too counts -1), then the pairs of all layers by gain.  The tables are [n_layers * n_expert];
+    /// `hold` and `inflight` may be null.  Touches no device.
+    static std::vector<Swap> plan_swaps(const float* usage, const int32_t* res0, const int32_t* res1, const uint8_t* hold,
+                                        const uint8_t* inflight, int64_t n_layers, int64_t n_expert, int max_swaps,
+                                        const NetGain& net_gain_ms = {});
     /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
-    /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.  With `pays` the
-    /// fixed counts give way to it: the most-routed candidate takes the least-used slot while pays(its count, the
-    /// slot's count) holds (a slot whose expert the primary holds too counts -1).
-    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
-               const std::function<bool(float, float)>& pays = {});
+    /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.  With `net_gain_ms`
+    /// the fixed counts give way to it: in a layer the most-routed candidate takes the least-used slot while
+    /// net_gain_ms(layer, its count, the slot's count) is positive (a slot whose expert the primary holds too counts
+    /// -1), and when the layers' swaps exceed `max_swaps` those of the largest gain are made.
+    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const NetGain& net_gain_ms = {});
     /// A round's copies once they have landed: their bytes and the ms from the first to the last on the refill stream
     /// (the rate the link reached beside the windows).  False when no timed round has landed since the last call.
     bool copy_time(double& bytes, double& ms);

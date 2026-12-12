@@ -233,17 +233,61 @@ int main(int argc, char** argv) {
                 }
             }
             if (mode == "nvfp4" && !g.native_dense && !k8v5) {
+                int dev = 0, maj = 0, min = 0;
+                cudaGetDevice(&dev);
+                cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
+                cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
+                const int cc = maj * 10 + min;
                 Prefill::set_ring_depth(384);
                 Prefill::set_stream_all_min(1024);
                 const uint64_t b1024 = Prefill::bytes_needed(g, ss, 18688);
                 Prefill::set_stream_all_min(6144);
                 const uint64_t b6144 = Prefill::bytes_needed(g, ss, 18688);
                 ++cases;
-                if (b6144 != b1024) {
+                if (maj >= 10 && b6144 != b1024) {
                     ++fails;
                     std::printf("  FAIL nvfp4 fp4_fused bytes_needed depends on stream_min: %llu (6144) vs %llu (1024)\n",
                                 (unsigned long long) b6144, (unsigned long long) b1024);
+                } else if (cc >= 89 && maj < 10 && !(b6144 > b1024)) {
+                    ++fails;
+                    std::printf("  FAIL nvfp4 Ada e4m3_fused bytes_needed did not cover sub-stream_min MMQ tail: %llu (6144) vs %llu (1024)\n",
+                                (unsigned long long) b6144, (unsigned long long) b1024);
                 }
+                // Sweep expert counts across 256 (A3B), 512 (Flash-Next), 1024 (CTA ceiling), and 2048 (>1024 MMQ fallback)
+                const int64_t saved_ne = g.n_expert;
+                for (int64_t ne : {int64_t{256}, int64_t{512}, int64_t{1024}, int64_t{2048}}) {
+                    g.n_expert = ne;
+                    for (int64_t smin : {int64_t{2048}, int64_t{6144}}) {
+                        Prefill::set_stream_all_min(smin);
+                        for (int64_t T : {int64_t{512}, smin - 1, smin, smin + 2, int64_t{8192}, int64_t{18688}}) {
+                            for (bool src : {true, false}) {
+                                uint64_t used = 0, cap = 0;
+                                const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);
+                                ++cases;
+                                if (!ok) {
+                                    ++fails;
+                                    std::printf("  FAIL nvfp4 ne=%lld smin=%lld T=%lld src=%d: used %llu of %llu\n",
+                                                (long long) ne, (long long) smin, (long long) T, (int) src,
+                                                (unsigned long long) used, (unsigned long long) cap);
+                                }
+                            }
+                            if (cc >= 89 && maj < 10 && ne == 2048 && T == 18688) {
+                                // > 1024 experts disables e4m3_fused_layout and must keep full MMQ buffers (> e4m3_fused at ne=512)
+                                const uint64_t full_mmq = Prefill::bytes_needed(g, ss, T);
+                                g.n_expert = 512;
+                                const uint64_t fused_512 = Prefill::bytes_needed(g, ss, T);
+                                g.n_expert = ne;
+                                ++cases;
+                                if (!(full_mmq > fused_512)) {
+                                    ++fails;
+                                    std::printf("  FAIL nvfp4 ne=2048 shrunk buffers despite exceeding 1024-thread scan (%llu <= %llu)\n",
+                                                (unsigned long long) full_mmq, (unsigned long long) fused_512);
+                                }
+                            }
+                        }
+                    }
+                }
+                g.n_expert = saved_ne;
             }
             ss.qsa_states = nullptr;
         }

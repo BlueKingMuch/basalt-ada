@@ -32,8 +32,9 @@ void tokens_e4m3_f16(const uint16_t* x, int64_t rows, int64_t cols, int64_t ld, 
 void tokens_e4m3_f16_span(const uint16_t* x, const int32_t* bounds, int n, int64_t max_rows, int64_t cols, int64_t ld,
                           uint8_t* xq, float* xs, void* stream);
 
-constexpr int kMaxPtrTable = 256;
-/// Copies `n <= kMaxPtrTable` host device-blob pointers into `dst[0..n)` asynchronously via kernel parameters (no host sync).
+constexpr int kPlanBlockThreads = 1024;   // CUDA hardware max threads per CTA for single-block prefix scan
+constexpr int kPtrParamPack = 256;        // 2 KiB __grid_constant__ pointer pack per launch slice
+/// Copies `n` host device-blob pointers into `dst[0..n)` asynchronously via kernel parameters (no host sync).
 void put_ptr_table(unsigned long long* dst, int n, const uint8_t* const* host_ptrs, void* stream);
 
 /// Per-16-value FP8 E4M3 activation quantizer (`cols` a multiple of 16): `xq` [rows][cols] E4M3, `xs` [rows][cols / 16] float (`amax_16 / 448`).

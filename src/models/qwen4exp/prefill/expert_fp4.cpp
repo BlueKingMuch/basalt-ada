@@ -92,7 +92,7 @@ bool Prefill::Run::Chunk::Experts::e4m3_fused() {
         basalt::log::info("basalt", "prompt experts on Ada NVFP4 -> FP8 E4M3 Tensor Core kernels (GPU-grouped)");
     }
     const int E = (int) m.g->n_expert;
-    if (E <= 0 || E > f16::kMaxPtrTable) {
+    if (E <= 0 || E > f16::kPlanBlockThreads) {
         err = "prefill e4m3: unsupported expert count";
         return false;
     }
@@ -105,11 +105,11 @@ bool Prefill::Run::Chunk::Experts::e4m3_fused() {
     const size_t per = (size_t) std::max(1, m.ring / 3);
     size_t k = stream_all ? seq_start[(size_t) l] : 0;
     const size_t kend = stream_all ? seq_start[(size_t) l + 1] : 0;
-    const uint8_t* ptrs[f16::kMaxPtrTable];
+    const uint8_t* ptrs[f16::kPlanBlockThreads];
     for (int32_t e = 0; e < E;) {
         const int32_t e0 = e;
         const size_t k0 = k;
-        for (; e < E; ++e) {
+        for (; e < E && e - e0 < f16::kPlanBlockThreads; ++e) {
             if (k < kend && seq[k].e == e) {
                 if (k - k0 == per) break;
                 ptrs[e - e0] = m.stage_dev[k % (size_t) m.ring];

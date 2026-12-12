@@ -110,11 +110,11 @@ struct Prefill::Run::Chunk::Experts {
     // GPU-grouped host-sync-free flat NVFP4 path: eliminates per-layer cudaStreamSynchronize and CPU scatter.
     const bool fp4_fused_l = fp4_l && stream_all && !fused_l && !ppc &&
                              fp4_fused_layout((size_t) m.T, m.src != nullptr);
-    // Ada sm_89: Inkling 2 Mini's NVFP4 -> FP8 E4M3 Tensor Core prefill path (prefill/moe_f16), GPU-grouped.
+    // Ada sm_89: NVFP4 -> FP8 E4M3 Tensor Core prefill path (prefill/moe_f16), GPU-grouped.
     const bool e4m3_fused_l = !fp4_l && !fused_l && !ppc && can_fuse && use_mmq && lay.native &&
                               mmq_gt == GGML_TYPE_NVFP4 && mmq_dt == GGML_TYPE_NVFP4 &&
-                              lay.fmt[(size_t) l].tail != 0 && m.g->n_expert <= 256 &&
-                              e4m3_fused_layout((size_t) m.T, m.src != nullptr);
+                              lay.fmt[(size_t) l].tail != 0 &&
+                              e4m3_fused_layout((size_t) m.T, m.g->n_expert, m.src != nullptr);
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it

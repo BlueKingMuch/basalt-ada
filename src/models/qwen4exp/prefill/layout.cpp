@@ -20,6 +20,7 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused.hpp"
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
+#include "basalt/prefill/moe_f16.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -239,7 +240,7 @@ float* grp_scales(uint8_t* grp_d) { return (float*) (grp_d + MMQ_GROUP * mmq_pla
 // q8_1 rows, which is what lets a bigger chunk or ring fit in the slots the prompt path borrows.  A last small chunk
 // below the fused threshold still runs MMQ in the same buffers, so each keeps MMQ's size for that threshold minus 1.
 bool fused_layout(size_t T, bool src) {
-    if (!fused_ring() || !mmq_plan().any) return false;
+    if (NE < 1 || NE > f16::kPlanBlockThreads || !fused_ring() || !mmq_plan().any) return false;
     return src ? (ring_slots(T) > STAGE && (int64_t) T >= stream_all_min())
                : ((int64_t) T >= resident_fused_min());
 }
@@ -331,17 +332,21 @@ bool nvfp4_every_layer() {
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
 bool fp4_every_layer() { return fp4_tc_ok() && nvfp4_every_layer(); }
-bool e4m3_every_layer() { return ada_e4m3_moe_ok() && N % 128 == 0 && FF % 64 == 0 && nvfp4_every_layer(); }
-bool e4m3_fused_layout(size_t T, bool src) {
-    if (!fused::built() || fused_ring() || !e4m3_every_layer()) return false;
+bool e4m3_every_layer() {
+    return ada_e4m3_moe_ok() && NE >= 1 && NE <= f16::kPlanBlockThreads && N % 128 == 0 && FF % 64 == 0 &&
+           nvfp4_every_layer();
+}
+bool e4m3_fused_layout(size_t T, int64_t n_expert, bool src) {
+    if (n_expert < 1 || n_expert > f16::kPlanBlockThreads || !fused::built() || fused_ring() || !e4m3_every_layer())
+        return false;
     return src ? (ring_slots(T) > STAGE && (int64_t) T >= stream_all_min())
                : ((int64_t) T >= resident_fused_min());
 }
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
-    return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
-           (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
+    return NE >= 1 && NE <= f16::kPlanBlockThreads && src && fused::built() && !fused_ring() && fp4_every_layer() &&
+           ring_slots(T) > STAGE && (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by
@@ -374,7 +379,7 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused, bool sr
         const size_t hq = std::max({mmq::q8_bytes((int64_t) (qt * K), FF), fp4_h_bytes(gr), hq_fused});
         return {gu_f, h_f, xq, hq};
     }
-    if (e4m3_fused_layout(T, src)) {
+    if (e4m3_fused_layout(T, n_expert, src)) {
         const int64_t min_t = src ? stream_all_min() : resident_fused_min();
         const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, min_t - 1));
         const size_t grp_b = al256(fused::group_bytes((int64_t) (T * K), (int) n_expert)) +

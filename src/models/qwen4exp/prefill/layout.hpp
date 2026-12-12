@@ -102,7 +102,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused = false);
 bool fused_layout(size_t T, bool src);
 bool fp4_fused_layout(size_t T, bool src);
-bool e4m3_fused_layout(size_t T, bool src);
+bool e4m3_fused_layout(size_t T, int64_t n_expert, bool src);
 bool fp4_tc_ok();
 bool ada_e4m3_moe_ok();
 bool fp4_pack();

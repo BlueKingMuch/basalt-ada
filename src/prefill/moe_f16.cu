@@ -1309,11 +1309,11 @@ __global__ void tokens_e4m3_sub16_kernel(const float* __restrict__ x, int64_t co
 }  // namespace
 
 void plan_blocks(const int32_t* bounds, int n, int32_t* blk_off, void* stream, int block_rows) {
-    if (n <= 0 || n > 1024 || (block_rows != 128 && block_rows != 64)) {
-        basalt::log::error("basalt", "prefill f16: %d experts (1 .. 1024), block_rows %d", n, block_rows);
+    if (n <= 0 || n > kPlanBlockThreads || (block_rows != 128 && block_rows != 64)) {
+        basalt::log::error("basalt", "prefill f16: %d experts (1 .. %d), block_rows %d", n, kPlanBlockThreads, block_rows);
         std::exit(1);
     }
-    plan_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(bounds, n, block_rows, blk_off);
+    plan_kernel<<<1, kPlanBlockThreads, 0, (cudaStream_t) stream>>>(bounds, n, block_rows, blk_off);
     ck(cudaGetLastError(), "plan_blocks");
 }
 
@@ -1357,7 +1357,7 @@ void tokens_e4m3(const float* x, int64_t rows, int64_t cols, int64_t ld, uint8_t
 
 namespace {
 struct PtrTableArg {
-    unsigned long long ptr[kMaxPtrTable];
+    unsigned long long ptr[kPtrParamPack];
 };
 
 __global__ void put_ptr_table_kernel(unsigned long long* __restrict__ dst, int n, PtrTableArg arg) {
@@ -1429,13 +1429,12 @@ void tokens_e4m3_f16_span(const uint16_t* x, const int32_t* bounds, int n, int64
 
 void put_ptr_table(unsigned long long* dst, int n, const uint8_t* const* host_ptrs, void* stream) {
     if (n <= 0) return;
-    if (n > kMaxPtrTable) {
-        basalt::log::error("basalt", "prefill put_ptr_table: %d pointers (max %d)", n, kMaxPtrTable);
-        std::exit(1);
+    for (int off = 0; off < n; off += kPtrParamPack) {
+        const int cur = n - off < kPtrParamPack ? n - off : kPtrParamPack;
+        PtrTableArg arg{};
+        for (int i = 0; i < cur; ++i) arg.ptr[i] = reinterpret_cast<unsigned long long>(host_ptrs[off + i]);
+        put_ptr_table_kernel<<<1, (unsigned) ((cur + 31) / 32 * 32), 0, (cudaStream_t) stream>>>(dst + off, cur, arg);
     }
-    PtrTableArg arg{};
-    for (int i = 0; i < n; ++i) arg.ptr[i] = reinterpret_cast<unsigned long long>(host_ptrs[i]);
-    put_ptr_table_kernel<<<1, (unsigned) ((n + 31) / 32 * 32), 0, (cudaStream_t) stream>>>(dst, n, arg);
     ck(cudaGetLastError(), "put_ptr_table");
 }
 

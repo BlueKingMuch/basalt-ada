@@ -12,6 +12,15 @@
 // prmt's sign-replicating mode instead of the SIMD compare and subtract.
 #pragma once
 
+// A card of compute capability 8.x (an Ada main card, or an older peer of PEER_ARCHS: Ampere, Ada) takes its own
+// register budget at 5120-value rows: the sm_120 one (three blocks an SM, 80 registers) spills there
+// (native_gu2_kernel<17|18|29, ..., 160> on sm_86 and sm_89), two blocks an SM with MAX_NC = 2 does not
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ < 900
+#define BASALT_GU2_SM8X 1
+#else
+#define BASALT_GU2_SM8X 0
+#endif
+
 namespace gu2 {
 
 __device__ __forceinline__ uint32_t ldw(const uint8_t* p) { return ldg_ef_u32(p); }
@@ -402,7 +411,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
     static_assert(KC == 0 || KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
     constexpr int kPasses = KC == 0 ? 2 : (KC / 32);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if BASALT_GU2_SM8X
     if constexpr (KC == 160) {
 #pragma unroll 1
         for (int it = 0; it < kPasses; ++it) rows2_step<F, NC>(rowA, rowB, xc, sA, sB, n, grid, lane + 32 * it);
@@ -445,7 +454,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
 
 // gate/up rows row, row + 1 (0 .. 2 n_ff: both gate or both up rows) of the expert at `blob`, entries [e0, e1)
 template<int TY, int KC = 80,
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if BASALT_GU2_SM8X
          int MAX_NC = (KC == 160 ? 2 : 6)
 #else
          int MAX_NC = (KC == 160 ? 3 : 6)
@@ -483,7 +492,7 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
 
 // pair() for a layer with gate rows of TG and up rows of TU: the up rows read TU's grid from the device table
 template<int TG, int TU, int KC = 80,
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
+#if BASALT_GU2_SM8X
          int MAX_NC = (KC == 160 ? 2 : 6)
 #else
          int MAX_NC = (KC == 160 ? 3 : 6)
@@ -509,8 +518,8 @@ template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
 // IQ3_S's would spill); the 2560-value rows as they were
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 890
-// On sm_89 (AD103, 65536 regs/SM), KC == 160 keeps 2 CTAs/SM (128 regs, MAX_NC = 2, unroll 1), while KC != 160 keeps
+#if BASALT_GU2_SM8X
+// On sm_8x (AD103, GA104: 65536 regs/SM), KC == 160 keeps 2 CTAs/SM (128 regs, MAX_NC = 2, unroll 1), while KC != 160 keeps
 // full MAX_NC = 6 reuse with minBlocks = 1 so no TG instantiation spills to local stack.
 template<int TG, int KC> inline constexpr int kGu2MinBlocks = (KC == 160 ? 2 : 1);
 #else

@@ -403,10 +403,14 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // The elastic clock's eligibility is decided when the session geometry and host memory are known.
         if (multi_gpu) o.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
     }
-    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok())
-        basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on %s "
-                             "(multi-token for the i-quant gate/up rows)",
-                     !basalt::kernels::cpu::cpu_avx2_ok() ? "ggml-cpu vec_dot (no AVX2)" : "AVX-2");
+    if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok()) {
+        if (!basalt::kernels::cpu::cpu_avx2_ok())
+            basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on ggml-cpu vec_dot (no AVX2)");
+        else
+            basalt::log::warn("basalt generate", "this CPU has no AVX-512: the expert kernels run on AVX-2 (the NVFP4, MXFP4, "
+                                 "MXFP8, i-quant, K-quant, IQ4_NL down and Q5_0/Q5_1/Q8_0/Q2_0 rows decode each weight block "
+                                 "once for all the window's tokens routed to the expert)");
+    }
 
     context.o = &o;
     context.ppl_base = &ppl_base;

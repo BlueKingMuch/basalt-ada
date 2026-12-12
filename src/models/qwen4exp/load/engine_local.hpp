@@ -4,6 +4,7 @@
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <condition_variable>
@@ -39,6 +40,15 @@ namespace basalt::models::qwen4exp::engine_local {
 
 // Spare RAM places for a saturated adaptation round.
 inline constexpr int kSatBoost = 4;
+
+/// The swaps one adaptive round may give a peer tier (--peer-exclusive takes a RAM place for each): `given` (a set
+/// --peer-adapt-swaps) when not negative, else the main card's round of `main_swaps` over its link scaled to what the
+/// peer's link moves in the same time (the main card's count when either rate is unknown).
+inline int peer_round_swaps(int given, int main_swaps, double main_link_gbps, double peer_link_gbps) {
+    if (given >= 0) return given;
+    if (main_link_gbps <= 0.0 || peer_link_gbps <= 0.0) return main_swaps;
+    return (int) std::ceil(main_swaps * peer_link_gbps / main_link_gbps);
+}
 
 /// How a prompt part is read across the cards: the chunk and the head chunk, or chunk 0 and why it is read on the main card
 /// (empty when it is one chunk).

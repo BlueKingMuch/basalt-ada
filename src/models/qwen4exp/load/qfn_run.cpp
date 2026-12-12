@@ -4,6 +4,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/core/cuda_cc.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/core/on_device.hpp"
 #include "basalt/core/prompt_stage.hpp"
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
@@ -402,6 +403,17 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         else basalt::log::warn("basalt generate", "PCIe probe failed");
         // The elastic clock's eligibility is decided when the session geometry and host memory are known.
         if (multi_gpu) o.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
+    }
+    // each peer card's own link: its tier's swaps cross it, beside the windows' rows (QfnEngine::adapt_peers)
+    o.peer_link_gbps.assign(o.peer_devices.size(), 0.0);
+    for (size_t t = 0; !dense_pack && o.serve && t < o.peer_devices.size(); ++t) {
+        const basalt::core::OnDevice on(o.peer_devices[t]);
+        std::string how;
+        o.peer_link_gbps[t] = link_gbps(o.reproducible, &how);
+        if (o.peer_link_gbps[t] > 0.0)
+            basalt::log::info("basalt generate", "PCIe probe: peer CUDA%d %.1f GB/s host->device (%s)", o.peer_devices[t],
+                              o.peer_link_gbps[t], how.c_str());
+        else basalt::log::warn("basalt generate", "PCIe probe of peer CUDA%d failed", o.peer_devices[t]);
     }
     if (!dense_pack && basalt::platform::kX86 && !basalt::kernels::cpu::cpu_avx512_ok()) {
         if (!basalt::kernels::cpu::cpu_avx2_ok())

@@ -7,6 +7,7 @@ namespace basalt::models::qwen4exp::generate {
 
 using basalt::models::qwen4exp::serve::vram_floor_mib;
 using basalt::models::qwen4exp::engine_local::kSatBoost;
+using basalt::models::qwen4exp::engine_local::peer_round_swaps;
 
 
 using Clock = std::chrono::steady_clock;

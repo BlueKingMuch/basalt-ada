@@ -124,6 +124,9 @@ struct Options : CommonOptions {
     /// the run's cards (CommonOptions::gpus)
     int peer_device = -1;
     std::vector<int> peer_devices;
+    /// The host-to-device rate (GB/s) of each of `peer_devices`, probed at the start (under --reproducible the
+    /// driver's link rate): the bound of what the peer tier's swaps move in a round.
+    std::vector<double> peer_link_gbps;
     /// The most experts one adaptive round swaps into the main card's tier; a saturated pipeline (see `kSatBoost`) may
     /// swap `kSatBoost` times as many.
     int adapt_swaps = 96;

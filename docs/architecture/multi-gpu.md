@@ -49,8 +49,9 @@ gpu-mode split: GPU 1 (RTX 5060 Ti) would hold nothing: its share ...
 gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be sm_120
 ```
 
-- The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes an sm_89 card in a `-DPEER_ADA=ON` build,
-  and only for a model whose `GpuModes::peer_ada` is true (its peer kernels are among those that build compiles for sm_89).
+- The main card must be sm_120. Split and tensor need every card sm_120. Peer also takes a card of an architecture the build lists in
+  `-DPEER_ARCHS` (`-DPEER_ADA=ON`: sm_89), and only for a model whose `GpuModes::peer_older` is true (its peer kernels are among
+  those `basalt_peer_sources` compiles for those architectures, cmake/peer_archs.cmake).
 - The `--vision` sidecar may be an older card too, in a build whose encoder is compiled for it: like the peer, it runs no model
   layers, so the main card and every split and tensor card stay sm_120.
 - A part that still does not fit its card is refused with its numbers (what it needs, what is free) and the settings to lower
@@ -109,7 +110,7 @@ part that still does not fit is refused with its numbers); the model's `*_open` 
 
 ```cpp
 // ModelAdapter (model/adapter.hpp): the most cards each mode takes, 0 = the model does not run it
-virtual program::GpuModes gpu_modes() const = 0;   // {peer, split, tensor, peer_ada}
+virtual program::GpuModes gpu_modes() const = 0;   // {peer, split, tensor, peer_older}
 // LoadedModel: the hooks of each mode a model runs; null for a mode it does not
 virtual PeerHooks* peer() const { return nullptr; }
 // the card's part of the start line after the load; by default the peer hooks' report
@@ -177,7 +178,7 @@ The most cards each mode takes, from each adapter's `gpu_modes()`. A model also 
 | Gemma 4 (single card only) | refused | refused | refused |
 | GLM-5.3-Flash | 2 cards: experts by layer block, computed in every expert block; no prompt share | refused | refused |
 
-`peer_ada` is set for Flash-Next and GLM-5.3-Flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
+`peer_older` is set for Flash-Next, GLM-5.3-Flash, DeepSeek and Hy4-flash. The block-deal models (DeepSeek, Hy4, ERNIE, GLM) share `core::ExpertTier`,
 which is their `PeerHooks`. Flash-Next's peer is `TierPeers` and its split `LayerSplit` (`src/models/qwen4exp/load`); the 27B's `Loaded`
 and Inkling's `InklingModel` derive both hooks.
 
@@ -227,7 +228,7 @@ KLD, not a bug.
 
 ## Adding a mode to a model
 
-1. State `gpu_modes()` (the most cards per mode, 0 for a mode it lacks; `peer_ada` only if the peer kernels are built for sm_89).
+1. State `gpu_modes()` (the most cards per mode, 0 for a mode it lacks; `peer_older` only if the peer kernels are among `basalt_peer_sources`).
 2. Derive the hooks of the mode and write the contract above; keep what a card computes in the model, leave the deal, cut,
    shares, refusals and start line to the shared layer. If another model already deals the same thing, reuse its driver input
    (`Blocks` or `Experts`) rather than a new deal.

@@ -122,7 +122,7 @@ public:
     int pool_slots(const program::CommonOptions&) const override { return kBatchRows; }
     // a prompt reads alone: its chunks lend the expert tier and the CPU pool that the windows use
     bool reads_beside(const program::CommonOptions&) const override { return false; }
-    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_ada: ops.cu builds for sm_89
+    program::GpuModes gpu_modes() const override { return {kMaxSecondCards + 1, 2, 0, true}; }   // peer: experts by layer block; split: the layer split; peer_older: ops.cu builds for the peer architectures
 
     // --kv (the sparse layers' latent rows, fp16 by default or fp8), --ple-io (Engram table reads) and, DFLY HOOK, --spec and its companions as DeepSeek's
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int& code) const override {

@@ -25,9 +25,11 @@ option(BUILD_TESTING "Build the tests and parity programs" OFF)
 option(BASALT_BUILD_BENCH "Build microbenchmark executables when BUILD_TESTING is ON" OFF)
 # Covers the project's own C++ and CUDA sources only; off by default so a newer compiler's new warning cannot break a user build.
 option(WERROR "Treat compiler warnings as errors" OFF)
-# Optional peer architectures: building the peer-tier kernels for sm_89 (Ada) in addition to sm_120
-# allows a non-Blackwell card to serve as the expert tier, but adds build time.
-option(PEER_ADA "Compile peer kernels for sm_89 (Ada) in addition to sm_120" OFF)
+# Optional peer architectures: building the peer-tier kernels for more compute capabilities than the main card's lets a
+# card of such an architecture serve as the expert tier, but adds build time per architecture (cmake/peer_archs.cmake).
+set(PEER_ARCHS "" CACHE STRING "Compute capabilities the peer-tier kernels also compile for, e.g. 86 or 86;89 (empty: none)")
+option(PEER_ADA "Compile peer kernels for sm_89 (Ada) too: the same as adding 89 to PEER_ARCHS" OFF)
+include(${CMAKE_CURRENT_LIST_DIR}/cmake/peer_archs.cmake)
 option(BASALT_NVTX "NVTX ranges and marks in domain basalt (header-only, no cost without a tool attached)" ON)
 # The define and the include stay global on purpose: trace.hpp's inline Scope/mark must compile the same in every
 # translation unit. A CUDA toolkit installed without its nvtx3 headers builds with NVTX off.
@@ -67,8 +69,8 @@ endfunction()
 # explicitly for the host-side programs that call the runtime themselves
 find_package(CUDAToolkit REQUIRED)
 # Main kernels (NVFP4 tensor cores, TMA, Blackwell instructions) compile for sm_120 only.
-# When PEER_ADA is enabled, peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile
-# for sm_89 (Ada) so a non-Blackwell card can serve as the expert tier.
+# Peer kernels (Q8_1/Q2_0 expert rows, standard CUDA) additionally compile for every capability of
+# BASALT_PEER_ARCHS (PEER_ARCHS, PEER_ADA) so a card of another architecture can serve as the expert tier.
 # cmake/target_arch.cmake has checked CMAKE_CUDA_ARCHITECTURES: one capability, 12.0 or 12.1 (BASALT_CUDA_CC).
 if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
   message(FATAL_ERROR "CUDA ${CMAKE_CUDA_COMPILER_VERSION}: basalt needs CUDA 13.0 or newer")
@@ -837,50 +839,47 @@ basalt_embed_manifest(basalt-load)
 endif()
 
 # Peer-tier compilation: the expert-window decode kernels, the peer prefill mmq/iota kernels and the
-# small utility kernels that run on the peer card additionally compile for sm_89 (Ada), so a non-Blackwell
-# card can serve as the expert tier. Must be set BEFORE the targets that compile these files are defined.
-if(PEER_ADA)
-  add_compile_definitions(BASALT_PEER_ADA=1)
-  set_source_files_properties(
-    src/models/qwen4exp/kernels/dec_moe.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
-    src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
-    src/prefill/moe_mmq.cu
-    src/prefill/mmq/mmq_host.cu
-    src/prefill/mmq/quantize.cu
-    src/prefill/mmq/instances/mmq_q2_0.cu
-    src/prefill/mmq/instances/mmq_iq1_s.cu
-    src/prefill/mmq/instances/mmq_iq1_m.cu
-    src/prefill/mmq/instances/mmq_iq2_xxs.cu
-    src/prefill/mmq/instances/mmq_iq2_xs.cu
-    src/prefill/mmq/instances/mmq_iq2_s.cu
-    src/prefill/mmq/instances/mmq_iq3_xxs.cu
-    src/prefill/mmq/instances/mmq_iq3_s.cu
-    src/prefill/mmq/instances/mmq_iq4_nl.cu
-    src/prefill/mmq/instances/mmq_mxfp4.cu
-    src/prefill/mmq/instances/mmq_nvfp4.cu
-    src/prefill/mmq/instances/mmq_iq4_xs.cu
-    src/prefill/mmq/instances/mmq_q8_0.cu
-    src/prefill/mmq/instances/mmq_q5_0.cu
-    src/prefill/mmq/instances/mmq_q5_1.cu
-    src/prefill/mmq/instances/mmq_q2_k.cu
-    src/prefill/mmq/instances/mmq_q3_k.cu
-    src/prefill/mmq/instances/mmq_q4_k.cu
-    src/prefill/mmq/instances/mmq_q5_k.cu
-    src/prefill/mmq/instances/mmq_q6_k.cu
-    src/prefill/mmq/instances/mmq_s4_k.cu
-    src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
-    src/kernels/cuda/iq_kernels.cu
-    src/kernels/cuda/quantize_act.cu
-    src/kernels/cuda/wait_abort.cu
-    src/kernels/cuda/sampler.cu
-    src/kernels/cuda/elementwise.cu
-    src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
-    src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
-    PROPERTIES COMPILE_OPTIONS "--generate-code=arch=compute_89,code=sm_89")
-endif()
+# small utility kernels that run on the peer card additionally compile for every capability of BASALT_PEER_ARCHS
+# (cmake/peer_archs.cmake), so a card of such an architecture can serve as the expert tier. Set before the targets
+# that compile these files are defined.
+basalt_peer_sources(
+  src/models/qwen4exp/kernels/dec_moe.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q0_m0.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q0_m1.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q1_m0.cu
+  src/models/qwen4exp/kernels/dec_moe_peer_q1_m1.cu
+  src/prefill/moe_mmq.cu
+  src/prefill/mmq/mmq_host.cu
+  src/prefill/mmq/quantize.cu
+  src/prefill/mmq/instances/mmq_q2_0.cu
+  src/prefill/mmq/instances/mmq_iq1_s.cu
+  src/prefill/mmq/instances/mmq_iq1_m.cu
+  src/prefill/mmq/instances/mmq_iq2_xxs.cu
+  src/prefill/mmq/instances/mmq_iq2_xs.cu
+  src/prefill/mmq/instances/mmq_iq2_s.cu
+  src/prefill/mmq/instances/mmq_iq3_xxs.cu
+  src/prefill/mmq/instances/mmq_iq3_s.cu
+  src/prefill/mmq/instances/mmq_iq4_nl.cu
+  src/prefill/mmq/instances/mmq_mxfp4.cu
+  src/prefill/mmq/instances/mmq_iq4_xs.cu
+  src/prefill/mmq/instances/mmq_q8_0.cu
+  src/prefill/mmq/instances/mmq_q5_0.cu
+  src/prefill/mmq/instances/mmq_q5_1.cu
+  src/prefill/mmq/instances/mmq_q2_k.cu
+  src/prefill/mmq/instances/mmq_q3_k.cu
+  src/prefill/mmq/instances/mmq_q4_k.cu
+  src/prefill/mmq/instances/mmq_q5_k.cu
+  src/prefill/mmq/instances/mmq_q6_k.cu
+  src/prefill/mmq/instances/mmq_s4_k.cu
+  src/prefill/mmq/instances/mmq_nvfp4.cu   # NVFP4 experts on the peer (integer per-16-scale dot, no FP4 tensor cores)
+  src/kernels/cuda/iq_kernels.cu
+  src/kernels/cuda/quantize_act.cu
+  src/kernels/cuda/wait_abort.cu
+  src/kernels/cuda/sampler.cu
+  src/kernels/cuda/elementwise.cu
+  src/models/deepseek41/prefill_ffn.cu   # swiglu_split_clamped: the activation of DeepSeek's peer prompt share
+  src/models/hy4flash/kernels/ops.cu     # swiglu_split_clamped: the activation of Hy4-flash's peer prompt share
+)
 
 # ---- kernels ----
 # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
@@ -970,12 +969,9 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
     src/models/qwen4exp/kernels/q80_proxy.cu
     src/models/qwen4exp/kernels/q80_vhead.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-if(PEER_ADA)
-  # the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; appended, since the
-  # line above sets this file's options
-  set_property(SOURCE src/models/qwen4exp/kernels/q80_vhead.cu APPEND PROPERTY COMPILE_OPTIONS
-               "--generate-code=arch=compute_89,code=sm_89")
-endif()
+# the two-stage head's share of the vocabulary (q80p_vhead) runs on the peer, behind its window; after the line above,
+# which sets this file's options
+basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu)
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
@@ -2526,7 +2522,7 @@ endforeach()
 add_library(mmq STATIC ${_mmq_fast_srcs} src/prefill/mmq/quantize_swiglu.cu)
 target_include_directories(mmq PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_compile_options(mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda>)
-# appended: the PEER_ADA block above already set these files' options (the peer's sm_89 code)
+# appended: basalt_peer_sources above already set these files' options (the peer architectures' code)
 set_property(SOURCE ${_mmq_fast_srcs} APPEND PROPERTY COMPILE_OPTIONS "--use_fast_math")
 # MSVC's COFF object holds 65536 sections; the instantiated MMQ formats exceed that in one TU without /bigobj.
 if(MSVC)
@@ -2660,11 +2656,8 @@ if(BUILD_TESTING)
   target_link_libraries(peer_share_parity PRIVATE peer_share core ggml_quants ${_gpu_runtime_target})
   basalt_gpu_test(NAME peer_share_parity COMMAND peer_share_parity)
   set_tests_properties(peer_share_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  if(PEER_ADA)
-    # its SwiGLU runs on the second card, which may be the sm_89 peer
-    set_property(SOURCE tests/prefill/peer_share_parity.cu APPEND PROPERTY COMPILE_OPTIONS
-                 "--generate-code=arch=compute_89,code=sm_89")
-  endif()
+  # its SwiGLU runs on the second card, which may be a peer of another architecture
+  basalt_peer_sources(tests/prefill/peer_share_parity.cu)
   if(BASALT_MODEL_QWEN4EXP)
   add_executable(prefill_pinned_copy_test tests/models/qwen4exp/prefill/prefill_pinned_copy_test.cpp)
   target_include_directories(prefill_pinned_copy_test PRIVATE src)

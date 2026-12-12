@@ -46,10 +46,18 @@ bool parse_gpu_spec(const std::string& text, GpuSpec& out, std::string& err);
 /// Parses "" (One) or "peer", "split" or "tensor"; false with `err` for anything else.
 bool parse_gpu_mode(const std::string& text, GpuMode& out, std::string& err);
 
-/// Whether the card can be the main card: compute capability 12.0, or unknown (nothing to check against).
+/// The lowest compute capability (major * 10 + minor) a peer architecture can be built for: the peer kernels' int8
+/// tensor-core product (mma.sync m16n8k32 s8), ldmatrix and cp.async are sm_80 instructions.
+inline constexpr int kPeerArchMin = 80;
+
+/// The compute capabilities (major * 10 + minor, ascending) this build's peer kernels compile for besides the main card's:
+/// -DPEER_ARCHS (86, "86;89"), and 89 with -DPEER_ADA=ON. Empty when the peer kernels are built for the main card's only.
+const std::vector<int>& gpu_peer_archs();
+
+/// Whether the card can be the main card: this build's compute capability, or unknown (nothing to check against).
 bool gpu_main_supported(const GpuCard& c);
-/// Whether the card can be a second card: as the main card, or 8.9 in a build with -DPEER_ADA=ON.
-bool gpu_peer_supported(const GpuCard& c);
+/// Whether the card can be a peer (gpu-mode peer): as the main card, or a capability of `peer_archs`, or unknown.
+bool gpu_peer_supported(const GpuCard& c, const std::vector<int>& peer_archs = gpu_peer_archs());
 
 /// "GPU 1 (RTX 5060 Ti)": the visible number the user types, and the name when known.
 std::string gpu_label(const std::vector<GpuCard>& visible, int index);
@@ -66,14 +74,16 @@ struct GpuChoice {
 
 /// The choice for the three settings over the visible cards (`mode` One and `share_text` "" when unset). `known` is false
 /// when the visible cards could not be listed (no management library and no CUDA_VISIBLE_DEVICES): numbers are then taken
-/// as given and `all` is an error.
+/// as given and `all` is an error. `peer_archs`: the capabilities a peer may have besides the main card's (gpu_peer_archs).
 GpuChoice choose_gpus(const GpuSpec& spec, GpuMode mode, const std::string& share_text, const std::vector<GpuCard>& visible,
-                      bool known = true);
+                      bool known = true, const std::vector<int>& peer_archs = gpu_peer_archs());
 
 /// What a model runs: the most cards each mode takes, 0 = the model does not run it.
 struct GpuModes {
     int peer = 0, split = 0, tensor = 0;
-    bool peer_ada = false;          ///< its peers' kernels are among those a -DPEER_ADA=ON build compiles for sm_89
+    /// its peers' kernels are among those a -DPEER_ARCHS build (-DPEER_ADA=ON: 89) also compiles for another, older
+    /// architecture (cmake/peer_archs.cmake): a peer card of such a capability runs it; false: peers of the main card's only
+    bool peer_older = false;
 };
 
 /// Empty when `model` runs the choice's mode on that many cards of `visible`; else the refusal naming the model and the

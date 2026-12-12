@@ -63,7 +63,7 @@ public:
 
     // The main card and one peer that holds experts: core::ExpertTier is the model's peer driver, so a second card is
     // dealt a block of layers' homes and computes their rows with the grouped kernels this build also compiles for
-    // sm_89 (-DPEER_ADA=ON). There is no prompt stage and no layer split to deal.
+    // its peer architectures (-DPEER_ARCHS, -DPEER_ADA=ON). There is no prompt stage and no layer split to deal.
     program::GpuModes gpu_modes() const override { return {2, 0, 0, true}; }
 
     PreTokenizer pretokenizer() const override { return {"glm4", program::tokenizer::pretok_glm4}; }

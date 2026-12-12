@@ -290,7 +290,7 @@ int main() {
     cudaStream_t st;
     check(cudaStreamCreate(&st), "stream");
     std::mt19937 rng(41);
-    // the Engram projection is the main card's dense work; on an older card (the sm_89 peer of a -DPEER_ADA=ON build)
+    // the Engram projection is the main card's dense work; on an older card (a peer of a -DPEER_ARCHS build)
     // only the expert checks below run, the work such a peer is given
     cudaDeviceProp prop{};
     check(cudaGetDeviceProperties(&prop, 0), "device properties");

@@ -183,7 +183,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with slots a read splits
     // only while no slot decodes
     bool split_want = o.serve && o.peer_device >= 1;
-    // a stage reads its layers with the prompt kernels of the main card: a PEER_ADA build has an older card's kernels only for
+    // a stage reads its layers with the prompt kernels of the main card: a -DPEER_ARCHS build has an older card's kernels only for
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {
         int major = 0, minor = 0;

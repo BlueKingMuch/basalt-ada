@@ -15,6 +15,11 @@ using namespace basalt::program;
 static const int kOursMajor = basalt::core::kCudaCCMajor;
 static const int kOursMinor = basalt::core::kCudaCCMinor;
 static const std::string kOurs = basalt::core::cuda_cc_name();
+// an older card a peer architecture can be built for (-DPEER_ARCHS): an Ampere card beside an Ada build, else an Ada one
+static const bool kAdaBuild = basalt::core::kCudaCC == 89;
+static const int kOlderMajor = 8, kOlderMinor = kAdaBuild ? 6 : 9, kOlderCC = kOlderMajor * 10 + kOlderMinor;
+static const char* const kOlderName = kAdaBuild ? "RTX 3060 Ti" : "RTX 4060 Ti";
+static const std::string kOlder = "sm_" + std::to_string(kOlderCC);
 
 static int g_fail = 0;
 #define CHECK(c)                                                              \
@@ -42,8 +47,10 @@ static GpuCard card(int smi, const char* name, int major, int minor, double gbps
     return c;
 }
 
+// `peer`: the peer architectures of the build the choice is made in; none unless a test names them, so every expectation
+// holds in a build with or without -DPEER_ARCHS
 static GpuChoice pick(const std::string& text, const std::vector<GpuCard>& v, const std::string& mode = "",
-                      const std::string& share = "", bool known = true) {
+                      const std::string& share = "", bool known = true, const std::vector<int>& peer = {}) {
     GpuSpec s;
     GpuMode m = GpuMode::One;
     std::string err;
@@ -52,7 +59,7 @@ static GpuChoice pick(const std::string& text, const std::vector<GpuCard>& v, co
         c.error = err;
         return c;
     }
-    return choose_gpus(s, m, share, v, known);
+    return choose_gpus(s, m, share, v, known, peer);
 }
 
 static std::string cards(const GpuChoice& c) {
@@ -193,13 +200,15 @@ int main() {
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "split"), "Qwen3.8-Flash-Next", flash), "");
         CHECK_STR(check_gpu_modes(pick("0,1,2,3,4", v, "peer"), "Qwen3.8-Flash-Next", flash),
                   "gpu-mode peer: Qwen3.8-Flash-Next takes at most 4 cards (the main card and 3 peers); gpu names 5");
-        // an sm_89 peer, which only a -DPEER_ADA=ON build lists: a model whose peer kernels that build does not compile refuses it
-        const std::vector<GpuCard> ada = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
+        // an older peer, which only a -DPEER_ARCHS build lists: a model whose peer kernels that build does not compile refuses it
+        const std::vector<GpuCard> older = {card(0, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(1, kOlderName, kOlderMajor, kOlderMinor, 448, 8)};
         GpuChoice two;
         two.cards = {0, 1};
         two.mode = GpuMode::Peer;
-        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, ada), "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; Hy4-flash runs peer on " + kOurs + " cards");
-        CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, ada), "");
+        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, older),
+                  "gpu-mode peer: GPU 1 (" + std::string(kOlderName) + ") is " + kOlder + "; Hy4-flash runs peer on " + kOurs + " cards");
+        CHECK_STR(check_gpu_modes(two, "Qwen3.8-Flash-Next", GpuModes{4, 8, 0, true}, older), "");
+        CHECK_STR(check_gpu_modes(two, "Hy4-flash", hy4, v), "");   // a peer of the main card's capability: every model
     }
     // The same cards with the slower one first.
     {
@@ -212,36 +221,84 @@ int main() {
     {
         const std::vector<GpuCard> v = {card(0, "RTX 5070 Ti", kOursMajor, kOursMinor, 896, 16), card(1, "RTX 3090", 8, 6, 936, 24),
                                         card(2, "RTX 5090", kOursMajor, kOursMinor, 1792, 32), card(3, "RTX 5060 Ti", kOursMajor, kOursMinor, 448, 16)};
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer runs on " + kOurs + " cards");
+        CHECK_STR(pick("all", v, "peer").error,
+                  "gpu-mode peer: GPU 1 (RTX 3090) is sm_86; peer runs on " + kOurs + " cards (peer takes sm_86 in a -DPEER_ARCHS=86 build)");
         CHECK_STR(pick("0,2,3", v, "peer").error, "");
         CHECK_STR(cards(pick("3,2,0", v, "split")), "3,2,0");
-        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
-        CHECK_STR(pick("0,1", v, "tensor").error, "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards");
+        CHECK_STR(pick("0,1", v, "split").error,
+                  "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_ARCHS=86 build)");
+        CHECK_STR(pick("0,1", v, "tensor").error,
+                  "gpu-mode tensor: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in a -DPEER_ARCHS=86 build)");
+        // in a -DPEER_ARCHS=86 build the 3090 is a peer, and the unset choice names it among the cards left unused
+        CHECK_STR(cards(pick("all", v, "peer", "", true, {86})), "0,1,2,3");
+        CHECK_STR(pick("", v, "", "", true, {86}).warning,
+                  "GPU 1 (RTX 3090), GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+        CHECK_STR(pick("0,1", v, "split", "", true, {86}).error,
+                  "gpu-mode split: GPU 1 (RTX 3090) is sm_86; split and tensor run on " + kOurs + " cards (peer takes sm_86 in this build)");
         GpuChoice c = pick("", v);
         CHECK_STR(cards(c), "0");
         CHECK_STR(c.warning, "GPU 2 (RTX 5090), GPU 3 (RTX 5060 Ti) unused; to use more cards set gpu (0,1 or all) and gpu-mode");
         CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
         CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 3090) is sm_86; the main card must be " + kOurs);
     }
-    // An Ada (sm_89) card: never the main card; a peer only in a -DPEER_ADA=ON build; never in split or tensor
+    // An older card (sm_86 beside an Ada build, sm_89 beside a Blackwell one): never the main card; a peer only in a build
+    // whose -DPEER_ARCHS lists it (-DPEER_ADA=ON lists 89); never in split or tensor
     {
-#if BASALT_CUDA_CC != 89   // an Ada build's main card is sm_89 itself
-        const std::vector<GpuCard> v = {card(0, "RTX 5080", kOursMajor, kOursMinor, 960, 16), card(1, "RTX 4060 Ti", 8, 9, 288, 16)};
-        CHECK_STR(pick("1,0", v, "peer").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("1,0", v, "split").error, "gpu 1,0: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("1", v).error, "gpu 1: GPU 1 (RTX 4060 Ti) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("0,1", v, "split").error,
-                  "gpu-mode split: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
-        CHECK_STR(pick("all", v, "tensor").error,
-                  "gpu-mode tensor: GPU 1 (RTX 4060 Ti) is sm_89; split and tensor run on " + kOurs + " cards (peer takes sm_89 in a -DPEER_ADA=ON build)");
-#if defined(BASALT_PEER_ADA)
-        CHECK_STR(cards(pick("0,1", v, "peer")), "0,1");
-        CHECK_STR(cards(pick("all", v, "peer")), "0,1");
-#else
-        CHECK_STR(pick("0,1", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
-        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 4060 Ti) is sm_89; peer takes sm_89 in a -DPEER_ADA=ON build");
-#endif
-#endif
+        const std::string who = "GPU 1 (" + std::string(kOlderName) + ") is " + kOlder;
+        const std::string build = " (peer takes " + kOlder + " in a -DPEER_ARCHS=" + std::to_string(kOlderCC) + " build)";
+        const std::vector<int> listed = {kOlderCC};
+        const std::vector<GpuCard> v = {card(0, "RTX 5080", kOursMajor, kOursMinor, 960, 16), card(1, kOlderName, kOlderMajor, kOlderMinor, 448, 8)};
+        for (const std::vector<int>& peer : {std::vector<int>{}, listed}) {
+            CHECK_STR(pick("1,0", v, "peer", "", true, peer).error, "gpu 1,0: " + who + "; the main card must be " + kOurs);
+            CHECK_STR(pick("1,0", v, "split", "", true, peer).error, "gpu 1,0: " + who + "; the main card must be " + kOurs);
+            CHECK_STR(pick("1", v, "", "", true, peer).error, "gpu 1: " + who + "; the main card must be " + kOurs);
+        }
+        // a build without it: refused as a peer, with the build that takes it
+        CHECK_STR(pick("0,1", v, "peer").error, "gpu-mode peer: " + who + "; peer runs on " + kOurs + " cards" + build);
+        CHECK_STR(pick("all", v, "peer").error, "gpu-mode peer: " + who + "; peer runs on " + kOurs + " cards" + build);
+        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: " + who + "; split and tensor run on " + kOurs + " cards" + build);
+        CHECK_STR(pick("all", v, "tensor").error, "gpu-mode tensor: " + who + "; split and tensor run on " + kOurs + " cards" + build);
+        CHECK(pick("", v).warning.empty());   // not a card it could use
+        // a build that lists it, alone or among others: a peer, still never split or tensor
+        for (const std::vector<int>& peer : {listed, std::vector<int>{80, kOlderCC}}) {
+            CHECK_STR(cards(pick("0,1", v, "peer", "", true, peer)), "0,1");
+            CHECK_STR(cards(pick("all", v, "peer", "", true, peer)), "0,1");
+            CHECK_STR(pick("0,1", v, "split", "", true, peer).error,
+                      "gpu-mode split: " + who + "; split and tensor run on " + kOurs + " cards (peer takes " + kOlder + " in this build)");
+            CHECK_STR(pick("all", v, "tensor", "", true, peer).error,
+                      "gpu-mode tensor: " + who + "; split and tensor run on " + kOurs + " cards (peer takes " + kOlder + " in this build)");
+            CHECK_STR(pick("", v, "", "", true, peer).warning, "GPU 1 (" + std::string(kOlderName) + ") unused; to use more cards set gpu (0,1 or all) and gpu-mode");
+        }
+        // a build that lists another older capability: the refusal names every capability it takes, the main card's first
+        CHECK_STR(pick("0,1", v, "peer", "", true, {80}).error, "gpu-mode peer: " + who + "; peer runs on " + kOurs + " and sm_80 cards" + build);
+        CHECK_STR(pick("0,1", v, "peer", "", true, {75, 80}).error,
+                  "gpu-mode peer: " + who + "; peer runs on " + kOurs + ", sm_75 and sm_80 cards" + build);
+    }
+    // A card older than any peer architecture can be built for (the peer kernels' int8 mma.sync needs sm_80): no build hint.
+    {
+        const std::vector<GpuCard> v = {card(0, "RTX 5080", kOursMajor, kOursMinor, 960, 16), card(1, "RTX 2080 Ti", 7, 5, 616, 11)};
+        CHECK_STR(pick("0,1", v, "peer").error, "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer runs on " + kOurs + " cards");
+        CHECK_STR(pick("0,1", v, "peer", "", true, {kOlderCC}).error,
+                  "gpu-mode peer: GPU 1 (RTX 2080 Ti) is sm_75; peer runs on " + kOurs + " and " + kOlder + " cards");
+        CHECK_STR(pick("0,1", v, "split").error, "gpu-mode split: GPU 1 (RTX 2080 Ti) is sm_75; split and tensor run on " + kOurs + " cards");
+    }
+    // This build's own list (-DPEER_ARCHS, cmake/peer_archs.cmake): ascending, each once, none below sm_80, never the main
+    // card's capability, and the default every check takes.
+    {
+        const std::vector<int>& built = gpu_peer_archs();
+        for (size_t i = 0; i < built.size(); ++i) {
+            CHECK(built[i] >= kPeerArchMin);
+            CHECK(built[i] != basalt::core::kCudaCC);
+            CHECK(i == 0 || built[i - 1] < built[i]);
+            const GpuCard g = card(1, "peer", built[i] / 10, built[i] % 10, 448, 8);
+            CHECK(gpu_peer_supported(g));
+            CHECK(!gpu_main_supported(g));
+        }
+        CHECK(gpu_peer_supported(card(1, "main", kOursMajor, kOursMinor, 448, 8)));
+        CHECK(gpu_peer_supported(card(1, "unknown", 0, 0, 0, 0)));
+        std::printf("gpu_select_test: peer architectures of this build:");
+        for (const int cc : built) std::printf(" sm_%d", cc);
+        std::printf(built.empty() ? " none\n" : "\n");
     }
     // A laptop's own card beside a desktop card in an enclosure: the order is the user's, and unset is GPU 0 alone.
     {
@@ -250,14 +307,15 @@ int main() {
         CHECK_STR(cards(pick("", v)), "0");
         CHECK(!pick("", v).warning.empty());
     }
-    // A first card Basalt cannot run: unset is an error.
+    // A first card Basalt cannot run: unset is an error, in a build that takes the card as a peer too.
     {
-#if BASALT_CUDA_CC != 89   // an Ada build runs the sm_89 card
-        const std::vector<GpuCard> v = {card(0, "RTX 4090", 8, 9, 1008, 24), card(1, "RTX 5090", kOursMajor, kOursMinor, 1792, 32)};
-        CHECK_STR(pick("", v).error, "gpu 0: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
-        CHECK_STR(pick("all", v, "peer").error, "gpu all: GPU 0 (RTX 4090) is sm_89; the main card must be " + kOurs);
+        const std::vector<GpuCard> v = {card(0, kOlderName, kOlderMajor, kOlderMinor, 448, 8), card(1, "RTX 5090", kOursMajor, kOursMinor, 1792, 32)};
+        const std::string who = "GPU 0 (" + std::string(kOlderName) + ") is " + kOlder;
+        CHECK_STR(pick("", v).error, "gpu 0: " + who + "; the main card must be " + kOurs);
+        CHECK_STR(pick("all", v, "peer").error, "gpu all: " + who + "; the main card must be " + kOurs);
+        CHECK_STR(pick("all", v, "peer", "", true, {kOlderCC}).error, "gpu all: " + who + "; the main card must be " + kOurs);
         CHECK_STR(cards(pick("1", v)), "1");
-#endif
+        CHECK_STR(cards(pick("1,0", v, "peer", "", true, {kOlderCC})), "1,0");
     }
     // No card list (no management library, no CUDA_VISIBLE_DEVICES): numbers pass, all cannot run.
     {
@@ -278,7 +336,7 @@ int main() {
         if (v.size() == 2) {
             CHECK_STR(v[0].token, "1");
             CHECK_STR(v[1].token, "0");
-            apply_gpus(v, pick("1", v).cards);
+            apply_gpus(v, {1});   // the narrowing alone: which cards this machine's build may choose is the tests above
             const char* now = std::getenv("CUDA_VISIBLE_DEVICES");
             CHECK_STR(now ? now : "", "0");
             const char* order = std::getenv("CUDA_DEVICE_ORDER");

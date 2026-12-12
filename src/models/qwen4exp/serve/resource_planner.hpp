@@ -62,11 +62,11 @@ struct DraftEvidence {
         if (!plain.sampled()) return DraftChoice::SamplePlain;
         const double drafted = draft.mean * draft.round_ms / (draft.round_ms + std::max(0.0, expert_ms));
         const double se = std::sqrt(draft.mean_var() + plain.mean_var());
-        if (std::abs(drafted - plain.mean) <= 2.0 * se) {   // within the noise: sample the less certain kind
-            if (winner >= 0) return winner == 1 ? DraftChoice::Draft : DraftChoice::Plain;
+        const bool tied = std::abs(drafted - plain.mean) <= 2.0 * se;
+        if (tied && winner < 0)
             return draft.mean_var() >= plain.mean_var() ? DraftChoice::Draft : DraftChoice::SamplePlain;
-        }
-        const int now = drafted > plain.mean ? 1 : 0;
+        // Keep the previous winner during a tie, but still count this round toward the next probe.
+        const int now = tied ? winner : (drafted > plain.mean ? 1 : 0);
         if (now != winner) {
             probe_period = draft.rounds + plain.rounds;
             winner = now;

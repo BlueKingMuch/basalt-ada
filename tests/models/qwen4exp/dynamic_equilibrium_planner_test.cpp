@@ -51,6 +51,23 @@ int main() {
         for (double k : {10.0, 14.0}) close.observe(true, k, 10.0);
         for (double k : {11.0, 12.0}) close.observe(false, k, 10.0);
         if (close.choose(0.0) != DraftChoice::Draft || close.winner != -1) return 1;
+        // A clear winner can slow to the other mode's rate. Even if the difference stays
+        // within the noise, the next probe must still sample both modes again.
+        for (bool draft_won : {false, true}) {
+            DraftEvidence tied;
+            for (int j = 0; j < 2; ++j) {
+                tied.observe(true, draft_won ? 15 : 10, 10);
+                tied.observe(false, draft_won ? 10 : 15, 10);
+            }
+            auto choice = tied.choose(0.0);
+            if (choice != (draft_won ? DraftChoice::Draft : DraftChoice::Plain)) return 1;
+            const int limit = tied.probe_period + 2;  // new probe starts with two drafted rounds
+            for (int j = 0; j < limit && choice != DraftChoice::SamplePlain; ++j) {
+                tied.observe(choice == DraftChoice::Draft, 10, 10);
+                choice = tied.choose(0.0);
+            }
+            if (choice != DraftChoice::SamplePlain) return 1;
+        }
         // a drift in the winner's own rounds turns the choice without waiting for the next sample
         DraftEvidence drift;
         for (int j = 0; j < 2; ++j) drift.observe(true, 30.0 + j, 20.0), drift.observe(false, 8.0 + j, 12.0);

@@ -38,11 +38,11 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read) const {
     const double missing = resident ? 0.0 : 1.0 - (double) xcache.slots() / (g.n_layers * g.n_expert);
     // Initial placement geometry: the fixed cost streams the nonresident fraction once. The
     // worker share can overlap with DMA; measured chunk times replace both estimates.
-    const double link = decode_link_gbps();
+    const double link = o.reproducible ? drive.d.bus_gbps : decode_link_gbps();
     const double cpu_share = !o.no_pool && pool.active_workers() > 0 ? o.prefill_cpu_share : 0.0;
     const double streamed_ms = transfer_ms((uint64_t) (all_bytes * missing * (1.0 - cpu_share)), link);
-    const double cpu_ms = cpu_miss_ms_ * missing * g.n_expert * g.n_layers * cpu_share;
-    const double verify = step_ms(1);
+    const double cpu_ms = o.reproducible ? 0.0 : cpu_miss_ms_ * missing * g.n_expert * g.n_layers * cpu_share;
+    const double verify = o.reproducible ? 0.0 : step_ms(1);
     // Until a decode sample exists, use the layer geometry and device work rate. Each row applies
     // three FFN projections per picked expert plus the shared FFN and the dense projections.
     const double work = g.n_layers * g.n_embd * (3.0 * g.n_ff * (1 + (g.dense() ? 0 : g.n_expert_used)) +
@@ -52,7 +52,10 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read) const {
     const auto& local = prefill_timing_[!resident][(int) read];
     const auto& cold = prefill_timing_[!resident][(int) PrefillRead::Cold];
     const double vram_ms = resident ? transfer_ms(all_bytes + prefill_dense_weight_bytes, prefill_vram_gbps_) : 0.0;
-    return (local.rows > 0.0 ? local : cold).estimate({std::max({streamed_ms, cpu_ms, vram_ms}), prior_ms}, vram_ms);
+    // Short reads use different accumulation orders on the prompt and window paths. Replay
+    // must use the geometry estimate even after warmup and previous requests supply samples.
+    const PrefillCost prior{std::max({streamed_ms, cpu_ms, vram_ms}), prior_ms};
+    return o.reproducible ? prior : (local.rows > 0.0 ? local : cold).estimate(prior, vram_ms);
 }
 
 void QfnEngine::observe_prefill_read(const basalt::model::PrefillRequest& r, bool resident, int64_t chunks, double ms) {
@@ -64,15 +67,15 @@ void QfnEngine::observe_prefill_read(const basalt::model::PrefillRequest& r, boo
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
-    if (verify_read_ms_[tier2] > 0.0) return verify_read_ms_[tier2];
+    if (!o.reproducible && verify_read_ms_[tier2] > 0.0) return verify_read_ms_[tier2];
     const int segment = tier2 ? 1 : S;
-    const double decode = step_ms(1);
+    const double decode = o.reproducible ? 0.0 : step_ms(1);
     if (decode > 0.0) return decode * segment;
     const auto& layout = basalt::kernels::cpu::expert_layout();
     uint64_t weights = g.n_layers * 4 * g.n_embd * g.n_embd;
     for (int64_t l = 0; l < g.n_layers; ++l) weights += layout.blob_bytes(l) * g.n_expert_used;
     const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
-                                           decode_link_gbps()) : 0.0;
+                                           o.reproducible ? drive.d.bus_gbps : decode_link_gbps()) : 0.0;
     const double routed_fraction = g.dense() ? 0.0 : (double) g.n_expert_used / g.n_expert;
     const auto prior = prefill_cost(PrefillRead::Cold);
     const double routed = prior.fixed_ms * std::min(1.0, segment * routed_fraction);
@@ -82,7 +85,7 @@ double QfnEngine::verify_read_ms(bool tier2) const {
 bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2) {
     prepare_prefill_rates();
     auto cost = prefill_cost(pos == 0 ? PrefillRead::Cold : PrefillRead::Cached);
-    if (!pf_parts.empty() && pf_parts[0].first >= 0)
+    if (!o.reproducible && !pf_parts.empty() && pf_parts[0].first >= 0)
         cost.fixed_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
     return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost);
 }

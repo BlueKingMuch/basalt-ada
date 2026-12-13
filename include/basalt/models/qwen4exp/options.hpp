@@ -108,8 +108,7 @@ struct Options : CommonOptions {
     bool kv_resident_auto = true;
     uint64_t kv_host_reserve = 0;
     double pcie_frac = -1.0;
-    /// Every `adapt_every` rounds, swap up to `adapt_swaps` of the most-routed missing experts into the VRAM tier in
-    /// place of the least-routed resident ones (decayed counts).  0 = static residency.
+    /// Interval between adaptive placement decisions. Zero keeps a static placement.
     int adapt_every = 4;
     bool adapt_every_given = false;   // --adapt-every on the command line
     bool peer_exclusive_given = false;   // --peer-exclusive on the command line
@@ -127,8 +126,7 @@ struct Options : CommonOptions {
     /// The host-to-device rate (GB/s) of each of `peer_devices`, probed at the start (under --reproducible the
     /// driver's link rate): the bound of what the peer tier's swaps move in a round.
     std::vector<double> peer_link_gbps;
-    /// The most experts one adaptive round swaps into the main card's tier; a saturated pipeline (see `kSatBoost`) may
-    /// swap `kSatBoost` times as many.
+    /// Single-shot round size. Serving only applies an explicit user limit.
     int adapt_swaps = 96;
     bool adapt_swaps_set = false;
     /// --serve: a text part of the prompt of at most N tokens (a chat message, the assistant header, a short tool

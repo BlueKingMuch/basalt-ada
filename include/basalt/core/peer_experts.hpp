@@ -11,8 +11,7 @@
 // The peer computes with the SAME kernels as the primary's hit path (q8_1 activations + native_expert_grouped),
 // from the same activation values, so an expert gives bit-identical rows on either card.
 //
-// The tier follows the conversation like the primary's: `adapt` swaps the most-routed experts that neither card
-// holds into the peer's least-used slots (per layer, so a slot keeps its layer's blob size).
+// The serving scheduler chooses exchanges. This class owns the copies and slot lifetimes.
 #pragma once
 
 #include "basalt/core/expert_cache.hpp"
@@ -165,25 +164,6 @@ public:
     /// Waits for the launched share and writes its rows into `out` (row i = entry i, n_embd floats).
     bool finish(float* out, std::string& err);
 
-    /// What a swap in `layer` gains, in ms, by the candidate's count and the slot's (not positive: no swap).
-    using NetGain = std::function<double(int32_t layer, float u_in, float u_out)>;
-    /// One planned swap: `in` takes the slot of `out` in `layer`.  `gain` ranks the swaps of all layers (net_gain_ms's
-    /// ms, or without it the count difference `raw`).
-    struct Swap { double gain; float raw; int32_t layer, in, out; };
-    /// The swaps `adapt` makes, best first, at most `max_swaps`: per layer the most-routed candidates (held by neither
-    /// `res0` nor `res1`, not in `inflight`) against the least-used slots of `res1` (not in `hold`; one whose expert
-    /// `res0` holds too counts -1), then the pairs of all layers by gain.  The tables are [n_layers * n_expert];
-    /// `hold` and `inflight` may be null.  Touches no device.
-    static std::vector<Swap> plan_swaps(const float* usage, const int32_t* res0, const int32_t* res1, const uint8_t* hold,
-                                        const uint8_t* inflight, int64_t n_layers, int64_t n_expert, int max_swaps,
-                                        const NetGain& net_gain_ms = {});
-    /// Adaptive tier: swap up to `max_swaps` experts routed at least twice that neither the primary (`res0`, slot
-    /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
-    /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.  With `net_gain_ms`
-    /// the fixed counts give way to it: in a layer the most-routed candidate takes the least-used slot while
-    /// net_gain_ms(layer, its count, the slot's count) is positive (a slot whose expert the primary holds too counts
-    /// -1), and when the layers' swaps exceed `max_swaps` those of the largest gain are made.
-    bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const NetGain& net_gain_ms = {});
     /// One preselected exchange. Slots may move between layers of equal blob size.
     struct Exchange { int32_t layer, in, lout, out; };
     bool queue_swaps(const std::vector<Exchange>& moves, std::string& err);
@@ -203,9 +183,6 @@ public:
     /// once its expert is resident on the peer.  Nothing is read from the file for them.
     void set_exclusive(FileExpertSource* fsrc) { fsrc_ = fsrc; }
     bool exclusive() const { return fsrc_ != nullptr; }
-    /// Keeps (layer, expert) in its slot (adapt does not evict it) until `reassign` takes the slot: its bytes are
-    /// being copied out.
-    void hold(int64_t layer, int64_t expert) { hold_[(size_t) (layer * n_expert_ + expert)] = 1; }
     /// Copies (layer, expert)'s bytes from the peer's slot into `dst` on device 0 (queued on `stream`).
     bool copy_to(int64_t layer, int64_t expert, uint8_t* dst, cudaStream_t stream, std::string& err);
     /// PEER_PROMOTE: `in` of `layer` moved to the primary, which gave up `out` of `lout` (`blob`: its bytes in host
@@ -262,7 +239,7 @@ private:
     std::vector<std::pair<int32_t, int32_t>> asleep_; ///< (residency index, slot) that `sleep` took out
     std::thread wake_thread_;                          ///< `wake` with `ready`: its copies
     bool wake_failed_ = false;
-    std::vector<uint8_t> hold_;                       ///< [n_layers * n_expert]: not to be evicted
+
     /// `off` is the RAM place the victim is copied to, or `kHasPlace` when the victim already has one
     static constexpr uint64_t kHasPlace = ~0ull;
     struct Evict { int32_t layer, in, lout, out, slot; uint64_t off; };

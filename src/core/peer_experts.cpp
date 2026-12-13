@@ -193,7 +193,6 @@ bool PeerExperts::prepare(int device, ExpertSource& src, int64_t n_layers, int64
     n_embd_ = n_embd;
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
-    hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
     // scratch first, so the slots take what is really left
@@ -224,7 +223,6 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     n_expert_ = n_expert;
     n_embd_ = n_embd;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
-    hold_.assign((size_t) (n_layers * n_expert), 0);
     On on(device);
     device_ = device;
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
@@ -658,72 +656,6 @@ bool PeerExperts::copy_time(double& bytes, double& ms) {
     return true;
 }
 
-std::vector<PeerExperts::Swap> PeerExperts::plan_swaps(const float* usage, const int32_t* res0, const int32_t* res1,
-                                                       const uint8_t* hold, const uint8_t* inflight, int64_t n_layers,
-                                                       int64_t n_expert, int max_swaps, const NetGain& net_gain_ms) {
-    std::vector<Swap> swaps;
-    if (max_swaps <= 0) return swaps;
-    std::vector<std::pair<float, int32_t>> cand, vict;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        cand.clear();
-        vict.clear();
-        const float* u = usage + l * n_expert;
-        const int32_t* r0 = res0 + l * n_expert;
-        const int32_t* r1 = res1 + l * n_expert;
-        for (int32_t e = 0; e < (int32_t) n_expert; ++e) {
-            const size_t i = (size_t) (l * n_expert + e);
-            if (r1[e] >= 0) {
-                // A second copy serves no extra routes while another tier covers this expert.
-                if (hold == nullptr || !hold[i]) vict.emplace_back(r0[e] >= 0 ? -1.0f : u[e], e);
-            }
-            else if (r0[e] < 0 && (net_gain_ms ? u[e] > 0.0f : u[e] >= 2.0f) && (inflight == nullptr || !inflight[i]))
-                cand.emplace_back(u[e], e);
-        }
-        if (cand.empty() || vict.empty()) continue;
-        std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-        const size_t nc = std::min(cand.size(), vict.size());
-        std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                          [](auto& a, auto& b) { return a.first < b.first; });
-        for (size_t i = 0; i < nc; ++i) {
-            const float raw = cand[i].first - vict[i].first;
-            double gain = raw;
-            if (net_gain_ms) {
-                // the layer's later pairs gain no more: their candidates count less and their slots more
-                gain = net_gain_ms((int32_t) l, cand[i].first, vict[i].first);
-                if (!(gain > 0.0)) break;
-            }
-            else if (cand[i].first < vict[i].first + 1.5f) break;
-            swaps.push_back({gain, raw, (int32_t) l, cand[i].second, vict[i].second});
-        }
-    }
-    // the pairs of all layers by what they gain; equal gains (routed in every window against never routed) by the
-    // count difference, then by place, so the picks do not depend on the sort
-    std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) {
-        if (a.gain != b.gain) return a.gain > b.gain;
-        if (a.raw != b.raw) return a.raw > b.raw;
-        return a.layer != b.layer ? a.layer < b.layer : a.in < b.in;
-    });
-    if (swaps.size() > (size_t) max_swaps) swaps.resize((size_t) max_swaps);
-    return swaps;
-}
-
-bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err,
-                        const NetGain& net_gain_ms) {
-    if (!evicting_.empty() || max_swaps <= 0) return true;
-    // experts whose refill is still landing are not resident yet: they must not be picked again as candidates
-    // (their slots belong to no resident expert, so no victim can collide with them)
-    std::vector<uint8_t> inflight;
-    if (!pending_.empty()) {
-        inflight.assign((size_t) (n_layers_ * n_expert_), 0);
-        for (const auto& p : pending_) inflight[(size_t) p.first] = 1;
-    }
-    const std::vector<Swap> swaps = plan_swaps(usage, res0, res_.data(), hold_.data(), inflight.empty() ? nullptr : inflight.data(),
-                                               n_layers_, n_expert_, max_swaps, net_gain_ms);
-    std::vector<Exchange> moves;
-    for (const auto& s : swaps) moves.push_back({s.layer, s.in, s.layer, s.out});
-    return queue_swaps(moves, err);
-}
-
 bool PeerExperts::queue_swaps(const std::vector<Exchange>& swaps, std::string& err) {
     if (swaps.empty()) return true;
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -734,7 +666,7 @@ bool PeerExperts::queue_swaps(const std::vector<Exchange>& swaps, std::string& e
         if (!evicting_.empty() || (uint32_t) s.layer >= n_layers_ || (uint32_t) s.lout >= n_layers_ ||
             (uint32_t) s.in >= n_expert_ || (uint32_t) s.out >= n_expert_ ||
             lay.blob_bytes(s.layer) != lay.blob_bytes(s.lout) || busy[in] || busy[out] ||
-            res_[in] >= 0 || res_[out] < 0 || hold_[out]) {
+            res_[in] >= 0 || res_[out] < 0) {
             err = "peer experts: invalid or conflicting exchange";
             return false;
         }
@@ -808,7 +740,6 @@ PeerExperts::SlotStats PeerExperts::slot_stats() const {
 bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err) {
     const size_t i_in = (size_t) (layer * n_expert_ + in), i_out = (size_t) (lout * n_expert_ + out);
     const int32_t slot = res_[i_in];
-    hold_[i_in] = 0;
     if (slot < 0) { ++refill_skips_.no_source_mapping; return true; }
     for (const auto& p : pending_)
         if (p.second == slot) {
@@ -817,7 +748,7 @@ bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out,
             return true;
         }
     // Keep the old bytes mapped until a refill actually takes the slot. If the primary also
-    // holds them, adapt can reuse that copy for a different expert on its next round.
+    // holds them, the scheduler can reuse that copy for a different expert on its next round.
     if (res_[i_out] >= 0) { ++refill_skips_.destination_mapped; return true; }
     if (blob == nullptr) { ++refill_skips_.missing_host_copy; return true; }
     for (const auto& p : pending_)
@@ -914,7 +845,6 @@ bool PeerExperts::place(const std::vector<std::pair<int32_t, int32_t>>& want, in
     }
     if (!ck(cudaStreamSynchronize(refill_), "place", err)) return false;
     for (const auto& [slot, i] : done) res_[(size_t) i] = slot;
-    std::fill(hold_.begin(), hold_.end(), 0);
     moved = (int64_t) done.size();
     return true;
 }

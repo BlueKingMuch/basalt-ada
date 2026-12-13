@@ -38,9 +38,6 @@
 
 namespace basalt::models::qwen4exp::engine_local {
 
-// Spare RAM places for a saturated adaptation round.
-inline constexpr int kSatBoost = 4;
-
 /// How a prompt part is read across the cards: the chunk and the head chunk, or chunk 0 and why it is read on the main card
 /// (empty when it is one chunk).
 struct SplitPart {

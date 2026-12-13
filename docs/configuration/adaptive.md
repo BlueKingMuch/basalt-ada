@@ -1,25 +1,23 @@
 # Adaptive expert tier
 
-Flash-Next only. The GPUs hold part of the experts. The adaptive tier counts what the conversation routes to and, in rounds beside decode, moves the most
-used experts into VRAM. The defaults are the fastest the project measured.
+On Flash-Next, a server with partially resident experts can move work between the CPU, the main GPU and peer GPUs. Fully resident models skip the planner.
 
 ## How a round works
 
-Routing counts rank the experts not in VRAM. A round swaps the most-routed ones in for the least-routed resident ones. A server round
-takes three windows: copy out, copy in on a side stream, then use. Counts decay after each round. On the main card every layer ranks
-together; on a peer card the main card takes its share first. Moving experts changes rounding, so a token's output depends on where the experts were when it ran. Rounds count windows and the window sizes follow the
-drafts' outcomes, never the clock, so greedy output is the same run to run for the same session history (the same requests in the same order). A
-different history, or a different `adapt-every`, places the experts differently and can change it. Requests running at the same time in several
-slots still depend on when each arrives.
+One decision covers all layers with compatible slot sizes. Each expert gets one vote per decode window in which it was used. Alternating windows rank candidates and test the predicted savings independently. A prompt can affect rank, but a single burst cannot establish recurring use.
+
+The server prices a move by the exposed work it could save over the remaining windows. At a join, only the gap between the last two producers counts. With no exposed work there is no incentive to swap. GPU work provides time to copy in the background. Transfers on the same PCIe path share a budget. A primary exchange copies the old expert to RAM when necessary, refills the slot, then publishes its new mapping at a window boundary.
+
+CPU and GPU kernels can round differently. For greedy replay use --reproducible, the same initial placement and the same request history. This uses fixed topology and routing costs and waits for each transfer phase at a fixed window. Concurrent requests must be admitted in the same windows.
 
 ## Settings
 
 | Setting | Default | Trade-off |
 | --- | --- | --- |
 | `adapt-every` | 1 on a server, 4 with `gpu-mode split` | Fewer, later rounds cost less link, but a topic change or a fresh engine waits N windows. |
-| `adapt-swaps` | 96 | Bigger rounds catch up faster and move more bytes (about 2.6 MiB per NVFP4 expert each way). The RAM copy keeps four times N free places for the evicted experts; when the RAM has no room beside the experts, the copy gives back the coldest ones to keep them and warns when it cannot. |
-| `peer-adapt-swaps` | `adapt-swaps` | Same, on the peer's link. `0` freezes the peer tier. |
-| `adapt-decay` | 0.85 (0.7 with `gpu-mode split`) | Lower follows topic changes sooner. Higher keeps a long-run placement. |
+| `adapt-swaps` | automatic in serving | An explicit value limits primary exchanges per round. Zero disables adaptation. |
+| `peer-adapt-swaps` | automatic | Each peer uses its own transfer rate and measured free time. Zero freezes peer placement. |
+| `adapt-decay` | automatic in serving | Per-window retention derives from routing recurrence and the remaining request length. A smaller value forgets sooner. |
 | `expert-profile-save` | off | Saves the placement; a continuing workload starts on it, a different one starts wrong. |
 
 `hit=` in the `done` line counts only the main card's VRAM lookups, so a higher `hit` is not always faster. Compare `tg`.

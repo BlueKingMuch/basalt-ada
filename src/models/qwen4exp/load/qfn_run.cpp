@@ -404,7 +404,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         // The elastic clock's eligibility is decided when the session geometry and host memory are known.
         if (multi_gpu) o.pcie_frac = pcie_frac_for_gbps(bw, 0.55);
     }
-    // each peer card's own link: its tier's swaps cross it, beside the windows' rows (QfnEngine::adapt_peers)
+    // each peer card's own link: its tier's swaps cross it, beside the windows' rows
     o.peer_link_gbps.assign(o.peer_devices.size(), 0.0);
     for (size_t t = 0; !dense_pack && o.serve && t < o.peer_devices.size(); ++t) {
         const basalt::core::OnDevice on(o.peer_devices[t]);

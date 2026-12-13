@@ -731,16 +731,18 @@ if(BUILD_TESTING)
   basalt_embed_manifest(context_policy_test)
   basalt_cpu_test(NAME context_policy_test COMMAND context_policy_test)
   # the Engram table rows (IQ4_NL, Q5_K, Q6_K, MXFP4, MXFP8) against the formats' definitions (no GPU)
+  add_library(engram_ple_reader STATIC src/ngram/ple_reader.cpp)
+  target_link_libraries(engram_ple_reader PUBLIC platform)
   add_executable(ds41_pack_check src/models/deepseek41/pack_check.cpp src/models/deepseek41/pack.cpp
-    src/models/deepseek41/engram_reader.cpp src/ngram/ple_reader.cpp src/models/deepseek41/kernels/engram_hash.cpp)
+    src/models/deepseek41/engram_reader.cpp src/models/deepseek41/kernels/engram_hash.cpp)
   target_include_directories(ds41_pack_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(ds41_pack_check PRIVATE model_file)
+  target_link_libraries(ds41_pack_check PRIVATE model_file engram_ple_reader)
   basalt_embed_manifest(ds41_pack_check)
 
   add_executable(engram_external_test src/models/deepseek41/engram_external_test.cpp
-    src/models/deepseek41/engram_reader.cpp src/ngram/ple_reader.cpp)
+    src/models/deepseek41/engram_reader.cpp)
   target_include_directories(engram_external_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_link_libraries(engram_external_test PRIVATE platform)
+  target_link_libraries(engram_external_test PRIVATE engram_ple_reader)
   basalt_embed_manifest(engram_external_test)
   basalt_cpu_test(NAME engram_external_test COMMAND engram_external_test)
 
@@ -788,7 +790,9 @@ if(BUILD_TESTING)
   # shared code must not include a model; models must not include each other
   # a check of the tree's text, in bash and python3: Linux's run covers it for every platform
   if(NOT WIN32)
-    add_test(NAME model_layering COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
+    # Run the tracked script with Unix newlines even in a CRLF checkout. Keep $0 for its source root.
+    add_test(NAME model_layering COMMAND bash -c [=[exec bash -c "$(tr -d '\r' < "$0")" "$0"]=]
+             ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_model_layering.sh)
     set_property(TEST model_layering APPEND PROPERTY LABELS cpu)
     # no load before a programmatic dependent's grid dependency wait reads more than the audited data: the shared
     # and Qwen4 kernels' SASS against tools/pdl_order.allow (no GPU)

@@ -22,6 +22,7 @@ using kernels::HcArgs;
 using kernels::hc_mixes;
 using kernels::hc_mixes_workspace_floats;
 using kernels::hc_post;
+using kernels::hc_post_inplace;
 using kernels::hc_pre;
 using kernels::kHcCoef;
 using kernels::kHcMult;
@@ -32,10 +33,6 @@ using kernels::kHcSplits;
 // The router is shared (basalt/kernels/router.hpp); DeepSeek's gate is the default, sqrt-softplus, and its k is at most 8.
 using kernels::RouterArgs;
 using kernels::router;
-
-/// In-place version of hc_post. f and coef are disjoint from x.
-void hc_post_inplace(const float* f, float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
-                     void* stream);
 
 // ---- row norms ------------------------------------------------------------------------------------------------
 

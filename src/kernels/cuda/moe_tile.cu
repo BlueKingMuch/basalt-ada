@@ -63,7 +63,7 @@ using Down = xt::TmaCfg<kFf, 4, 8, 2, false, 256, 4>;
 using DownWide = xt::TmaCfg<kFf, 8, 16, 2>;
 constexpr int kWideDown = 1024;
 #else
-// Ada sm_89: Inkling 2 Mini's cp.async + software E2M1 unpack tile tiers (expert_tile.cuh) at 2048 x 512, producing
+// Ada sm_89: cp.async + software E2M1 unpack tile tiers (expert_tile.cuh) at 2048 x 512, producing
 // bitwise-identical W4A16 outputs to expert_tma.cuh across every window width.
 // Gate/up from kSmallPairs pairs on: 16-entry tiles on 64-row items (four warps) over five stages. Items of 128 rows
 // (eight warps) over three stages, or 32 entries over two, stalled on the shared-memory queue (ncu at 32 rows: MIO

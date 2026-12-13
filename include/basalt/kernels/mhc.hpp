@@ -42,6 +42,10 @@ void hc_pre(const float* x, const float* pre, int pre_stride, int n_tokens, int 
 void hc_post(const float* f, const float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
              float* out, void* stream);
 
+/// In-place version of hc_post. f and coef are disjoint from x.
+void hc_post_inplace(const float* f, float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
+                     void* stream);
+
 // ---- identity connections ---------------------------------------------------------------------------------------------
 // The identity-connection form: a sublayer has 8 mixes (pre 4, post 4) and no cross-stream mix: stream i keeps its own residual,
 // out[i] = x[i] + post[i] * f. The coefficients are written in the layout above with comb the identity, so hc_pre and

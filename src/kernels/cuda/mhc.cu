@@ -21,6 +21,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "basalt/kernels/mhc.hpp"
+#include "basalt/kernels/ptx_shfl.cuh"
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cuda_runtime.h>
 
@@ -34,7 +36,7 @@ constexpr int kSlots = kHcCoef + 1;    // per partial: 24 dot products and the s
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int m = 16; m; m >>= 1) v += __shfl_xor_sync(0xffffffffu, v, m);
+    for (int m = 16; m; m >>= 1) v += ptx_shfl_xor_sync(0xffffffffu, v, m);
     return v;
 }
 
@@ -140,7 +142,7 @@ __global__ void __launch_bounds__(kThreads) hc_partial_tok_kernel(const float* _
     }
 }
 
-__device__ __forceinline__ float sigmoidf(float v) { return 1.f / (1.f + expf(-v)); }
+__device__ __forceinline__ float sigmoidf(float v) { return q8_1_frcp_rn(1.f + expf(-v)); }
 
 // Stage: one token, one warp. Lanes 0..23 own a mix each; lanes 0..15 (mirrored on 16..31) run the Sinkhorn on comb.
 __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restrict__ scale,
@@ -150,7 +152,7 @@ __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restr
     const int lane = threadIdx.x & 31;
     float ss = 0.f;
     for (int s = 0; s < kHcSplits; ++s) ss += ws[(size_t) s * kSlots + kHcCoef];
-    const float rs = rsqrtf(ss / (float) flat + rms_eps);
+    const float rs = rsqrtf(q8_1_fdiv_rn(ss, (float) flat) + rms_eps);
     float m = 0.f;
     if (lane < kHcCoef) {
         for (int s = 0; s < kHcSplits; ++s) m += ws[(size_t) s * kSlots + lane];
@@ -164,21 +166,21 @@ __device__ void hc_coef_token(const float* __restrict__ ws, const float* __restr
     // comb element e = src*4 + dst
     const int e = lane & 15;
     float v = mix_s[8 + e] * sc2 + base[8 + e];
-    float mx = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
-    mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+    float mx = fmaxf(v, ptx_shfl_xor_sync(0xffffffffu, v, 1));
+    mx = fmaxf(mx, ptx_shfl_xor_sync(0xffffffffu, mx, 2));
     v = expf(v - mx);
-    float sm = v + __shfl_xor_sync(0xffffffffu, v, 1);
-    sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-    v = v / sm + hc_eps;
+    float sm = v + ptx_shfl_xor_sync(0xffffffffu, v, 1);
+    sm += ptx_shfl_xor_sync(0xffffffffu, sm, 2);
+    v = q8_1_fdiv_rn(v, sm) + hc_eps;
     for (int it = 0; it < iters; ++it) {
         if (it > 0) {
-            float r = v + __shfl_xor_sync(0xffffffffu, v, 1);
-            r += __shfl_xor_sync(0xffffffffu, r, 2);
-            v = v / (r + hc_eps);
+            float r = v + ptx_shfl_xor_sync(0xffffffffu, v, 1);
+            r += ptx_shfl_xor_sync(0xffffffffu, r, 2);
+            v = q8_1_fdiv_rn(v, r + hc_eps);
         }
-        float c = v + __shfl_xor_sync(0xffffffffu, v, 4);
-        c += __shfl_xor_sync(0xffffffffu, c, 8);
-        v = v / (c + hc_eps);
+        float c = v + ptx_shfl_xor_sync(0xffffffffu, v, 4);
+        c += ptx_shfl_xor_sync(0xffffffffu, c, 8);
+        v = q8_1_fdiv_rn(v, c + hc_eps);
     }
     if (lane < 16) coef[8 + e] = v;
 }
@@ -296,16 +298,12 @@ void hc_post(const float* f, const float* x, const float* coef, int coef_stride,
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace basalt::kernels
-
-namespace basalt::models::deepseek41 {
-
 void hc_post_inplace(const float* f, float* x, const float* coef, int coef_stride, int n_tokens, int n_embd,
                      void* stream) {
     const int n4 = n_embd / 4;
-    kernels::hc_post_inplace_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t)stream>>>
+    hc_post_inplace_kernel<<<dim3((n4 + 127) / 128, n_tokens), 128, 0, (cudaStream_t)stream>>>
         (f, x, coef, coef_stride, n_embd);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
-}  // namespace basalt::models::deepseek41
+}  // namespace basalt::kernels

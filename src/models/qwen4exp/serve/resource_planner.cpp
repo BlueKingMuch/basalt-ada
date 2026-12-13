@@ -391,7 +391,8 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     const size_t page = basalt::kernels::qsa_real_shapes().page_size;
     for (int b : slots) {
         const auto& s = slot_state(b);
-        qsa_working_pages_ += (std::max<int64_t>(0, basalt::core::session_kv_cells(s)) + page - 1) / page;
+        const auto cells = (size_t) b < qsa_window_end_.size() ? qsa_window_end_[b] : basalt::core::session_kv_cells(s);
+        qsa_working_pages_ += (std::max<int64_t>(0, cells) + page - 1) / page;
         if (s.gdn_tier2) gdn_bus_bytes += s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
     }
     if (d.live_pcie_fraction < 0.0) return true;

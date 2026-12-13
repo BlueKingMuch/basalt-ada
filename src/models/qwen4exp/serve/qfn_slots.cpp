@@ -181,6 +181,10 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
+    // The pool asks for the prompt plus a window, then updates this end before each round.
+    // Backing can be several extents ahead. Those unused cells are not CLOCK demand.
+    if (qsa_window_end_.size() <= (size_t) b) qsa_window_end_.resize((size_t) b + 1);
+    qsa_window_end_[b] = positions;
     const int64_t need = cells_needed(u, positions);
     if (need <= basalt::core::session_kv_cells(u)) return {};
     const bool fresh = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
@@ -205,6 +209,7 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     if (positions <= 0) {
+        if ((size_t) b < qsa_window_end_.size()) qsa_window_end_[b] = 0;
         std::erase(quantum_fifo_, b);
         std::erase(quantum_group_, b);
     }

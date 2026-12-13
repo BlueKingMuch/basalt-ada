@@ -680,6 +680,7 @@ private:
     int64_t prefill_decode_remaining_ = 1;
     double verify_read_ms_[2]{};
     PrefillTiming prefill_timing_[2][3];  ///< expert residency, prefill read type
+    std::vector<int64_t> qsa_window_end_;   ///< logical positions through each slot's next verify window
     int64_t qsa_working_pages_ = 0;
     std::array<double, basalt::kernels::kMaxBatchSlots + 1> decode_step_ms_{};
     std::vector<int> quantum_fifo_;

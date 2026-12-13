@@ -318,9 +318,13 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         if (freed_own) room = read_room();
     }
     if (shrink && reclaim_rings(add - room - headroom)) room = read_room();
-    if (shrink && add > room && prefill_clock_floor() > 0) {
-        if (!reclaim_prefill_clock(add - room, e)) return false;
-        room = read_room();
+    if (shrink && add > room) {
+        const auto floor = prefill_clock_floor();
+        const auto spare = floor > 0 ? prefill_clock_bytes(floor) : 0;
+        if (spare > 0) {
+            if (!reclaim_prefill_clock(std::min<uint64_t>(spare, add - room), e)) return false;
+            room = read_room();
+        }
     }
     if (!shrink && add > room) { e.clear(); return false; }
     // Slots running together keep every expert resident: the zero-doorbell windows hold a batch's whole draft rows, and one

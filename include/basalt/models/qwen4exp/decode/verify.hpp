@@ -383,8 +383,8 @@ public:
     // split's stages each get their own sessions, and run_slot_segs/commit_slots continue into the next stage.
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
-    bool has_gdn_tier2() const { return gdn_tier2_count_ > 0; }
-    int gdn_tier2_slots() const { return gdn_tier2_count_; }
+    bool has_gdn_tier2() const { return gdn_ring_capacity_ > 0; }
+    int gdn_tier2_slots() const;
     uint64_t gdn_ring_mapped_bytes() const;
     bool trim_gdn_ring(int keep_ov, std::string& err);
     int qsa_subslices() const { return qsa_subslices_; }
@@ -656,7 +656,7 @@ private:
     bool batch_dm_ = false;                ///< a batch window runs the device-planned tail
     bool batch_stream_ = false;            ///< a slot's QSA K/V is streamed: batch windows resolve before attending
     bool stream_one_wave_ = false;         ///< this window's streamed rows resolve and attend in one wave (stage_batch)
-    int gdn_tier2_count_ = 0;              ///< number of Tier-2 host-backed GDN overflow slots in slots_
+    int gdn_ring_capacity_ = 0;              ///< capture capacity, including movable device states
     int gdn_ring_backed_ = 0;              ///< overflow slots currently VMM-backed in gdn_ring_arena_
     size_t gdn_ring_layer_bytes_ = 0;      ///< bytes of one GDN layer's S matrix (gdn_rec_bytes)
     KvArena* gdn_ring_arena_ = nullptr;    ///< lazy VMM 3-layer rolling VRAM ring ([N_ov][3][S_bytes])

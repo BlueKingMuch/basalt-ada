@@ -250,6 +250,10 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
     return used;
 }
 
+bool SessionState::gdn_host_backed() const {
+    return gdn_alloc > 0 && gdn_tier2 && gdn_host_arena && gdn_host_arena->mapped_bytes() > 0;
+}
+
 bool slot_gdn_reserve(SessionState& s, const ModelGeometry& g, bool device_home, std::string& err) {
     auto device = std::make_unique<KvArena>();
     const uint64_t layer_bytes = gdn_rec_bytes(g, s.gdn_bf16);

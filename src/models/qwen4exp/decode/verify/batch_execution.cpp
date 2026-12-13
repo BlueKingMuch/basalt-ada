@@ -182,11 +182,11 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         }
     }
     stream_one_wave_ = batch_wave_fits(S, lens, pos0);
-    if (gdn_tier2_count_ > 0) {
+    if (gdn_ring_capacity_ > 0) {
         int need_ov = 0;
         for (int s = 0; s < S; ++s)
             if (slots_[(size_t) slots[s]]->gdn_tier2) ++need_ov;
-        if (need_ov > gdn_tier2_count_) {
+        if (need_ov > gdn_ring_capacity_) {
             err = "verify: active Tier-2 GDN slots exceed ring capacity";
             return false;
         }

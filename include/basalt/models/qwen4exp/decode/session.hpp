@@ -69,6 +69,7 @@ struct SessionState {
     KvArena* gdn_device_arena = nullptr;    ///< optional Tier-1 reservation for the same recurrence
     bool gdn_device_home = false;           ///< start the next conversation on the device
 
+    bool gdn_host_backed() const;
     uint64_t gdn_layer_words(const ModelGeometry& g) const {
         return gdn_conv != nullptr ? gdn_rec_words(g, gdn_bf16) : (gdn_rec_elems(g) + gdn_conv_floats(g));
     }

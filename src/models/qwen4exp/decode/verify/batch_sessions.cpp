@@ -151,19 +151,19 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         }
     }
     slots_ = slots;
-    gdn_tier2_count_ = 0;
+    gdn_ring_capacity_ = 0;
     for (SessionState* x : slots)
-        if ((x->gdn_tier2 || x->gdn_device_arena != nullptr) && x->gdn_alloc > 0) ++gdn_tier2_count_;
-    if (gdn_tier2_count_ > basalt::kernels::kGdnRingMaxSlots) {
+        if ((x->gdn_tier2 || x->gdn_device_arena != nullptr) && x->gdn_alloc > 0) ++gdn_ring_capacity_;
+    if (gdn_ring_capacity_ > basalt::kernels::kGdnRingMaxSlots) {
         err = "verify: Tier-2 GDN slot count exceeds kGdnRingMaxSlots";
         return false;
     }
-    if (gdn_tier2_count_ > 0) {
+    if (gdn_ring_capacity_ > 0) {
         gdn_ring_layer_bytes_ = (size_t) gdn_rec_bytes(*g_, ss_->gdn_bf16);
         const uint64_t slot_bytes = 3ull * (uint64_t) gdn_ring_layer_bytes_;
         auto* ra = new KvArena();
         std::string aerr;
-        if (ra->open({slot_bytes}, gdn_tier2_count_, 1, aerr)) {
+        if (ra->open({slot_bytes}, gdn_ring_capacity_, 1, aerr)) {
             gdn_ring_arena_ = ra;
             gdn_ring_vram_ = reinterpret_cast<float*>(ra->array(0));
             gdn_ring_owned_malloc_ = false;
@@ -171,13 +171,13 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         } else {
             delete ra;
             void* rbuf = nullptr;
-            if (cudaMalloc(&rbuf, (size_t) gdn_tier2_count_ * (size_t) slot_bytes) != cudaSuccess) {
+            if (cudaMalloc(&rbuf, (size_t) gdn_ring_capacity_ * (size_t) slot_bytes) != cudaSuccess) {
                 err = "verify: 3-layer GDN rolling ring allocation failed";
                 return false;
             }
             gdn_ring_vram_ = reinterpret_cast<float*>(rbuf);
             gdn_ring_owned_malloc_ = true;
-            gdn_ring_backed_ = gdn_tier2_count_;
+            gdn_ring_backed_ = gdn_ring_capacity_;
         }
         if (!mapped(sizeof(basalt::kernels::GdnRingPlan), (void**) &h_gring_, (void**) &m_gring_) ||
             cudaMalloc((void**) &d_gring_, sizeof(basalt::kernels::GdnRingPlan)) != cudaSuccess) {
@@ -202,11 +202,13 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             }
         }
     }
+    if (gdn_ring_capacity_ > 0)
+        basalt::log::info("basalt verify", "GDN ring capacity=%d slots, host-backed=%d", gdn_ring_capacity_, gdn_tier2_slots());
     batch_dm_ = dm_ != nullptr;
     slot_sp_.assign(slots.size(), sampling_);   // greedy until set_slot_sampling
     basalt::log::info("basalt verify", "batch windows of up to %lld sequences (layers [%lld, %lld))%s%s", (long long) S,
                  (long long) lb_, (long long) le_, batch_stream_ ? ", the slots' K/V streamed from RAM" : "",
-                 gdn_tier2_count_ > 0 ? ", 3-layer rolling GDN ring active" : "");
+                 gdn_ring_capacity_ > 0 ? ", 3-layer rolling GDN ring active" : "");
     if (dm_ != nullptr && dm_->stage_src != nullptr)
         basalt::log::info("basalt verify", "batch windows: a layer with %d+ CPU misses sends a share of them over PCIe to "
                           "CUDA0", dm_->stage_min);
@@ -226,9 +228,15 @@ int Verifier::solo_set_count() const {
     return (exec_[1] != nullptr || exec_nr_[1] != nullptr || commit_exec_ != nullptr) ? 1 : 0;
 }
 
+int Verifier::gdn_tier2_slots() const {
+    return (int) std::count_if(slots_.begin(), slots_.end(), [](const SessionState* s) {
+        return s->gdn_host_backed();
+    });
+}
+
 uint64_t Verifier::gdn_ring_mapped_bytes() const {
     if (gdn_ring_arena_ != nullptr) return gdn_ring_arena_->mapped_bytes();
-    if (gdn_ring_owned_malloc_) return 3ull * (uint64_t) gdn_tier2_count_ * (uint64_t) gdn_ring_layer_bytes_;
+    if (gdn_ring_owned_malloc_) return 3ull * (uint64_t) gdn_ring_capacity_ * (uint64_t) gdn_ring_layer_bytes_;
     return 0;
 }
 

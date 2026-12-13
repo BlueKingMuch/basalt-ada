@@ -138,10 +138,12 @@ int main() {
         return 1;
     }
     SessionState slot;
+    slot.gdn_alloc = layers;
     slot.gdn_device_arena = &device;
     slot.gdn_host_arena = &host;
     slot.gdn_tier2 = true;
     slot.gdn_state = reinterpret_cast<float*>(host.array(0));
+    if (!slot.gdn_host_backed()) return 1;
     std::vector<uint32_t> expected(bytes / sizeof(uint32_t)), actual(expected.size());
     std::mt19937 rng(375);
     for (auto& sample : expected) sample = rng();
@@ -157,7 +159,7 @@ int main() {
         }
         if (tier2) std::copy_n(reinterpret_cast<const uint32_t*>(host.array(0)), actual.size(), actual.data());
         else if (cudaMemcpy(actual.data(), device.array(0), bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 1;
-        if (actual != expected || slot.gdn_tier2 != tier2 ||
+        if (actual != expected || slot.gdn_tier2 != tier2 || slot.gdn_host_backed() != tier2 ||
             (tier2 ? device.mapped_bytes() != 0 : host.mapped_bytes() != 0)) return 1;
         std::printf("c=%d Tier-%d copy=%.3f ms diff=0\n", concurrency, tier2 ? 2 : 1, copy_ms);
     }

@@ -77,6 +77,23 @@ void noise() {
     }
 }
 
+void profile() {
+    Fixture f(128);
+    std::vector<int32_t> rank(128);
+    for (int i = 0; i < 128; ++i) rank[i] = i;
+    f.planner.profile(rank, 32);
+    std::fill_n(f.routes.begin() + 8, 16, 1);
+    std::fill_n(f.routes.begin() + 64, 8, 1);
+    for (int i = 0; i < 16; ++i) f.sample();
+    check(f.step() == 8, "recurring misses must still move");
+    for (int i = 0; i < 8; ++i) check(f.owners[i] == 0, "discarded predictive profile head");
+    Fixture cold(128);
+    cold.planner.profile(rank, 32);
+    std::fill_n(cold.routes.begin() + 64, 56, 1);
+    for (int i = 0; i < 20; ++i) cold.step();
+    check(cold.primary && cold.peer && cold.owners[0] != 0, "stale profile pinned a cold expert");
+}
+
 void budgets() {
     Fixture f(128);
     std::fill_n(f.routes.begin() + 64, 64, 1);
@@ -108,7 +125,7 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { shift(); noise(); budgets(); }
+    try { shift(); noise(); profile(); budgets(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

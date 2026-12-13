@@ -69,6 +69,7 @@ void QfnEngine::reset_migration() {
     std::vector<size_t> bytes;
     for (int64_t l = 0; l < g.n_layers; ++l) bytes.push_back(basalt::kernels::cpu::expert_layout().blob_bytes(l));
     migration_.reset(bytes, g.n_expert);
+    migration_.profile(prof_rank, std::min<size_t>(xcache.slots(), profile.size()));
     prices_ = {};
     learned_windows_ = planned_windows_ = 0;
     migration_peers_.clear();
@@ -159,7 +160,13 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             for (const auto& p : obs.peers) {
                 if (p.device != migration_peers_[i]->device()) continue;
                 lane.occupied_bytes += p.link.covered.bytes + p.link.exposed.bytes;
-                if (hits[i]) lane.tail_per_hit_ms = std::min(p.link.exposed.ms, p.link.marginal_ms) / hits[i];
+                // Peer refills compete with the serving kernel. Price the
+                // transfer time only for the fraction of this window for
+                // which the peer alone held up the layer join.
+                const double exposed = std::min(p.link.exposed.ms, p.link.marginal_ms);
+                if (lane.bytes_ms > 0 && obs.wall_ms > 0)
+                    lane.interference_ms_per_byte += exposed / obs.wall_ms / lane.bytes_ms;
+                if (hits[i]) lane.tail_per_hit_ms = exposed / hits[i];
             }
         }
     }
@@ -423,8 +430,7 @@ int QfnEngine::init_tiers() {
     peer_landing = false;
     xlanding = std::vector<uint8_t>(xpeers.size(), 0);
 
-    // the profile's rank of each pair: of equally routed experts the better-ranked one comes in and the worse-ranked
-    // one leaves first
+    // The loaded order can inform the migration prior and the KV loan order.
     prof_rank = std::vector<int32_t>((size_t) (g.n_layers * g.n_expert), (int32_t) profile.size());
     for (size_t i = 0; i < profile.size(); ++i) {
         const int64_t pl = profile[i].first, pe = profile[i].second;

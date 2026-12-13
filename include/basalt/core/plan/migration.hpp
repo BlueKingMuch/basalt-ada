@@ -34,15 +34,18 @@ struct Migration {
     // Flattened expert indices. Each route is a Bernoulli event per
     // window, regardless of how many rows selected the same expert.
     void reset(const std::vector<size_t>& layer_bytes, size_t experts);
+    // A profile may inform rank only while it predicts live routing.
+    void profile(const std::vector<int32_t>& ranks, size_t slots);
     void prompt(const std::vector<uint32_t>& hist, int64_t tokens);
     void observe(const std::vector<float>& before, const std::vector<float>& after, double retain);
     std::vector<Move> select(const Window& window, const std::vector<int>& location) const;
 
 private:
-    struct Evidence { float rank = 0, check = 0, prior = 0; };
+    struct Evidence { float rank = 0, check = 0, prior = 0, profile = 0; };
     std::vector<Evidence> evidence_;
     std::vector<size_t> classes_, sizes_;
     double weight_ = 0, squares_ = 0;
+    double predicted_ = 0, trials_ = 0;
     bool validation_ = false;
 };
 

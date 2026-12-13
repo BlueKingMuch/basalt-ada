@@ -16,6 +16,19 @@ void Migration::reset(const std::vector<size_t>& layer_bytes, size_t experts) {
     evidence_.resize(classes_.size());
 }
 
+void Migration::profile(const std::vector<int32_t>& ranks, size_t slots) {
+    predicted_ = trials_ = 0;
+    for (auto& e : evidence_) e.profile = 0;
+    if (!slots || slots >= ranks.size() || ranks.size() != evidence_.size()) return;
+    for (size_t i = 0; i < ranks.size(); ++i) {
+        const size_t rank = (size_t) ranks[i];
+        if (rank >= slots) continue;
+        // Probability that this slot outranks a uniform draw from the
+        // entire profile. Preserve its order even when both ranks are idle.
+        evidence_[i].profile = (float) (ranks.size() - rank) / ranks.size();
+    }
+}
+
 void Migration::prompt(const std::vector<uint32_t>& hist, int64_t tokens) {
     if (tokens <= 0 || hist.size() != evidence_.size()) return;
     // At most one observation of prior weight. Never evidence of recurrence.
@@ -31,11 +44,17 @@ void Migration::observe(const std::vector<float>& before, const std::vector<floa
         for (size_t i = 0; i < after.size(); ++i)
             evidence_[i].check = evidence_[i].check * r + (after[i] > before[i]);
     } else {
+        size_t active = 0, profiled = 0;
         for (size_t i = 0; i < after.size(); ++i) {
             auto& e = evidence_[i];
-            e.rank = e.rank * r + (after[i] > before[i]);
+            const bool hit = after[i] > before[i];
+            e.rank = e.rank * r + hit;
             e.prior *= r;
+            active += hit;
+            profiled += hit && e.profile > 0;
         }
+        predicted_ = r * predicted_ + profiled;
+        trials_ = r * trials_ + active;
     }
     validation_ = !validation_;
 }
@@ -123,6 +142,10 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     std::vector<Entry> hot, cold;
     hot.reserve(location.size());
     cold.reserve(location.size());
+    // Weight one prior vote by the share of observed routes predicted
+    // by the profile. Neither the prior nor its weight ever contributes
+    // evidence of recurrence on the independent validation fold.
+    const float trust = trials_ ? (float) (predicted_ / trials_) : 0;
     const double inv_n = squares_ / (weight_ * weight_);
     for (const auto& path : routes) {
         const size_t bytes = sizes_[path.format];
@@ -133,8 +156,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         for (size_t i = 0; i < location.size(); ++i) {
             if (taken[i] || classes_[i] != path.format) continue;
             const auto& e = evidence_[i];
-            if (location[i] == path.from && e.rank > 0) hot.push_back({e.rank + e.prior, i});
-            if (location[i] == path.to) cold.push_back({e.rank + e.prior, i});
+            const float score = e.rank + e.prior + trust * e.profile;
+            if (location[i] == path.from && e.rank > 0) hot.push_back({score, i});
+            if (location[i] == path.to) cold.push_back({score, i});
         }
         const size_t n = (size_t) std::min(room, (double) std::min(hot.size(), cold.size()));
         if (!n) continue;

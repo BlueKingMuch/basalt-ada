@@ -154,10 +154,6 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
     const int64_t bus_misses = d.pcie_experts - last_pcie_misses_;
     const double cpu_ms = d.ms_run - last_ms_run_;
     const double reach_ms = ver.ms_wait - last_ms_wait_;
-    last_cpu_misses_ = d.multi_misses;
-    last_pcie_misses_ = d.pcie_experts;
-    last_ms_run_ = d.ms_run;
-    last_ms_wait_ = ver.ms_wait;
     const double link = decode_link_gbps();
     const double h2d = gdn_h2d_gbps_ > 0.0 ? gdn_h2d_gbps_ : link;
     const double d2h = gdn_d2h_gbps_ > 0.0 ? gdn_d2h_gbps_ : link;
@@ -389,8 +385,6 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         draft_round_ms_ = 0.0;
         draft_round_kept_ = draft_round_offered_ = 0;
     }
-    if (decode_usage_.size() != d.usage.size()) decode_usage_.assign(d.usage.size(), 0.0f);
-    prior_usage_ = d.usage;
 
     uint64_t misses = 0;
     double miss_bytes = 0.0;

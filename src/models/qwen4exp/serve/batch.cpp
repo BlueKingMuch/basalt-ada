@@ -296,6 +296,17 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     }
     if (n == 1 && all_fast && reqs[0].auto_draft && !reqs[0].logits && overlap_window_capable() &&
         !df_cobatch_no_draft() && dflash2.has_rings(slots[0])) arm_auto_draft(slots[0]);
+    // Match the counters to the timed window. Admissions, skipped captures and
+    // earlier windows of a split round can all change the cumulative totals.
+    const auto& d = drive.d;
+    if (d.live_pcie_fraction >= 0.0) {
+        last_cpu_misses_ = d.multi_misses;
+        last_pcie_misses_ = d.pcie_experts;
+        last_ms_run_ = d.ms_run;
+        last_ms_wait_ = ver.ms_wait;
+        if (decode_usage_.size() != d.usage.size()) decode_usage_.assign(d.usage.size(), 0.0f);
+        prior_usage_ = d.usage;
+    }
     const Clock::time_point w0 = Clock::now();
     const uint64_t captures0 = ver.batch_captures();
     const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
@@ -317,7 +328,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     // a window that captured its graphs times the capture, not the window: it is no sample of the step time
     const bool captured = ver.batch_captures() != captures0;
     round_dirty_ = round_dirty_ || captured;
-    if (drive.d.live_pcie_fraction >= 0.0 && !captured) {
+    if (d.live_pcie_fraction >= 0.0 && !captured) {
         int tier2 = 0;
         for (int i = 0; i < n; ++i) tier2 += slot_state(slots[i]).gdn_tier2 ? 1 : 0;
         observe_decode_window(R, n, tier2, ms);

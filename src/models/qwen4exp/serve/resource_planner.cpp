@@ -481,6 +481,11 @@ bool QfnEngine::plan_quantum(std::vector<int>& slots, const std::vector<int64_t>
     const int active = (int) slots.size();
     const int resident = (int) std::count_if(slots.begin(), slots.end(),
                                             [&](int b) { return !slot_state(b).gdn_tier2; });
+    // Starting a quantum disables speculative decoding and can evict the drafter's rings.
+    // A linear extrapolation from narrower windows misses the shared cost of a batch.
+    // Sample the active width first when it fits in one window.
+    if (!quantum_width_ && live_draft_ && batch_spec && active <= ver.max_t() &&
+        decode_step_ms_[(size_t) active] <= 0.0) return true;
     const int width = quantum_width_ > 0 ? std::min(active, quantum_width_) : resident;
     const double link = decode_link_gbps();
     const double h2d = gdn_h2d_gbps_ > 0.0 ? gdn_h2d_gbps_ : link;

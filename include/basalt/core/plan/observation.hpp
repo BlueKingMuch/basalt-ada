@@ -42,7 +42,9 @@ struct Observation {
     Phase phase = Phase::Decode;
     int slots = 0;
     int64_t rows = 0, tokens = 0;
-    double wall_ms = 0, gpu_ms = 0, cpu_ms = 0, cpu_tail_ms = 0;
+    // gpu_ms is the measured stream span. gpu_core_ms removes known
+    // external waits from that span, leaving kernel and launch time.
+    double wall_ms = 0, gpu_ms = 0, gpu_core_ms = 0, cpu_ms = 0, cpu_tail_ms = 0;
     Link host;
     struct Peer { int device; Link link; };
     std::vector<Peer> peers;
@@ -52,13 +54,17 @@ struct Observation {
         slots = active;
         rows = input;
         tokens = 0;
-        wall_ms = gpu_ms = cpu_ms = cpu_tail_ms = 0;
+        wall_ms = gpu_ms = gpu_core_ms = cpu_ms = cpu_tail_ms = 0;
         host = {};
         peers.clear();
     }
     Link& peer(int device) {
         for (auto& p : peers) if (p.device == device) return p.link;
         return peers.emplace_back(Peer{device, {}}).link;
+    }
+    void gpu(double elapsed, double stalls) {
+        gpu_ms += elapsed;
+        gpu_core_ms += elapsed - std::clamp(stalls, 0.0, elapsed);
     }
     void cpu(double elapsed, double tail) {
         cpu_ms += elapsed;
@@ -68,6 +74,7 @@ struct Observation {
     // measures the critical span and counts accepted/read tokens once.
     void merge_work(const Observation& other) {
         gpu_ms += other.gpu_ms;
+        gpu_core_ms += other.gpu_core_ms;
         cpu(other.cpu_ms, other.cpu_tail_ms);
         host.merge(other.host);
         for (const auto& p : other.peers) peer(p.device).merge(p.link);

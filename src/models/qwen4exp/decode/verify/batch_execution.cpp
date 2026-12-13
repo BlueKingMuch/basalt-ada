@@ -36,9 +36,10 @@ using namespace verify_detail;
 void Verifier::batch_work(plan::Observation& out) const {
     const OnDevice on(device_);
     float gpu = 0;
-    if (cudaEventElapsedTime(&gpu, batch_start_, batch_end_) == cudaSuccess) out.gpu_ms += gpu;
+    (void) cudaEventElapsedTime(&gpu, batch_start_, batch_end_);
     if (next_) next_->batch_work(out);
-    if (!batch_used_pool_) return;
+    if (!batch_used_pool_) { out.gpu(gpu, 0); return; }
+    double stalls = 0;
     const auto span = [](auto a, auto b) { return b > a ? (b - a) * 1e-6 : 0.0; };
     const auto row = (uint64_t) g_->n_embd * sizeof(float);
     const auto x = (uint64_t) last_t_ * row;
@@ -84,10 +85,14 @@ void Verifier::batch_work(plan::Observation& out) const {
             if (peer_) out.peer(peer_->device()).record(pool.peer_bytes, pool.peer_ms,
                                                         std::min(pool.peer_wait, blocked));
         }
+        // CPU and peer service run concurrently. Charge only the last
+        // producer at the join. The fused mapped reads are kernel work.
+        stalls += blocked;
         out.host.record(input, send, send);
         // Remove the producer tail before attributing the mapped read.
         out.host.record(output, wait - blocked, wait - blocked);
     }
+    out.gpu(gpu, stalls);
 }
 
 double Verifier::staged_tail_ms(size_t layer, unsigned long long end, double ms) const {

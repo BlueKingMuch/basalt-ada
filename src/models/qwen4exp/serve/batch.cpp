@@ -335,7 +335,9 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         observe_decode_window(R, n, tier2, ms);
     }
     window_.wall_ms = ms;
+    const double staged = window_.host.exposed.ms;
     ver.batch_work(window_);
+    window_.gpu_core_ms = std::max(0.0, window_.gpu_core_ms - staged);
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;
@@ -351,15 +353,22 @@ void QfnEngine::record_observation(const Observation& sample, bool chunk) {
     if (!trace && !chunk) return;
     const auto report = [&](int device, const basalt::core::plan::Link& link) {
         basalt::log::info("basalt resource",
-            "sample phase=%s slots=%d rows=%lld tokens=%lld wall_ms=%.4f gpu_ms=%.4f cpu_ms=%.4f cpu_tail_ms=%.4f "
+            "sample phase=%s slots=%d rows=%lld tokens=%lld wall_ms=%.4f gpu_ms=%.4f gpu_core_ms=%.4f "
+            "cpu_ms=%.4f cpu_tail_ms=%.4f "
             "link=%d covered_bytes=%llu exposed_bytes=%llu covered_ms=%.4f exposed_ms=%.4f",
             sample.phase == basalt::core::plan::Phase::Decode ? "decode" : "prefill", sample.slots,
-            (long long) sample.rows, (long long) sample.tokens, sample.wall_ms, sample.gpu_ms, sample.cpu_ms,
+            (long long) sample.rows, (long long) sample.tokens, sample.wall_ms, sample.gpu_ms, sample.gpu_core_ms, sample.cpu_ms,
             sample.cpu_tail_ms, device, (unsigned long long) link.covered.bytes,
             (unsigned long long) link.exposed.bytes, link.covered.ms, link.exposed.ms);
     };
     report(-1, sample.host);
-    for (const auto& peer : sample.peers) report(peer.device, peer.link);
+    for (const auto& p : sample.peers) report(p.device, p.link);
+    const auto idle = [&](const auto& tier) {
+        if (tier.valid() && std::none_of(sample.peers.begin(), sample.peers.end(),
+                [&](const auto& p) { return p.device == tier.device(); })) report(tier.device(), {});
+    };
+    idle(peer);
+    for (const auto& p : xpeers) idle(*p);
 }
 
 void QfnEngine::measure_link() {

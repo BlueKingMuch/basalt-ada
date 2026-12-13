@@ -117,12 +117,16 @@ struct ChunkTiming {
     }
     void collect() {
         sample.wall_ms = std::chrono::duration<double, std::milli>(finish - begin).count();
-        sample.gpu_ms = first.until(last);
         for (const auto& c : cpu) sample.cpu(c.ms, c.join.until(c.resume));
         for (const auto& s : work) s.collect(sample);
         copies.collect(sample);
         kv.collect(sample);
         for (const auto& peer : peers) peer->collect(sample);
+        // Input uploads, ring dependencies, the host future and peer
+        // returns join in stream order. Refills happen outside this span.
+        double stalls = sample.cpu_tail_ms + sample.host.exposed.ms;
+        for (const auto& peer : sample.peers) stalls += peer.link.exposed.ms;
+        sample.gpu(first.until(last), stalls);
     }
 };
 

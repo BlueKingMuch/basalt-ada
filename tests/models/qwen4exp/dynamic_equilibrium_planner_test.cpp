@@ -33,6 +33,12 @@ int main() {
         rings_to_keep(6, 40, 40) != 5 || rings_to_keep(6, 40, 41) != 4 ||
         rings_to_keep(6, 40, 300) != 0) return 1;
 
+    // CLOCK grows to live demand in free extents and retains them across idle and smaller groups.
+    const auto clock_bytes = [](int cells) -> uint64_t { return (cells - 8 + 3) / 4 * 64; };
+    if (clock_free_target(8, 24, 256, clock_bytes) != 24 || clock_free_target(8, 24, 129, clock_bytes) != 16 ||
+        clock_free_target(8, 24, 63, clock_bytes) != 8 || clock_free_target(8, 0, 0, clock_bytes) != 8 ||
+        clock_free_target(8, 4, 512, clock_bytes) != 8) return 1;
+
     {   // Drafting is sampled first, then plain rounds; the faster kind wins once it stands out of the noise, and
         // both kinds are sampled again after as many rounds as the decision took, that span doubling while it holds.
         DraftEvidence ev;

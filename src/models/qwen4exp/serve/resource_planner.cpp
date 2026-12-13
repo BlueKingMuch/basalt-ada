@@ -274,33 +274,43 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
         clock_trial_from_ = 0;
         clock_warming_ = false;
     }
-    if (want < live && arena.bytes_for(want) < arena.mapped_bytes()) {
-        target = want;
-    } else if (clock_trial_from_ > 0) {
+    const auto growth = [&](int32_t cells) {
+        uint64_t bytes = 0;
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j)
+            bytes += ss.qsa_states[ss.qsa_ord0 + j].clock_arena->grow_bytes(cells);
+        return bytes;
+    };
+    bool trial = false;
+    if (clock_trial_from_ > 0) {
         if (clock_warming_) {
             clock_warming_ = false;
             return true;
         }
-        if (clock_before_ms_ - qsa_ms <= clock_price_ms_) {
+        // Only a paid trial with a displaced cache tail has a consumer for its rollback.
+        if (clock_before_ms_ - qsa_ms <= clock_price_ms_ && !vram_evicted.empty() &&
+            xcache.mapped_bytes() < xcache.full_bytes() && prefill_clock_bytes(clock_trial_from_) > 0) {
             target = clock_trial_from_;
             clock_retry_ = false;
         }
         clock_trial_from_ = 0;
-    } else if (clock_retry_ && live < want && qsa_ms > 0.0 && !changed) {
-        // Try the VMM extents that cover the measured missed working set, then keep them only
-        // if the subsequent miss time falls by more than those extents cost in expert misses.
-        const auto shape = basalt::kernels::qsa_real_shapes();
-        const auto bytes = basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(main));
-        const auto missing_pages = (int64_t) (qsa_ms * decode_link_gbps() * bytes_per_gbps_ms / (bytes * ss.qsa_alloc));
-        target = (int32_t) std::min<int64_t>(want, live + std::max<int64_t>(1, missing_pages));
+    } else if (live < want && clock_retry_) {
+        target = clock_free_target(live, want, room_above_reserve(), growth);
+        if (target == live && !changed && qsa_ms > 0.0 && !every_expert_vram()) {
+            // With a competing tail, try only the measured missed pages.
+            auto shape = basalt::kernels::qsa_real_shapes();
+            shape.n_head_kv = g.n_head_kv;
+            shape.head_dim = g.head_dim;
+            const auto bytes = basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(main));
+            const auto missing = (int64_t) (qsa_ms * decode_link_gbps() * bytes_per_gbps_ms / (bytes * ss.qsa_alloc));
+            target = (int32_t) std::min<int64_t>(want, live + std::max<int64_t>(1, missing));
+            trial = true;
+        }
     }
     if (target == live) return true;
-    uint64_t add = 0;
-    for (int64_t j = 0; j < ss.qsa_alloc; ++j)
-        add += ss.qsa_states[ss.qsa_ord0 + j].clock_arena->grow_bytes(target);
+    const uint64_t add = growth(target);
     if (add > 0) {
-        const double cost = expert_tail_ms(add, true);
-        if (cost >= qsa_ms) return true;
+        const double cost = trial ? expert_tail_ms(add, true) : 0.0;
+        if (trial && cost >= qsa_ms) return true;
         if (!graph_room(add, err, "QSA CLOCK pool")) {
             if (!kv_short) return false;
             err.clear();
@@ -308,8 +318,8 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
         }
         clock_price_ms_ = cost;
         clock_before_ms_ = qsa_ms;
-        clock_trial_from_ = live;
-        clock_warming_ = true;
+        clock_trial_from_ = trial && cost > 0.0 ? live : 0;
+        clock_warming_ = clock_trial_from_ > 0;
     }
     if (!commit_settle(err) || !kv_drain(err)) return false;
     for (int64_t j = 0; j < ss.qsa_alloc; ++j) {

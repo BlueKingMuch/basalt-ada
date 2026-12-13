@@ -259,6 +259,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
         if (drive.d.live_pcie_fraction >= 0.0 && !bslot_ss.empty() &&
             std::none_of(bslot_ss[0].begin(), bslot_ss[0].end(),
                          [](const auto& slot) { return basalt::core::session_kv_cells(*slot) > 0; })) {
+            qsa_working_pages_ = 0;
             if (kv_drain(e) && plan_clock(0, 0.0, true, e) && cache_regrow(e)) regrow_due_ = false;
             else basalt::log::warn("basalt resource", "idle cache refill: %s", e.c_str());
             planner_telemetry_note();

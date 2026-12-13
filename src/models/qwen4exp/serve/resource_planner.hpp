@@ -34,6 +34,20 @@ inline int rings_to_keep(int pooled, uint64_t ring_bytes, int64_t deficit) {
     return pooled - (int) std::min<uint64_t>(pooled, 1 + (deficit - 1) / ring_bytes);
 }
 
+// Largest prefix of the active set that fits without displacing another allocation.
+// A smaller working set alone leaves the high-water mark unchanged.
+template <class Growth>
+int32_t clock_free_target(int32_t live, int32_t want, uint64_t room, Growth&& growth) {
+    if (want <= live || !room) return live;
+    if (growth(want) <= room) return want;
+    while (live < want) {
+        const auto mid = live + (want - live + 1) / 2;
+        if (growth(mid) <= room) live = mid;
+        else want = mid - 1;
+    }
+    return live;
+}
+
 inline bool draft_pays(double kept, double window_ms, double expert_ms, double plain_tokens_per_ms) {
     return window_ms > 0.0 && kept > (window_ms + expert_ms) * plain_tokens_per_ms;
 }

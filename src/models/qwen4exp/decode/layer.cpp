@@ -475,7 +475,7 @@ KvPlan kv_plan(const QsaShapes& s, int64_t max_cells, int64_t ring_cells) {
         const int64_t floor = basalt::kernels::kv_stream_row_pages(s, basalt::kernels::qsa_selection_width(max_cells, s));
         if (floor < p.pages) {
             p.mode = 1;
-            p.slots = std::min(p.pages, basalt::kernels::kMaxBatchSlots * 2 * s.idx_top_k / s.page_size);
+            // Reserve the logical page range. Only the live CLOCK prefix has physical KV backing.
             p.clock_min = floor;
         }
     } else {
@@ -580,6 +580,7 @@ bool qsa_resize_clock(QsaState& st, int32_t slots, std::string& err) {
         return false;
     }
     const int32_t had = (int32_t) arena->cells();
+    if (slots == had) return true;
     if (slots > had && !arena->map(slots, err)) {
         std::string rollback;
         if (!arena->unmap(had, rollback)) err = rollback;
@@ -619,7 +620,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
                            g_kv_int8 || g_kv_hybrid) + 4 * 16;   // K/V pools (the VRAM slots)
     if (p.mode == 2) n += (uint64_t) p.pages * 4;                // ring page_table (mode 1 allocates fixed cudaMalloc)
     if (p.mode == 1 && !shares_tier1)
-        n += basalt::kernels::kv_stream_map_bytes(p.slots, p.clock_min) + 9 * 16;   // shared residency map (primary owner only)
+        n += basalt::kernels::kv_stream_map_bytes(p.slots, p.clock_min > 0 ? p.slots : 0) + 9 * 16;   // shared residency map (primary owner only)
     n += (uint64_t) (s.idx_block - 1) * s.idx_dim * 4;                         // tail (FP32)
     n += (uint64_t) s.idx_dim * 4;                                             // dead (FP32)
     if (!elastic) n += (uint64_t) p.pooled_rows * s.idx_dim * pooled_elem_bytes; // pooled (BF16 or FP32)
@@ -1025,8 +1026,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             st.map.slot_owner = c.take<int32_t>((uint64_t) p.slots);
             st.map.slot_stamp = c.take<int32_t>((uint64_t) p.slots);
             if (p.clock_min == 0) st.map.slot_ref = c.take<int32_t>((uint64_t) p.slots);
-            const uint64_t misses = p.clock_min > 0 ? p.clock_min : p.slots;
-            st.map.miss_capacity = (int32_t) p.clock_min;
+            // A single wave can fault the whole live prefix after a cold restore.
+            const uint64_t misses = p.slots;
+            st.map.miss_capacity = p.clock_min > 0 ? (int32_t) misses : 0;
             st.map.miss_block = c.take<int32_t>(misses);
             st.map.miss_slot = c.take<int32_t>(misses);
             st.map.miss_owner = c.take<int32_t>(misses);

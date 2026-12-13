@@ -500,6 +500,11 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
             return;
         }
         for (size_t o = 0; o < bytes; ++o) dst[o] = (uint8_t) byte(rng);
+        // IQ4_XS has no reference encoder here. Its block multiplier is further
+        // scaled by signed 6-bit subscales and the nonlinear codebook. Keep the
+        // same weight envelope as the other fixtures so the Q8 intermediates fit.
+        if (type == GGML_TYPE_IQ4_XS)
+            scale_bits = ggml_fp32_to_fp16(ggml_fp16_to_fp32(scale_bits) / (32.f * 127.f));
         const size_t bs = ggml_type_size((ggml_type) type);
         for (size_t o = 0; o + 2 <= bytes; o += bs) std::memcpy(dst + o, &scale_bits, 2);   // the block's fp16 scale
     };

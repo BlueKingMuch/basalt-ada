@@ -37,7 +37,6 @@ private:
     bool close_read(bool success, int64_t pos, int64_t rows, std::string& e);
     basalt::core::plan::Pools before_, pools_;
     basalt::core::plan::Loans loans_;
-    void free_own(PfPart& p);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0,
               int64_t pos0 = -1, int64_t pos_end = 0);
@@ -51,6 +50,7 @@ private:
     std::function<void(int64_t)> progress_;
     double loan_layout_ms = 0.0;
     double refill_ms = 0.0;
+    Clock::time_point read_end{};
 };
 
 }  // namespace basalt::models::qwen4exp::serve

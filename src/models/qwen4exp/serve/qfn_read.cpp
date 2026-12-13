@@ -41,18 +41,23 @@ bool QfnRead::snapshot(basalt::core::plan::Pools& out) const {
     return free <= pinned && out.pinned.add(pinned - free, basalt::core::qsa_kv_host_bytes(), free) && out.valid();
 }
 
-// the memory a read beside the decoding slots holds its buffers in, given back: Prefill exposes no wait for the
-// prompt path's streams of its own, and another stream (a draft layer's K/V work during the read) may still read
-// rows from the region
-void QfnRead::free_own(PfPart& p) {
-    if (p.own == nullptr) return;
-    const basalt::core::OnDevice on(p.dev);
-    (void) cudaDeviceSynchronize();
-    (void) cudaFree(p.own);
-    p.own = nullptr;
-    p.own_bytes = 0;
-    p.own_now = false;
-    p.first_now = -1;   // laid out again at the next loan
+bool QfnEngine::PfPart::Release::operator()(void* ptr) const {
+    const basalt::core::OnDevice on(device);
+    // Draft and staging streams can still be reading the last chunk.
+    const auto sync = cudaDeviceSynchronize();
+    const auto freed = cudaFree(ptr);
+    if (sync == cudaSuccess && freed == cudaSuccess) return true;
+    basalt::log::error("basalt resource", "prefill buffer release: sync=%s free=%s",
+                       cudaGetErrorString(sync), cudaGetErrorString(freed));
+    return false;
+}
+
+bool QfnEngine::PfPart::release_own() {
+    if (!own) return true;
+    own_bytes = 0;
+    own_now = false;
+    first_now = -1;
+    return own.get_deleter()(own.release());
 }
 
 bool QfnRead::refill(std::string& e) {
@@ -98,11 +103,20 @@ bool QfnRead::close_read(bool success, int64_t pos, int64_t rows, std::string& e
         }
     }
     const bool restored = refill(e);
-    for (auto& p : rt_.pf_parts) {
-        if (!success || !restored || rt_.read_others_) free_own(p);
-        p.lent_chunk = 0;
+    if ((!success || !restored || rt_.read_others_) && !rt_.release_kept_own()) {
+        e = "prefill: private buffer release failed";
+        return false;
     }
     if (!restored) return false;
+    for (const auto& p : rt_.pf_parts) {
+        if (!p.lent.empty() || (p.own != nullptr) != (p.own_bytes != 0) ||
+            ((!success || rt_.read_others_) && p.own)) {
+            e = "prefill: buffer still in use after return";
+            return false;
+        }
+    }
+    for (const auto& st : rt_.pstages)
+        if (!st->lent.empty()) { e = "prefill: tier loan still outstanding"; return false; }
     if (!original_.empty()) {
         if (rt_.host_res != original_) { e = "prefill: host residency changed during refill"; return false; }
         if (rt_.read_others_ || !success) {
@@ -351,10 +365,10 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             auto own = layout;
             while (p.own_bytes < own.bytes) {
                 if (mem_read && own_buffers_fit(avail, own_floor, own.bytes)) {
-                    free_own(p);
+                    if (!p.release_own()) { e = "prefill: private buffer release failed"; return false; }
                     void* ptr = nullptr;
                     if (cudaMalloc(&ptr, (size_t) own.bytes) == cudaSuccess) {
-                        p.own = ptr;
+                        p.own.reset(ptr);
                         p.own_bytes = own.bytes;
                         basalt::log::info("basalt batch", "a read keeps its buffers in %.2f "
                                           "GiB of memory of its own and lends no cache slot",
@@ -371,7 +385,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             if (p.own && p.own_bytes >= own.bytes) {
                 rt_.ba_join();
                 if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-                if ((p.own_now && own.covers(*p.sp)) || p.sp->relayout(own, p.own, own.bytes, e)) {
+                if ((p.own_now && own.covers(*p.sp)) || p.sp->relayout(own, p.own.get(), own.bytes, e)) {
                     if (own.chunk < want) rt_.sp.set_head_chunk(0);
                     p.own_now = true;
                     p.first_now = -1;
@@ -385,7 +399,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
                                   "out in memory of its own (%s): lending cache slots", e.c_str());
                 e.clear();
             }
-            free_own(p);
+            if (!p.release_own()) { e = "prefill: private buffer release failed"; return false; }
             // the card has no room for the buffers, or their layout did not bind: the read lends cache slots below
             // the line below carries the sizes: a refused read of the free memory shows 0.00 and must leave no error
             basalt::log::info("basalt batch", "a read lends cache slots for a part of "
@@ -413,7 +427,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
                 layout = layout.single();
                 if (!bind()) return false;
             }
-            free_own(p);
+            if (!p.release_own()) { e = "prefill: private buffer release failed"; return false; }
             p.first_now = first;
         }
         if (!loans_.take(pools_.vram.at(std::max(0, p.dev)), rt_.part_bytes(p, first), 0)) {
@@ -434,7 +448,6 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
                     any = true;
                 }
             }
-        p.lent_chunk = want;
         if (count > 0)
             basalt::log::info("basalt resource", "prefill loan experts=%zu bytes=%llu", count, (unsigned long long) bytes);
     }
@@ -484,6 +497,8 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             ok = read_part(a0, b0, e);
         }
     }
+    // Exclude the return, audit and cleanup from the existing read-rate estimator.
+    read_end = Clock::now();
     success = ok;
     if (!guard.close()) { success = false; return false; }
     return ok;
@@ -494,22 +509,26 @@ bool QfnRead::read_part(int64_t a0, int64_t b0, std::string& e) {
     // no window runs meanwhile, so the CPU pool is free: it takes its share of the streamed experts
     const bool lend_pool = !rt_.multi_gpu && !rt_.o.no_pool;
     if (lend_pool) { rt_.sp.set_cpu_pool(&rt_.pool); rt_.sp.set_cpu_share(rt_.o.prefill_cpu_share); }
-    const bool ok = rt_.sp.run(ids + a0, b0 - a0, a0, e);
-    if (lend_pool) rt_.sp.set_cpu_pool(nullptr);
+    basalt::core::plan::LoanGuard pool([&] {
+        if (lend_pool) rt_.sp.set_cpu_pool(nullptr);
+        return true;
+    });
+    return rt_.sp.run(ids + a0, b0 - a0, a0, e);
+}
+
+bool QfnEngine::release_kept_own() {
+    bool ok = true;
+    for (PfPart& p : pf_parts) if (!p.release_own()) ok = false;
     return ok;
 }
 
-void QfnEngine::release_kept_own() {
-    QfnRead rd(*this, nullptr, nullptr, 0);
-    for (PfPart& p : pf_parts) rd.free_own(p);
-}
-
 bool QfnRead::finish(std::string& e) {
-    if (!refill(e)) return false;
-    // a read's own memory goes back: the elastic KV prices its ceiling on the free VRAM, so between requests it must not hold any
-    if (!rt_.keep_own_)
-        for (PfPart& p : rt_.pf_parts) free_own(p);
-    return true;
+    const bool ok = refill(e);
+    if ((!ok || !rt_.keep_own_) && !rt_.release_kept_own()) {
+        e = "prefill: private buffer release failed";
+        return false;
+    }
+    return ok;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

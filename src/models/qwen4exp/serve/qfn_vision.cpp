@@ -274,7 +274,6 @@ void QfnEngine::vis_detach() {
         return;
     }
     p.lent.clear();
-    p.lent_chunk = 0;
     p.first_now = -1;   // the prompt path lays its buffers out again at its next loan
     res_upload();
 }
@@ -283,6 +282,7 @@ bool QfnEngine::vis_encode(const std::vector<float>& patches, basalt::vision::Si
     if (!vis_attach(std::max<int64_t>((int64_t) (sz.w / 16) * (sz.h / 16) / 4, 1), e)) return false;
     if (!vis_enc.encode(patches, sz, rows)) {
         e = "the vision encoder failed: " + vis_enc.last_error();
+        vis_detach();
         return false;
     }
     return true;

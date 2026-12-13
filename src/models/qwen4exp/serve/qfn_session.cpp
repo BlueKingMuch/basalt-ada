@@ -768,12 +768,14 @@ void QfnEngine::fill_accept_args(basalt::kernels::GpuAcceptArgs& aa, const basal
 
 // ---- the prompt
 
-// Positions [pos, pos + n) read into the slot, on the main card (or across the cards): the prompt path's buffers are
-// lent from the expert cache for the part and stay lent until end_prompt, while the read goes on in more parts.
+// Each part returns its cache slots before the next decode window.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     e_.drain_auto_draft();
     std::string err;
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (r.pos == 0 && !e_.zero_slot(b_, err)) {
+        (void) e_.release_kept_own();
+        return {Status::Error, err};
+    }
     if (!reading_ && !e_.drive.d.usage.empty() && e_.stages.empty()) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);

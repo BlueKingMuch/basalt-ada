@@ -204,13 +204,17 @@ private:
         int64_t lb = 0, le = 0;        // the layers whose rows this cache holds - the only rows it may lend
         int32_t first = -1;            // the first slot it may lend, for the chunk that was chosen
         int32_t first_now = -1;        // where its buffers are laid out now
-        int64_t lent_chunk = 0;
         std::vector<std::pair<int32_t, int32_t>> lent;
-        // A read beside the decoding slots lays its buffers in memory of its own when the card has room for them:
-        // then no cache slot is lent, no table entry changes, and every window computes the experts where they lie.
-        void* own = nullptr;             // the buffers of a read beside decoding slots, null when the card had no room
-        uint64_t own_bytes = 0;          // the bytes `own` holds
-        bool own_now = false;            // the prompt path's layout sits in `own` now
+        // A private buffer can be idle between consecutive admissions. Its
+        // owner, including the device to release it on, outlives the read.
+        struct Release {
+            int device;
+            bool operator()(void* ptr) const;
+        };
+        std::unique_ptr<void, Release> own{nullptr, Release{dev}};
+        uint64_t own_bytes = 0;
+        bool own_now = false;
+        bool release_own();
     };
     std::vector<PfPart> pf_parts{};
     static constexpr int kRingDecoding = 64;
@@ -383,7 +387,7 @@ private:
     static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
-    void release_kept_own();
+    bool release_kept_own();
     bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
     int64_t mrope_cells() const { return o.max_context + 64; }

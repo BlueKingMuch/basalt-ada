@@ -311,13 +311,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         bool freed_own = false;
         for (PfPart& p : pf_parts) {
             if (p.own != nullptr && p.lent.empty()) {
-                const basalt::core::OnDevice on(p.dev);
-                (void) cudaDeviceSynchronize();
-                (void) cudaFree(p.own);
-                p.own = nullptr;
-                p.own_bytes = 0;
-                p.own_now = false;
-                p.first_now = -1;
+                if (!p.release_own()) { e = "elastic KV: private buffer release failed"; return false; }
                 freed_own = true;
             }
         }

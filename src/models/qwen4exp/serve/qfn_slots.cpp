@@ -718,6 +718,12 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
+    bool completed = false;
+    basalt::core::plan::LoanGuard cleanup([&] {
+        sp.should_stop = nullptr;
+        read_no_split_ = false;
+        return completed || release_kept_own();
+    });
     finish_window(e);
     nvme_clean_invalidate_from(b, r.pos);
     last_window_end_ = Clock::time_point{};
@@ -792,8 +798,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
                                 : r.n_tokens <= eff_short;
     const bool window = self != nullptr && use_window && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
-        // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
-        // goes back first, as at the prompt's end - the solo windows' room is drained from a cache with no loan out
+        // A verify read sees all experts and releases any idle private buffers.
         QfnRead back(*this, nullptr, nullptr, 0);
         basalt::log::info("basalt resource", "verify read pos=%lld rows=%d", (long long) r.pos, r.n_tokens);
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
@@ -807,7 +812,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         const auto count = sp.stats().chunks - chunks;
         if (ok && count > 0 && !multi_gpu) {
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            observe_prefill_read(r, resident, count, wall - rd.loan_layout_ms - rd.refill_ms);
+            const double read_ms = std::chrono::duration<double, std::milli>(rd.read_end - start).count();
+            observe_prefill_read(r, resident, count, read_ms - rd.loan_layout_ms);
             basalt::log::info("basalt resource", "batched read pos=%lld rows=%d chunks=%lld ms=%.3f",
                               (long long) r.pos, r.n_tokens, (long long) count, wall);
         }
@@ -820,8 +826,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const bool ok = slot_read_with_mrope(window, own_table, [&](bool select) {
         if (select) vis_select(b); else vis_unselect();
     }, read_window, read_prompt);
-    sp.should_stop = nullptr;
-    read_no_split_ = false;
+    completed = ok;
     return ok ? 0 : 1;
 }
 

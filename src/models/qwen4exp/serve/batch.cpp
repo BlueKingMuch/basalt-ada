@@ -21,7 +21,7 @@ uint64_t QfnEngine::row_hash(int t) {
 // experts file) are queued from a worker thread beside the windows, so no window waits for one.
 bool QfnEngine::round_begin(int running, std::string& e) {
     if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
-        release_kept_own();
+        if (!release_kept_own()) { e = "prefill: private buffer release failed"; return false; }
     }
     // A terminal window or prompt lookup may have declined an already queued draft.
     drain_auto_draft();

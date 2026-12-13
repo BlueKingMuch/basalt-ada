@@ -264,22 +264,22 @@ bool run(int fmt) {
 }
 
 // The batch windows' form, kv_stream_resolve_seg (INT8). NS slots decode their own sequences, the last one resident
-// (a null map, which the resolve skips); each streamed slot has its own map, pool and host copy, and a twin map and
+// (a null map, which the resolve skips); streamed slots share a CLOCK pool but have their own table, host copy, twin map and
 // pool that the solo kv_stream_resolve drives over that slot's rows alone. A window is a random set of slots in
 // shuffled order, 1-4 rows each, with unused table entries. After its one segment resolve:
 //   1. the segment attention over the streamed slots is BITWISE what it is over the resident pools;
 //   2. each segment's rows are BITWISE what the solo path gives that slot's rows alone (kv_stream_resolve and
 //      qsa_dec_attn on its twin), so a row does not depend on the window's other segments, its width or the slot's
-//      place in it, and every slot's lookups equal its twin's. (Which pool page a missed block lands in follows the
+//      place in it, and the pool's lookups equal the twins' sum. (Which pool page a missed block lands in follows the
 //      order the resolve's threads find the misses, so two maps are compared by what they serve, not page by page.)
 //   3. on the CPU: every block a segment selected is resident and its page holds the host copy's bytes, and every
 //      map inverts itself;
-//   4. no overflow, a slot's resolve calls equal the windows it was in, and the pools evict.
+//   4. no overflow, one pool resolve per window with streamed slots, one solo resolve per active twin.
 // --bench: the segment resolve against one solo resolve per slot, in steady state and cold (every block missing).
 bool run_segments(bool bench) {
     const int fmt = k::kKvInt8, NS = 4, RESIDENT = NS - 1;
     k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t N = 24000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
+    const int64_t N = 24000, n_blocks = (N + 3) / 4, per_slot = 8 * 516 + 700, n_slots = RESIDENT * per_slot;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), MAXR = k::kQsaSegMaxRows;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     const size_t codes = (size_t) (H * s.page_size * D), scales = (size_t) (H * s.page_size * (D / k::KV_Q8_GROUP) * 2);
@@ -293,7 +293,7 @@ bool run_segments(bool bench) {
         for (int64_t i = 0; i < n_blocks; ++i) t[i] = (int32_t) i;
         ck(cudaMemcpy(ident, t.data(), n_blocks * 4, cudaMemcpyHostToDevice), "ident");
     }
-    auto new_map = [&] {
+    auto new_map = [&](int64_t n_slots) {
         k::KvStreamMap m;
         m.page_table = dalloc<int32_t>(n_blocks);
         m.slot_block = dalloc<int32_t>(n_slots); m.slot_stamp = dalloc<int32_t>(n_slots); m.slot_ref = dalloc<int32_t>(n_slots);
@@ -308,22 +308,35 @@ bool run_segments(bool bench) {
         e.k_q = p.p.k_q; e.v_q = p.p.v_q; e.k_scale = p.p.k_scale; e.v_scale = p.p.v_scale; e.page_table = table;
         return e;
     };
-    std::vector<Pools> ref(NS), pool(NS), twin(NS), host(NS);
+    Pools pool;
+    pool.alloc(n_slots, s, fmt, false);
+    k::KvStreamMap shared = new_map(n_slots);
+    shared.max_owners = RESIDENT;
+    shared.slot_owner = dalloc<int32_t>(n_slots);
+    shared.miss_owner = dalloc<int32_t>(n_slots);
+    shared.owner_page_tables = dalloc<int32_t*>(shared.max_owners);
+    std::vector<int32_t*> tables(shared.max_owners);
+    std::vector<Pools> ref(NS), twin(NS), host(NS);
     std::vector<k::KvStreamMap> maps(NS), tmaps(NS);
     std::vector<k::QsaSegSlot> h_str(NS), h_res(NS);   // the streamed table and the all-resident one
     for (int i = 0; i < NS; ++i) {
         ref[i].alloc(n_blocks, s, fmt, false);
         h_res[i] = seg_slot(ref[i], ident);
         if (i == RESIDENT) { h_str[i] = h_res[i]; continue; }
-        pool[i].alloc(n_slots, s, fmt, false);
-        twin[i].alloc(n_slots, s, fmt, false);
+        twin[i].alloc(per_slot, s, fmt, false);
         host[i].alloc(n_blocks, s, fmt, true);
-        maps[i] = new_map();
-        tmaps[i] = new_map();
-        h_str[i] = seg_slot(pool[i], maps[i].page_table);
+        maps[i] = shared;
+        maps[i].owner_id = i;
+        if (i != 0) maps[i].page_table = dalloc<int32_t>(n_blocks);
+        tables[i] = maps[i].page_table;
+        k::kv_stream_reset(maps[i], nullptr);
+        tmaps[i] = new_map(per_slot);
+        h_str[i] = seg_slot(pool, maps[i].page_table);
         h_str[i].host = host[i].p;
         h_str[i].map = maps[i];
     }
+    ck(cudaMemcpy(shared.owner_page_tables, tables.data(), tables.size() * sizeof(int32_t*), cudaMemcpyHostToDevice), "owner tables");
+    std::vector<int32_t> owners(n_slots);
     std::vector<std::array<const uint8_t*, 4>> hh(NS);   // the host copies' arrays, read by the CPU
     for (int i = 0; i < NS; ++i)
         if (i != RESIDENT) hh[i] = {host_of(host[i].p.k_q), host_of(host[i].p.v_q), host_of(host[i].p.k_scale),
@@ -406,7 +419,7 @@ bool run_segments(bool bench) {
     float* out_solo = dalloc<float>(MAXR * NH * D);
     std::vector<float> c3((size_t) MAXR * NH * D);
 
-    int windows = 0, bad = 0;
+    int windows = 0, streamed_windows = 0, bad = 0;
     int64_t checked_blocks = 0;
     for (int64_t pos = 0; pos < N; ++pos) {
         for (int i = 0; i < NS; ++i) {   // every slot advances one cell, its own values
@@ -418,12 +431,13 @@ bool run_segments(bool bench) {
             ck(cudaMemcpy(step, st, sizeof(st), cudaMemcpyHostToDevice), "step");
             append(ref[i], ident, step, kc, vc, s, fmt, nullptr);
             if (i == RESIDENT) continue;
-            append(pool[i], maps[i].page_table, step, kc, vc, s, fmt, &host[i].p);
+            append(pool, maps[i].page_table, step, kc, vc, s, fmt, &host[i].p);
             append(twin[i], tmaps[i].page_table, step, kc, vc, s, fmt, nullptr);
         }
         if (pos % 131 != 130 && pos != N - 1) continue;
         make_window(pos, 1 + (int) (rng() % NS), 0);
         for (int j = 0; j < nseg; ++j) ++windows_in[segs[(size_t) j].slot];
+        if (nseg > 1 || segs[0].slot != RESIDENT) ++streamed_windows;
         k::kv_stream_resolve_seg(table(d_str), ids, steps, cap, s, nullptr);
         for (int j = 0; j < nseg; ++j) solo(j);
         k::qsa_dec_attn_seg(q, table(d_res), true, ids, steps, cap, s, scratch, out_ref, R, nullptr);
@@ -441,22 +455,22 @@ bool run_segments(bool bench) {
         if (std::memcmp(c3.data(), b2.data(), (size_t) R * NH * D * 4) != 0)
             if (bad++ < 5) std::fprintf(stderr, "  segments pos %lld (%d segments, %d rows): differs from the solo path\n",
                                         (long long) pos, nseg, R);
+        // 3. Check every selected page against its owner and the host copy.
+        ck(cudaMemcpy(sb.data(), shared.slot_block, n_slots * sizeof(int32_t), cudaMemcpyDeviceToHost), "blocks");
+        ck(cudaMemcpy(owners.data(), shared.slot_owner, n_slots * sizeof(int32_t), cudaMemcpyDeviceToHost), "owners");
+        const void* pa[4] = {pool.p.k_q, pool.p.v_q, pool.p.k_scale, pool.p.v_scale};
+        for (int r = 0; r < 4; ++r) ck(cudaMemcpy(dl[r].data(), pa[r], dl[r].size(), cudaMemcpyDeviceToHost), "pool");
         for (int j = 0; j < nseg; ++j) {
             const int i = segs[(size_t) j].slot;
             if (i == RESIDENT) continue;
-            const k::KvStreamMap& m = maps[i];
-            // 3. on the CPU: the selected blocks resident with the host copy's bytes, and the map inverts itself
-            ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
-            ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
-            const void* pa[4] = {pool[i].p.k_q, pool[i].p.v_q, pool[i].p.k_scale, pool[i].p.v_scale};
-            for (int r = 0; r < 4; ++r) ck(cudaMemcpy(dl[r].data(), pa[r], dl[r].size(), cudaMemcpyDeviceToHost), "pool");
+            ck(cudaMemcpy(pt.data(), tables[i], n_blocks * sizeof(int32_t), cudaMemcpyDeviceToHost), "pt");
             std::set<int32_t> blocks;
             const k::QsaSeg& g = segs[(size_t) j];
             for (int t = g.first; t < g.first + g.len; ++t)
                 for (int32_t c = 0; c < hst[(size_t) t * 4 + 3]; ++c) blocks.insert(hids[(size_t) t * cap + c] / (int32_t) s.page_size);
             for (int32_t bk : blocks) {
                 const int32_t pg = pt[(size_t) bk];
-                bool ok = pg >= 0 && pg < n_slots;
+                bool ok = pg >= 0 && pg < n_slots && owners[pg] == i;
                 for (int r = 0; ok && r < 4; ++r)
                     ok = std::memcmp(dl[r].data() + (size_t) pg * run_len[r], hh[i][r] + (size_t) bk * run_len[r],
                                      run_len[r]) == 0;
@@ -467,32 +481,37 @@ bool run_segments(bool bench) {
                 }
             }
             checked_blocks += (int64_t) blocks.size();
+        }
+        // Eviction also invalidates pages held by slots outside this window.
+        for (int i = 0; i < shared.max_owners; ++i) {
+            ck(cudaMemcpy(pt.data(), tables[i], n_blocks * sizeof(int32_t), cudaMemcpyDeviceToHost), "inverse");
             for (int64_t bk = 0; bk < n_blocks; ++bk)
-                if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && sb[pt[bk]] != bk)) {
+                if (pt[bk] < -1 || pt[bk] >= n_slots || (pt[bk] >= 0 && (owners[pt[bk]] != i || sb[pt[bk]] != bk))) {
                     if (bad++ < 5) std::fprintf(stderr, "  slot %d: map broken at block %lld\n", i, (long long) bk);
                     break;
                 }
             for (int64_t sl = 0; sl < n_slots; ++sl)
-                if (sb[sl] >= 0 && pt[sb[sl]] != sl) {
+                if (owners[sl] < -1 || owners[sl] >= shared.max_owners || (owners[sl] == -1) != (sb[sl] == -1) ||
+                    (owners[sl] == i && (sb[sl] < 0 || sb[sl] >= n_blocks || pt[sb[sl]] != sl))) {
                     if (bad++ < 5) std::fprintf(stderr, "  slot %d: pool page %lld not in the table\n", i, (long long) sl);
                     break;
                 }
         }
         ++windows;
     }
-    // 4. the counters, and the lookups against the twin's (the same selections walked)
-    for (int i = 0; i < NS; ++i) {
-        if (i == RESIDENT) continue;
-        const k::KvStreamCounters c = k::kv_stream_counters(maps[i]), tc = k::kv_stream_counters(tmaps[i]);
-        std::printf("  segments int8, slot %d: %llu calls in %d windows, %llu block lookups (solo %llu), %llu misses "
-                    "(%.1f%% hit; solo %llu), overflow %d\n", i, (unsigned long long) c.calls, windows_in[i],
-                    (unsigned long long) c.lookups, (unsigned long long) tc.lookups, (unsigned long long) c.misses,
-                    c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0,
-                    (unsigned long long) tc.misses, (int) c.overflow);
-        if (c.overflow || c.calls != (uint64_t) windows_in[i] || c.misses == 0 || c.misses >= c.lookups ||
-            c.lookups != tc.lookups || tc.calls != c.calls)
-            ++bad;
+    // 4. The pool walks exactly the same selections as the independent resolves.
+    const auto c = k::kv_stream_counters(shared);
+    uint64_t lookups = 0;
+    for (int i = 0; i < shared.max_owners; ++i) {
+        const auto tc = k::kv_stream_counters(tmaps[i]);
+        if (tc.overflow || tc.calls != (uint64_t) windows_in[i]) ++bad;
+        lookups += tc.lookups;
     }
+    std::printf("  shared CLOCK: %llu calls, %llu lookups (solo %llu), %llu misses, overflow %d\n",
+                (unsigned long long) c.calls, (unsigned long long) c.lookups, (unsigned long long) lookups,
+                (unsigned long long) c.misses, (int) c.overflow);
+    if (c.overflow || c.calls != (uint64_t) streamed_windows || c.misses <= (uint64_t) n_slots ||
+        c.misses >= c.lookups || c.lookups != lookups) ++bad;
     std::printf("  segments int8: %d windows, the attention bitwise the resident pools' and the solo path's, %lld "
                 "selected blocks byte-equal to their host copies; %d failures\n", windows, (long long) checked_blocks, bad);
 
@@ -513,7 +532,7 @@ bool run_segments(bool bench) {
                             if (i != RESIDENT) k::kv_stream_reset(pass == 0 ? maps[i] : tmaps[i], nullptr);
                     uint64_t before = 0;
                     for (int i = 0; i < NS; ++i)
-                        if (i != RESIDENT) before += k::kv_stream_counters(pass == 0 ? maps[i] : tmaps[i]).misses;
+                        if (pass == 0 ? i == 0 : i != RESIDENT) before += k::kv_stream_counters(pass == 0 ? maps[i] : tmaps[i]).misses;
                     ck(cudaEventRecord(e0, nullptr), "record");
                     if (pass == 0) k::kv_stream_resolve_seg(table(d_str), ids, steps, cap, s, nullptr);
                     else for (int j = 0; j < nseg; ++j) solo(j);
@@ -524,7 +543,7 @@ bool run_segments(bool bench) {
                     (pass == 0 ? us_seg : us_solo) += ms * 1000.0 / kIters;
                     uint64_t after = 0;
                     for (int i = 0; i < NS; ++i)
-                        if (i != RESIDENT) after += k::kv_stream_counters(pass == 0 ? maps[i] : tmaps[i]).misses;
+                        if (pass == 0 ? i == 0 : i != RESIDENT) after += k::kv_stream_counters(pass == 0 ? maps[i] : tmaps[i]).misses;
                     if (pass == 0) misses += after - before;
                 }
             }

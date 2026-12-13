@@ -127,13 +127,17 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                         ba_job = true;
                     }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0 && learned_windows_ > planned_windows_) {
+            }
+            // Publishing a completed refill leaves the copy stream free
+            // for the next eviction. Peer endpoints remain reserved until
+            // their mappings have also landed.
+            if (ok && !xq_stage && ba_win % o.adapt_every == 0 && learned_windows_ > planned_windows_) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
                 ba_noplace += xq_noplace - np0;
                 ++ba_rounds;
-                acted = !xq.empty();
+                acted = acted || !xq.empty();
             }
         }
         std::string perr;

@@ -17,7 +17,7 @@ void Migration::reset(const std::vector<size_t>& layer_bytes, size_t experts) {
 }
 
 void Migration::profile(const std::vector<int32_t>& ranks, size_t slots) {
-    predicted_ = trials_ = 0;
+    coverage_ = predicted_ = trials_ = 0;
     for (auto& e : evidence_) e.profile = 0;
     if (!slots || slots >= ranks.size() || ranks.size() != evidence_.size()) return;
     for (size_t i = 0; i < ranks.size(); ++i) {
@@ -26,7 +26,9 @@ void Migration::profile(const std::vector<int32_t>& ranks, size_t slots) {
         // Probability that this slot outranks a uniform draw from the
         // entire profile. Preserve its order even when both ranks are idle.
         evidence_[i].profile = (float) (ranks.size() - rank) / ranks.size();
+        coverage_ += 1;
     }
+    coverage_ /= ranks.size();
 }
 
 void Migration::prompt(const std::vector<uint32_t>& hist, int64_t tokens) {
@@ -142,10 +144,11 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     std::vector<Entry> hot, cold;
     hot.reserve(location.size());
     cold.reserve(location.size());
-    // Weight one prior vote by the share of observed routes predicted
-    // by the profile. Neither the prior nor its weight ever contributes
-    // evidence of recurrence on the independent validation fold.
-    const float trust = trials_ ? (float) (predicted_ / trials_) : 0;
+    // Use the fraction of misses avoided versus a uniform placement.
+    // The ranking fold alone determines this prior. A stale profile cannot
+    // manufacture evidence of recurrence on the validation fold.
+    const float trust = trials_ && coverage_ < 1
+        ? (float) (std::max(0.0, predicted_ / trials_ - coverage_) / (1 - coverage_)) : 0;
     const double inv_n = squares_ / (weight_ * weight_);
     for (const auto& path : routes) {
         const size_t bytes = sizes_[path.format];

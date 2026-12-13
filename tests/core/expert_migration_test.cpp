@@ -87,6 +87,14 @@ void profile() {
     for (int i = 0; i < 16; ++i) f.sample();
     check(f.step() == 8, "recurring misses must still move");
     for (int i = 0; i < 8; ++i) check(f.owners[i] == 0, "discarded predictive profile head");
+    // Coverage alone says nothing: a quarter of the active set on a
+    // quarter of the slots must not bias the choice of a victim.
+    Fixture random(128);
+    random.planner.profile(rank, 32);
+    std::fill_n(random.routes.begin() + 8, 8, 1);
+    std::fill_n(random.routes.begin() + 64, 24, 1);
+    for (int i = 0; i < 16; ++i) random.sample();
+    check(random.step() && random.owners[0] != 0, "chance-level coverage biased eviction");
     Fixture cold(128);
     cold.planner.profile(rank, 32);
     std::fill_n(cold.routes.begin() + 64, 56, 1);

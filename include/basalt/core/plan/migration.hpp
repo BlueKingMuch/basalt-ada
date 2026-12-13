@@ -45,7 +45,7 @@ private:
     std::vector<Evidence> evidence_;
     std::vector<size_t> classes_, sizes_;
     double weight_ = 0, squares_ = 0;
-    double predicted_ = 0, trials_ = 0;
+    double coverage_ = 0, predicted_ = 0, trials_ = 0;
     bool validation_ = false;
 };
 

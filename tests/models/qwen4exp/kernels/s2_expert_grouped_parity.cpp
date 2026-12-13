@@ -24,6 +24,7 @@
 // kernels agreeing on garbage would otherwise pass.
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/models/qwen4exp/kernels/s2_expert_grouped.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -340,7 +341,7 @@ void check_all() {
         if (touched) ++g_fail;
     }
 
-    // ---- 4. moe_grouped_s2: 12 tokens x 10 entries in groups of 1..12, one group on a mapped host blob
+    // ---- 4. moe_grouped_s2: 12 tokens x 10 entries, one expert on a mapped host blob
     {
         const int T = 12, n = T * K;
         uint8_t* h_host = nullptr;
@@ -358,11 +359,15 @@ void check_all() {
         std::vector<Entry> ent;
         int at = 0, gi = 0;
         while (at < n) {
-            const int sz = std::min(sizes[gi % 20], n - at);
+            const int sz = std::min(sizes[gi % std::size(sizes)], n - at);
             const bool host = gi == 3;
             const int b = gi % (fx.nb - 1);
-            gptr.push_back((unsigned long long) (host ? d_host : fx.d + (size_t) b * BLOB));
+            // As in the planner, a popular expert can span several kernel groups.
             for (int j = 0; j < sz; ++j, ++at) {
+                if (j % k::kGroupMaxEntries == 0) {
+                    if (j) gstart.push_back(at);
+                    gptr.push_back((unsigned long long) (host ? d_host : fx.d + (size_t) b * BLOB));
+                }
                 edst.push_back(order[at]);
                 etok.push_back(order[at] / K);
                 ent.push_back({host ? h_host : fx.hb(b), order[at] / K, order[at]});
@@ -370,7 +375,7 @@ void check_all() {
             gstart.push_back(at);
             ++gi;
         }
-        const int n_groups = gi, cap_groups = n_groups + 3;
+        const int n_groups = (int) gptr.size(), cap_groups = n_groups + 3;
         gstart.resize((size_t) cap_groups + 1, at);
         gptr.resize((size_t) cap_groups, gptr[0]);
         unsigned long long* d_gptr = dalloc<unsigned long long>(gptr.size());
@@ -529,7 +534,7 @@ void check_all() {
         std::vector<uint8_t*> gblob;
         int at = 0, gi = 0;
         while (at < n) {
-            const int sz = std::min(sizes[gi % 20], n - at);
+            const int sz = std::min(sizes[gi % std::size(sizes)], n - at);
             const int b = gi % fx.nb;
             uint8_t* db = dalloc<uint8_t>(BLOB);
             ck(cudaMemcpy(db, fx.hb(b), BLOB, cudaMemcpyHostToDevice), "group blob");

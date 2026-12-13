@@ -3,7 +3,6 @@
 // the window's rows, all behind the same session hooks as a slot.
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/device_copy.hpp"
-#include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_session.hpp"
 
@@ -23,23 +22,11 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
     if (solo_bound_ != nullptr) finish_window(e);
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
-    // the shared solo graph set (or up to kSoloSets) takes device memory: with the elastic KV it comes out of the expert
-    // cache, as a batch window's does
-    if (!ver.has_solo_set(view)) {
-        constexpr int kSoloSets = 4;
-        constexpr uint64_t kSoloGraphBytes = 48ull << 20;
-        const int sets = ver.solo_set_count();
-        bool fresh = sets < kSoloSets;
-        if (fresh) {
-            size_t fb = 0, tb = 0;
-            basalt::core::gpu_mem_info(&fb, &tb);
-            fresh = (kv_floor > 0 || (int64_t) fb >= ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kSoloGraphBytes + (208ll << 20)) &&
-                    graph_room(kSoloGraphBytes, e);
-        }
-        if ((!fresh && sets == 0) || !ver.warm_session(view, e, fresh)) {
-            if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
-            return false;
-        }
+    // The turns fallback reuses the verifier's single graph set. Rebinding only updates
+    // kernel arguments, so switching slots never needs another graph allocation.
+    if (!ver.has_solo_set(view) && !ver.warm_session(view, e)) {
+        if (!e.empty()) basalt::log::warn("basalt serve", "slot %d's solo windows: %s", b, e.c_str());
+        return false;
     }
     if (!ver.bind_session(view, e) || (mtp_on && batch_spec && !mtp.use_store(b, e))) return false;
     if (mtp_on) mtp.set_ple_session(view);
@@ -56,7 +43,7 @@ void QfnEngine::warm_solo_graphs() {
     finish_window(e);
 }
 
-// the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
+// Return the legacy verifier to its home session and save the PLE position for the next turn.
 void QfnEngine::solo_leave(std::string& e) {
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};

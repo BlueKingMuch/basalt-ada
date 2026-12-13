@@ -709,6 +709,7 @@ private:
     std::vector<float> prior_usage_;
     std::vector<float> decode_usage_;
     std::vector<int> planned_slots_;
+    std::vector<int> draft_slots_;   ///< planned slots with a next token and device-backed recurrent state
     uint64_t last_qsa_misses_ = 0;
     double clock_before_ms_ = 0.0;
     double clock_price_ms_ = 0.0;

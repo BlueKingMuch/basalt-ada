@@ -562,6 +562,7 @@ bool QfnEngine::df_rings_optional(int b, int64_t pos, std::string& e, bool* fres
     if (fresh_out != nullptr) *fresh_out = false;
     kv_short = false;
     if (!df_on || dflash2.has_rings(b)) return true;
+    if (!admission && !solo() && !turns && !quantum_has_slot(draft_slots_, b)) return true;
     const int active = dflash2.active_rings();
     const int running = admission ? active + 1 : std::max(1, slots_running_);
     if (!live_draft_ || slot_state(b).gdn_tier2 || active >= df_budget(running, running) ||

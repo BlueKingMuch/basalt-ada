@@ -801,7 +801,14 @@ void QfnSession::end_prompt() {
 Result QfnSession::prepare_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining) {
     std::string err;
     if (!e_.plan_decode_round(slots, remaining, err)) return {Status::Error, err};
-    if (e_.df_on) e_.planned_slots_ = slots;
+    if (e_.df_on) {
+        e_.draft_slots_.clear();
+        // A quantum can reorder the slots and disables drafting. Otherwise remaining is in slot order.
+        if (e_.live_draft_) {
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (remaining[i] > 1 && !e_.slot_state(slots[i]).gdn_tier2) e_.draft_slots_.push_back(slots[i]);
+        }
+    }
     return {};
 }
 

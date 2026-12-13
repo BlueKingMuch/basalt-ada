@@ -34,6 +34,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         round_rb0_ = Clock::time_point{};
         cobatch_telemetry_note();
         planned_slots_.clear();
+        draft_slots_.clear();
         quantum_fifo_.clear();
         quantum_group_.clear();
         quantum_left_ = quantum_size_ = quantum_width_ = 0;
@@ -85,11 +86,11 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     // A ring detached from an ineligible slot stays available for a narrower round.
     if (df_on && dflash2.active_rings() > 0 && !solo() && !turns) {
-        int left = live_draft_ ? df_budget(running, running) : 0;
+        int left = live_draft_ ? df_budget(running, (int) draft_slots_.size()) : 0;
         bool flushed = false;
         for (int b = 0; b < (int) bslot_ss[0].size(); ++b) {
             if (!dflash2.has_rings(b)) continue;
-            if (left > 0 && !slot_state(b).gdn_tier2 && quantum_has_slot(planned_slots_, b)) {
+            if (left > 0 && quantum_has_slot(draft_slots_, b)) {
                 --left;
                 continue;
             }

@@ -29,9 +29,39 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-namespace {
-/// What one row count's window and commit graphs take on the device (the largest seen: 20 MiB and a few more)
-constexpr uint64_t kBatchGraphBytes = 28ull << 20;
+bool Verifier::batch_wave_fits(int S, const int* lens, const int64_t* pos0) const {
+    using namespace basalt::kernels;
+    // A streamed window resolves and attends all its rows in one wave when every QSA layer's CLOCK pool, at its live
+    // size, holds every page the window's slots can select (a slot's cells after the window, or its rows' selection
+    // width, whichever is fewer): no row's resolve can then evict a page another row of the wave reads.  Else its rows go
+    // in the sub-waves the pool's floor allows, as the graphs captured for the floor do (record_qsa).
+    if (!batch_stream_ || !ss_) return false;
+    int64_t pool = -1;
+    for (int64_t j = 0; j < ss_->qsa_alloc; ++j) {
+        const QsaState& st = ss_->qsa_states[ss_->qsa_ord0 + j];
+        if (st.kv_mode != 1) continue;
+        const int64_t live = st.clock_arena != nullptr ? st.clock_arena->cells() : st.n_slots;
+        pool = pool < 0 ? live : std::min(pool, live);
+    }
+    const QsaShapes sh = shapes_of(*g_);
+    const int64_t row_pages = kv_stream_row_pages(sh, cap_);
+    int64_t need = 0;
+    for (int s = 0; s < S; ++s) {
+        const int64_t n = lens != nullptr ? lens[s] : 1;
+        need += std::min<int64_t>((pos0[s] + n + sh.page_size - 1) / sh.page_size + 2, n * row_pages);
+    }
+    return pool > 0 && need <= pool;
+}
+
+// Capture only. No graph runs and no live segment table, token or slot state needs to be overwritten.
+bool Verifier::capture_batch_rows(int R, std::string& err) {
+    refresh_ar();
+    const bool saved = stream_one_wave_;
+    const int64_t start = 0;
+    stream_one_wave_ = batch_wave_fits(1, &R, &start);
+    const bool ok = capture_batch(R, err) && capture_commit_batch(R, err);
+    stream_one_wave_ = saved;
+    return ok;
 }
 
 bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0,
@@ -69,28 +99,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             return false;
         }
     }
-    // A streamed window resolves and attends all its rows in one wave when every QSA layer's CLOCK pool, at its live
-    // size, holds every page the window's slots can select (a slot's cells after the window, or its rows' selection
-    // width, whichever is fewer): no row's resolve can then evict a page another row of the wave reads.  Else its rows go
-    // in the sub-waves the pool's floor allows, as the graphs captured for the floor do (record_qsa).
-    stream_one_wave_ = false;
-    if (batch_stream_ && ss_ != nullptr) {
-        int64_t pool = -1;
-        for (int64_t j = 0; j < ss_->qsa_alloc; ++j) {
-            const QsaState& st = ss_->qsa_states[ss_->qsa_ord0 + j];
-            if (st.kv_mode != 1) continue;
-            const int64_t live = st.clock_arena != nullptr ? st.clock_arena->cells() : st.n_slots;
-            pool = pool < 0 ? live : std::min(pool, live);
-        }
-        const QsaShapes sh = shapes_of(g);
-        const int64_t row_pages = kv_stream_row_pages(sh, cap_);
-        int64_t need = 0;
-        for (int s = 0; s < S; ++s) {
-            const int64_t n = lens != nullptr ? lens[s] : 1;
-            need += std::min<int64_t>((pos0[s] + n + sh.page_size - 1) / sh.page_size + 2, n * row_pages);
-        }
-        stream_one_wave_ = pool > 0 && need <= pool;
-    }
+    stream_one_wave_ = batch_wave_fits(S, lens, pos0);
     if (gdn_tier2_count_ > 0) {
         int need_ov = 0;
         for (int s = 0; s < S; ++s)

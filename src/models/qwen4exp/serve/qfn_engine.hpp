@@ -538,9 +538,6 @@ private:
     bool move_routed_below(int64_t first, const char* why, std::string& e,
                            const std::vector<serve_loans::LentEntry>* lent_out = nullptr);
     bool kv_drain(std::string& e);
-    /// The device the batch windows of a card with host-planned experts take at the start (see warm_host_planned_graphs).
-    static constexpr uint64_t kHostPlannedWarmBytes = 64ull << 20;
-    void warm_host_planned_graphs();
     void warm_solo_graphs();
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
     /// instead of shrinking the cache

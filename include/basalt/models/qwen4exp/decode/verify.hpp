@@ -171,6 +171,7 @@ public:
     bool all_resident_on() const { return ar_on(); }
     bool dm_active() const { return dm_ != nullptr; }
     void set_elastic_experts(bool on) { elastic_experts_ = on; if (next_) next_->set_elastic_experts(on); }
+    static constexpr uint64_t kBatchGraphBytes = 28ull << 20;  // initial estimate for a window/commit pair
     uint64_t batch_captures() const { return batch_captures_; }
     void set_solo_max_t(int t) { solo_max_t_ = t; if (next_) next_->set_solo_max_t(t); }
     /// The rows of one solo window (a single sequence's): the graphs of those are captured for 1..solo_max_t().
@@ -183,10 +184,7 @@ public:
     int dm_rows() const { return dm_ != nullptr ? dm_rows_ : 0; }
     bool zero_doorbell() const { return ar_on(); }   // every window plans its experts on the device (no host-planned rows)
     /// The batch window's and its commit's graphs for R rows captured now (a start's warm-up), as its first window would.
-    bool capture_batch_rows(int R, std::string& err) {
-        refresh_ar();
-        return capture_batch(R, err) && capture_commit_batch(R, err);
-    }
+    bool capture_batch_rows(int R, std::string& err);
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
 
@@ -674,6 +672,7 @@ private:
     bool capture_batch(int R, std::string& err);
     void collect_profile();   // --profile: add the last window's stamps to prof_sum_
     bool capture_commit_batch(int R, std::string& err);
+    bool batch_wave_fits(int S, const int* lens, const int64_t* pos0) const;
     bool stage_batch(const int* slots, const int* lens, int S, const int32_t* tokens, const int64_t* pos0, std::string& err);
     /// A zero-doorbell batch window's PLE rows are gathered after its graph is launched (the graph reads them behind the hand-off's
     /// flag): stage_batch leaves their keys here and run_slot_segs gathers them before ar_handoff.

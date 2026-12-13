@@ -79,66 +79,47 @@ int QfnEngine::init_slots() {
     return 0;
 }
 
-// A card that keeps experts out of VRAM plans them on the host, so its windows hold at most a slot's draft rows: the
-// row counts one decoding slot's rounds take are captured at the start too, not by the first rounds after a prompt.
-void QfnEngine::warm_host_planned_graphs() {
-    if (solo() || turns || ver.zero_doorbell() || !batch_spec || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
-    const auto t0 = Clock::now();
-    std::string err;
-    if (!graph_room(kHostPlannedWarmBytes, err)) {
-        basalt::log::warn("basalt serve", "batch window graphs: no room at the start (%s); they capture on first use", err.c_str());
-        return;
-    }
-    int n = 0;
-    for (int R = 1; R <= std::min(S + 1, ver.max_t()); ++R) {
-        if (!ver.capture_batch_rows(R, err)) {
-            basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
-                                 "capture on first use", R, err.c_str());
-            break;
-        }
-        ++n;
-    }
-    basalt::log::info("basalt serve", "batch window graphs: %d row counts of a decoding slot captured at the start in %.1f ms", n,
-                      std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
-}
-
+// All single-sequence widths use the same graph keys as the first request. With every expert
+// resident, use spare memory to warm the larger row classes too. Stop before displacing routed experts.
 void QfnEngine::warm_batch_graphs() {
-    warm_host_planned_graphs();
-    if (solo() || turns || !ver.zero_doorbell() || ver.max_t() < 2 || o.window_graph_bytes <= 0) return;
-    const auto t0 = Clock::now();
-    size_t f0 = 0, f1 = 0, total_b = 0;
-    cudaDeviceSynchronize();
-    basalt::core::gpu_mem_info(&f0, &total_b);
-    // the graphs leave the reserve and the pool's graph headroom free.  While the cache holds every expert the VRAM left
-    // has no other use, so every row count is captured while it fits; with experts outside the cache the graphs take at
-    // most the VRAM the start set aside for them (Options::window_graph_bytes), which no expert slot was sized into
-    const int64_t keep = ((int64_t) o.vram_reserve_mib << 20) + (int64_t) kGraphHeadroom;
-    int64_t step = 8ll << 20;   // the next count's graphs: the largest so far
-    int n = 0, last = 0;
-    std::string err;
-    for (int R = 1; R <= ver.max_t(); ++R) {
-        if (R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
-        size_t fr = 0;
-        basalt::core::gpu_mem_info(&fr, &total_b);
-        if ((int64_t) fr < keep + step) break;
-        if (!every_expert_vram() && (int64_t) f0 - (int64_t) fr + step > o.window_graph_bytes) break;
-        if (!ver.capture_batch_rows(R, err)) {
-            basalt::log::warn("basalt serve", "batch window graphs: the %d-row window did not capture (%s); later row counts "
-                                 "capture on first use", R, err.c_str());
-            break;
+    if (ver.n_slots() == 0) return;
+    for (size_t stage = 0; stage <= stages.size(); ++stage) {
+        const basalt::core::OnDevice on(stage == 0 ? 0 : stages[stage - 1]->dev);
+        auto& v = stage == 0 ? ver : stages[stage - 1]->ver;
+        if (!v.n_slots()) continue;
+        const auto t0 = Clock::now();
+        const int single = v.solo_max_t();
+        const int limit = v.zero_doorbell() ? v.max_t() : single;
+        int n = 0, last = 0;
+        size_t used = 0, step = v.kBatchGraphBytes, total = 0;
+        std::string why;
+        for (int R = 1; R <= limit; ++R) {
+            if (R > single && R > kBatchGraphDense && R % kBatchGraphStep != 0) continue;
+            size_t before = 0, after = 0;
+            if (basalt::core::gpu_mem_info(&before, &total) != cudaSuccess) break;
+            const size_t reserve = (size_t) o.vram_reserve_mib << 20;
+            // The pool already leaves graph headroom. Once a pair has been captured, price the
+            // next one at the largest measured allocation. Keep the headroom for future variants.
+            if (before <= reserve + step + pool_headroom()) {
+                if (R > single || !v.graph_room_free || !v.graph_room_free(step) ||
+                    !v.graph_room || !v.graph_room(step, why) ||
+                    basalt::core::gpu_mem_info(&before, &total) != cudaSuccess || before <= reserve + step) break;
+            }
+            if (!v.capture_batch_rows(R, why)) break;
+            last = R;
+            ++n;
+            if (basalt::core::gpu_mem_info(&after, &total) != cudaSuccess) break;
+            const size_t bytes = before > after ? before - after : 0;
+            used += bytes;
+            if (bytes) step = n == 1 ? bytes : std::max(step, bytes);
         }
-        size_t fa = 0;
-        basalt::core::gpu_mem_info(&fa, &total_b);
-        step = std::max<int64_t>(step, (int64_t) fr - (int64_t) fa);
-        ++n;
-        last = R;
+        if (stage == 0) batch_graphs_warm = last == v.max_t() ||
+            (last >= kBatchGraphDense && last + kBatchGraphStep > v.max_t());
+        basalt::log::info("basalt serve", "stage %zu batch window and commit graphs: %d widths to %d (single %d/%d), "
+                          "%.1f MiB in %.2f s%s%s", stage, n, last, std::min(last, single), single,
+                          (double) used / 1048576.0, std::chrono::duration<double>(Clock::now() - t0).count(),
+                          last < limit ? ", remaining widths on demand " : "", why.c_str());
     }
-    basalt::core::gpu_mem_info(&f1, &total_b);
-    batch_graphs_warm = last == ver.max_t() || (last >= kBatchGraphDense && last + kBatchGraphStep > ver.max_t());
-    basalt::log::info("basalt serve", "batch window graphs: %d row counts up to %d captured at the start in %.1f s, %.0f MiB%s", n,
-                      last, std::chrono::duration<double>(Clock::now() - t0).count(),
-                      f0 > f1 ? (double) (f0 - f1) / 1048576.0 : 0.0,
-                      batch_graphs_warm ? "" : " (not every count: the rest capture on first use)");
 }
 
 void QfnEngine::warm_prompt_path(QfnSession& s) {
@@ -196,7 +177,16 @@ int QfnEngine::serve() {
     if (o.diag_batch_check) return batch_check(started);
     if (turns) warm_solo_graphs();
     warm_batch_graphs();
-    warm_prompt_path(static_cast<QfnSession&>(*started.sessions[0]));
+    auto& first = static_cast<QfnSession&>(*started.sessions[0]);
+    warm_prompt_path(first);
+    if (ver.n_slots() > 0) {
+        std::string why;
+        if (!df2_flush(why) || !zero_slot(0, why)) {
+            basalt::log::error("basalt serve", "resetting slot 0 after warm-up: %s", why.c_str());
+            return 1;
+        }
+        first.reset();
+    }
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

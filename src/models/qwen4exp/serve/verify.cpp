@@ -226,8 +226,8 @@ int QfnEngine::capture_windows() {
     ver.graph_room_free = [this](uint64_t bytes) {
         return room_above_reserve() >= (int64_t) bytes || expert_tail_ms(bytes, true) <= 0.0;
     };
-    // every solo window width's graph is captured before READY, not by the first request that needs it
-    if (o.serve && stages.empty() && !ver.warm_graphs(err)) {
+    // Only the legacy verifier without slot tables binds graphs to the main session.
+    if (o.serve && ver.n_slots() == 0 && stages.empty() && !ver.warm_graphs(err)) {
         basalt::log::error("basalt serve", "capturing the verify windows failed: %s", err.c_str());
         return 1;
     }

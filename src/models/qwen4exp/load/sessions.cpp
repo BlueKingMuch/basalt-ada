@@ -357,10 +357,8 @@ int sessions(Context& context) {
             if (exp_ov >= 0) {
                 k_gdn_vram = (int) std::clamp<int64_t>(exp_ov, 1, o.batch);
             } else if (o.kv_resident_auto) {
-                // VRAM first: a slot's recurrent state stays in VRAM while every expert still fits beside all the slots'
-                // states, above the reserve.  Past that the slots that do not fit start in the host tier, and the planner
-                // moves a slot between the tiers by what its ring costs a window against the experts its VRAM would take
-                // (plan_decode_round).  A Tier-2 slot reads a prompt one row a window and does not draft until promoted.
+                // These are initial preferences. The pool backs a slot on demand, and the planner can
+                // promote it for the prompt read before choosing the decode placement.
                 size_t free_b = 0, total_b = 0;
                 if (basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) (void) cudaGetLastError();
                 const int64_t cells = slot_cap.size() > 1 ? slot_cap[1] : o.max_context;
@@ -370,7 +368,7 @@ int sessions(Context& context) {
                 const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) -
                                      (int64_t) *context.expert_total_bytes;
                 k_gdn_vram = (int) std::clamp<int64_t>(1 + std::max<int64_t>(0, room) / per_slot, 1, o.batch);
-                basalt::log::info("basalt generate", "GDN tiers: %d of %d slots in VRAM (%.2f GiB free beside the experts, "
+                basalt::log::info("basalt generate", "GDN initial placement: %d of %d slots prefer VRAM (%.2f GiB free beside the experts, "
                                   "%.1f MiB a slot's state)", k_gdn_vram, o.batch, (double) std::max<int64_t>(0, room) / 1073741824.0,
                                   (double) per_slot / 1048576.0);
             } else {
@@ -483,13 +481,13 @@ int sessions(Context& context) {
             slot_kv_cuda0 = kept;
             const uint64_t per_slot = basalt::core::slot_state_bytes(g, slot_cap[0], 0, multi_gpu ? split_at[0] : -1, false);
             basalt::log::info("basalt generate", "%d slots: %.2f GiB of KV cache and state per Tier-1 slot (%lld tokens), "
-                                 "%.2f GiB on CUDA0 beyond solo (%d Tier-1 VRAM + %d Tier-2 host GDN)", o.batch, (double) per_slot / 1073741824.0,
+                                 "%.2f GiB on CUDA0 beyond solo (GDN preference %d Tier-1 + %d Tier-2)", o.batch, (double) per_slot / 1073741824.0,
                          (long long) slot_cap[0], (double) kept / 1073741824.0, o.batch - n_t2, n_t2);
             if (n_t2 > 0) {
-                const uint64_t ring_max_b = 3ull * (uint64_t) n_t2 * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
-                basalt::log::info("basalt generate", "GDN hybrid state: %d Tier-1 VRAM + %d Tier-2 host-backed slots "
-                                  "(S %s, lazy 3-layer ring up to %.1f MiB)",
-                                  o.batch - n_t2, n_t2, ss.gdn_bf16 ? "BF16" : "FP32", (double) ring_max_b / 1048576.0);
+                int backed = 0;
+                for (const auto& slot : bslot_ss[0]) backed += slot->gdn_host_backed();
+                basalt::log::info("basalt generate", "GDN hybrid state: %d host-backed slots at startup (S %s)",
+                                  backed, ss.gdn_bf16 ? "BF16" : "FP32");
             }
             if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
                 basalt::log::info("basalt generate",

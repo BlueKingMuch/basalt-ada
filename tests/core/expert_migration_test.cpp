@@ -154,10 +154,41 @@ void budgets() {
     std::fill(f.owners.begin(), f.owners.end(), 0);
     check(count() == 0, "fully resident");
 }
+
+void memory() {
+    Fixture f(128);
+    std::fill_n(f.routes.begin() + 64, 64, 1);
+    for (int i = 0; i < 16; ++i) f.sample();
+    auto count = [&] { return f.planner.select(f.window, f.owners).size(); };
+    check(count() == 12, "independent links");
+    // With no joint rate measured every exchanged byte takes the place
+    // of a pool read while the pool works.
+    f.window.host_duty = 1;
+    f.window.lanes[0].host_ms_per_byte = 0.002;
+    check(count() == 4, "displaced pool reads were free");
+    f.window.host_duty = 0;
+    check(count() == 12, "a resting pool froze the primary link");
+    // A memory that carries the link beside the pool leaves the whole
+    // shadow of the link free.
+    f.window.host_duty = 1;
+    f.window.host_busy_bytes_ms = 30000;
+    f.window.host_bytes_ms = 38000;
+    check(count() == 12, "a free bus froze");
+    // Half of the link's rate fits: half of each byte is priced.
+    f.window.host_bytes_ms = 34000;
+    check(count() == 12, "partly displaced exchanges that still pay");
+    f.window.lanes[0].host_ms_per_byte = 0.004;
+    check(count() == 4, "partly displaced exchanges that do not pay");
+    // A slower link fits into the same room.
+    f.window.lanes[0].bytes_ms = 4000;
+    check(count() == 8, "a link within the memory's room");
+    f.window.host_bytes_ms = 30000;
+    check(count() == 4, "a memory the pool fills");
+}
 }  // namespace
 
 int main() {
-    try { shift(); noise(); victims(); reuse(); budgets(); }
+    try { shift(); noise(); victims(); reuse(); budgets(); memory(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

@@ -141,11 +141,21 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
         main.occupied_bytes = obs.host.bytes_during_core(exposed_stage);
         const double cpu = std::min(obs.cpu_tail_ms, obs.host.marginal_ms);
         w.host_per_hit_ms = host ? (cpu + exposed_stage.ms) / host : 0;
-        // An exchange also consumes host memory bandwidth. Price its
-        // overlap with the measured CPU duty cycle at the exposed rate.
-        const double ram = host_bytes && obs.wall_ms > 0
-            ? cpu / host_bytes * std::min(1.0, obs.cpu_ms / obs.wall_ms) : 0;
-        main.interference_ms_per_byte = ram * (src.complement_ready() ? 2 : 1);
+        // An exchange moves host memory that the pool's expert reads and
+        // the staged copies draw on. A byte the memory cannot carry beside
+        // them costs the pool its time at the exposed rate. The planner
+        // prices the share of a lane's bytes that does, from the joint
+        // rate the staged windows measured. A refill also shares the link
+        // with a staged copy while that copy holds up a layer.
+        const double ram = host_bytes ? cpu / host_bytes : 0;
+        double blob = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) blob += layout.blob_bytes(l);
+        w.host_bytes_ms = blob / g.n_layers * host_joint_rate(staged_plan_[host_planned((int) obs.rows)]);
+        w.host_busy_bytes_ms = obs.cpu_ms > 0 ? host_bytes / obs.cpu_ms : 0;
+        w.host_duty = obs.wall_ms > 0 ? std::min(1.0, obs.cpu_ms / obs.wall_ms) : 0;
+        main.host_ms_per_byte = ram * (src.complement_ready() ? 2 : 1);
+        const double link = decode_link_gbps() * 1e6;
+        main.interference_ms_per_byte = link > 0 && obs.wall_ms > 0 ? exposed_stage.ms / obs.wall_ms / link : 0;
         for (size_t i = 0; i < hits.size(); ++i) {
             auto& lane = w.lanes[i + 1];
             // A common uplink is priced one window at a time alongside
@@ -154,7 +164,8 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             if (new_cycle || lane.root == main.root) lane.cycle_ms = lane.occupied_bytes = 0;
             lane.cycle_ms += obs.gpu_core_ms;
             lane.tail_per_hit_ms = 0;
-            lane.interference_ms_per_byte = ram * (lane.exclusive ? 2 : 1);
+            lane.host_ms_per_byte = ram * (lane.exclusive ? 2 : 1);
+            lane.interference_ms_per_byte = 0;
             for (const auto& p : obs.peers) {
                 if (p.device != migration_peers_[i]->device()) continue;
                 lane.occupied_bytes += p.link.covered.bytes + p.link.exposed.bytes;

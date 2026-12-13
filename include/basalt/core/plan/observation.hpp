@@ -68,6 +68,9 @@ struct Observation {
     // gpu_ms is the measured stream span. gpu_core_ms removes known
     // external waits from that span, leaving kernel and launch time.
     double wall_ms = 0, gpu_ms = 0, gpu_core_ms = 0, cpu_ms = 0, cpu_tail_ms = 0;
+    // join_ms sums each layer's span from its ring until the device holds
+    // its own share of the experts, a staged copy's wait included.
+    double join_ms = 0;
     Link host;
     struct Peer { int device; Link link; };
     std::vector<Peer> peers;
@@ -77,7 +80,7 @@ struct Observation {
         slots = active;
         rows = input;
         tokens = 0;
-        wall_ms = gpu_ms = gpu_core_ms = cpu_ms = cpu_tail_ms = 0;
+        wall_ms = gpu_ms = gpu_core_ms = cpu_ms = cpu_tail_ms = join_ms = 0;
         host = {};
         peers.clear();
     }
@@ -98,6 +101,7 @@ struct Observation {
     void merge_work(const Observation& other) {
         gpu_ms += other.gpu_ms;
         gpu_core_ms += other.gpu_core_ms;
+        join_ms += other.join_ms;
         cpu(other.cpu_ms, other.cpu_tail_ms);
         host.merge(other.host);
         for (const auto& p : other.peers) peer(p.device).merge(p.link);

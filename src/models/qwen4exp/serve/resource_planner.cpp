@@ -175,11 +175,33 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
         observe(decode_step_ms_[(size_t) slots], (ms - exposed) * slots / rows);
     ++measured_windows_;
     if (cpu_misses > 0 && cpu_ms > 0.0) observe(cpu_miss_ms_, cpu_ms / cpu_misses);
-    if (cpu_misses + bus_misses > 0) observe(misses_per_window_, (double) (cpu_misses + bus_misses));
     if (bus_misses > 0 && measured_link_ms_ > 0.0)
         observe(pcie_miss_ms_, measured_link_ms_ / bus_misses);
     else if (bus_misses > 0 && reach_ms > 0.0)
         observe(pcie_miss_ms_, reach_ms / bus_misses);
+    // The pool's own time per expert comes from windows without a staged copy, the memory's joint rate from the
+    // others. The window's pool time leaves out the wait for a peer's rows, which ms_run holds on a host plan.
+    const bool host = host_planned(rows);
+    auto& plan = staged_plan_[host];
+    if (cpu_misses + bus_misses > 0) observe(plan.misses, (double) (cpu_misses + bus_misses));
+    if (cpu_misses > 0 && window_.cpu_ms > 0.0) {
+        if (bus_misses == 0) plan.cpu_free.add(window_.cpu_ms, (double) cpu_misses);
+        else if (measured_link_ms_ > 0.0) {
+            staged_link_.add(measured_link_ms_, (double) bus_misses);
+            staged_loss_.observe(window_.cpu_ms, (double) cpu_misses, measured_link_ms_, (double) bus_misses,
+                                 plan.cpu_free.per_unit());
+        }
+    }
+    // A host-planned window fetches its staged experts on its own stream, behind the device's own groups.
+    if (host) observe(plan.chain_ms, std::max(0.0, window_.join_ms - measured_link_ms_));
+    static const bool trace = basalt::core::exp_flag("resource_trace", 0) != 0;
+    if (trace)
+        basalt::log::info("basalt resource",
+            "host rows=%d slots=%d plan=%s jobs=%lld staged=%lld pool_ms=%.3f run_ms=%.3f link_ms=%.3f join_ms=%.3f "
+            "wall_ms=%.3f free_ms=%.5f chain_ms=%.3f displaced=%.4f displaced_mean=%.4f pcie_ms=%.5f share=%.4f",
+            rows, slots, host ? "host" : "device", (long long) cpu_misses, (long long) bus_misses, window_.cpu_ms,
+            cpu_ms, measured_link_ms_, window_.join_ms, ms, plan.cpu_free.per_unit(), plan.chain_ms,
+            staged_loss_.share(), staged_loss_.mean(), staged_link_.per_unit(), d.live_pcie_fraction);
     const double bus_ms = pcie_miss_ms_ > 0.0 ? pcie_miss_ms_ : transfer_ms(layout.max_blob, decode_link_gbps());
     if (cpu_miss_ms_ > 0.0)
         miss_ms_ = bus_ms > 0.0 ? cpu_miss_ms_ * bus_ms / (cpu_miss_ms_ + bus_ms) : cpu_miss_ms_;
@@ -453,10 +475,15 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     last_qsa_misses_ = misses;
     const double gdn_ms = std::max(transfer_ms(gdn_bus_bytes, h2d), transfer_ms(gdn_bus_bytes, d2h));
     if (!ver.zero_doorbell() && cpu_miss_ms_ > 0.0 && link > 0.0) {
-
-        const double bus = pcie_miss_ms_ > 0.0 ? pcie_miss_ms_
+        // A round of more slots than the device-planned tail holds is host-planned. A plan that has not run
+        // without a staged copy samples the pool alone first: its own time is what a staged expert is weighed against.
+        const auto& plan = staged_plan_[host_planned((int) slots.size())];
+        const double cpu = plan.cpu_free.per_unit();
+        const double bus = staged_link_.units > 0.0 ? staged_link_.per_unit()
             : transfer_ms(basalt::kernels::cpu::expert_layout().max_blob, link);
-        const double share = equilibrium_pcie_fraction(misses_per_window_, cpu_miss_ms_, bus, qsa_ms + gdn_ms);
+        const double share = cpu > 0.0
+            ? equilibrium_pcie_fraction(plan.misses, cpu, bus, qsa_ms + gdn_ms + plan.chain_ms, staged_loss_.share())
+            : 0.0;
         const int units = (int) std::lround(256.0 * share);
         if (units != d.pcie_num && !ver.set_staged_fraction(units / 256.0)) {
             err = "updating the live PCIe share failed";

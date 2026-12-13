@@ -20,10 +20,19 @@ struct Migration {
         // A separate peer link can refill throughout the primary's
         // eviction, refill and publication, up to the next decision.
         double cycle_ms = 0;
+        // Exposed time per byte of an exchange that takes the place of the
+        // serving path's own host memory reads.
+        double host_ms_per_byte = 0;
     };
+    // Every exchange reads or writes the host memory that also serves the
+    // expert reads of the CPU. host_bytes_ms is the joint rate of that
+    // memory, host_busy_bytes_ms what the serving path moves through it
+    // while its pool works and host_duty the share of the time it does.
+    // With no joint rate measured every byte takes the place of one.
     struct Window {
         double cover_ms = 0, useful_windows = 0, host_per_hit_ms = 0;
         std::vector<Lane> lanes;
+        double host_bytes_ms = 0, host_busy_bytes_ms = 0, host_duty = 0;
     };
     struct Move {
         size_t in, out;

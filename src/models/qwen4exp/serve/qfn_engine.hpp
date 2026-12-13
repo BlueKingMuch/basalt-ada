@@ -694,10 +694,28 @@ private:
     bool verify_cost_prior(int b, basalt::model::VerifyCostPrior& p);
     double decode_link_gbps() const { return link_gbps_ > 0.0 ? link_gbps_ : drive.d.bus_gbps; }
     double miss_ms_ = 0.0;
-    double misses_per_window_ = 0.0;
     double measured_link_ms_ = 0.0;
     double cpu_miss_ms_ = 0.0;
     double pcie_miss_ms_ = 0.0;
+    /// What the windows of one plan measured, the device-planned tail's first and the host-planned ones' second: the
+    /// experts a window misses, the pool's time for one with no staged copy beside it, and the device's own work
+    /// between a layer's ring and its join that an inline staged fetch waits behind.
+    struct StagedPlan {
+        double misses = 0.0;
+        WindowRate cpu_free;
+        double chain_ms = 0.0;
+    };
+    StagedPlan staged_plan_[2];
+    WindowRate staged_link_;   ///< the link's time per staged expert
+    StagedLoss staged_loss_;   ///< what a staged expert's copy still costs the pool
+    /// The joint rate of the pool's reads and the staged copies in experts a ms, zero before windows showed it: the
+    /// pool's own rate and the part of the link's rate the pool does not lose.
+    double host_joint_rate(const StagedPlan& plan) const {
+        const double cpu = plan.cpu_free.per_unit(), bus = staged_link_.per_unit();
+        return staged_loss_.measured() && cpu > 0.0 && bus > 0.0 ? 1.0 / cpu + (1.0 - staged_loss_.share()) / bus : 0.0;
+    }
+    /// A window of more rows than the device-planned tail holds plans its experts on the host.
+    bool host_planned(int rows) const { return ver.dm_rows() == 0 || rows > ver.dm_rows(); }
     std::vector<double> gdn_cover_ms_;   ///< CPU tail by decode width, excluding prompt windows
     double gdn_h2d_gbps_ = 0.0;
     double gdn_d2h_gbps_ = 0.0;

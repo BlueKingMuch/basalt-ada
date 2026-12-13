@@ -48,6 +48,7 @@ void Verifier::batch_work(plan::Observation& out) const {
         const auto& pool = pool_times_[i];
         const double cover = span(t.published, t.join), wait = span(t.join, t.received);
         const double send = span(t.send, t.published);
+        out.join_ms += cover;
         const auto tail = [&](double service) { return std::clamp(service - cover, 0.0, wait); };
         const double cpu = std::max(0.0, pool.work - pool.peer_wait);
         double blocked = tail(pool.work);

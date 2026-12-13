@@ -8,9 +8,67 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-inline double equilibrium_pcie_fraction(double misses, double cpu_ms, double pcie_ms, double other_bus_ms) {
+// A time per unit over windows of very different sizes. Each window weighs by its own amount, the latest as much
+// as all before it, so a window with little work moves the rate little.
+struct WindowRate {
+    double ms = 0.0;
+    double units = 0.0;
+
+    void add(double window_ms, double window_units) {
+        if (window_ms <= 0.0 || window_units <= 0.0) return;
+        const double weight = units > 0.0 ? 0.5 : 1.0;
+        ms += weight * (window_ms - ms);
+        units += weight * (window_units - units);
+    }
+    double per_unit() const { return units > 0.0 ? ms / units : 0.0; }
+};
+
+// The pool's expert reads and the staged copies draw on one host memory. A copy holds its link rate and the pool
+// reads at what the memory has left: each staged expert costs the pool a share of its own time for that expert.
+// The share is a property of the host, so every window whose pool and copies ran together counts, by the staged
+// work it held. One disturbed window must not end staging, which would end the measurement with it: the planner
+// takes the share at the lower end of what the windows bear out, two standard errors below their mean. While they
+// have shown little, staging goes on and shows more.
+struct StagedLoss {
+    int windows = 0;
+    double work = 0.0;    // the staged experts' own pool time, had the pool computed them
+    double lost = 0.0;    // the pool's time beyond its own for the experts it computed
+    double work2 = 0.0;
+    double lost2 = 0.0;
+    double cross = 0.0;
+
+    // Copies that outlast the pool overlap it only with their first part.
+    void observe(double pool_ms, double jobs, double link_ms, double staged, double cpu_free_ms) {
+        if (pool_ms <= 0.0 || jobs <= 0.0 || link_ms <= 0.0 || staged <= 0.0 || cpu_free_ms <= 0.0) return;
+        const double w = staged * std::min(1.0, pool_ms / link_ms) * cpu_free_ms;
+        const double l = pool_ms - jobs * cpu_free_ms;
+        ++windows;
+        work += w;
+        lost += l;
+        work2 += w * w;
+        lost2 += l * l;
+        cross += l * w;
+    }
+    bool measured() const { return windows >= 2 && work > 0.0; }
+    double mean() const { return work > 0.0 ? std::clamp(lost / work, 0.0, 1.0) : 0.0; }
+    double share() const {
+        if (!measured()) return 0.0;
+        const double m = lost / work;
+        const double rss = std::max(0.0, lost2 - 2.0 * m * cross + m * m * work2);
+        const double se = std::sqrt(rss * windows / (windows - 1)) / work;
+        return std::clamp(m - 2.0 * se, 0.0, 1.0);
+    }
+};
+
+// cpu_ms is the pool's time per missed expert with no copy beside it and displaced the share of it a staged expert
+// still costs the pool. Work the device does on the window's stream ahead of the join counts as bus time, like the
+// other traffic of the link.
+inline double equilibrium_pcie_fraction(double misses, double cpu_ms, double pcie_ms, double other_bus_ms,
+                                        double displaced = 0.0) {
     if (misses <= 0.0 || cpu_ms <= 0.0 || pcie_ms <= 0.0) return 0.0;
-    return std::clamp((misses * cpu_ms - other_bus_ms) / (misses * (cpu_ms + pcie_ms)), 0.0, 1.0);
+    const double saved_ms = cpu_ms * (1.0 - std::clamp(displaced, 0.0, 1.0));
+    if (saved_ms <= 0.0) return 0.0;
+    return std::clamp((misses * cpu_ms - other_bus_ms) / (misses * (saved_ms + pcie_ms)), 0.0, 1.0);
 }
 
 // A CPU wait in one layer does not hide a transfer that outlasts the CPU on the whole window.

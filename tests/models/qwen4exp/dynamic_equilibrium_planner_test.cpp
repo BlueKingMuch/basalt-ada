@@ -29,6 +29,45 @@ int main() {
         !gdn_promotion_pays(0, 1, 4, 1, 9, 200) || gdn_promotion_pays(0, 1, 4, 1, 9, 12) ||
         !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
 
+    // A staged expert still costs the pool the share of its own time that its copy displaces. The bus then carries
+    // more for both to finish together, and nothing once a copy saves the pool no time. The device's own work
+    // ahead of the join counts as bus time.
+    {
+        const double f = equilibrium_pcie_fraction(20, 2.0, 3.0, 0.0, 0.5);
+        const double pool = 20.0 * (1.0 - f) * 2.0 + 20.0 * f * 2.0 * 0.5;
+        if (std::abs(f - 0.5) > 1e-12 || std::abs(20.0 * f * 3.0 - pool) > 1e-12 ||
+            equilibrium_pcie_fraction(20, 2, 3, 0, 1.0) != 0 || equilibrium_pcie_fraction(20, 2, 3, 0, 4.0) != 0 ||
+            std::abs(equilibrium_pcie_fraction(20, 2, 3, 10, 0) - 0.3) > 1e-12) return 1;
+    }
+    {   // A window of little work moves a rate little.
+        WindowRate rate;
+        rate.add(70.0, 550.0);
+        rate.add(0.0, 5.0);
+        rate.add(5.0, 0.0);
+        if (std::abs(rate.per_unit() - 70.0 / 550.0) > 1e-12) return 1;
+        rate.add(7.0, 9.0);
+        if (std::abs(rate.per_unit() - 77.0 / 559.0) > 1e-12 || rate.per_unit() > 0.14) return 1;
+    }
+    {   // The pool's loss per staged expert over all windows, by their staged work, at the lower end of its spread.
+        StagedLoss loss;
+        if (loss.measured() || loss.share() != 0.0) return 1;
+        for (int j = 0; j < 20; ++j) loss.observe(82.0 + j % 3, 800, 60, 276, 0.0842);
+        const double steady = loss.share();
+        if (!loss.measured() || steady < 0.6 || steady > loss.mean() || loss.mean() > 0.7) return 1;
+        // One disturbed window widens the spread: the share falls and staging goes on.
+        loss.observe(126.6, 833, 67.2, 307, 0.0842);
+        if (loss.mean() < 0.7 || loss.share() > steady || loss.share() < 0.5) return 1;
+        StagedLoss early;
+        early.observe(82.0, 800, 60, 276, 0.0842);
+        early.observe(126.6, 833, 67.2, 307, 0.0842);
+        if (early.mean() != 1.0 || early.share() != 0.0) return 1;
+        // Copies that outlast the pool overlap it with their first part only.
+        StagedLoss whole, part;
+        whole.observe(50, 400, 40, 200, 0.1);
+        part.observe(50, 400, 100, 400, 0.1);
+        if (std::abs(whole.mean() - 0.5) > 1e-12 || std::abs(part.mean() - 0.5) > 1e-12) return 1;
+    }
+
     if (draft_ring_budget(8, 8, 8) || draft_ring_budget(4, 8, 0) ||
         draft_ring_budget(8, 12, 6) != 4 || draft_ring_budget(4, 8, 2) != 2 ||
         rings_to_keep(6, 40, -1) != 6 || rings_to_keep(6, 40, 0) != 6 ||

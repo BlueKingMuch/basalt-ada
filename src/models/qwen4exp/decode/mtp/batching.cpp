@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/models/qwen4exp/kernels/hc_fp8_mix.hpp"
 #include "basalt/core/spin_wait.hpp"
 #include "basalt/models/qwen4exp/kernels/q80_vhead.hpp"
 
@@ -87,16 +88,6 @@ bool finish_batch_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const
     return true;
 }
 
-basalt::kernels::HcFusedArgs batch_hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn) {
-    basalt::kernels::HcFusedArgs h;
-    h.T = T; h.R = fa[0].R; h.R_out = fa[0].R_out; h.apply = fa[0].apply;
-    h.bo_prev = fa[0].bo_prev; h.inj_prev = fa[0].inj_prev;
-    h.w_norm = fa[0].w_norm; h.w_down = fa[0].w_down; h.w_up = fa[0].w_up; h.w_inject = fa[0].w_inject;
-    h.eps = fa[0].eps; h.lo = fa[0].lo; h.rs = fa[0].rs; h.inject_out = fa[0].w_inject ? fa[0].inject_out : nullptr;
-    h.mixed = fa[0].mixed; h.xn = xn;
-    return h;
-}
-
 }  // namespace
 
 bool MtpDrafter::batch_seg_ok() const {
@@ -147,14 +138,14 @@ bool MtpDrafter::record_batch_catchup(int T, std::string& err) {
             for (int t = 0; t < T; ++t) {
                 fa[t].R = Rin_ + (size_t) t * HC * N; fa[t].R_out = Rin_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_down = hc("attn_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = hc("attn_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = bo_ + t * N;
             }
             if (hcf) {
-                HcFusedArgs h = batch_hcf_args(fa, T, xn_);
+                HcFusedArgs h = hcf_args(fa, T, xn_, (int) N);
                 if (hc_fused_q8_rows_ok()) { h.xq = xq_; q8_done = true; }
                 hc_fused_read(h, cs_);
             } else {
@@ -198,17 +189,18 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
             fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
             fa[t].bo_prev = bo_ + t * N; fa[t].inj_prev = inj_ + t * HC;
             fa[t].w_norm = f32("mlp_hyper_connection.hc_norm.weight");
-            fa[t].w_down = bf16("mlp_hyper_connection.input_mix_weight_down.weight");
-            fa[t].w_up = bf16("mlp_hyper_connection.input_mix_weight_up.weight");
+            fa[t].w_down = hc("mlp_hyper_connection.input_mix_weight_down.weight");
+            fa[t].w_up = hc("mlp_hyper_connection.input_mix_weight_up.weight");
             fa[t].w_inject = bf16("mlp_hyper_connection.block_inject_weight.weight");
             fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
             fa[t].inject_out = inj2_ + t * HC; fa[t].mixed = mixed_ + t * N;
         }
         if (hcf) {
-            HcFusedArgs h = batch_hcf_args(fa, S, xn_);
+            HcFusedArgs h = hcf_args(fa, S, xn_, (int) N);
             if (g.norm_topk &&
                 ((basalt::models::qwen4exp::shape_is_flash() && g.n_expert == 512 && K == 10) ||
-                 (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape && g.n_expert == 256 && K == 8))) {
+                 (basalt::models::qwen4exp::shape_index() == basalt::models::qwen4exp::kA3bShape && g.n_expert == 256 &&
+                  K == 8 && !hc_fp8_mix_has(h.w_down)))) {
                 h.w_router = bf16("mlp.gate.weight"); h.logits = logits_; h.ids = ids_; h.weights = w_;
                 routed = true;
             }
@@ -247,20 +239,20 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
             fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = true;
             fa[t].bo_prev = y_ + t * N; fa[t].inj_prev = inj2_ + t * HC;
             fa[t].w_norm = f32("hyper_connection_mixer.hc_norm.weight");
-            fa[t].w_down = bf16("hyper_connection_mixer.input_mix_weight_down.weight");
-            fa[t].w_up = bf16("hyper_connection_mixer.input_mix_weight_up.weight");
+            fa[t].w_down = hc("hyper_connection_mixer.input_mix_weight_down.weight");
+            fa[t].w_up = hc("hyper_connection_mixer.input_mix_weight_up.weight");
             fa[t].w_inject = nullptr; fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
             fa[t].mixed = sample_ + t * N;
         }
         if (hcf) {
-            HcFusedArgs h = batch_hcf_args(fa, S, xn_);
+            HcFusedArgs h = hcf_args(fa, S, xn_, (int) N);
             if (hc_fused_q8_rows_ok()) { h.xq = xq_; mixer_q8 = true; }
             hc_fused_read(h, cs_);
         } else {
             fused_gr_read_multi(fa, S, xn_, cs_);
         }
     }
-    if (!mixer_q8) native_quantize_q8_1(sample_, xq_, (int) N, S, cs_);
+    if (!mixer_q8 && !head_->i8()) native_quantize_q8_1(sample_, xq_, (int) N, S, cs_);
     const bool sub = dvocab_ != nullptr;
     const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
     const size_t x_col = native_q8_1_bytes((int) N, 1);
@@ -288,7 +280,15 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
                                    m_out_ + u, m_prob_ + u, top_scratch_, cs_);
         if (all_ok) return true;
     }
-    if (rows_mapped_ && head_->type() == GGML_Q8_0) {
+    if (head_->i8() != nullptr) {
+        w8a8_quantize(sample_, xq_, (int) N, S, cs_);
+        if (sub)
+            w8a8_head_rows(head_->i8(), (int) N, (int) n_vocab_, dvocab_, (int) nv, xq_, S, head_logits_, cs_);
+        else
+            w8a8_head(head_->i8(), (int) N, (int) n_vocab_, xq_, S, head_logits_, cs_);
+    } else if (q4_ != nullptr) {
+        native_mmvq(2, q4_, xq_, head_logits_, (int) N, (int) nv, S, cs_);
+    } else if (rows_mapped_ && head_->type() == GGML_Q8_0) {
         for (int u = 0; u < S; ++u)
             q80_mmvq_rows(head_->weights(), dvocab_, xq_ + (size_t) u * x_col, head_logits_ + (size_t) u * (size_t) nv,
                           (int) N, (int) nv, cs_);
@@ -298,7 +298,7 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
                                   head_logits_ + (size_t) u * (size_t) nv, (int) N, (int) nv, cs_);
     } else if (head_->type() == 13 && q5k_head_supported((int) N, S)) {
         q5k_head_mmvq(sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, S, cs_);
-    } else if (head_->planes()) {
+    } else if (head_->planes() && !sub) {
         q80p_mmvq(head_->weights(), xq_, head_logits_, (int) N, (int) nv, S, cs_);
     } else {
         native_mmvq(head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N, (int) nv, S, cs_);
@@ -311,9 +311,12 @@ bool MtpDrafter::record_batch_tail(int S, std::string& err) {
         SamplerParams sp;
         sp.greedy = true;
         sp.temperature = 0.0f;
-        sample_tokens(head_logits_, S, (int) nv, nullptr, 0, sp, m_out_, cs_);
-        row_top_prob(head_logits_, S, (int) nv, m_out_, m_prob_, cs_);
-        if (sub) map_ids(m_out_, dvocab_, S, cs_);
+        // The host treats a nonnegative ID as the completion signal. Keep local IDs private
+        // until their probability and vocabulary lookup have finished on this stream.
+        sample_tokens(head_logits_, S, (int) nv, nullptr, 0, sp, out_ids_, cs_);
+        row_top_prob(head_logits_, S, (int) nv, out_ids_, m_prob_, cs_);
+        if (sub) map_ids(out_ids_, dvocab_, S, cs_);
+        copy_i32_from_mapped(m_out_, out_ids_, S, cs_);
     }
     return true;
 }
@@ -336,6 +339,7 @@ bool MtpDrafter::record_batch_step0(int S, std::string& err) {
             native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), S, cs_);
         QsaDecQPost qp;
         qp.q_full = qfull_; qp.qcur = qcur_; qp.pos_q = pos_; qp.q_norm = f32("self_attn.q_norm.weight"); qp.eps = EPS;
+        qp.rot = st_.kv_rot;
         qsa_dec_q_post(qp, S, s, rope_scaling(), cs_);
         if (window_ > 0) window_ids(step_, S, (int) window_, ident_, cap_, cs_);
         return record_batch_tail(S, err);
@@ -384,14 +388,14 @@ bool MtpDrafter::record_batch_step(int S, std::string& err) {
             for (int t = 0; t < S; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
                 fa[t].w_norm = f32("attn_hyper_connection.hc_norm.weight");
-                fa[t].w_down = bf16("attn_hyper_connection.input_mix_weight_down.weight");
-                fa[t].w_up = bf16("attn_hyper_connection.input_mix_weight_up.weight");
+                fa[t].w_down = hc("attn_hyper_connection.input_mix_weight_down.weight");
+                fa[t].w_up = hc("attn_hyper_connection.input_mix_weight_up.weight");
                 fa[t].w_inject = bf16("attn_hyper_connection.block_inject_weight.weight");
                 fa[t].eps = EPS; fa[t].lo = lo_ + t * g.hc_lr; fa[t].rs = rs_ + t * HC;
                 fa[t].inject_out = inj_ + t * HC; fa[t].mixed = mixed_ + t * N;
             }
             if (hcf) {
-                HcFusedArgs h = batch_hcf_args(fa, S, xn_);
+                HcFusedArgs h = hcf_args(fa, S, xn_, (int) N);
                 if (hc_fused_q8_rows_ok()) { h.xq = xq_; q8_done = true; }
                 hc_fused_read(h, cs_);
             } else {

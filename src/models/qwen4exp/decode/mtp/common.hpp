@@ -65,6 +65,18 @@
 
 namespace basalt::core::mtp_detail {
 
+// The one-kernel hyper-connection read of the rows fa[0..T) (rows at the layer's fixed strides)
+inline basalt::kernels::HcFusedArgs hcf_args(const basalt::kernels::FusedGrArgs* fa, int T, float* xn, int n_embd) {
+    basalt::kernels::HcFusedArgs h;
+    h.n_embd = n_embd;
+    h.T = T; h.R = fa[0].R; h.R_out = fa[0].R_out; h.apply = fa[0].apply;
+    h.bo_prev = fa[0].bo_prev; h.inj_prev = fa[0].inj_prev;
+    h.w_norm = fa[0].w_norm; h.w_down = fa[0].w_down; h.w_up = fa[0].w_up; h.w_inject = fa[0].w_inject;
+    h.eps = fa[0].eps; h.lo = fa[0].lo; h.rs = fa[0].rs; h.inject_out = fa[0].w_inject ? fa[0].inject_out : nullptr;
+    h.mixed = fa[0].mixed; h.xn = xn;
+    return h;
+}
+
 constexpr float EPS = 1e-6f;
 constexpr int GGML_Q8_0 = 8;
 using Clock = std::chrono::steady_clock;

@@ -72,12 +72,22 @@ public:
               core::ExpertSource* src, const core::ExpertCache* cache, const int32_t* host_res, int64_t chunk,
               void* stream, std::string& err, void* borrow = nullptr, uint64_t borrow_bytes = 0);
 
-    /// With borrowed buffers: lay them out again for chunks of `chunk` tokens (at most `init`'s) in `borrow` - a
-    /// request lends only the slots its prompt needs.  The stream must be idle (between prompts).
-    /// `kv_cells_end` (> 0): cap streamed KV staging pools to this end position (rounded up to page_size; 0 = full context).
-    /// `kv_stages` (0 = auto from kv_lookahead flag, 1 = single stage, 2 = double-buffered lookahead when enabled).
-    bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err,
-                  int64_t kv_cells_end = 0, int kv_stages = 0);
+    // A concrete buffer plan. Zero depth requests the natural ring for this chunk.
+    struct Layout {
+        int64_t chunk = 0, end = 0, cells = 0;
+        int stages = 0, ring = 0;
+        uint64_t bytes = 0, stage_bytes = 0;
+        Layout single() const {
+            auto out = *this;
+            if (out.stages == 2) out.bytes -= stage_bytes;
+            out.stages = 1;
+            return out;
+        }
+        bool covers(const Prefill& path) const;
+    };
+    static Layout plan(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                       int64_t end = 0, int stages = 0, int depth = 0);
+    bool relayout(const Layout& layout, void* borrow, uint64_t borrow_bytes, std::string& err);
     int64_t chunk() const;
     int64_t kv_stage_cells() const;
     int kv_stage_count() const;
@@ -113,9 +123,6 @@ public:
     static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
 
-    /// The streamed ring's depth for the layouts made from now on (`relayout`, `bytes_needed`, `ring_slots_for`); at
-    /// most the one `init` laid out.  A shallower ring takes fewer of the lent cache slots.
-    static void set_ring_depth(int slots);
     /// The ring depth of the current layout.
     int ring_depth() const;
     static double pinned_share();
@@ -129,7 +136,7 @@ public:
     /// a buffer, or one of the sets that share the scratch region, does not fit.  `with_source`: the layout streams
     /// experts.  For tests of the sizing.
     static bool layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                            uint64_t* used, uint64_t* capacity, int64_t kv_cells_end = 0, int kv_stages = 0);
+                            uint64_t* used, uint64_t* capacity, int64_t kv_cells_end = 0, int kv_stages = 0, int depth = 0);
 
     /// The streamed ring's slot count for a chunk of `chunk` tokens.
     static int64_t ring_slots_for(int64_t chunk);
@@ -256,7 +263,7 @@ private:
     std::future<bool> next_run_;
     int hand_buf_ = 0;
 
-    bool carve(std::size_t T, void* alloc, int64_t kv_cells_end = 0, int kv_stages = 0);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
+    bool carve(std::size_t T, void* alloc, int64_t kv_cells_end = 0, int kv_stages = 0, int ring = 0);   // the device buffers of a chunk (src/models/qwen4exp/prefill/layout.hpp's Alloc)
     void release();                          // the destructor's cleanup (also `reset`'s)
     struct Impl;
     std::unique_ptr<Impl> impl_;

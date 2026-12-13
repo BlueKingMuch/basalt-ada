@@ -6,20 +6,12 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-namespace {
-// The ring depth of a read laid out for an idle card: deeper than any chunk needs, so the layout takes its own.
-constexpr int kFullRing = 1 << 20;
-}  // namespace
-
 int64_t QfnEngine::part_slots(const PfPart& p, int64_t c) {
     return serve_loans::cache_slots_for(*p.cache, basalt::prefill::Prefill::bytes_needed(g, *p.ses, c));
 }
 
 uint64_t QfnEngine::part_bytes(const PfPart& p, int32_t first) {
-    basalt::core::ExpertCache& xc = *p.cache;
-    return xc.slot_offsets() ? (uint64_t) (xc.bytes() - (int64_t) xc.slot_offsets()[first])
-                             : (uint64_t) (xc.slots() - first) *
-                                   (uint64_t) basalt::kernels::cpu::expert_layout().max_blob;
+    return (uint64_t) (p.cache->bytes() - p.cache->bytes_of(first));
 }
 
 // A layer split's prompt paths, one per stage, each handing its chunk's rows to the next.  A stage's cache is sized
@@ -53,14 +45,17 @@ int QfnEngine::init_prompt_paths() {   // 0: ready; 1: failed (err set); 2: fail
 // ---- the prompt-time split's stages on the tier cards.  A stage's place, from the end of its tier's slots: the
 // weights, the session (for the whole context here; for its prompt's cells and layers at each read), then the
 // prompt buffers.  The layout is made over live slots and writes nothing until a read lends them.
-bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at) {
+bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, SplitRegion& region) {
+    auto& [w_at, s_at, b_at, layout] = region;
     const basalt::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
     auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
     w_at = down(base + pc.bytes() - st.image_bytes);
     s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
     basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
-    b_at = down(s_at - basalt::prefill::Prefill::bytes_needed(g, st.ss, chunk));
+    layout = basalt::prefill::Prefill::plan(g, st.ss, chunk);
+    if (layout.bytes > (uint64_t) (s_at - base)) return false;
+    b_at = down(s_at - layout.bytes);
     // the loan leaves the tier a tenth of its slots, as the main card's
     return b_at >= base + pc.bytes() / 10;
 }
@@ -304,8 +299,8 @@ int QfnEngine::init_prompt() {
             if (c > split_chunk_max) continue;
             bool all = true;
             for (const auto& stp : pstages) {
-                uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
-                all = all && split_region(*stp, cells, c, stp->lo, stp->hi, w_at, s_at, b_at);
+                SplitRegion region;
+                all = all && split_region(*stp, cells, c, stp->lo, stp->hi, region);
             }
             if (all) { fit = c; break; }
         }
@@ -323,18 +318,18 @@ int QfnEngine::init_prompt() {
         const basalt::core::OnDevice on(st.dev);
         size_t fb0 = 0, tb0 = 0;
         basalt::core::gpu_mem_info(&fb0, &tb0);
-        uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
+        SplitRegion region;
         // (a read of the longest prompt the start sizes the regions for must fit; a longer one checks its own fit)
         bool ok = split_chunk_max >= 1024 &&
                   split_region(st, std::min<int64_t>(o.max_context, kSplitRefCells), split_chunk_max, st.lo, st.hi,
-                               w_at, s_at, b_at);
+                               region);
         ok = ok && cudaStreamCreateWithFlags(&st.stream, cudaStreamNonBlocking) == cudaSuccess &&
              st.state_in.init(0, st.dev, 8u << 20, err) && st.state_back.init(st.dev, 0, 8u << 20, err);
         if (ok) {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
             st.sp.set_stage(st.lo, -1, nullptr);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
-                            (void*) st.stream, err, b_at, (uint64_t) (s_at - b_at));
+                            (void*) st.stream, err, region.buffers, (uint64_t) (region.session - region.buffers));
         }
         // Intermediate stages retain the draft window in the same two pinned buffers as the main card.
         ok = ok && (j == 0 || st.sp.reserve_hand_off(hand_rows, err));

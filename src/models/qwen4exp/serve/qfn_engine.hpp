@@ -213,22 +213,18 @@ private:
         bool own_now = false;            // the prompt path's layout sits in `own` now
     };
     std::vector<PfPart> pf_parts{};
-    // A prompt read beside decoding slots lends at most this many cache slots, so their experts stay in the
-    // cache, and its streamed ring is this deep (the loan shrinks with it); otherwise the ring is full depth.
-    static constexpr int64_t kLendCapDecoding = 1216;
     static constexpr int kRingDecoding = 64;
-    // The free VRAM a read beside the decoding slots leaves above the reserve when it takes memory of its own: the
-    // cells the slots back while it runs (beside a read the elastic KV grows only out of free memory) and whatever
-    // else allocates meanwhile.
-    static constexpr uint64_t kOwnHeadroom = 1ull << 30;
-    // A read of at most this many tokens runs alone even while slots decode: they wait for it (a few seconds at
-    // most) and it lends and reads as on an idle engine.  A longer read goes beside them, within the limits above,
-    // and so does the rest of one that gave way to a shorter request (in its chunk).
-    static constexpr int64_t kReadAlone = 16384;
-    // A read beside the slots whose loan holds fewer tokens than this streams a chunk's experts again for too few
-    // tokens, slower than the slots' own windows: it runs alone instead, in the full ring, and they wait for the
-    // whole part.
-    static constexpr int64_t kBesideChunkFloor = 4096;
+    int read_depth() const {
+        return slots_running_ > 0 || (xcache.full_slots() > 0 && xcache.slots() == xcache.full_slots())
+                   ? kRingDecoding : 0;
+    }
+    using ReadLayout = basalt::prefill::Prefill::Layout;
+    ReadLayout priced_layout_{};
+    int64_t priced_pos_ = -1;
+    struct SplitRegion {
+        uint8_t *weights = nullptr, *session = nullptr, *buffers = nullptr;
+        ReadLayout layout;
+    };
     bool any_loan{};
     static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
     int64_t split_chunk_max{};
@@ -493,7 +489,7 @@ private:
     int64_t part_slots(const PfPart& p, int64_t c);
     uint64_t part_bytes(const PfPart& p, int32_t first);
     int init_prompt_paths();
-    bool split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, uint8_t*& w_at, uint8_t*& s_at, uint8_t*& b_at);
+    bool split_region(PromptStage& st, int64_t cells, int64_t chunk, int64_t l0, int64_t l1, SplitRegion& region);
     basalt::core::Verifier& stage_ver(int st);
     int pcie_num_of(double f);
     basalt::core::Verifier& stage_verb(int st);

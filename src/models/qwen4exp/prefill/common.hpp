@@ -52,21 +52,20 @@ constexpr int RING_MAX = 384;           // the arrays; the ring itself is ring_s
 // non-resident expert costs the same whatever the chunk, so it pays only once most of them are routed anyway.
 extern int64_t g_stream_all_min;
 inline int64_t stream_all_min() { return g_stream_all_min; }
-// The streamed ring's slots (one whole expert blob each, the same for every pack).  g_ring_depth caps the depth the
-// next layout is laid out with (a prompt read beside decoding slots lends fewer cache slots with a shallower ring).
+// A prompt interleaved with decode can request a shallower ring for its layout.
 constexpr int kPrefillRing = 256;
 // From kDeepRingTokens tokens on, a layer's attention half outlasts the copies a kPrefillRing-slot ring holds: the copy
 // engine stops until the layer's experts start, and their walk then waits for the layer's last copies.  Such a chunk
 // streams through a deeper ring (its slots come out of the same loan).
 constexpr int kPrefillRingDeep = 384;
 constexpr int64_t kDeepRingTokens = 16384;
-extern int g_ring_depth;
 bool fused_ring();
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
-inline int ring_slots(size_t T) {
-    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+inline int ring_slots(size_t T, int depth = 0) {
+    const int limit = depth > 0 ? std::max(STAGE + 1, depth) : kPrefillRingDeep;
+    if ((int64_t) T < stream_all_min()) return std::min(limit, STAGE + 2 * ahead_slots(T));
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
-    return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
+    return std::min(limit, deep ? kPrefillRingDeep : kPrefillRing);
 }
 // Dequantized-expert ring (FP16 gate/up + down). Two batches deep: the dequantizer makes the next batch on its own
 // stream while the GEMMs of the one before still read theirs, so a slot is never written while it is being read.

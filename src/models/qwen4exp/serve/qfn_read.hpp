@@ -21,7 +21,12 @@ public:
     /// Return any cache-slot loans held by an interleaved prompt chunk before decode windows run.
     bool refill(std::string& e);
 
-    struct SplitPlan { int64_t chunk = 0, head = 0; int stages = 0; std::vector<int> cuts; };
+    struct SplitPlan {
+        int64_t chunk = 0, head = 0;
+        int stages = 0;
+        std::vector<int> cuts;
+        std::vector<QfnEngine::SplitRegion> regions;
+    };
 
     friend class QfnEngine;
 
@@ -44,8 +49,6 @@ private:
     double loan_layout_ms = 0.0;
     double refill_ms = 0.0;
     bool ov_copied = false;
-    bool beside_ = false;
-    int64_t resumed_chunk = 0;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

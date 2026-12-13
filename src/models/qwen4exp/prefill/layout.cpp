@@ -40,7 +40,6 @@ using namespace detail;
 
 namespace detail {
 int64_t g_stream_all_min = Prefill::kStreamAllMinDefault;
-int g_ring_depth = kPrefillRingDeep;
 double g_pinned_share = 1.0;
 // Whether the fused experts' buffers apply: a chunk of a pack the fused kernels cover.
 bool fused_ring() {
@@ -475,7 +474,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
 
 }
 
-bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages) {
+bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, int ring) {
     Impl& m = *impl_;
     Alloc& o = *static_cast<Alloc*>(alloc);
     const core::ModelGeometry& g = *m.g;
@@ -597,7 +596,7 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages) 
         // lends them - a write now would corrupt a resident expert)
         if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
-    m.ring = ring_slots(T);
+    m.ring = ring > 0 ? ring : ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {
         m.stage_dev[i] = o.take<uint8_t>((size_t) MAXBLOB(), ok);
         m.stage_live[i] = false;                        // a new buffer: nothing of an earlier layout to wait for
@@ -613,10 +612,15 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages) 
     return ok;
 }
 
-bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err,
-                       int64_t kv_cells_end, int kv_stages) {
+bool Prefill::Layout::covers(const Prefill& path) const {
+    return path.chunk() == chunk && path.ring_depth() == ring &&
+           (cells == 0 || (path.kv_stage_cells() >= cells && path.kv_stage_count() == stages));
+}
+
+bool Prefill::relayout(const Layout& layout, void* borrow, uint64_t borrow_bytes, std::string& err) {
+    const int64_t chunk = layout.chunk;
     Impl& m = *impl_;
-    if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max) {
+    if (!m.borrowed || borrow == nullptr || chunk <= 0 || chunk > m.T_max || layout.ring <= 0 || layout.ring > RING_MAX) {
         err = "prefill: relayout needs borrowed buffers and a chunk of at most " + std::to_string(m.T_max);
         return false;
     }
@@ -632,7 +636,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o, kv_cells_end, kv_stages)) {
+    if (!ok || !carve((size_t) chunk, &o, layout.end, layout.stages, layout.ring)) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -655,7 +659,6 @@ float* Prefill::Impl::mixed32(int64_t T, void* stream) {
 void Prefill::set_stream_all_min(int64_t tokens) { g_stream_all_min = tokens; }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::set_cpu_share(double share) { impl_->cpu_share_now = std::max(0.0, std::min(share, 1.0)); }
-void Prefill::set_ring_depth(int slots) { g_ring_depth = std::max(STAGE + 1, std::min(slots, kPrefillRingDeep)); }
 int Prefill::ring_depth() const { return impl_->ring; }
 double Prefill::pinned_share() { return g_pinned_share; }
 
@@ -663,7 +666,12 @@ namespace { constexpr uint64_t kSizingSlack = 8u << 20; }   // alignment slack o
 
 uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
                                int64_t kv_cells_end, int kv_stages) {
-    // the same allocation sequence as `init`, counted
+    return plan(g, ss, chunk, kv_cells_end, kv_stages).bytes;
+}
+
+Prefill::Layout Prefill::plan(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
+                               int64_t kv_cells_end, int kv_stages, int depth) {
+    // Count the same sequence as init, retaining the ring and resolved KV geometry for binding.
     sync_dims(g);
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -699,23 +707,26 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
         o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
         o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
     }
-    for (int i = 0; i < ring_slots(T); ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
+    const int ring = ring_slots(T, depth);
+    for (int i = 0; i < ring; ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
     f(T * N);
     f((size_t) basalt::kernels::ple_hc_dim());
     basalt::kernels::KvHostPools stage[2];
-    (void) take_stages(o, ss, s, kv_cells_end, kv_stages, stage, ok);
-    return o.used + kSizingSlack;
+    const uint64_t before = o.used;
+    const auto spec = take_stages(o, ss, s, kv_cells_end, kv_stages, stage, ok);
+    return {chunk, kv_cells_end, spec.cells, spec.count, ring, o.used + kSizingSlack, (o.used - before) / spec.count};
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,
-                          uint64_t* used, uint64_t* capacity, int64_t kv_cells_end, int kv_stages) {
+                          uint64_t* used, uint64_t* capacity, int64_t kv_cells_end, int kv_stages, int depth) {
     sync_dims(g);
     Prefill p;
     Impl& m = *p.impl_;
     m.g = &g;
     m.ss = &ss;
     m.src = with_source ? reinterpret_cast<core::ExpertSource*>(alignof(std::max_align_t)) : nullptr;   // only tested for null
-    const uint64_t cap = bytes_needed(g, ss, chunk, kv_cells_end, kv_stages) - kSizingSlack;   // the layout must fit the count itself
+    const Layout layout = plan(g, ss, chunk, kv_cells_end, kv_stages, depth);
+    const uint64_t cap = layout.bytes - kSizingSlack;   // the layout must fit the count itself
     bool ok = true;
     Alloc o;
     o.base = reinterpret_cast<uint8_t*>(uint64_t{1} << 20);   // never dereferenced
@@ -723,7 +734,7 @@ bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, 
     o.owned = &m.owned;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    ok = p.carve((size_t) chunk, &o, kv_cells_end, kv_stages) && ok;
+    ok = p.carve((size_t) layout.chunk, &o, layout.end, layout.stages, layout.ring) && layout.covers(p) && ok;
     // the hc read that ends a MoE half sums the combine's inputs while it writes the row scales and the normed rows'
     // image: those must not alias them
     const size_t T = (size_t) chunk;

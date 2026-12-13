@@ -75,7 +75,6 @@ int run_kv_stage_cpu_test() {
         ss_res.qsa_states = &qs_res;
 
         Prefill::set_stream_all_min(Prefill::kStreamAllMinDefault);
-        Prefill::set_ring_depth(384);
 
         for (int64_t T : {int64_t{512}, int64_t{2048}, int64_t{8192}}) {
             const uint64_t base_b = Prefill::bytes_needed(g, ss_res, T);
@@ -87,6 +86,9 @@ int run_kv_stage_cpu_test() {
                 for (int64_t ce : {int64_t{4096}, int64_t{8192}, int64_t{65536}, int64_t{131072}, int64_t{262144}, int64_t{0}}) {
                     for (int st_arg : {0, 1}) {
                         const uint64_t need = Prefill::bytes_needed(g, ss, T, ce, st_arg);
+                        const auto layout = Prefill::plan(g, ss, T, ce, st_arg);
+                        if (layout.bytes != need || layout.single().bytes != Prefill::bytes_needed(g, ss, T, ce, 1))
+                            ++fails;
                         if (st_arg == 0 && ce > 0) {
                             if (need < prev_cells_b) {
                                 ++fails;
@@ -206,10 +208,12 @@ int main(int argc, char** argv) {
             for (int64_t stream_min : {int64_t{1024}, int64_t{6144}}) {
                 Prefill::set_stream_all_min(stream_min);
                 for (int ring : {9, 40, 256, 384}) {
-                    Prefill::set_ring_depth(ring);
                     uint64_t prev_need = 0;
                     for (int64_t T : {1, 63, 256, 1023, 1024, 1025, 2048, 4096, 6143, 6144, 8192, 16384, 16385, 32768}) {
-                        const uint64_t need = Prefill::bytes_needed(g, ss, T);
+                        const auto layout = Prefill::plan(g, ss, T, 0, 0, ring);
+                        const uint64_t need = layout.bytes;
+                        if (layout.chunk != T || layout.ring > Prefill::ring_slots_for(T) ||
+                            need > Prefill::bytes_needed(g, ss, T)) ++fails;
                         if (need < prev_need) {
                             ++fails;
                             std::printf("  FAIL non-monotone bytes_needed layout=%s native_dense=%d k8v5=%d kv_mode=%d stream_min=%lld ring=%d T=%lld: %llu < %llu\n",
@@ -219,7 +223,7 @@ int main(int argc, char** argv) {
                         prev_need = need;
                         for (bool src : {true, false}) {
                             uint64_t used = 0, cap = 0;
-                            const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap);
+                            const bool ok = Prefill::layout_fits(g, ss, T, src, &used, &cap, 0, 0, ring);
                             ++cases;
                             if (cap >= used) worst_headroom = std::min<uint64_t>(worst_headroom, cap - used);
                             if (!ok) {
@@ -238,7 +242,6 @@ int main(int argc, char** argv) {
                 cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
                 cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev);
                 const int cc = maj * 10 + min;
-                Prefill::set_ring_depth(384);
                 Prefill::set_stream_all_min(1024);
                 const uint64_t b1024 = Prefill::bytes_needed(g, ss, 18688);
                 Prefill::set_stream_all_min(6144);

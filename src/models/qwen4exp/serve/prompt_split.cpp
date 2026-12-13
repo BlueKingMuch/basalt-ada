@@ -38,8 +38,8 @@ QfnRead::SplitPlan QfnRead::split_plan(int64_t a0, int64_t b0, const char* no_sp
         PromptStage& st = *rt_.pstages[(size_t) (stages - 1 - k)];
         const int64_t l1 = k + 1 < stages ? cuts[(size_t) k] : rt_.g.n_layers;
         const basalt::core::OnDevice on(st.dev);
-        uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
-        if (!rt_.split_region(st, b0 + 64, pr.chunk, cuts[(size_t) k - 1], l1, w_at, s_at, b_at)) {
+        auto& region = plan.regions.emplace_back();
+        if (cuts[(size_t) k - 1] >= l1 || !rt_.split_region(st, b0 + 64, pr.chunk, cuts[(size_t) k - 1], l1, region)) {
             basalt::log::info("basalt serve", "prompt split: %lld tokens do not fit CUDA%d's slots; read on CUDA0",
                               (long long) (b0 - a0), st.dev);
             return plan;
@@ -99,16 +99,14 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     auto give_back_all = [&]() {
         for (PromptStage* st : run) give_back_now(*st);
     };
-    for (PromptStage* stp : run) {
-        PromptStage& st = *stp;
+    for (size_t i = 0; i < run.size(); ++i) {
+        PromptStage& st = *run[i];
         const basalt::core::OnDevice on(st.dev);
         const basalt::core::ExpertCache& pc = st.tier->cache();
-        uint8_t *w_at = nullptr, *s_at = nullptr, *b_at = nullptr;
-        if (st.l0 >= st.l1 || !rt_.split_region(st, b0 + 64, chunk, st.l0, st.l1, w_at, s_at, b_at)) {
-            e = "prompt split: too few tier slots for the prompt";
-            give_back_all();
-            return false;
-        }
+        const auto& region = plan.regions[i];
+        auto* w_at = region.weights;
+        auto* s_at = region.session;
+        auto* b_at = region.buffers;
         uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
         st.lent_slots = serve_loans::cache_slots_for(pc, (uint64_t) (base + pc.bytes() - b_at));
         const int32_t first = (int32_t) (pc.slots() - st.lent_slots);
@@ -157,10 +155,11 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     }
     // (relayout waits for the stream: the weights and the session are in place after it); each stage runs alone
     // until the chain is set below
-    for (PromptStage* st : run) {
+    for (size_t i = 0; i < run.size(); ++i) {
+        auto* st = run[i];
         const basalt::core::OnDevice on(st->dev);
         st->sp.set_stage(st->l0, st == &last ? -1 : st->l1, nullptr);
-        if (!st->sp.relayout(chunk, st->buf, st->buf_bytes, e)) {
+        if (!st->sp.relayout(plan.regions[i].layout, st->buf, st->buf_bytes, e)) {
             give_back_all();
             return false;
         }

@@ -152,7 +152,7 @@ void clobber_with_short_conversation(model::ModelSession& s) {
     (void) greedy(s, other.back(), p.n_tokens, 4);
 }
 
-void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
+void exercise_length(model::ModelSession& s, int n_prompt, bool draft, bool wrapped) {
     const int64_t at = (n_prompt - 1) + 8;
     const std::string tag = (draft ? " (drafter on, at=" : " (plain, at=") + std::to_string(at) + ")";
     const bool has_drafter = draft && s.max_window() > 1;
@@ -178,7 +178,17 @@ void exercise_length(model::ModelSession& s, int n_prompt, bool draft) {
 
     size_t head_bytes = 0;
     const std::vector<uint8_t> state = save_running(s, at, &head_bytes);
-    check(state.size() == s.running_bytes(), "running_state matches running_bytes()" + tag);
+    // running_bytes() is the capacity. Before any ring wraps, every position adds
+    // one cell per ring to the fixed header, convolution histories and lookahead.
+    if (wrapped) {
+        check(state.size() == s.running_bytes(), "wrapped rings fill running_bytes()" + tag);
+    } else {
+        core::RunningState zero, one;
+        const bool ok = s.running_state(0, false, zero).ok() && s.running_state(1, false, one).ok();
+        check(ok && one.bytes() > zero.bytes() && state.size() < s.running_bytes() &&
+                  state.size() == zero.bytes() + (size_t) at * (one.bytes() - zero.bytes()),
+              "unwrapped rings store exactly the occupied prefix" + tag);
+    }
 
     std::vector<core::ConversationKv> kv;
     check(s.save_cells(kv, at).ok(), "save_cells succeeds" + tag);
@@ -258,8 +268,8 @@ void round_trip(const model::ModelAdapter& a, const std::string& pack, bool draf
         std::fprintf(stderr, "session: %s\n", e.message.c_str());
         std::exit(1);
     }
-    exercise_length(*s, 777, draft);
-    if (draft) exercise_length(*s, 2297, true);   // past the 2048-cell sliding window (ring wraparound)
+    exercise_length(*s, 777, draft, false);
+    exercise_length(*s, 2297, draft, true);   // past the 2048-cell sliding window (ring wraparound)
 }
 
 }  // namespace

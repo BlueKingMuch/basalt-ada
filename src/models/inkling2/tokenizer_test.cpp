@@ -5,7 +5,9 @@
 //   inkling2_tokenizer_test <ignore_merges.tsv> <Inkling-2-Mini pack>      exit 77 when the pack is not there
 #include "models/inkling2/adapter.hpp"
 
+#include <cerrno>
 #include <cstdio>
+#include <limits>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -21,15 +23,19 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: inkling2_tokenizer_test <ignore_merges.tsv> <pack>\n");
         return 2;
     }
-    if (!std::ifstream(argv[2]).good()) {
-        std::printf("no pack at %s: skipped\n", argv[2]);
+    const char* pack = argv[2];
+    if (!std::ifstream(pack).good()) {
+        if (const char* env = std::getenv("BASALT_INKLING2_PACK"); env && *env) pack = env;
+    }
+    if (!std::ifstream(pack).good()) {
+        std::printf("no pack at %s: skipped\n", pack);
         return 77;
     }
     basalt::core::ModelFile mf;
     std::string err;
     std::vector<uint8_t> files[3];
     const char* names[3] = {"tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/token_type.json"};
-    if (!mf.open(argv[2], err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    if (!mf.open(pack, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
     for (int i = 0; i < 3; ++i)
         if (!mf.read(names[i], files[i], err)) { std::fprintf(stderr, "%s: %s\n", names[i], err.c_str()); return 1; }
     const auto view = [](const std::vector<uint8_t>& b) { return std::string_view((const char*) b.data(), b.size()); };
@@ -42,6 +48,7 @@ int main(int argc, char** argv) {
     std::string line;
     int cases = 0, bad = 0;
     while (std::getline(g, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line[0] == '#') continue;
         const size_t tab = line.find('\t');
         basalt::program::json::Scan sc{std::string_view(line).substr(0, tab)};
@@ -50,7 +57,14 @@ int main(int argc, char** argv) {
         std::vector<int32_t> want;
         for (const char* p = line.c_str() + tab + 1; *p;) {
             char* e = nullptr;
-            want.push_back((int32_t) std::strtol(p, &e, 10));
+            errno = 0;
+            const long id = std::strtol(p, &e, 10);
+            if (e == p || errno == ERANGE || id < 0 || id > std::numeric_limits<int32_t>::max() ||
+                (*e && (*e != ',' || !e[1]))) {
+                std::fprintf(stderr, "bad token list: %s\n", line.c_str());
+                return 1;
+            }
+            want.push_back((int32_t) id);
             p = *e == ',' ? e + 1 : e;
         }
         std::vector<int32_t> got;

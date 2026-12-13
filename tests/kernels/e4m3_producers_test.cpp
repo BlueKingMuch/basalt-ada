@@ -6,6 +6,8 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 #include "basalt/prefill/i8_gemm.hpp"
 
+#include "block_scaled_device.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -38,8 +40,7 @@ std::vector<float> randn(size_t n, std::mt19937& rng, float sd, float mean = 0.0
 }  // namespace
 
 int main() {
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (const int rc = basalt::test::block_scaled_device()) return rc;
     std::mt19937 rng(11);
     bool ok = true;
     {   // attention: 24 heads of 256, the gate in q_full's second half

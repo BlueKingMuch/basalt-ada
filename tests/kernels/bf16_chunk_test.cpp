@@ -10,6 +10,8 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/fp8_gemm.hpp"
 
+#include "block_scaled_device.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -134,8 +136,7 @@ bool report(const char* what, bool same) {
 }  // namespace
 
 int main() {
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (const int rc = basalt::test::block_scaled_device()) return rc;
     bool ok = true;
     const int64_t T = 300, H = 5120;
     std::vector<uint16_t> xb;

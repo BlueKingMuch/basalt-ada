@@ -6,6 +6,8 @@
 #include "basalt/prefill/fp4_dense.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 
+#include "block_scaled_device.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -124,8 +126,7 @@ int bench();
 }  // namespace
 
 int main(int argc, char** argv) {
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (const int rc = basalt::test::block_scaled_device()) return rc;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench();
 
     const int64_t R = 512, K = 1280, T = 1100, T2 = 1000;   // R a multiple of 256: the SwiGLU output is quantized again

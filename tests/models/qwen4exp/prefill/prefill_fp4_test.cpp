@@ -22,6 +22,8 @@
 
 #include "basalt/ggml/ggml.h"
 
+#include "block_scaled_device.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -951,10 +953,7 @@ void bench(cudaStream_t s) {
 
 int main(int argc, char** argv) {
     int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {
-        std::printf("no CUDA device: skipped\n");
-        return 77;
-    }
+    if (const int rc = basalt::test::block_scaled_device(&ndev)) return rc;
     bool do_bench = true;
     for (int i = 1; i < argc; ++i) if (std::strcmp(argv[i], "--no-bench") == 0) do_bench = false;
     try {

@@ -5,6 +5,8 @@
 #include "basalt/prefill/fp8_gemm.hpp"
 
 #include <cuda_fp8.h>
+#include "block_scaled_device.hpp"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -53,8 +55,7 @@ void fill_x(float* d, size_t n, uint64_t seed) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) return 77;
+    if (const int rc = basalt::test::block_scaled_device()) return rc;
     std::mt19937 rng(3);
     std::normal_distribution<float> nd;
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) {

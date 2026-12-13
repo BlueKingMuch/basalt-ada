@@ -83,6 +83,10 @@ void budgets() {
     for (int i = 0; i < 16; ++i) f.sample();
     auto count = [&] { return f.planner.select(f.window, f.owners).size(); };
     check(count() == 12, "independent links");
+    f.window.lanes[1].cycle_ms = 3;
+    f.window.lanes[1].occupied_bytes = 1000;
+    check(count() == 19, "peer work crossed primary phases");
+    f.window.lanes[1].cycle_ms = f.window.lanes[1].occupied_bytes = 0;
     f.window.lanes.push_back({2, 3000, 0, 0.02, 0.005});
     std::fill_n(f.owners.begin() + 48, 16, 2);
     check(count() == 15, "additional peer");

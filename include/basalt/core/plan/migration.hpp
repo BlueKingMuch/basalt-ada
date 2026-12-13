@@ -17,6 +17,9 @@ struct Migration {
         // Only an explicit user limit can further reduce the physical budget.
         int limit = -1;
         bool exclusive = false;
+        // A separate peer link can refill throughout the primary's
+        // eviction, refill and publication, up to the next decision.
+        double cycle_ms = 0;
     };
     struct Window {
         double cover_ms = 0, useful_windows = 0, host_per_hit_ms = 0;

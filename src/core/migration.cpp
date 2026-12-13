@@ -49,7 +49,7 @@ struct Budget {
 
     explicit Budget(const Migration::Window& w) : lanes(w.lanes) {
         for (const auto& lane : lanes) {
-            const double bytes = lane.bytes_ms * w.cover_ms;
+            const double bytes = lane.bytes_ms * (lane.cycle_ms > 0 ? lane.cycle_ms : w.cover_ms);
             free.push_back(bytes - lane.occupied_bytes);
             limit.push_back(lane.limit);
             shared[lane.root] = std::max(shared[lane.root], bytes);

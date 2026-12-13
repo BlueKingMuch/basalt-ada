@@ -108,6 +108,7 @@ void QfnEngine::observe_migration(double staged_ms) {
     const double span = std::sqrt(recurrence * std::max(recurrence, migration_remaining_));
     fast_decay = o.adapt_decay_set ? o.adapt_decay : (float) std::exp(-1 / span);
     migration_.observe(prior_usage_, usage, fast_decay);
+    const bool new_cycle = learned_windows_ == planned_windows_;
     ++learned_windows_;
 
     std::vector<size_t> hits(migration_peers_.size());
@@ -146,11 +147,16 @@ void QfnEngine::observe_migration(double staged_ms) {
         main.interference_ms_per_byte = ram * (src.complement_ready() ? 2 : 1);
         for (size_t i = 0; i < hits.size(); ++i) {
             auto& lane = w.lanes[i + 1];
-            lane.tail_per_hit_ms = lane.occupied_bytes = 0;
+            // A common uplink is priced one window at a time alongside
+            // the main card. Otherwise integrate actual service and traffic
+            // over the entire interval since the last placement decision.
+            if (new_cycle || lane.root == main.root) lane.cycle_ms = lane.occupied_bytes = 0;
+            lane.cycle_ms += obs.gpu_core_ms;
+            lane.tail_per_hit_ms = 0;
             lane.interference_ms_per_byte = ram * (lane.exclusive ? 2 : 1);
             for (const auto& p : obs.peers) {
                 if (p.device != migration_peers_[i]->device()) continue;
-                lane.occupied_bytes = p.link.covered.bytes + p.link.exposed.bytes;
+                lane.occupied_bytes += p.link.covered.bytes + p.link.exposed.bytes;
                 if (hits[i]) lane.tail_per_hit_ms = std::min(p.link.exposed.ms, p.link.marginal_ms) / hits[i];
             }
         }
@@ -267,10 +273,12 @@ bool QfnEngine::xq_round() {
 
 bool QfnEngine::xq_advance() {
     if (xq_stage == 0) return true;
-    const auto start = Clock::now();
     ba_join();
     if (xq_stage == 2) ver.flush_post_launch();
     if (!sync_event(adapt_ev, "adaptive advance sync")) return false;
+    // The transfer rate already includes time waiting for the copies.
+    // Charge submission and publication on the engine thread separately.
+    const auto start = Clock::now();
     if (xq_stage == 1) {
         for (size_t i = 0; i < xq.size(); ++i) {
             const XSwap& x = xq[i];

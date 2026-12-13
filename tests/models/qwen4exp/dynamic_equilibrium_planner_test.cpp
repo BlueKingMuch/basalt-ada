@@ -22,6 +22,8 @@ int main() {
     if (equilibrium_pcie_fraction(0, 2, 3, 10) != 0 ||
         equilibrium_pcie_fraction(20, 2, 3, 45) != 0 ||
         !gdn_promotion_pays(4, 1, 24, 2, 9) || gdn_promotion_pays(4, 3, 12, 2, 9) ||
+        gdn_cover_ms(90, 60, 25, 10) != 55 || gdn_cover_ms(40, 30, 60, 5) != 0 ||
+        gdn_cover_ms(120, 10, 25, 20) != 10 ||
         gdn_exposed_ms(8, 24, 40) != 0 || gdn_exposed_ms(8, 24, 28) != 4 ||
         gdn_exposed_ms(8, 24, 20) != 8 || gdn_promotion_pays(0, 1, 24, 1, 0) ||
         !gdn_promotion_pays(0, 1, 4, 1, 9, 200) || gdn_promotion_pays(0, 1, 4, 1, 9, 12) ||

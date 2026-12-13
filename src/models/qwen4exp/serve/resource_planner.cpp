@@ -159,12 +159,15 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
     const double d2h = gdn_d2h_gbps_ > 0.0 ? gdn_d2h_gbps_ : link;
     const uint64_t ring_bytes = tier2 * g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
     const double ring_ms = std::max(transfer_ms(ring_bytes, h2d), transfer_ms(ring_bytes, d2h));
-    if (!verify_read_) {
+    const double slack = gdn_cover_ms(window_.cpu_ms, window_.cpu_tail_ms, window_.gpu_core_ms,
+                                      window_.host.exposed.ms);
+    // Learn overlap from windows carrying the ring. A ringless window alone cannot validate a demotion.
+    if (!verify_read_ && tier2 > 0) {
         if (gdn_cover_ms_.size() <= (size_t) slots) gdn_cover_ms_.resize(slots + 1, -1.0);
         auto& cover = gdn_cover_ms_[slots];
-        cover = cover < 0.0 ? window_.cpu_tail_ms : (cover + window_.cpu_tail_ms) / 2.0;
+        cover = cover < 0.0 ? slack : (cover + slack) / 2.0;
     }
-    const double exposed = gdn_exposed_ms(ring_ms, 0.0, window_.cpu_tail_ms);
+    const double exposed = gdn_exposed_ms(ring_ms, 0.0, slack);
     if (slots > 0 && slots < (int) decode_step_ms_.size() && ms > exposed)
         observe(decode_step_ms_[(size_t) slots], (ms - exposed) * slots / rows);
     ++measured_windows_;
@@ -505,6 +508,8 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     if (tier2 == 0 && ver.gdn_ring_mapped_bytes() > 0) {
         if (!ver.trim_gdn_ring(0, err) || !cache_regrow(err)) return false;
     }
+    // Never split a group on the first observation of a new width or to avoid a covered transfer.
+    if (slots.size() <= (size_t) ver.max_t() && (changed || !sampled || ring <= cover)) return true;
     return plan_quantum(slots, remaining, err);
 }
 
@@ -526,11 +531,6 @@ bool QfnEngine::plan_quantum(std::vector<int>& slots, const std::vector<int64_t>
     const int active = (int) slots.size();
     const int resident = (int) std::count_if(slots.begin(), slots.end(),
                                             [&](int b) { return !slot_state(b).gdn_tier2; });
-    // Starting a quantum disables speculative decoding and can evict the drafter's rings.
-    // A linear extrapolation from narrower windows misses the shared cost of a batch.
-    // Sample the active width first when it fits in one window.
-    if (!quantum_width_ && live_draft_ && batch_spec && active <= ver.max_t() &&
-        decode_step_ms_[(size_t) active] <= 0.0) return true;
     const int width = quantum_width_ > 0 ? std::min(active, quantum_width_) : resident;
     const double link = decode_link_gbps();
     const double h2d = gdn_h2d_gbps_ > 0.0 ? gdn_h2d_gbps_ : link;
@@ -539,13 +539,15 @@ bool QfnEngine::plan_quantum(std::vector<int>& slots, const std::vector<int64_t>
     const double in = transfer_ms(state_bytes, h2d);
     const double out = transfer_ms(state_bytes, d2h);
     const double cover = active < (int) gdn_cover_ms_.size() ? std::max(0.0, gdn_cover_ms_[active]) : 0.0;
-    const double ring = step_ms(active) + gdn_exposed_ms((active - width) * std::max(in, out), 0.0, cover);
+    const double exposed = gdn_exposed_ms((active - width) * std::max(in, out), 0.0, cover);
+    const double ring = step_ms(active) + exposed;
     const double swap = std::min(width, active - width) * (in + out);
     const int64_t horizon = remaining.empty() ? 0 : *std::min_element(remaining.begin(), remaining.end());
     const bool movable = std::all_of(slots.begin(), slots.end(),
                                     [&](int b) { return slot_state(b).gdn_device_arena != nullptr; });
-    const DecodeQuantum choice = movable ? decode_quantum(active, width, horizon, ring, step_ms(width), swap)
-                                         : DecodeQuantum{};
+    const bool needed = active > ver.max_t() || exposed > 0.0;
+    const DecodeQuantum choice = movable && needed ? decode_quantum(active, width, horizon, ring, step_ms(width), swap)
+                                                   : DecodeQuantum{};
     if (choice.windows <= 0) {
         if (quantum_width_ > 0)
             basalt::log::info("basalt resource", "ring mode, active %d, Tier-1 %d, ring %.1f tok/s, quantum %.1f tok/s",

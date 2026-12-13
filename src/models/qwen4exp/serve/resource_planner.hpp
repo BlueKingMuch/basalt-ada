@@ -13,6 +13,12 @@ inline double equilibrium_pcie_fraction(double misses, double cpu_ms, double pci
     return std::clamp((misses * cpu_ms - other_bus_ms) / (misses * (cpu_ms + pcie_ms)), 0.0, 1.0);
 }
 
+// A CPU wait in one layer does not hide a transfer that outlasts the CPU on the whole window.
+// Count only the part still available after GPU work and exposed staging.
+inline double gdn_cover_ms(double cpu, double tail, double gpu, double staged) {
+    return std::clamp(cpu - gpu - staged, 0.0, tail);
+}
+
 // Removing one transfer only saves the part of the shared link's work beyond the competing producer.
 inline double gdn_exposed_ms(double transfer_ms, double other_ms, double cover_ms) {
     return std::clamp(other_ms + transfer_ms - cover_ms, 0.0, transfer_ms);

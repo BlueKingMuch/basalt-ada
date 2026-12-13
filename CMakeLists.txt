@@ -2130,6 +2130,11 @@ target_include_directories(pool_replay_test PRIVATE include)
 basalt_embed_manifest(pool_replay_test)
 basalt_cpu_test(NAME pool_replay_test COMMAND pool_replay_test)
 
+add_executable(window_observation_test tests/core/window_observation_test.cpp)
+target_include_directories(window_observation_test PRIVATE include)
+basalt_embed_manifest(window_observation_test)
+basalt_cpu_test(NAME window_observation_test COMMAND window_observation_test)
+
 add_executable(tier_policy_test tests/core/tier_policy_test.cpp)
 target_include_directories(tier_policy_test PRIVATE include)
 basalt_embed_manifest(tier_policy_test)

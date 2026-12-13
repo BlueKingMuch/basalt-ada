@@ -1,0 +1,77 @@
+#pragma once
+
+#include <algorithm>
+#include <cstdint>
+#include <vector>
+
+namespace basalt::core::plan {
+
+// Durations on different links may overlap. Only the two parts of one
+// service interval are additive. A partially covered transfer attributes
+// bytes in proportion to measured time, assigning the exact remainder.
+struct Traffic {
+    uint64_t bytes = 0;
+    double ms = 0;
+
+    void add(uint64_t n, double duration) {
+        bytes += n;
+        ms += duration;
+    }
+};
+
+struct Link {
+    Traffic covered, exposed;
+
+    void record(uint64_t bytes, double ms, double exposed_ms) {
+        if (!bytes) return;
+        ms = std::max(0.0, ms);
+        const double tail = std::clamp(exposed_ms, 0.0, ms);
+        const uint64_t on_path = tail <= 0 ? 0 : tail == ms ? bytes : (uint64_t) (bytes * (tail / ms));
+        covered.add(bytes - on_path, ms - tail);
+        exposed.add(on_path, tail);
+    }
+    void merge(const Link& other) {
+        covered.add(other.covered.bytes, other.covered.ms);
+        exposed.add(other.exposed.bytes, other.exposed.ms);
+    }
+};
+
+enum class Phase { Decode, Prefill };
+
+struct Observation {
+    Phase phase = Phase::Decode;
+    int slots = 0;
+    int64_t rows = 0, tokens = 0;
+    double wall_ms = 0, gpu_ms = 0, cpu_ms = 0, cpu_tail_ms = 0;
+    Link host;
+    struct Peer { int device; Link link; };
+    std::vector<Peer> peers;
+
+    void begin(Phase kind, int active, int64_t input) {
+        phase = kind;
+        slots = active;
+        rows = input;
+        tokens = 0;
+        wall_ms = gpu_ms = cpu_ms = cpu_tail_ms = 0;
+        host = {};
+        peers.clear();
+    }
+    Link& peer(int device) {
+        for (auto& p : peers) if (p.device == device) return p.link;
+        return peers.emplace_back(Peer{device, {}}).link;
+    }
+    void cpu(double elapsed, double tail) {
+        cpu_ms += elapsed;
+        cpu_tail_ms += std::clamp(tail, 0.0, elapsed);
+    }
+    // A pipeline's stages contribute work to the same rows. The caller
+    // measures the critical span and counts accepted/read tokens once.
+    void merge_work(const Observation& other) {
+        gpu_ms += other.gpu_ms;
+        cpu(other.cpu_ms, other.cpu_tail_ms);
+        host.merge(other.host);
+        for (const auto& p : other.peers) peer(p.device).merge(p.link);
+    }
+};
+
+}  // namespace basalt::core::plan

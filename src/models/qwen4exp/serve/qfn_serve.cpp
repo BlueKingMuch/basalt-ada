@@ -184,13 +184,16 @@ int QfnEngine::serve() {
     }
     if (o.diag_batch_check) return batch_check(started);
     if (turns) warm_solo_graphs();
-    warm_batch_graphs();
     auto& first = static_cast<QfnSession&>(*started.sessions[0]);
     std::string why;
     if (!warm_prompt_path(first, why)) {
         basalt::log::error("basalt serve", "restoring slot 0 after warm-up: %s", why.c_str());
         return 1;
     }
+    // Calibrate prompt reads before reserving permanent graph memory. Once an
+    // expert tail has been unmapped, slot_room_wanted includes its replacement
+    // cost even for a prompt that fits in the cells already backed on slot 0.
+    warm_batch_graphs();
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();
     return code;

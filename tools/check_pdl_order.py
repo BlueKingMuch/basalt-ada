@@ -166,22 +166,38 @@ def scan_file(path, cuobjdump):
     proc = subprocess.Popen([cuobjdump, '-sass', path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                             errors='replace')
     results, name, lines = [], None, []
+    arch = None
+    architectures = set()
 
     def flush():
         if name is not None:
+            if not any(INS.search(line) for line in lines):
+                raise ValueError(f'{path}: cannot parse SASS for {name}')
+            if arch is None:
+                raise ValueError(f'{path}: missing architecture for {name}')
+            architectures.add(arch)
+            if arch < 90 and any('ACQBULK' in line for line in lines):
+                raise ValueError(f'{path}: unexpected ACQBULK on sm_{arch} in {name}')
             r = scan_function(name, lines)
             if r:
                 results.append((name, r))
 
-    for line in proc.stdout:
-        if 'Function : ' in line:
-            flush()
-            name, lines = line.split('Function : ')[1].strip(), []
-        elif name is not None:
-            lines.append(line)
-    flush()
-    proc.wait()
-    return results
+    with proc:
+        for line in proc.stdout:
+            if line.startswith('arch = '):
+                flush()
+                name, lines = None, []
+                match = re.match(r'arch = sm_(\d+)', line)
+                arch = int(match[1]) if match else None
+            elif 'Function : ' in line:
+                flush()
+                name, lines = line.split('Function : ')[1].strip(), []
+            elif name is not None:
+                lines.append(line)
+        flush()
+    if proc.returncode:
+        raise subprocess.CalledProcessError(proc.returncode, proc.args)
+    return results, architectures
 
 
 def load_allow(path):
@@ -218,7 +234,7 @@ def main():
         if os.path.isdir(p):
             for d, _, fs in os.walk(p):
                 files += [os.path.join(d, f) for f in fs if f.endswith('.cu.o')]
-        else:
+        elif not p.endswith(('.cpp.o', '.cc.o', '.c.o')):  # mixed CMake targets also pass host objects
             files.append(p)
     if not files:
         print('check_pdl_order: no objects with device code under %s' % ' '.join(a.paths), file=sys.stderr)
@@ -226,9 +242,16 @@ def main():
     with ProcessPoolExecutor(max_workers=a.jobs) as ex:
         per_file = list(ex.map(functools.partial(scan_file, cuobjdump=a.cuobjdump), sorted(files)))
     funcs = {}
-    for res in per_file:
+    architectures = set()
+    for res, archs in per_file:
+        architectures.update(archs)
         for name, loads in res:
-            funcs[name] = loads
+            funcs.setdefault(name, []).extend(loads)
+    # pdl_wait() emits no instruction below SM90. Require real SASS there as well, and
+    # keep the positive control for every build containing a PDL-capable architecture.
+    if architectures and max(architectures) < 90:
+        print('check_pdl_order: verified SASS without PDL on', ', '.join(f'sm_{n}' for n in sorted(architectures)))
+        return 0
     names = sorted(funcs)
     if not names:   # no SASS at all (cuobjdump missing, objects without device code) passes nothing
         print('check_pdl_order: no function with a load before ACQBULK in %d file(s): is %s working?' %

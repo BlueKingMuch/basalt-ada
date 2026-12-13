@@ -4,7 +4,9 @@ On Flash-Next, a server with partially resident experts can move work between th
 
 ## How a round works
 
-One decision covers all layers with compatible slot sizes. Each expert gets one vote per decode window in which it was used. Alternating windows rank candidates and test the predicted savings independently. A prompt can affect rank, but a single burst cannot establish recurring use.
+One decision covers all layers with compatible slot sizes. Each expert gets one vote per decode window in which it was used. Alternating windows rank candidates and test the predicted savings independently. The planner estimates the probability of a hit per window on each set separately. The prompt's per-token probabilities only break ties. A single burst cannot establish recurring use.
+
+The primary follows recent demand. Peers remember use over the time it would take to refill the mapped primary cache. When a primary eviction has landed in RAM, the next round considers it first for a peer slot. It must still show recurring use and save more exposed time than the exchange costs. Unused capacity remains available for other host experts.
 
 The server prices a move by the exposed work it could save over the remaining windows. At a join, only the gap between the last two producers counts. With no exposed work there is no incentive to swap. GPU work provides time to copy in the background. Transfers on the same PCIe path share a budget. A primary exchange copies the old expert to RAM when necessary, refills the slot, then publishes its new mapping at a window boundary.
 

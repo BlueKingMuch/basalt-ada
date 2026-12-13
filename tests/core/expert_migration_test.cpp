@@ -23,7 +23,7 @@ struct Fixture {
         std::fill_n(owners.begin(), n / 4, 0);
         std::fill_n(owners.begin() + n / 4, n / 4, 1);
     }
-    void sample() { planner.observe(zero, routes, 0.9); }
+    void sample() { planner.observe(zero, routes, 0.9, 0.9); }
     int step() {
         sample();
         const auto moves = planner.select(window, owners);
@@ -77,29 +77,53 @@ void noise() {
     }
 }
 
-void profile() {
+void victims() {
     Fixture f(128);
-    std::vector<int32_t> rank(128);
-    for (int i = 0; i < 128; ++i) rank[i] = i;
-    f.planner.profile(rank, 32);
-    std::fill_n(f.routes.begin() + 8, 16, 1);
-    std::fill_n(f.routes.begin() + 64, 8, 1);
+    f.window.lanes[0].limit = 0;
+    f.window.lanes[1].bytes_ms = 4000;
+    // Both groups recur, the second is a previously displaced working set.
+    std::fill_n(f.routes.begin() + 64, 16, 1);
     for (int i = 0; i < 16; ++i) f.sample();
-    check(f.step() == 8, "recurring misses must still move");
-    for (int i = 0; i < 8; ++i) check(f.owners[i] == 0, "discarded predictive profile head");
-    // Coverage alone says nothing: a quarter of the active set on a
-    // quarter of the slots must not bias the choice of a victim.
-    Fixture random(128);
-    random.planner.profile(rank, 32);
-    std::fill_n(random.routes.begin() + 8, 8, 1);
-    std::fill_n(random.routes.begin() + 64, 24, 1);
-    for (int i = 0; i < 16; ++i) random.sample();
-    check(random.step() && random.owners[0] != 0, "chance-level coverage biased eviction");
-    Fixture cold(128);
-    cold.planner.profile(rank, 32);
-    std::fill_n(cold.routes.begin() + 64, 56, 1);
-    for (int i = 0; i < 20; ++i) cold.step();
-    check(cold.primary && cold.peer && cold.owners[0] != 0, "stale profile pinned a cold expert");
+    for (size_t i = 72; i < 76; ++i) f.planner.evicted(i);
+    f.planner.evicted(100);  // never used
+    check(f.step() == 4, "peer did not use its available budget");
+    for (int i = 72; i < 76; ++i) check(f.owners[i] == 1, "peer lost a proven primary victim");
+    check(f.owners[100] == Migration::host, "unused eviction alone created evidence");
+    check(f.step() == 4, "host admissions froze after victim promotion");
+    check(f.planner.confirmed_victims() == 4, "counted unpublished peer victims");
+
+    // A resident working set on the peer survives a short change in topic.
+    std::fill(f.routes.begin(), f.routes.end(), 0);
+    std::fill_n(f.routes.begin() + 96, 8, 1);
+    for (int i = 0; i < 16; ++i) f.planner.observe(f.zero, f.routes, 0.1, 0.99);
+    for (int i = 0; i < 8; ++i) f.step();
+    check(f.owners[100] == 1, "a real second topic could not claim a peer slot");
+}
+
+void reuse() {
+    Fixture f(128);
+    f.window.lanes[0].limit = 0;
+    f.window.lanes[1].bytes_ms = 4000;
+    std::fill_n(f.routes.begin() + 64, 4, 1);
+    for (int i = 0; i < 32; ++i) f.planner.observe(f.zero, f.routes, 0.1, 0.99);
+    for (size_t i = 64; i < 68; ++i) f.planner.evicted(i);
+    std::fill(f.routes.begin(), f.routes.end(), 0);
+    std::fill_n(f.routes.begin() + 80, 16, 1);
+    for (int i = 0; i < 16; ++i) f.planner.observe(f.zero, f.routes, 0.1, 0.99);
+    const auto moves = f.planner.select(f.window, f.owners);
+    check(moves.size() == 4, "peer forgot the previous working set");
+    for (const auto& m : moves)
+        check(m.to == 1 && m.in >= 64 && m.in < 68, "lost a recurrent primary eviction");
+    // Displacing a never-used expert does not promote it, even if a
+    // prompt happens to contain it in every row.
+    Fixture single(128);
+    std::vector<uint32_t> hist(128);
+    std::fill_n(hist.begin() + 64, 24, 1000);
+    single.planner.prompt(hist, 1000);
+    std::fill_n(single.routes.begin() + 64, 24, 1000);
+    single.sample();
+    std::fill(single.routes.begin(), single.routes.end(), 0);
+    check(!single.step(), "prompt or burst manufactured held-out hits");
 }
 
 void budgets() {
@@ -133,7 +157,7 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { shift(); noise(); profile(); budgets(); }
+    try { shift(); noise(); victims(); reuse(); budgets(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

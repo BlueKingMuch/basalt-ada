@@ -69,7 +69,6 @@ void QfnEngine::reset_migration() {
     std::vector<size_t> bytes;
     for (int64_t l = 0; l < g.n_layers; ++l) bytes.push_back(basalt::kernels::cpu::expert_layout().blob_bytes(l));
     migration_.reset(bytes, g.n_expert);
-    migration_.profile(prof_rank, std::min<size_t>(xcache.slots(), profile.size()));
     prices_ = {};
     learned_windows_ = planned_windows_ = 0;
     migration_peers_.clear();
@@ -108,7 +107,6 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
     const double recurrence = std::max(1.0, g.n_expert / ((double) window_.rows * g.n_expert_used));
     const double span = std::sqrt(recurrence * std::max(recurrence, migration_remaining_));
     fast_decay = o.adapt_decay_set ? o.adapt_decay : (float) std::exp(-1 / span);
-    migration_.observe(prior_usage_, usage, fast_decay);
     const bool new_cycle = learned_windows_ == planned_windows_;
     ++learned_windows_;
 
@@ -170,13 +168,20 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             }
         }
     }
+    // Retain a working set on peers over the time required to refill the
+    // mapped primary cache. Use only routed work and device rates in replay.
+    const double service = w.cover_ms * main.bytes_ms;
+    const double refill = migration_peers_.empty() || service <= 0 ? 0 : xcache.mapped_bytes() / service;
+    const double reuse = refill > 0 ? std::max<double>(fast_decay, std::exp(-1 / refill)) : fast_decay;
+    migration_.observe(prior_usage_, usage, fast_decay, reuse);
     // A primary exchange publishes after the eviction and refill windows.
     w.useful_windows = std::min(std::max(0.0, migration_remaining_ - 2), 1.0 / (1.0 - fast_decay));
 }
 
 std::string QfnEngine::migration_note() const {
     std::ostringstream s;
-    s << "migration primary=" << ba_swaps << " ms=" << ba_ms << " cover_ms=" << prices_.cover_ms
+    s << "migration primary=" << ba_swaps << " ms=" << ba_ms
+      << " peer_victims=" << migration_.confirmed_victims() << " cover_ms=" << prices_.cover_ms
       << " host_ms=" << prices_.host_per_hit_ms;
     for (size_t i = 0; i < prices_.lanes.size(); ++i) {
         const auto& lane = prices_.lanes[i];
@@ -228,7 +233,7 @@ bool QfnEngine::xq_round() {
             }
         }
     }
-    const auto moves = migration_.select(prices_, owners);
+    const auto moves = migration_.select(prices_, owners, host_res);
     if (moves.empty()) return true;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     using Exchange = basalt::core::PeerExperts::Exchange;
@@ -374,6 +379,10 @@ bool QfnEngine::xq_advance() {
         const XSwap& x = xq[i];
         if (!xq_copy_ok[i]) continue;
         host_res[(size_t) x.layer * g.n_expert + x.in] = x.slot;
+        // A peer promotion already gives its own slot to the victim below.
+        // A host promotion leaves a RAM copy eligible for the next round.
+        if (x.source == Migration::host && !migration_peers_.empty())
+            migration_.evicted((size_t) x.lout * g.n_expert + x.out);
         if (x.xchg && !x.p2p) src.spare_release(x.layer, x.in);
         srcp->release(x.layer, x.in);
     }
@@ -430,7 +439,7 @@ int QfnEngine::init_tiers() {
     peer_landing = false;
     xlanding = std::vector<uint8_t>(xpeers.size(), 0);
 
-    // The loaded order can inform the migration prior and the KV loan order.
+    // The loaded order is retained for KV loans and profile reloads.
     prof_rank = std::vector<int32_t>((size_t) (g.n_layers * g.n_expert), (int32_t) profile.size());
     for (size_t i = 0; i < profile.size(); ++i) {
         const int64_t pl = profile[i].first, pe = profile[i].second;

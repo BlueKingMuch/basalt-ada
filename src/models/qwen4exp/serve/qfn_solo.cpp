@@ -14,14 +14,13 @@ using basalt::model::Status;
 
 bool QfnEngine::solo_enter(int b, int64_t pos) {
     (void) pos;
-    if (!live_draft_ || solo_off_ || bslot_ss.empty() || !stages.empty() || slot_state(b).gdn_tier2 ||
-        ((slots_running_ > 1 || read_others_) && !turns)) return false;
+    if (!turns || bslot_ss.empty() || !stages.empty() || slot_state(b).gdn_tier2) return false;
     std::string e;
     if (solo_bound_ != nullptr && solo_b_ == b) return true;
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
     // the slot's own state under the solo windows: a view carrying it, slot 0's too (bound to the solo session itself, a slot-0
     // window differs from the same window in a batch)
-    if (solo_bound_ != nullptr) solo_leave(e);
+    if (solo_bound_ != nullptr) finish_window(e);
     make_view(rviews[(size_t) b], b);
     basalt::core::SessionState* view = &rviews[(size_t) b];
     // the shared solo graph set (or up to kSoloSets) takes device memory: with the elastic KV it comes out of the expert
@@ -54,15 +53,13 @@ bool QfnEngine::solo_enter(int b, int64_t pos) {
 void QfnEngine::warm_solo_graphs() {
     if (!solo_enter(0, 0)) return;
     std::string e;
-    solo_leave(e);
+    finish_window(e);
 }
 
 // the batch windows run again: the verifier on the stage's own session, the PLE window the solo commits advanced back in the slot
 void QfnEngine::solo_leave(std::string& e) {
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};
-    drain_auto_draft();
-    (void) df2_flush(e);
     if (solo_bound_ == nullptr) {   // without slot sessions the windows ran on the main session: their commit lands now
         if (solo()) (void) ver.wait_commit(e);
         return;
@@ -181,18 +178,12 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     const int df_sess = solo_b_ >= 0 ? solo_b_ : 0;
     const bool auto_draft = r.auto_draft && r.fast_path && !r.logits && overlap_window_capable() &&
                             dflash2.has_rings(df_sess) && r.n_tokens <= basalt::kernels::kPipeMaxT;
-    if (auto_draft) {
-        const uint32_t* hy = host_yield_d_;
-        ver.set_post_accept_hook([this, df_sess, hy](std::string& he) {
-            return dflash2.draft_cond_from_accept(df_sess, ver.accept_out(), hy, ver.stream(), he);
-        });
-    }
+    if (auto_draft) arm_auto_draft(df_sess);
     const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
     ver.set_post_accept_hook(nullptr);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();
     ver.clear_gpu_penalty();
-    solo_auto_draft_pending_ = ran && auto_draft;
     if (!ran || drive.d.failed) {
         solo_gpu_pen_ = false;
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
@@ -232,11 +223,7 @@ Result QfnEngine::solo_kept(int keep) {
         }
     }
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
-    if (solo_rule_on_) solo_rule_.observe(solo_own_ ? solo_T_ - 1 : 0, solo_own_ ? keep - 1 : 0);
-    if (solo_rule_on_ && solo_rule_.use_top1 && solo_T_ == 1) {   // a window without drafts: the target's confidence
-        float lp[basalt::kernels::kLogprobStride];
-        if (ver.row_logprobs(0, 1, solo_out, 1, lp, true)) solo_rule_.top1 = expf(lp[3]);
-    }
+    if (mtp_on && solo_rule_on_) observe_chain(solo_rule_, solo_own_, solo_T_, keep, 0, solo_out);
     // the block drafter's context takes every window's kept rows, drafted after or not (only when slot holds rings)
     if (const int sess = solo_b_ >= 0 ? solo_b_ : 0;
         df_on && !solo_early_ && dflash2.has_rings(sess) && !dflash2.commit(0, sess, 0, keep, solo_pos_, ver.stream(), e))
@@ -255,93 +242,15 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     const int a = solo_kept_ - 1;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
     solo_out[a] = anchor;
-    mtp.set_cum_th(solo_cum_.th());
-    mtp.set_host_th(solo_cum_.th());
-    if (solo_rule_on_) {
-        // a round runs from one draft's start to the next's: its chain and the window it drew, priced by that
-        // window's rows (timed from window start to window start, a window's drafts would price the one before it)
-        const auto now = std::chrono::steady_clock::now();
-        const double ms = std::chrono::duration<double, std::milli>(now - solo_w0_).count();
-        if (solo_dpos_ >= 0 && solo_pos_ == solo_dpos_ && solo_T_ > 0 && ms < 50.0)
-            solo_rule_.observe_ms(solo_skipped_ ? 0 : solo_T_, ms);
-        solo_w0_ = now;
-        solo_dpos_ = pos;
-        solo_rule_.fill(solo_rule_now_);
-        if (solo_skip_on_ && mtp.can_defer() && basalt::core::DraftRuleAdapt::skip_drafts(solo_rule_now_, S_mtp)) {
-            // no drafts: the kept rows wait in the main sequence's store for the next round that drafts (NInfer's
-            // bypass), and the commit goes out now
-            solo_skipped_ = true;
-            if (!mtp.defer_rows(mtp.main_store(), ver.final_R_all(), solo_out, a + 1, solo_pos_, e) || !mtp.idle(e))
-                return {Status::Error, e};
-            std::string fe;
-            const bool flushed = ver.commit_flush(fe);
-            if (solo_hook_ != nullptr) (*solo_hook_)();
-            if (!flushed) return {Status::Error, fe};
-            return {};
-        }
-        solo_skipped_ = false;
-        if (solo_skip_on_ && mtp.can_defer()) {   // the skipped rounds' rows, when they lead up to this window
-            const int ms_id = mtp.main_store();
-            if (mtp.kept_end(ms_id) != solo_pos_) mtp.drop_rows(ms_id);
-            else if (!mtp.flush(ms_id, e)) return {Status::Error, e};
-        }
-        mtp.set_rule(&solo_rule_now_);
-    }
-    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
-    std::string ce;
-    bool flushed = true;
-    mtp.set_launch_hook([this, &ce, &flushed, hook = solo_hook_] {
-        flushed = ver.commit_flush(ce);
-        if (hook != nullptr) (*hook)();
-    });
-    const bool drafted = mtp.draft_from(ver.final_R_all(), solo_T_, solo_out, solo_pos_, a, solo_draft_, e, solo_conf_, &solo_chain_);
-    mtp.set_launch_hook(nullptr);
-    mtp.set_rule(nullptr);   // (a batch window's chains keep the threshold)
-    if (!drafted) return {Status::Error, e};
-    if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
-    solo_n_ = solo_chain_;
-    return {};
+    return draft_chain(solo_rule_, solo_cum_.th(), solo_b_ >= 0 && batch_spec ? solo_b_ : mtp.main_store(),
+                       ver.final_R_all(), solo_T_, solo_out,
+                       solo_pos_, a, solo_draft_, solo_conf_, solo_n_);
 }
 
 // the block drafter: the window's kept rows join its context, then one block from the anchor
 Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
-    std::string e, ce;
     if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
-    const int sess = solo_b_ >= 0 ? solo_b_ : 0;
-    const cudaStream_t s = ver.stream();
-    if (!dflash2.has_rings(sess)) {
-        const bool flushed = ver.commit_flush(ce);
-        if (solo_hook_ != nullptr) (*solo_hook_)();
-        if (!flushed) return {Status::Error, ce};
-        solo_n_ = 0;
-        return {};
-    }
-    if (solo_auto_draft_pending_) {
-        solo_auto_draft_pending_ = false;
-        const bool flushed = ver.commit_flush(ce);
-        if (solo_hook_ != nullptr) (*solo_hook_)();
-        if (!flushed) {
-            dflash2.drain_cond(s);
-            return {Status::Error, ce};
-        }
-        bool ran = false;
-        const int got = dflash2.take_cond(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax, ran);
-        if (dflash2.has_draft_vocab()) dflash2.note_anchor(anchor);
-        if (ran && dflash2.last_pub_anchor() == anchor && dflash2.last_pub_pos() == pos) {
-            solo_n_ = got;
-            return {};
-        }
-        if (!dflash2.draft(sess, anchor, pos, s, e)) return {Status::Error, e};
-        solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
-        return {};
-    }
-    if (!dflash2.draft(sess, anchor, pos, s, e))
-        return {Status::Error, e};
-    const bool flushed = ver.commit_flush(ce);
-    if (solo_hook_ != nullptr) (*solo_hook_)();
-    if (!flushed) return {Status::Error, ce};
-    solo_n_ = dflash2.take(s, solo_draft_, solo_conf_, basalt::core::kMtpChainMax);
-    return {};
+    return draft_block(solo_b_ >= 0 ? solo_b_ : 0, anchor, pos, solo_draft_, solo_conf_, (int) std::size(solo_draft_), solo_n_);
 }
 
 Result QfnEngine::rollback_speculative_window(int b, int64_t target_pos, int64_t target_ids_len) {
@@ -349,7 +258,7 @@ Result QfnEngine::rollback_speculative_window(int b, int64_t target_pos, int64_t
     (void) target_ids_len;
     drain_auto_draft();
     std::string e;
-    if (!ver.wait_commit(e)) return {Status::Error, e};
+    if (!commit_settle(e) || !ver.wait_commit(e)) return {Status::Error, e};
     return {};
 }
 

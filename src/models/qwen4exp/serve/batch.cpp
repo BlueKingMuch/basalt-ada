@@ -23,6 +23,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     if (!keep_own_ && reading_.empty()) {   // the buffers a read kept for the admission that followed it
         release_kept_own();
     }
+    // A terminal window or prompt lookup may have declined an already queued draft.
+    drain_auto_draft();
     const Clock::time_point rb0 = Clock::now();
     if (running <= 0) {
         slots_running_ = 0;
@@ -156,7 +158,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 // commit lands first; each row's pick goes to win_out.
 bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
-    solo_leave(e);
+    drain_auto_draft();
     if (!df2_flush(e) || !commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
     int64_t pos[MR] = {};
@@ -180,6 +182,8 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             basalt::kernels::SamplerParams sp;
             sp.greedy = true;
             if (r.sampling != nullptr) sp = *r.sampling;
+            if (!sp.greedy && basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab) > basalt::kernels::kSamplerNarrowMax &&
+                !ver.reserve_wide_sampler(e)) return false;
             ver.set_slot_sampling(s.b_, sp);
         }
         lens[i] = r.n_tokens;
@@ -290,18 +294,22 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             });
         }
     }
+    if (n == 1 && all_fast && reqs[0].auto_draft && !reqs[0].logits && overlap_window_capable() &&
+        !df_cobatch_no_draft() && dflash2.has_rings(slots[0])) arm_auto_draft(slots[0]);
     const Clock::time_point w0 = Clock::now();
     const uint64_t captures0 = ver.batch_captures();
     const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
+    ver.set_post_accept_hook(nullptr);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();
     ver.clear_gpu_penalty();
-    if (!ok || drive.d.failed) {
+    if (!ok || drive.d.failed || !batch_early_err_.empty()) {
+        drain_auto_draft();
+        if (!batch_early_err_.empty()) e = batch_early_err_;
         for (int i = 0; i < n; ++i) ss[i]->gpu_pen_ = false;
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
         return false;
     }
-    if (!batch_early_err_.empty()) { e = batch_early_err_; return false; }
     win_rows = R;
     win_segs = n;
     measure_link();

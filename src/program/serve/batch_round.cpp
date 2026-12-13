@@ -1247,7 +1247,13 @@ bool Runtime::batch_round() {
         // start the next window's drafter first, then emit tokens in the GPU drafter's shadow
         if (!ds.empty()) {
             const Clock::time_point draft0 = Clock::now();
+            // The drafter may wait for its result before returning. Publish once its kernels are in flight.
+            const std::function<void()> emit = [&] {
+                for (const size_t i : group) slot_window_emit(act[i], wins[i]);
+            };
+            if (ds.size() == 1) ds[0]->set_draft_launch_hook(&emit);
             const basalt::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            if (ds.size() == 1) ds[0]->set_draft_launch_hook(nullptr);
             const double draft_ms = ms_since(draft0);
             gap_work_ms += draft_ms;
             if (!r.ok() && r.status != basalt::model::Status::NotImplemented) return failed(r.message);

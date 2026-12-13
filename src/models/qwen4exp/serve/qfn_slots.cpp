@@ -129,6 +129,8 @@ void QfnEngine::make_view(basalt::core::SessionState& v, int b, size_t stage) {
 
 // a request that starts at position 0 finds the slot's state as a new sequence's: zeroed, on every stage
 bool QfnEngine::zero_slot(int b, std::string& e) {
+    drain_auto_draft();
+    if (!commit_settle(e)) return false;
     nvme_clean_clear(b);
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
@@ -362,7 +364,7 @@ bool QfnEngine::cards_idle(const char* what, std::string& e) {
 
 // the head holds the PLE hash's last two tokens; the regions: the main card's part, then each later stage's on its card
 bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::RunningState& s, std::string& e) {
-    solo_leave(e);
+    finish_window(e);
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
     // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
@@ -396,7 +398,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
 }
 
 bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, std::string& e) {
-    solo_leave(e);
+    finish_window(e);
     nvme_clean_invalidate_from(b, pos);
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
@@ -444,7 +446,7 @@ size_t QfnEngine::slot_cells_bytes(int b, int64_t positions) {
 }
 
 bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
-    solo_leave(e);
+    finish_window(e);
     if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("saving cells", e)) return false;
     kv.clear();
     for (size_t k = 0; k <= stages.size(); ++k) {
@@ -465,7 +467,7 @@ bool QfnEngine::slot_save_cells(int b, std::vector<basalt::core::ConversationKv>
 }
 
 bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::ConversationKv>& kv, int64_t positions, std::string& e) {
-    solo_leave(e);
+    finish_window(e);
     nvme_clean_clear(b);
     size_t layers = 0;
     for (size_t k = 0; k <= stages.size(); ++k) layers += (size_t) stage_state(k, b).qsa_alloc;
@@ -536,7 +538,7 @@ bool QfnEngine::slot_park_direct_arena(int b, basalt::core::ConversationStore& s
         e = "direct arena park unavailable for this session";
         return false;
     }
-    solo_leave(e);
+    finish_window(e);
     if (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("direct arena park", e)) return false;
 
     basalt::core::SessionState& u = slot_state(b);
@@ -595,7 +597,7 @@ bool QfnEngine::slot_restore_direct_arena(int b, basalt::core::ConversationStore
         e = "direct arena resume unavailable for this session";
         return false;
     }
-    solo_leave(e);
+    finish_window(e);
     if (!commit_settle(e) || !ver.wait_commit(e)) return false;
 
     basalt::core::SessionState& u = slot_state(b);
@@ -704,7 +706,7 @@ bool QfnEngine::slot_restore_direct_arena(int b, basalt::core::ConversationStore
 }
 
 void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
-    { std::string e; solo_leave(e); }
+    { std::string e; finish_window(e); }
     basalt::core::SessionState& u = slot_state(b);
     u.ple_prev[0] = n >= 2 ? tokens[n - 2] : -1;
     u.ple_prev[1] = n >= 1 ? tokens[n - 1] : -1;
@@ -716,7 +718,7 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
 // engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
-    solo_leave(e);
+    finish_window(e);
     nvme_clean_invalidate_from(b, r.pos);
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};

@@ -153,8 +153,8 @@ private:
     float dp_[basalt::spec::DraftPolicy::kMaxT] = {};
     int n_dr_ = 0;
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
-    bool solo_now() const { return e_.solo() || solo_win_; }
-    bool solo_win_ = false;   ///< the last window ran on the verifier's solo path
+    bool solo_now() const { return e_.solo() || e_.turns; }
+    QfnEngine::MtpRule rule_{};
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
     bool gpu_pen_ = false;   ///< the last batch window used GPU penalty ring for this slot
 };

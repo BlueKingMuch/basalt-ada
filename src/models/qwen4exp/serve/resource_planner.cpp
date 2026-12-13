@@ -463,7 +463,7 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
 bool QfnEngine::migrate_gdn(int b, bool tier2, std::string& err) {
     auto& s = slot_state(b);
     if (s.gdn_tier2 == tier2) return true;
-    solo_leave(err);
+    finish_window(err);
     double copy_ms = 0.0;
     if (!basalt::core::slot_gdn_migrate(s, tier2, adapt_stream, copy_ms, err)) return false;
     round_dirty_ = true;

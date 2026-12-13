@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -34,6 +35,8 @@ void QfnSession::reset() {
     std::erase(e_.quantum_fifo_, b_);
     std::erase(e_.quantum_group_, b_);
     cum_ = basalt::core::DraftCumAdapt(e_.draft_table());
+    rule_ = {};
+    if (e_.mtp_on && e_.batch_spec) e_.mtp.drop_rows(b_);
     acc_ = 0.6;
     since_draft_ = 0;
     n_dr_ = 0;
@@ -92,10 +95,7 @@ bool QfnSession::batch_reserve(const basalt::model::DecodeRequest& r, std::strin
 bool QfnSession::batch_forward(const basalt::model::BatchView& v, std::string& err) {
     QfnSession* ss[basalt::kernels::kVerifyMaxT] = {};
     if (v.n > basalt::kernels::kVerifyMaxT) { err = "a batch of more slots than the verifier's window"; return false; }
-    for (int i = 0; i < v.n; ++i) {
-        ss[i] = static_cast<QfnSession*>(v.ss[i]);   // the driver checked they are this model's
-        ss[i]->solo_win_ = false;                    // (a slot that ran alone before runs in this window's rows now)
-    }
+    for (int i = 0; i < v.n; ++i) ss[i] = static_cast<QfnSession*>(v.ss[i]);
     return e_.slot_windows(ss, v.reqs, v.n, err);
 }
 
@@ -112,12 +112,12 @@ const int32_t* QfnSession::batch_draw(const basalt::model::BatchView& v, int i, 
 Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
     QfnSession* self = this;
     std::string err;
-    // a lone running slot takes the verifier's solo windows (captured graphs, no segment tables): faster than a batch window of one
-    solo_win_ = e_.solo() || e_.solo_enter(b_, r.pos);
-    if (solo_win_) return e_.solo_window(b_, r);
-    if (e_.turns) return {Status::Error, "qwen4exp: the slot's solo windows could not start (no room for their graphs?)"};
-    if (!e_.commit_settle(err)) return {Status::Error, err};
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) return {Status::Error, err};
+    if (solo_now()) {
+        if (e_.turns && !e_.solo_enter(b_, r.pos))
+            return {Status::Error, "qwen4exp: the slot's solo windows could not start"};
+        return e_.solo_window(b_, r);
+    }
+    if (!batch_reserve(r, err)) return {Status::Error, err};
     if (!e_.slot_windows(&self, &r, 1, err)) return {Status::Error, err};
     if (r.row_tokens != nullptr) std::copy(e_.win_out, e_.win_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = e_.win_out[r.n_tokens - 1];
@@ -128,7 +128,7 @@ Result QfnSession::decode_window(const basalt::model::DecodeRequest& r) {
 // The rows each segment of the last window keeps: the drafter's length rule and draft share learn from them, then the
 // commit, beside the drafts when they follow (draft_batch waits for it), else at once.
 Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, const int* kept, int n) {
-    if (static_cast<QfnSession*>(sessions[0])->solo_now()) return e_.solo_kept(kept[0]);
+    if (solo_now()) return e_.solo_kept(kept[0]);
     QfnEngine& rt = e_;
     if (n != rt.win_segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
     int nk[basalt::kernels::kVerifyMaxT] = {};
@@ -139,6 +139,10 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         const int a = kept[i] - 1, Tw = s.rows_;
         if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
+        if (rt.mtp_on && rt.solo_rule_on_) {
+            if (n == 1) rt.observe_chain(s.rule_, s.own_, Tw, kept[i], s.r0_, rt.win_out + s.r0_);
+            else { s.rule_.next_pos = -1; s.rule_.current = {}; }
+        }
         rt.bt_slotwin += 1;
         rt.draft_round_kept_ += kept[i];
         rt.draft_round_offered_ += Tw - 1;
@@ -203,13 +207,96 @@ Result QfnSession::draft_begin(int32_t anchor, int64_t pos, int n) {
     return draft_batch(&self, &anchor, &pos, &n, 1);
 }
 
+// Only a hook actually run by fast acceptance owns a pending result. A residency change can disable it at launch.
+void QfnEngine::arm_auto_draft(int slot) {
+    ver.set_post_accept_hook([this, slot](std::string& err) {
+        if (!dflash2.draft_cond_from_accept(slot, ver.accept_out(), host_yield_d_, ver.stream(), err)) return false;
+        auto_draft_pending_ = true;
+        return true;
+    });
+}
+
+Result QfnEngine::draft_block(int slot, int32_t anchor, int64_t pos, int32_t* ids, float* prob, int cap, int& n) {
+    const auto stream = ver.stream();
+    std::string err;
+    n = 0;
+    const bool ready = dflash2.has_rings(slot);
+    if (ready && !auto_draft_pending_ && !dflash2.draft(slot, anchor, pos, stream, err)) return {Status::Error, err};
+    const bool flushed = ver.commit_flush(err);
+    if (solo_hook_) (*solo_hook_)();
+    if (!flushed || !ready) {
+        drain_auto_draft();
+        return flushed ? Result{} : Result{Status::Error, err};
+    }
+    if (auto_draft_pending_) {
+        auto_draft_pending_ = false;
+        bool ran = false;
+        n = dflash2.take_cond(stream, ids, prob, cap, ran);
+        if (dflash2.has_draft_vocab()) dflash2.note_anchor(anchor);
+        if (ran && dflash2.last_pub_anchor() == anchor && dflash2.last_pub_pos() == pos) return {};
+        if (!dflash2.draft(slot, anchor, pos, stream, err)) return {Status::Error, err};
+    }
+    n = dflash2.take(stream, ids, prob, cap);
+    return {};
+}
+
+void QfnEngine::observe_chain(MtpRule& rule, bool own, int rows, int keep, int row0, const int32_t* picks) {
+    rule.adapt.observe(own ? rows - 1 : 0, own ? keep - 1 : 0);
+    rule.adapt.use_top1 = solo_rule_.adapt.use_top1;
+    if (rule.adapt.use_top1 && rows == 1) {
+        float lp[basalt::kernels::kLogprobStride];
+        if (ver.row_logprobs(row0, 1, picks, 1, lp, true)) rule.adapt.top1 = expf(lp[3]);
+    }
+}
+
+// One chain reads its segment directly. Only the slot that drew it learns its cost and owns its deferred rows.
+Result QfnEngine::draft_chain(MtpRule& rule, float th, int store, const float* rows, int T,
+                              const int32_t* picks, int64_t p, int a, int32_t* ids, float* prob, int& n) {
+    std::string err, ce;
+    n = 0;
+    bool flushed = true;
+    auto launched = [this, &ce, &flushed, hook = solo_hook_] {
+        flushed = ver.commit_flush(ce);
+        if (hook) (*hook)();
+    };
+    if (solo_rule_on_) {
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - rule.start).count();
+        if (!o.reproducible && p == rule.next_pos && !round_dirty_) rule.adapt.observe_ms(rule.skipped ? 0 : T, ms);
+        rule.start = now;
+        rule.next_pos = p + a + 1;
+        rule.adapt.fill(rule.current);
+        rule.skipped = solo_skip_on_ && mtp.can_defer() && basalt::core::DraftRuleAdapt::skip_drafts(rule.current, S_mtp);
+        if (rule.skipped) {
+            if (!mtp.defer_rows(store, rows, picks, a + 1, p, err)) return {Status::Error, err};
+            launched();
+            if (!mtp.idle(err)) return {Status::Error, err};
+            return flushed ? Result{} : Result{Status::Error, ce};
+        }
+    }
+    if (mtp.can_defer() && mtp.kept_end(store) != p) mtp.drop_rows(store);
+    if (!mtp.flush(store, err)) return {Status::Error, err};
+    if (const int32_t* top = ver.top_ids()) mtp.note_candidates(top, (a + 1) * basalt::core::Verifier::kTopIds);
+    mtp.set_cum_th(th);
+    mtp.set_host_th(th);
+    if (solo_rule_on_) mtp.set_rule(&rule.current);
+    mtp.set_launch_hook(launched);
+    const bool drafted = mtp.draft_from(rows, T, picks, p, a, ids, err, prob, &n);
+    mtp.set_launch_hook(nullptr);
+    mtp.set_rule(nullptr);
+    mtp.set_host_th(-1.0f);
+    if (!drafted) return {Status::Error, err};
+    if (!flushed || !ver.commit_flush(ce)) return {Status::Error, ce};
+    return {};
+}
+
 // The next windows' drafts of the slots that go on, beside the last window's commit.
 // When not every slot can verify drafts (the window holds as many rows as slots), the slots likeliest to use
 // them draft and the others only advance their draft K/V.
 Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int*, int count) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
     QfnEngine& rt = e_;
-    if (count == 1 && static_cast<QfnSession*>(peers[0])->solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
+    if (count == 1 && solo_now()) return rt.solo_draft(anchors[0], pos[0], 1);
     if (!rt.batch_spec) return {Status::NotImplemented, "qwen4exp: the slots draft nothing"};
     if (count < 1 || count > MR) return {Status::Error, "qwen4exp: drafts for more slots than a window holds"};
     QfnSession* ss[MR] = {};
@@ -220,6 +307,43 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     }
     const Clock::time_point d0 = Clock::now();
     std::string err;
+    const auto finish_draft = [&]() -> Result {
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        rt.bt_draft += ms;
+        rt.draft_round_ms_ += ms;
+        if (!rt.commit_settle(err)) return {Status::Error, err};
+        return {};
+    };
+    if (count == 1 && rt.live_draft_ && !rt.slot_state(ss[0]->b_).gdn_tier2 &&
+        (!rt.df_on || !rt.df_cobatch_no_draft())) {
+        QfnSession& s = *ss[0];
+        const int a = s.kept_ - 1;
+        int32_t* picks = rt.win_out + s.r0_;
+        const int32_t anchor = anchors ? anchors[0] : picks[a];
+        s.take_i_ = -1;
+        s.since_draft_ = 0;
+        if (rt.df_on) {
+            const Result r = rt.draft_block(s.b_, anchor, pos[0], s.dr_, s.dp_, (int) std::size(s.dr_), s.n_dr_);
+            if (!r.ok()) return r;
+        } else {
+            if (!rt.mtp.use_store(s.b_, err)) return {Status::Error, err};
+            // The last survivor of a group can start inside the verifier's residual buffer. Stage that
+            // segment out of the way before the chain reads it back at row zero.
+            const float* rows = rt.ver.final_R_all();
+            if (s.r0_ != 0) {
+                rows = rt.mtp.keep_rows(rows + (size_t) s.r0_ * rt.g.hc * rt.g.n_embd, s.rows_, err);
+                if (!rows) return {Status::Error, err};
+            }
+            rt.mtp.set_ple_session(&rt.slot_state(s.b_));
+            picks[a] = anchor;
+            const Result r = rt.draft_chain(s.rule_, s.cum_.th(), s.b_, rows, s.rows_, picks,
+                                            s.pos0_, a, s.dr_, s.dp_, s.n_dr_);
+            rt.mtp.set_ple_session(rt.rsp != nullptr ? rt.rsp : &rt.ss);
+            if (!r.ok()) return r;
+        }
+        return finish_draft();
+    }
+    rt.drain_auto_draft();
     int ord[MR];
     for (int i = 0; i < count; ++i) ord[i] = i;
     sort_small(ord, count, [&](int x1, int x2) {
@@ -263,13 +387,14 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         }
         if (nd > 0) {
             if (!rt.dflash2.draft_batch(sb, an, ps, nd, st, err)) return {Status::Error, err};
+            if (count == 1 && rt.solo_hook_) (*rt.solo_hook_)();
             // --exp dflash2_batch_check: each slot drafted again alone; the drafts that differ from the batch's, logged
             static const bool check = basalt::core::exp_flag("dflash2_batch_check", 0) != 0;
             // the drafts stay in the pinned buffer for draft_end to read (the first read waits for the GPU), so the
             // host's per-slot work between the windows runs while the drafter does
             for (int di = 0; di < nd; ++di) {
                 QfnSession& s = *dss[di];
-                if (check) s.n_dr_ = rt.dflash2.take_batch(di, st, s.dr_, s.dp_, MR);
+                if (check) s.n_dr_ = rt.dflash2.take_batch(di, st, s.dr_, s.dp_, (int) std::size(s.dr_));
                 else s.take_i_ = di;
             }
             deferred = !check;
@@ -294,10 +419,13 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
                                       (long long) slots_differ, (long long) slots);
             }
         }
-        const double draft_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-    rt.bt_draft += draft_ms;
-    rt.draft_round_ms_ += draft_ms;
-        if (!deferred && !rt.commit_settle(err)) return {Status::Error, err};   // (deferred: the first draft_end settles it)
+        if (!deferred) {
+            if (nd == 0 && count == 1 && rt.solo_hook_) (*rt.solo_hook_)();
+            return finish_draft();
+        }
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        rt.bt_draft += ms;
+        rt.draft_round_ms_ += ms;
         return {};
     }
     const float* Rw = rt.mtp.keep_rows(rt.ver.final_R_all(), rt.win_rows, err);
@@ -360,16 +488,15 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
         rt.mtp.set_ple_session(rt.rsp != nullptr ? rt.rsp : &rt.ss);
         if (!rt.mtp.idle(err)) return {Status::Error, err};   // (the kept rows are copied)
     }
-    rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-    if (!rt.commit_settle(err)) return {Status::Error, err};
-    return {};
+    if (count == 1 && rt.solo_hook_) (*rt.solo_hook_)();
+    return finish_draft();
 }
 
 // every draft the chain made (a lookup proposal is matched against the first)
 Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) {
     if (solo_now()) return e_.solo_draft_end(ids, conf, max_n, n);
     if (take_i_ >= 0) {   // the block drafter's pass: the first read waits for the GPU, then the last window's commit lands
-        n_dr_ = e_.dflash2.take_batch(take_i_, e_.ver.stream(), dr_, dp_, basalt::kernels::kVerifyMaxT);
+        n_dr_ = e_.dflash2.take_batch(take_i_, e_.ver.stream(), dr_, dp_, (int) std::size(dr_));
         take_i_ = -1;
         std::string err;
         if (!e_.commit_settle(err)) return {Status::Error, err};
@@ -384,7 +511,8 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 int QfnSession::own_window(const float* chance, int n) const {
     if (!e_.solo() && (!e_.live_draft_ || e_.slot_state(b_).gdn_tier2)) return 1;
     const int cap = e_.df_on ? e_.S : e_.S_mtp;
-    if (solo_now() && e_.solo_rule_on_ && !e_.df_on) return basalt::core::DraftRuleAdapt::window(e_.solo_rule_now_, chance, n, cap);
+    const auto& rule = solo_now() ? e_.solo_rule_.current : rule_.current;
+    if (rule.on && e_.mtp_on) return basalt::core::DraftRuleAdapt::window(rule, chance, n, cap);
     int T = 1;
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     while (T < cap && T - 1 < n && cum.keep(chance, T - 1)) ++T;

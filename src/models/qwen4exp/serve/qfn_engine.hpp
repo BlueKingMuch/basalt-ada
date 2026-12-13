@@ -587,14 +587,17 @@ private:
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
-    /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
     bool solo_enter(int b, int64_t pos);
     void solo_leave(std::string& e);
+    void finish_window(std::string& e) {
+        drain_auto_draft();
+        (void) df2_flush(e);
+        if (solo() || turns) solo_leave(e);
+    }
     basalt::core::SessionState* solo_bound_ = nullptr;
     int solo_b_ = -1;
     bool read_others_ = false;   ///< the prompt read now is a slot's while other slots decode: its windows are batch windows
-    bool solo_off_ = false;
     basalt::model::Result solo_kept(int keep);
     basalt::model::Result solo_draft(int32_t anchor, int64_t pos, int n);
     basalt::model::Result solo_draft_block(int32_t anchor, int64_t pos);
@@ -609,26 +612,28 @@ private:
     int64_t solo_pos_ = 0;
     bool solo_gpu_pen_ = false;
     int solo_gpu_pen_slot_ = 0;
-    bool solo_auto_draft_pending_ = false;
+    bool auto_draft_pending_ = false;
     const uint32_t* host_yield_d_ = nullptr;
     bool overlap_window_capable() const {
-        return df_on && ver.is_all_resident() && ver.df_taps_event() != nullptr && !pipe_on && (solo() || !solo_off_);
+        return df_on && ver.is_all_resident() && ver.df_taps_event() != nullptr && !pipe_on;
     }
     void set_host_yield_flag(const uint32_t* dev_flag, const uint32_t* host_flag) {
         (void) host_flag;
         host_yield_d_ = dev_flag;
     }
+    void arm_auto_draft(int slot);
+    basalt::model::Result draft_block(int slot, int32_t anchor, int64_t pos, int32_t* ids, float* prob, int cap, int& n);
     void drain_auto_draft() {
-        if (df_on && solo_auto_draft_pending_) {
+        if (df_on && auto_draft_pending_) {
             dflash2.drain_cond(ver.stream());
-            solo_auto_draft_pending_ = false;
+            auto_draft_pending_ = false;
         }
     }
     basalt::model::Result rollback_speculative_window(int b, int64_t target_pos, int64_t target_ids_len);
     bool slot_rollback_pen_ring_delta(int b, int32_t delta, bool& exact_ok, std::string& e);
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
     float solo_conf_[basalt::core::kMtpChainMax + 16] = {};
-    int solo_n_ = 0, solo_chain_ = 0, solo_kept_ = 1;
+    int solo_n_ = 0, solo_kept_ = 1;
     bool solo_early_ = false;   // the block drafter committed the window's rows from its taps (Dflash2Drafter::commit_after)
     std::string solo_early_err_;
     bool solo_own_ = false;
@@ -636,11 +641,17 @@ private:
     // --exp mtp_rule=1: the cost-aware draft rule (DraftRule) for the solo windows' chains and windows
     bool solo_rule_on_ = false;
     bool solo_skip_on_ = false;   // mtp_skip: a round makes no drafts when the rule expects none to pay
-    bool solo_skipped_ = false;   // the last solo round made none (its rows wait in the drafter's store)
-    basalt::core::DraftRuleAdapt solo_rule_{};
-    basalt::core::DraftRule solo_rule_now_{};   // the rule the last chain ran by
-    std::chrono::steady_clock::time_point solo_w0_{};
-    int64_t solo_dpos_ = -1;   // where the last timed draft started (the window after it starts there)
+    struct MtpRule {
+        basalt::core::DraftRuleAdapt adapt{};
+        basalt::core::DraftRule current{};
+        std::chrono::steady_clock::time_point start{};
+        int64_t next_pos = -1;
+        bool skipped = false;
+    };
+    MtpRule solo_rule_{};
+    void observe_chain(MtpRule& rule, bool own, int rows, int keep, int row0, const int32_t* picks);
+    basalt::model::Result draft_chain(MtpRule& rule, float th, int store, const float* rows, int T,
+                                       const int32_t* picks, int64_t p, int a, int32_t* ids, float* prob, int& n);
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     basalt::core::SessionState& stage_state(size_t k, int b);   ///< slot b's state on stage k of a layer split (0: the main card)

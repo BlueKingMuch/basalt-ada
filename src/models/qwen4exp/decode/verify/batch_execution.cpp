@@ -240,6 +240,9 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
                              PoolMultiFn pool, void* user, int32_t* out, std::string& err) {
     using namespace basalt::kernels;
     const bool fast_accept_req = fast_accept_set_;
+    auto post_accept = std::move(post_accept_hook_);
+    pre_recorded_commit_go_ = false;
+    top_valid_ = false;
     const bool gpu_pen_on = gpu_pen_on_;
     int32_t* const pen_hist = gpu_pen_hist_;
     const GpuPenaltyBatchArgs pen_args = gpu_pen_args_;
@@ -387,6 +390,15 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         if (++res_epoch_ == 0) ++res_epoch_;
         fast_accept_args_.epoch = res_epoch_;
         gpu_accept_window(tok_, m_out_, fast_accept_args_, accept_out_, m_res_d_, cs_);
+        // The commit depends on the window, not the conditional draft queued behind it.
+        if (S == 1 && post_accept) {
+            if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) {
+                err = "verify: batch commit event failed";
+                return false;
+            }
+            if (!post_accept(err)) return false;
+            pre_recorded_commit_go_ = true;
+        }
         (void) cudaStreamQuery(cs_);
         const uint32_t want = res_epoch_;
         volatile uint32_t* const ep = &m_res_h_->done_epoch;
@@ -456,7 +468,9 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
         }
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess || cudaStreamWaitEvent(cm_, ev_commit_go_, 0) != cudaSuccess) {
+    const bool recorded = pre_recorded_commit_go_;
+    pre_recorded_commit_go_ = false;
+    if ((!recorded && cudaEventRecord(ev_commit_go_, cs_) != cudaSuccess) || cudaStreamWaitEvent(cm_, ev_commit_go_, 0) != cudaSuccess) {
         err = std::string("verify: batch commit sync event: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
@@ -501,6 +515,20 @@ bool Verifier::sample_rows(int S, std::string& err, bool sync) {
                         basalt::kernels::sampler_list_len(sp.top_k, (int) n_vocab_) > basalt::kernels::kSamplerNarrowMax);
     }
     if (wide && !exact_head_rows(S, err)) return false;
+    // One segment has a single Philox sequence. The narrow sampler also publishes its candidates for MTP.
+    if (last_nseg_ == 1) {
+        auto sp = slot_sp_[(size_t) last_seg_slot_[0]];
+        const bool sampled = !sp.greedy && sp.temperature > 0.0f;
+        const bool pen = bh_d_ != nullptr && sp.penalty_last_n > 0;
+        if (!sampled && !pen && !sp.logit_bias) return true;
+        sp.counter = (uint64_t) last_pos_b_[0];
+        if (!pen) sp.penalty_last_n = 0;
+        top_valid_ = sampled && !wide;
+        if (top_valid_) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
+        basalt::kernels::sample_tokens(head_logits_, S, (int) n_vocab_, pen ? bh_d_ : nullptr, pen ? bh_len_ : 0, sp, m_out_, cs_);
+        if (sync && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+        return true;
+    }
     // one launch for the sampled rows: each row its own slot's params and position, as its one-row call had
     std::vector<basalt::kernels::SamplerParams> rows((size_t) S);
     bool pen_any = false;

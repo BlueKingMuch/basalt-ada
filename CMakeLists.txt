@@ -1355,8 +1355,16 @@ endif()
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME batch_spec_identity_test
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_spec_identity_test.py
-                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_IDENTITY_ARGS})
+                          $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} ${BASALT_BATCH_SPEC_TEST_ARGS}
+                          ${BASALT_BATCH_IDENTITY_ARGS})
   set_tests_properties(batch_spec_identity_test PROPERTIES TIMEOUT 1500)
+  # A separate set of engine arguments selects streamed KV without segment attention.
+  if(BASALT_BATCH_LEGACY_ARGS)
+    basalt_gpu_test(NAME batch_legacy_identity_test
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/batch_spec_identity_test.py
+                            $<TARGET_FILE:basalt> ${BASALT_BATCH_IDENTITY_MODEL} --check-legacy --slots 2
+                            --tokens 16 ${BASALT_BATCH_LEGACY_ARGS})
+  endif()
 endif()
 
 # where batch invariance ends for a model with experts in RAM: a short request alone, then beside a conversation whose cache

@@ -8,10 +8,13 @@ first in a single-slot engine, then in one of B slots for B in (2, 4, 8) (`--max
   1. Each slot's prompt run alone in slot 0 must match the one-slot reference.
   2. All B slots run concurrently (cold / graph-capture pass) must match the one-slot reference.
   3. All B slots run concurrently a second time in the same engine (warm / graph-replay pass) must match the reference.
+  4. The last slot runs alone after the batch. With --check-logit-hashes every generated row must match.
+  5. With --check-legacy, use a streamed KV format without batch kernels and compare against single-shot CLI.
 """
 from __future__ import annotations
 
 import argparse
+import re
 import subprocess
 import sys
 import tempfile
@@ -107,15 +110,46 @@ def main() -> int:
     ap.add_argument("--slots", default="2,4,8,16,32,64")
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--fixtures", default="")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--check-logit-hashes", action="store_true")
+    mode.add_argument("--check-legacy", action="store_true")
     args, extra = ap.parse_known_args()
     if extra and extra[0] == "--":
         extra = extra[1:]
     if "--spec" not in extra:
         extra = ["--spec", "8", *extra]
 
+    if args.check_logit_hashes:
+        extra += ["--exp", "concur9_logit_hash=1"]
+        if "--reproducible" not in extra:
+            extra.append("--reproducible")
+
     fixtures = Path(args.fixtures) if args.fixtures else default_fixtures(args.model)
     flag = "--max-running"
     slot_counts = [int(x) for x in args.slots.split(",") if x.strip()]
+
+    def run(eng: Engine, jobs: list[tuple[int, str]]) -> dict[int, tuple[list[int], list[str]]]:
+        log = Path(eng.log.name)
+        start = log.stat().st_size
+        tokens = run_slots(eng, jobs, args.tokens)
+        hashes = {b: [] for b, _ in jobs}
+        if args.check_logit_hashes:
+            with log.open("rb") as f:
+                f.seek(start)
+                lines = f.read()
+            # A short prompt can also use verify windows. Only compare the rows that emitted tokens.
+            first = {b: ids.count(",") for b, ids in jobs}
+            for slot, pos, value in re.findall(rb"LH (\d+) (\d+) ([0-9a-f]{16})", lines):
+                b, p = int(slot), int(pos)
+                if p < first[b]:
+                    continue
+                if p != first[b] + len(hashes[b]):
+                    raise RuntimeError(f"non-contiguous LH positions in slot {b} at {p}")
+                hashes[b].append(value.decode())
+            for b, values in hashes.items():
+                if not values or len(values) != len(tokens[b]):
+                    raise RuntimeError(f"slot {b}: {len(values)} hashes for {len(tokens[b])} tokens")
+        return {b: (tokens[b], hashes[b]) for b, _ in jobs}
 
     with tempfile.TemporaryDirectory(prefix="basalt_batch_spec_") as tmp:
         tmp_dir = Path(tmp)
@@ -124,9 +158,18 @@ def main() -> int:
             tmp_dir / "ref.log",
         )
         try:
-            ref = {name: run_slots(ref_eng, [(0, fixture_ids(fixtures, name))], args.tokens)[0] for name in PROMPTS}
+            ref = {name: run(ref_eng, [(0, fixture_ids(fixtures, name))])[0] for name in PROMPTS}
         finally:
             ref_eng.stop()
+
+        if args.check_legacy:
+            cmd = [args.engine, "--model", args.model, "--tokens", fixture_ids(fixtures, PROMPTS[0]),
+                   "--max-new", str(args.tokens), *extra]
+            out = subprocess.check_output(cmd, text=True)
+            line = re.search(r"^output\s*:(.*)$", out, re.MULTILINE)
+            generated = [int(x) for x in line[1].split()] if line else []
+            if not generated or generated != ref[PROMPTS[0]][0]:
+                raise RuntimeError(f"single-shot CLI {generated} differs from streamed slot {ref[PROMPTS[0]][0]}")
 
         failures = 0
         for n in slot_counts:
@@ -136,9 +179,12 @@ def main() -> int:
                 tmp_dir / f"batch_{n}.log",
             )
             try:
-                alone = [run_slots(eng, [(0, ids[j])], args.tokens)[0] for j in range(n)]
-                cold = run_slots(eng, list(enumerate(ids)), args.tokens)
-                warm = run_slots(eng, list(enumerate(ids)), args.tokens)
+                alone = [run(eng, [(0, prompt)])[0] for prompt in ids]
+                cold = run(eng, list(enumerate(ids)))
+                warm = run(eng, list(enumerate(ids)))
+                last = run(eng, [(n - 1, ids[-1])])[n - 1]
+                if args.check_legacy and "batch window and commit graphs" in Path(eng.log.name).read_text():
+                    raise RuntimeError("expected legacy turns, but the engine captured batch graphs")
             finally:
                 eng.stop()
 
@@ -147,16 +193,18 @@ def main() -> int:
                 ok_alone = alone[b] == want
                 ok_cold = cold[b] == want
                 ok_warm = warm[b] == want
-                if not (ok_alone and ok_cold and ok_warm):
+                ok_last = b != n - 1 or last == want
+                if not (ok_alone and ok_cold and ok_warm and ok_last):
                     failures += 1
                     print(
                         f"FAIL {flag} {n} slot {b} ({PROMPTS[b % len(PROMPTS)]}): "
                         f"alone={'ok' if ok_alone else 'DIFF'} "
                         f"cold={'ok' if ok_cold else 'DIFF'} "
-                        f"warm={'ok' if ok_warm else 'DIFF'}"
+                        f"warm={'ok' if ok_warm else 'DIFF'} "
+                        f"last={'ok' if ok_last else 'DIFF'}"
                     )
             if failures == 0:
-                print(f"{flag} {n} ({args.tokens} tok/slot, alone + cold + warm): IDENTICAL")
+                print(f"{flag} {n} ({args.tokens} tok/slot, alone + cold + warm + last): IDENTICAL")
 
     if failures:
         print(f"batch_spec_identity_test: {failures} slot failures")

@@ -180,6 +180,10 @@ int main() {
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
     }
     {   // gdn_gating_proj against bf16_rows_dot + gdn_gates and a double reference, a 2,048-row chunk and a ragged one
+        int device = 0, clusters = 0;
+        if (cudaGetDevice(&device) != cudaSuccess ||
+            cudaDeviceGetAttribute(&clusters, cudaDevAttrClusterLaunch, device) != cudaSuccess) return 1;
+        if (!clusters) std::puts("gdn_gating_proj requires cluster launch, checking the two-stage projection only");
         const int HV = 48, N = 2 * HV;
         std::vector<uint16_t> w((size_t) N * H);
         for (auto& v : w) v = bf(0.02f * nd(rng));
@@ -191,16 +195,20 @@ int main() {
             auto x = randn((size_t) Tc * H);
             for (size_t i = 0; i < x.size(); i += 97) x[i] *= 8.f;   // a few large activations
             float *dx = up(x), *dg = nullptr, *db = nullptr, *dab = nullptr, *dg0 = nullptr, *db0 = nullptr;
-            cudaMalloc(&dg, (size_t) Tc * HV * 4);
-            cudaMalloc(&db, (size_t) Tc * HV * 4);
+            std::vector<float> g, b;
+            if (clusters) {
+                cudaMalloc(&dg, (size_t) Tc * HV * 4);
+                cudaMalloc(&db, (size_t) Tc * HV * 4);
+                basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
+                g = down(dg, (size_t) Tc * HV);
+                b = down(db, (size_t) Tc * HV);
+            }
             cudaMalloc(&dg0, (size_t) Tc * HV * 4);
             cudaMalloc(&db0, (size_t) Tc * HV * 4);
             cudaMalloc(&dab, (size_t) Tc * N * 4);
-            basalt::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
             basalt::kernels::bf16_rows_dot(dx, dw, dab, Tc, N, H, S);
             basalt::kernels::gdn_gates(dab, ddt, dsa, dg0, db0, Tc, S);
-            auto g = down(dg, (size_t) Tc * HV), b = down(db, (size_t) Tc * HV), g0 = down(dg0, (size_t) Tc * HV),
-                 b0 = down(db0, (size_t) Tc * HV);
+            auto g0 = down(dg0, (size_t) Tc * HV), b0 = down(db0, (size_t) Tc * HV);
             std::vector<float> gg, bb, gg0, bb0;
             std::vector<double> wg, wb;
             for (int t = 0; t < Tc; t += (Tc > 100 ? 7 : 1))
@@ -213,16 +221,20 @@ int main() {
                     const double v = a + dt[h];
                     wg.push_back((v > 20 ? v : std::log1p(std::exp(v))) * sa[h]);
                     wb.push_back(1.0 / (1.0 + std::exp(-bs)));
-                    gg.push_back(g[(size_t) t * HV + h]); bb.push_back(b[(size_t) t * HV + h]);
+                    if (clusters) {
+                        gg.push_back(g[(size_t) t * HV + h]); bb.push_back(b[(size_t) t * HV + h]);
+                    }
                     gg0.push_back(g0[(size_t) t * HV + h]); bb0.push_back(b0[(size_t) t * HV + h]);
                 }
-            std::printf("T = %d  new kernel:\n", Tc);
-            report("  gdn_gating_proj g", gg, wg, 3e-4);
-            report("  gdn_gating_proj beta", bb, wb, 3e-5);
+            if (clusters) {
+                std::printf("T = %d  new kernel:\n", Tc);
+                report("  gdn_gating_proj g", gg, wg, 3e-4);
+                report("  gdn_gating_proj beta", bb, wb, 3e-5);
+            }
             std::printf("T = %d  old bf16_rows_dot + gdn_gates:\n", Tc);
             report("  old g", gg0, wg, 3e-4);
             report("  old beta", bb0, wb, 3e-5);
-            if (Tc == 2048) {   // microbench
+            if (clusters && Tc == 2048) {   // microbench
                 cudaEvent_t e0, e1;
                 cudaEventCreate(&e0); cudaEventCreate(&e1);
                 const int R = 200;

@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <cfloat>
 #include <cstdio>
 #include <string>
 #include <cstdlib>
@@ -58,7 +59,24 @@ __global__ void swiglu_kernel(const float* __restrict__ gate, const float* __res
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const double x = (double) gate[i];
-    out[i] = (float) (x / (1.0 + exp(-x))) * up[i];
+    const double d = 1.0 + exp(-x);
+    // The numerator is a float and d >= 1. Beyond this bound even the largest finite float
+    // rounds to signed zero. Otherwise the quotient and reciprocal are normal doubles.
+    double q = x;
+    if (d > 2.0 * FLT_MAX / FLT_TRUE_MIN) {
+        q = x * 0.0;
+    } else if (x != 0.0 && d != 1.0) {
+        // The normal double division sequence, including the final residual correction.
+        // No out-of-line subnormal division is needed for this range.
+        double r;
+        asm("rcp.approx.ftz.f64 %0, %1;" : "=d"(r) : "d"(d));
+        const double e = __fma_rn(-d, r, 1.0);
+        r = __fma_rn(r, __fma_rn(e, e, e), r);
+        r = __fma_rn(r, __fma_rn(-d, r, 1.0), r);
+        q = __dmul_rn(x, r);
+        q = __fma_rn(r, __fma_rn(-d, q, x), q);
+    }
+    out[i] = (float) q * up[i];
 }
 
 __global__ void native_swiglu_kernel(const float* gate, const float* up, float* out, int n) {
@@ -116,17 +134,19 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
 }
 void gate_up_multi(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1, float* gate, float* up,
                    int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr, void* join = nullptr) {
+    // Keep the I8 row reduction order across batch widths. The generic paired projection
+    // accumulates its partial sums differently and can change a token at a width boundary.
+    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {
+        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
+        return;
+    }
     const bool pair_tc = n_tok >= 8 && dense_tc_pair_supported(nw.gate_type, nw.up_type, (int) n_embd) &&
                          ((uintptr_t) nw.gate_data & 15) == 0 && ((uintptr_t) nw.up_data & 15) == 0 &&
                          ((uintptr_t) x_q8_1 & 3) == 0;
     if (pair_tc) {
         dense_tc_pair(nw.gate_type, nw.gate_data, gate, (int) n_ff, nw.up_type, nw.up_data, up, (int) n_ff,
                       x_q8_1, (int) n_embd, n_tok, stream);
-        return;
-    }
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {   // gate and up in one launch
-        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
         return;
     }
     native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);

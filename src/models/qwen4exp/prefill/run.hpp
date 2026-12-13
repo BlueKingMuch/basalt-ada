@@ -1,7 +1,6 @@
 #pragma once
 
 #include "state.hpp"
-#include "timing.hpp"
 #include "layout.hpp"
 #include "stream_copy.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -144,6 +143,12 @@ struct Prefill::Run::Chunk {
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
+    cudaError_t copy(void* dst, const void* src, size_t bytes, cudaMemcpyKind kind) {
+        if (timing) timing->work.emplace_back(m.cs, bytes, -1, true);
+        const auto status = cudaMemcpyAsync(dst, src, bytes, kind, m.cs);
+        if (timing) timing->work.back().end.record(m.cs);
+        return status;
+    }
     void wait_copy(cudaStream_t stream, size_t slot) {
         if (timing) timing->copies.need(stream, slot);
         cudaStreamWaitEvent(stream, m.copied[slot], 0);

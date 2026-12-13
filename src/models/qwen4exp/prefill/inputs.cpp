@@ -21,8 +21,7 @@ bool Prefill::Run::Chunk::inputs() {
     // inputs) would be ahead of it there - the layer would wait for a whole layer of experts before its first kernel
     // ---- the QSA step records of every position in the chunk
     for (int64_t t = 0; t < T; ++t) basalt::kernels::qsa_step_fill(m.steps_host.data() + t * basalt::kernels::kStepCount, p0 + t, s);
-    cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4,
-                    cudaMemcpyHostToDevice, m.cs);
+    copy(m.steps_dev, m.steps_host.data(), (size_t) T * basalt::kernels::kStepCount * 4, cudaMemcpyHostToDevice);
     // a chunk whose PLE gather is done (read ahead during the previous chunk) lands its rows here too, ahead of the expert
     // stream's copies: queued after them on the one H2D engine, the rows' upload would wait for all the experts they
     // started (the first chunk's gather is still running: its rows land before layer 1)
@@ -55,8 +54,7 @@ bool Prefill::Run::Chunk::inputs() {
         else m.tok_host[(size_t) t] = (int32_t) tok;
     }
     if (batched) {
-        if (cudaMemcpyAsync(m.tok_dev, m.tok_host.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice,
-                            m.cs) != cudaSuccess) {
+        if (copy(m.tok_dev, m.tok_host.data(), (size_t) T * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "prefill: the token id upload failed";
             return false;
         }
@@ -76,7 +74,7 @@ bool Prefill::Run::Chunk::inputs() {
     for (int64_t t = 0; first_stage && !batched && t < T; ++t) {
         const float* row = owner.embd_rows ? owner.embd_rows[p0 + t] : nullptr;
         if (row) {
-            if (cudaMemcpyAsync(m.emb + t * N, row, (size_t) N * 4, cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+            if (copy(m.emb + t * N, row, (size_t) N * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
                 err = "prefill: the image embedding upload failed";
                 return false;
             }

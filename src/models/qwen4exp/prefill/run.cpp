@@ -100,7 +100,7 @@ bool Prefill::Run::Chunk::execute() {
     if (!start_stream()) return false;
     m.ahead_layer[0] = m.ahead_layer[1] = m.guess_layer = -1;
     for (int64_t l = LB; l < LE; ++l) {
-        if (!m.kv_lookahead_step(l, threaded_issue, err)) return false;
+        if (!m.kv_lookahead_step(l, threaded_issue, err, timing)) return false;
         if (!layer(l)) return false;
     }
     if (timing) timing->last.record(m.cs);

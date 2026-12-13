@@ -42,6 +42,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
     if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on
         if (!ple_land()) return false;
         if (ple_wait != nullptr) {   // their upload ran beside the layers before
+            if (timing && timing->ple) timing->ple->demand.record(m.cs);
             if (cudaStreamWaitEvent(m.cs, ple_wait) != cudaSuccess) {
                 err = "prefill: the PLE rows' upload wait failed";
                 return false;

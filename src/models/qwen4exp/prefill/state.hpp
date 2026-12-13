@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.hpp"
+#include "timing.hpp"
 #include "staging.hpp"
 #include "peer.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -188,8 +189,9 @@ struct Prefill::Impl {
     bool build_kv_lookahead(int64_t lb, int64_t le, int64_t qsa_base, int64_t p0, int64_t T_chunk,
                             const basalt::kernels::QsaShapes& s, bool stream_all,
                             const std::vector<size_t>& seq_start, std::string& err);
-    bool issue_kv_piece(const KvPiece& p, bool from_issuer, const std::atomic<bool>* stop, std::string* err);
-    bool kv_lookahead_step(int64_t l, bool threaded_issue, std::string& err);
+    bool issue_kv_piece(const KvPiece& p, bool from_issuer, const std::atomic<bool>* stop, std::string* err,
+                        detail::ChunkTiming* timing);
+    bool kv_lookahead_step(int64_t l, bool threaded_issue, std::string& err, detail::ChunkTiming* timing);
     ~Impl() {
         if (!kv_stage_filled[0] && !kv_stage_filled[1] && !kv_stage_used[0] && !kv_stage_used[1]) return;
         const core::OnDevice od(device);

@@ -60,13 +60,18 @@ bool Prefill::Run::Chunk::ple_land(bool side) {
     // (a pinned buffer only: a pageable copy stages through the host)
     side = side && m.ple_go != nullptr && m.ple_pageable[ple_buf].empty();
     cudaStream_t const up = side ? m.copy : m.cs;
-    if ((side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) ||
-        cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, up) !=
-            cudaSuccess ||
+    if (side && (cudaEventRecord(m.ple_go, m.cs) != cudaSuccess || cudaStreamWaitEvent(m.copy, m.ple_go) != cudaSuccess)) {
+        err = "prefill: the PLE upload did not start";
+        return false;
+    }
+    const size_t bytes = (size_t) T * N * 4;
+    if (timing) timing->ple = &timing->work.emplace_back(up, bytes, -1, !side);
+    if (cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], bytes, cudaMemcpyHostToDevice, up) != cudaSuccess ||
         cudaEventRecord(m.ple_copied[ple_buf], up) != cudaSuccess) {
         err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (timing) timing->ple->end.record(up);
     if (c0 + T < n) {
         // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
         if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {

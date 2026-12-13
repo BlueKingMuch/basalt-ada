@@ -84,7 +84,8 @@ struct ChunkTiming {
     Clock::time_point begin = Clock::now(), finish;
     core::plan::Observation sample;
     Mark first, last;
-    CopyQueue copies;
+    CopyQueue copies, kv;
+    Service* ple = nullptr;
     std::deque<Service> work;
     struct Cpu { Mark join, resume; double ms = 0; };
     std::deque<Cpu> cpu;
@@ -99,6 +100,7 @@ struct ChunkTiming {
         for (const auto& c : cpu) sample.cpu(c.ms, c.join.until(c.resume));
         for (const auto& s : work) s.collect(sample);
         copies.collect(sample);
+        kv.collect(sample);
     }
 };
 

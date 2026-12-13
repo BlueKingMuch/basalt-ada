@@ -161,7 +161,8 @@ bool Prefill::Impl::build_kv_lookahead(int64_t lb, int64_t le, int64_t qsa_base,
     return true;
 }
 
-bool Prefill::Impl::issue_kv_piece(const KvPiece& p, bool from_issuer, const std::atomic<bool>* stop, std::string* err) {
+bool Prefill::Impl::issue_kv_piece(const KvPiece& p, bool from_issuer, const std::atomic<bool>* stop, std::string* err,
+                                   ChunkTiming* timing) {
     if (p.first) {
         if (from_issuer) {
             if (p.ord >= 2) {
@@ -186,10 +187,12 @@ bool Prefill::Impl::issue_kv_piece(const KvPiece& p, bool from_issuer, const std
             }
         }
     }
+    if (timing) timing->kv.start(copy, p.bytes, -1);
     if (cudaMemcpyAsync(p.dst, p.src, p.bytes, cudaMemcpyDefault, copy) != cudaSuccess) {
         if (err) *err = std::string("prefill: KV lookahead copy failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (timing) timing->kv.publish(copy, (size_t) p.ord);
     if (p.last) {
         if (cudaEventRecord(kv_stage_filled[p.buf], copy) != cudaSuccess) {
             if (err) *err = std::string("prefill: KV lookahead event record failed: ") + cudaGetErrorString(cudaGetLastError());
@@ -201,11 +204,11 @@ bool Prefill::Impl::issue_kv_piece(const KvPiece& p, bool from_issuer, const std
     return true;
 }
 
-bool Prefill::Impl::kv_lookahead_step(int64_t l, bool threaded_issue, std::string& err) {
+bool Prefill::Impl::kv_lookahead_step(int64_t l, bool threaded_issue, std::string& err, ChunkTiming* timing) {
     if (!kv_la.active || threaded_issue) return true;
     bool issued_any = false;
     while (kv_la.cursor < kv_la.pieces.size() && kv_la.pieces[kv_la.cursor].issue_layer <= l) {
-        if (!issue_kv_piece(kv_la.pieces[kv_la.cursor++], false, nullptr, &err)) return false;
+        if (!issue_kv_piece(kv_la.pieces[kv_la.cursor++], false, nullptr, &err, timing)) return false;
         issued_any = true;
     }
     if (issued_any) (void) cudaStreamQuery(copy);
@@ -293,6 +296,7 @@ bool Prefill::Run::Chunk::start_stream() {
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
     if (!m.build_kv_lookahead(LB, LE, qsa_index, p0, T, s, stream_all, seq_start, err)) return false;
+    if (timing) timing->kv.through.resize(m.kv_la.layer_ord.size());
     if (threaded_issue) {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);
@@ -302,7 +306,7 @@ bool Prefill::Run::Chunk::start_stream() {
                 bool issued_any = false;
                 while (m.kv_la.cursor < m.kv_la.pieces.size() &&
                        m.kv_la.pieces[m.kv_la.cursor].issue_idx <= target_idx) {
-                    if (!m.issue_kv_piece(m.kv_la.pieces[m.kv_la.cursor++], true, &a_stop, nullptr)) return false;
+                    if (!m.issue_kv_piece(m.kv_la.pieces[m.kv_la.cursor++], true, &a_stop, nullptr, timing)) return false;
                     issued_any = true;
                 }
                 if (issued_any) (void) cudaStreamQuery(m.copy);

@@ -46,7 +46,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     const int64_t K = HV * g.ssm_state_size;
     if (stage_s) {
-        cudaMemcpyAsync(m.gdn_stage, host_state, s_bytes, cudaMemcpyHostToDevice, m.cs);
+        copy(m.gdn_stage, host_state, s_bytes, cudaMemcpyHostToDevice);
         state = m.gdn_stage;
     }
     if (!g.native_dense) {
@@ -55,7 +55,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, nullptr, nullptr, (int) HV, (int8_t*) plane,
                             i8::plane_scales(plane, T, K), ss.gdn_bf16);
-        if (stage_s) cudaMemcpyAsync(host_state, m.gdn_stage, s_bytes, cudaMemcpyDeviceToHost, m.cs);
+        if (stage_s) copy(host_state, m.gdn_stage, s_bytes, cudaMemcpyDeviceToHost);
         prof.mark(m.cs, kProfGdnOut);
         if (!dense_proj(m.gemm, false, v, nullptr, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16))
             return false;
@@ -64,7 +64,7 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         gdn_recurrence_bf16(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z, (const float*) wnm->data, EPS,
                             m.gdn_work, m.y, T, m.cs, act, nullptr, nullptr, m.yn, nullptr, (int) HV, nullptr, nullptr,
                             ss.gdn_bf16);
-        if (stage_s) cudaMemcpyAsync(host_state, m.gdn_stage, s_bytes, cudaMemcpyDeviceToHost, m.cs);
+        if (stage_s) copy(host_state, m.gdn_stage, s_bytes, cudaMemcpyDeviceToHost);
         prof.mark(m.cs, kProfGdnOut);
         if (!dense_proj(m.gemm, true, v, m.yn, T, {{"ssm_out.weight", wo, m.bo}}, err, i8::Epilogue::StoreBF16,
                         /*act_bf16=*/true))

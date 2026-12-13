@@ -102,16 +102,26 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                     std::this_thread::yield();
                 }
             }
+            if (timing) timing->kv.need(m.cs, (size_t) m.kv_la.layer_ord[(size_t) local_q]);
             if (cudaStreamWaitEvent(m.cs, m.kv_stage_filled[stage_buf], 0) != cudaSuccess) {
                 err = std::string("prefill: KV lookahead wait failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
         } else if (p0 > 0) {
-            basalt::kernels::kv_stage_from_host(pools_of(cur_stage, m.ident_table), st.host,
-                                                core::qsa_kv_format(st),
-                                                (p0 + s.page_size - 1) / s.page_size, s, m.cs,
+            const auto blocks = (p0 + s.page_size - 1) / s.page_size;
+            const auto fmt = core::qsa_kv_format(st);
+            if (timing) timing->work.emplace_back(m.cs, blocks * basalt::kernels::kv_block_bytes(s, fmt), -1, true);
+            basalt::kernels::kv_stage_from_host(pools_of(cur_stage, m.ident_table), st.host, fmt, blocks, s, m.cs,
                                                 st.host_arena != nullptr ? st.host_arena->chunk_pages() : 0);
+            if (timing) timing->work.back().end.record(m.cs);
         }
+    }
+    // The append kernels write the host mirror directly. This measures
+    // service including packing rather than a separate DMA operation.
+    const bool mirror = timing && st.host.present() && !st.kv_hybrid;
+    if (mirror) {
+        const auto page = basalt::kernels::kv_block_bytes(s, core::qsa_kv_format(st));
+        timing->work.emplace_back(m.cs, T * (page / s.page_size), -1, true);
     }
     const basalt::kernels::KvHostPools* host_w = &st.host;
     if (m.qsa_bf16) {   // INT8 / FP16 KV, or fused norm + RoPE + FWHT + K8V5 append
@@ -151,6 +161,7 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                       host_w, staged ? &cur_stage : nullptr);
     }
+    if (mirror) timing->work.back().end.record(m.cs);
     // q from q_full's q halves, normed and rotated (and FWHT-rotated when K8V5 BF16)
     if (m.qsa_bf16) {
         if (st.kv_k8v5) {

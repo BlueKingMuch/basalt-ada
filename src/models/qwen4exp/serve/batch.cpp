@@ -63,7 +63,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                               (double) (n1.hits - bt_ds.hits) / (w * L), (double) (n1.pcie - bt_ds.pcie) / (w * L), (double) (n1.peer - bt_ds.peer) / (w * L), link_gbps_);
             bt_ds = n1;
         }
-        if (peer.valid()) basalt::log::info("basalt batch", "%s", peer_planner_note().c_str());
+        if (batch_adapt) basalt::log::info("basalt batch", "%s", migration_note().c_str());
         const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",
@@ -107,7 +107,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     room_take();
     apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
-    if (batch_adapt) {
+    if (batch_adapt && (xq_stage || !every_expert_vram())) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;
@@ -127,13 +127,13 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                         ba_job = true;
                     }
                 acted = true;
-            } else if (ba_win % o.adapt_every == 0) {
+            } else if (ba_win % o.adapt_every == 0 && learned_windows_ > planned_windows_) {
                 const int64_t np0 = xq_noplace;
                 ok = xq_round();
                 ba_swaps += (int64_t) xq.size();
                 ba_noplace += xq_noplace - np0;
                 ++ba_rounds;
-                acted = true;
+                acted = !xq.empty();
             }
         }
         std::string perr;
@@ -305,8 +305,9 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         last_ms_run_ = d.ms_run;
         last_ms_wait_ = ver.ms_wait;
         if (decode_usage_.size() != d.usage.size()) decode_usage_.assign(d.usage.size(), 0.0f);
-        prior_usage_ = d.usage;
     }
+    const bool learn = batch_adapt && !verify_read_ && !every_expert_vram();
+    if (learn || d.live_pcie_fraction >= 0.0) prior_usage_ = d.usage;
     window_.begin(verify_read_ ? basalt::core::plan::Phase::Prefill : basalt::core::plan::Phase::Decode, n, R);
     const Clock::time_point w0 = Clock::now();
     const uint64_t captures0 = ver.batch_captures();
@@ -338,6 +339,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     const double staged = window_.host.exposed.ms;
     ver.batch_work(window_);
     window_.gpu_core_ms = std::max(0.0, window_.gpu_core_ms - staged);
+    if (learn && (!captured || o.reproducible)) observe_migration(staged);
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;

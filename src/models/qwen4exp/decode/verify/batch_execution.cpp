@@ -51,11 +51,15 @@ void Verifier::batch_work(plan::Observation& out) const {
         const auto tail = [&](double service) { return std::clamp(service - cover, 0.0, wait); };
         const double cpu = std::max(0.0, pool.work - pool.peer_wait);
         double blocked = tail(pool.work);
+        plan::ProducerJoin join;
         uint64_t input = x + last_t_ * ss_->k * sizeof(int32_t);
         uint64_t output = pool.host_rows * row;
         if (batch_used_dm_) {
             const auto& ring = dm_->h_ring[i];
-            if (ring.n_cpu) out.cpu(cpu, tail(cpu));
+            if (ring.n_cpu) {
+                out.cpu(cpu, tail(cpu));
+                join.add(-1, tail(cpu));
+            }
             else blocked = 0;
             uint64_t peers = 0;
             size_t index = 0;
@@ -72,6 +76,7 @@ void Verifier::batch_work(plan::Observation& out) const {
                 // rows. Service includes their projection and the final fence.
                 const double service = span(p[0], p[4]);
                 link.record(r.n_peer * row, span(p[1], p[4]), tail(service) - tail(read));
+                join.add(dev, tail(service));
                 blocked = std::max(blocked, tail(service));
             };
             if (dm_->pdev >= 0) account(dm_->pdev, ring);
@@ -80,12 +85,18 @@ void Verifier::batch_work(plan::Observation& out) const {
             input = header * (1 + dm_->xp.size()) + (ring.n_cpu ? x : 0) + (peers || warm ? xq : 0);
             output = (ring.n_cpu + peers) * row;
         } else {
-            if (pool.host_rows) out.cpu(cpu, tail(cpu));
+            if (pool.host_rows) {
+                out.cpu(cpu, tail(cpu));
+                join.add(-1, tail(cpu));
+            }
+            if (peer_ && pool.peer_bytes) join.add(peer_->device(), tail(pool.peer_ms));
             if (peer_) out.peer(peer_->device()).record(pool.peer_bytes, pool.peer_ms,
                                                         std::min(pool.peer_wait, blocked));
         }
         // CPU and peer service run concurrently. Charge only the last
         // producer at the join. The fused mapped reads are kernel work.
+        if (join.last < 0) out.host.marginal_ms += join.marginal_ms();
+        else out.peer(join.last).marginal_ms += join.marginal_ms();
         stalls += blocked;
         out.host.record(input, send, send);
         // Remove the producer tail before attributing the mapped read.

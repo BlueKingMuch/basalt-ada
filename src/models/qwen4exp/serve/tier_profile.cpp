@@ -272,7 +272,6 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     std::fill(heat.begin(), heat.end(), 0.0);
     rounds = 0;
     ba_win = 0;
-    xq_saturated = false;
     prof_rank = rank_new;
     // (the shared engine's conversations stay as they are: their cells and running state do not depend on where the experts
     // sit; only the policy and routing counts above start again, and the cells every session backed past READY stay backed)
@@ -282,6 +281,7 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     o.adapt_decay = decay;
     o.adapt_decay_set = true;
     fast_decay = decay;
+    reset_migration();
     std::printf("PROBE end adapt every=%d swaps=%d decay=%.3f moved=%lld peer_moved=%lld kept=%lld ms=%.0f\n",
                 every, swaps_n, (double) decay, (long long) moved, (long long) peer_moved, (long long) kept,
                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());

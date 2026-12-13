@@ -31,6 +31,7 @@
 #include "basalt/platform/system.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/plan/migration.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -115,7 +116,6 @@ using engine_local::SplitDrive;
 using engine_local::biggest_chunk;
 using engine_local::drive_pool_multi;
 using engine_local::drive_pool_split;
-using engine_local::kSatBoost;
 using engine_local::peer_hot_share_order;
 
 // ---- --serve's conversation cache.  A chat or an agent sends the whole conversation again with every request, and
@@ -132,10 +132,6 @@ using engine_local::peer_hot_share_order;
 // just the checkpoints that are prefixes of the tokens the session holds now.
 using ConvStateSizes = basalt::core::ConversationStateSizes;
 
-// A round that found at least kSatRatio times --adapt-swaps misses to swap (the pipeline is saturated) lets the next
-// round swap kSatBoost times --adapt-swaps into the main card; the free RAM places are sized for it.  Fewer misses than
-// that are not worth the extra copies.
-inline constexpr int kSatRatio = 2;
 /// Pipelined windows: the least chance (the cumulative draft rule's product up to the guess) a window's successor is
 /// launched on, and how far below the window threshold the chain runs on past its window so there are drafts for it.
 inline constexpr float kPairTheta = 0.50f;
@@ -146,9 +142,6 @@ ConvStateSizes conv_state_sizes(const basalt::core::ModelGeometry& g, const basa
 bool checkpoint_save(ConvCheckpoint& c, const basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss, const basalt::core::ModelGeometry& g);
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
-void seed_usage_from_prompt(std::vector<float>& usage, const std::vector<uint32_t>& hist, int64_t tokens,
-                            const std::vector<int32_t>& host_res, int64_t n_expert, const basalt::core::PeerExperts& peer);
-
 
 class QfnSession;
 class QfnEngine;
@@ -317,31 +310,15 @@ private:
     cudaEvent_t adapt_ev{};
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
-    // the VRAM tier follows the conversation
-    // the peer's experts are candidates too, so the ones a workload routes most move to
-    // CUDA0 (from their RAM copy, as any other swap) and its coldest go to the CPU
-    // routings a peer expert needs above CUDA0's victim before it moves
-    static constexpr float promote_margin = 10.0f;
-    // the count at which a CPU-tier expert routed about once lately takes a slot the round leaves unused
-    static constexpr float once_bar = 1.0f;
-    // at most this many of them a round: more copies cost the CPU tier host memory bandwidth on routing that rarely
-    // comes back (JSON output)
-    static constexpr size_t kOnceSwaps = 16;
-    // the round's swaps, best first: the most-routed missing experts against the least-routed resident ones, per
-    // layer, or over all layers (`across`: the incoming expert takes a slot of the outgoing one's layer `lout`)
-    struct Swap { float gain; int32_t layer, in, out, lout; };
-    // a layer whose peer experts take more than this share of its 10 routed entries per token promotes them without
-    // the margin (a layer's peer share, not the step's, sets how late the peer is)
-    static constexpr float promote_load = 0.0f;
+    cudaEvent_t refill_start{};
     std::vector<int32_t> prof_rank{};
     bool adapt_fast{};
     float fast_decay{};
-    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, promo, p2p; };
+    struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, p2p; int source; };
     bool peer_excl{};
     bool xq_across{};
     std::vector<XSwap> xq{};
     int xq_stage{};
-    bool xq_saturated{};
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
     int64_t xq_noplace{};
@@ -487,28 +464,17 @@ private:
     basalt::core::Verifier& stage_verb(int st);
     bool fixed_experts(basalt::core::VerifyHits& h, int dev);
     void res_upload();
-    bool adapt_peers(const std::vector<int32_t>& r0, double decay, std::string& perr);
-    // The peer tiers' swap planner (adapt_peers, without a set --peer-adapt-swaps): per tier the rate its own copies
-    // reached on its link (bytes per ms; the start's probe until a round's copies landed), the last round's clock and
-    // window count, the counters a cycle's peer rows and the pool's time per expert are measured from, the requests'
-    // remaining tokens (plan_decode_round), and the batch windows' ms per row with and without peer copies in flight
-    // (per slot count) with the copies' share of the flagged windows' time.
-    std::vector<double> peer_link_ms_;
-    Clock::time_point peer_round_t_{};
-    int64_t peer_round_win_ = 0, peer_entries_seen_ = 0, peer_misses_seen_ = 0;
-    double peer_run_seen_ = 0.0, peer_cpu_expert_ms_ = 0.0, peer_horizon_ = 0.0;
-    std::vector<MeanVar> peer_with_, peer_without_;
-    // the planner's own routing counts (peer_count_decay) and the shared counts at the last round, with their decay
-    std::vector<float> peer_counts_, peer_usage_prev_;
-    double peer_decay_prev_ = 0.0, peer_count_decay_ = 0.0;
-    double peer_flag_ms_ = 0.0, peer_copied_ms_ = 0.0, peer_duty_ = 0.0;
-    int64_t peer_rounds_ = 0, peer_paid_rounds_ = 0;
-    PeerSwapInputs peer_last_{};
-    int peer_last_budget_ = 0, peer_last_swaps_ = 0;
-    std::string peer_planner_note() const;
+    using Migration = basalt::core::plan::Migration;
+    Migration migration_;
+    Migration::Window prices_;
+    std::vector<basalt::core::PeerExperts*> migration_peers_;
+    std::vector<double> memory_rates_;
+    double migration_remaining_ = 0, refill_charge_ms_ = 0;
+    int64_t learned_windows_ = 0, planned_windows_ = 0;
+    void reset_migration();
+    void observe_migration(double staged_ms);
+    std::string migration_note() const;
     void apply_pending(bool wait);
-    void rank_swaps(std::vector<Swap>& swaps, bool across);
-    void rank_once(std::vector<Swap>& swaps, size_t room);
     bool xq_round();
     bool xq_advance();
     bool xq_drain();

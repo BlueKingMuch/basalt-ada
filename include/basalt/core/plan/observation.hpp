@@ -21,6 +21,7 @@ struct Traffic {
 
 struct Link {
     Traffic covered, exposed;
+    double marginal_ms = 0;   // time saved at the join if this producer finished earlier
 
     void record(uint64_t bytes, double ms, double exposed_ms) {
         if (!bytes) return;
@@ -33,10 +34,27 @@ struct Link {
     void merge(const Link& other) {
         covered.add(other.covered.bytes, other.covered.ms);
         exposed.add(other.exposed.bytes, other.exposed.ms);
+        marginal_ms += other.marginal_ms;
     }
 };
 
 enum class Phase { Decode, Prefill };
+
+// Producers run concurrently. Only the gap between last and penultimate
+// completion can be saved by speeding up one producer, including ties.
+struct ProducerJoin {
+    int last = -1;
+    double first_ms = 0, second_ms = 0;
+
+    void add(int device, double tail_ms) {
+        if (tail_ms > first_ms) {
+            second_ms = first_ms;
+            first_ms = tail_ms;
+            last = device;
+        } else second_ms = std::max(second_ms, tail_ms);
+    }
+    double marginal_ms() const { return first_ms - second_ms; }
+};
 
 struct Observation {
     Phase phase = Phase::Decode;

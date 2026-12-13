@@ -142,6 +142,7 @@ QfnEngine::~QfnEngine() {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        if (refill_start != nullptr) { cudaEventDestroy(refill_start); refill_start = nullptr; }
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
         if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }

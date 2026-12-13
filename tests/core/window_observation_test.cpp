@@ -8,6 +8,16 @@ static int failures;
 #define CHECK(test) do { if (!(test)) { std::printf("check failed on line %d\n", __LINE__); ++failures; } } while (0)
 
 int main() {
+    ProducerJoin join;
+    join.add(-1, 5);
+    join.add(0, 3);
+    join.add(1, 4);
+    CHECK(join.last == -1 && join.marginal_ms() == 1);
+    join.add(2, 6);
+    CHECK(join.last == 2 && join.marginal_ms() == 1);
+    join.add(3, 6);
+    CHECK(join.marginal_ms() == 0);
+
     Observation w;
     w.begin(Phase::Decode, 1, 8);
     w.wall_ms = 10;

@@ -80,8 +80,6 @@ Verifier::~Verifier() {
     if (h_commitb_) cudaFreeHost(h_commitb_);
     if (h_segb_) cudaFreeHost(h_segb_);
     if (h_times_) cudaFreeHost(h_times_);
-    if (batch_start_) cudaEventDestroy(batch_start_);
-    if (batch_end_) cudaEventDestroy(batch_end_);
     if (h_segf_) cudaFreeHost(h_segf_);
     if (h_qseg_) cudaFreeHost(h_qseg_);
     if (h_gring_) cudaFreeHost(h_gring_);

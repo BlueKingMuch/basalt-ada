@@ -748,12 +748,14 @@ private:
     std::vector<PoolTimes> pool_times_;
     LayerTimes* h_times_ = nullptr;
     LayerTimes* m_times_ = nullptr;
-    // DmPeerArgs reserves eight stamps for each expert and mixer ring.
-    unsigned long long* peer_times(size_t index) const {
-        return h_times_ ? reinterpret_cast<unsigned long long*>(h_times_ + (le_ - lb_)) +
-                              index * (le_ - lb_) * 2 * 8 : nullptr;
+    // Mapped layout after the per-layer records: two graph timestamps,
+    // then each peer's expert and mixer stamps (eight words per ring).
+    unsigned long long* graph_times(LayerTimes* times) const {
+        return reinterpret_cast<unsigned long long*>(times + (le_ - lb_));
     }
-    cudaEvent_t batch_start_ = nullptr, batch_end_ = nullptr;
+    unsigned long long* peer_times(size_t index) const {
+        return h_times_ ? graph_times(h_times_) + 2 + index * (le_ - lb_) * 2 * 8 : nullptr;
+    }
     bool batch_used_dm_ = false, batch_used_pool_ = false;
     double link_gbps_ = 18.0;
     bool time_device_stage_ = false;

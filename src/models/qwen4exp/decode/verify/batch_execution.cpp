@@ -34,13 +34,12 @@ using namespace verify_detail;
 // duration at the ring publication, subtract local work up to the join
 // and bound the exposed remainder by the actual wait/consume interval.
 void Verifier::batch_work(plan::Observation& out) const {
-    const OnDevice on(device_);
-    float gpu = 0;
-    (void) cudaEventElapsedTime(&gpu, batch_start_, batch_end_);
+    const auto span = [](auto a, auto b) { return b > a ? (b - a) * 1e-6 : 0.0; };
+    const auto* graph = graph_times(h_times_);
+    const double gpu = span(graph[0], graph[1]);
     if (next_) next_->batch_work(out);
     if (!batch_used_pool_) { out.gpu(gpu, 0); return; }
     double stalls = 0;
-    const auto span = [](auto a, auto b) { return b > a ? (b - a) * 1e-6 : 0.0; };
     const auto row = (uint64_t) g_->n_embd * sizeof(float);
     const auto x = (uint64_t) last_t_ * row;
     const auto xq = batch_used_dm_ ? (uint64_t) last_t_ * dm_->xq_stride / dm_rows_ : 0;
@@ -356,9 +355,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     batch_used_dm_ = dm;
     batch_used_pool_ = !ar_on();
     if (batch_used_pool_) std::fill(pool_times_.begin(), pool_times_.end(), PoolTimes{});
-    (void) cudaEventRecord(batch_start_, cs_);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
-    (void) cudaEventRecord(batch_end_, cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);

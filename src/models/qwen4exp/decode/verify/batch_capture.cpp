@@ -39,7 +39,11 @@ bool Verifier::capture_batch(int R, std::string& err) {
     batch_rec_ = true;
     pdl_rec_ = pdl_try;
     std::string rerr;
+    // Keep the host free to serve the first expert doorbell straight
+    // after launch. Both stamps are visible when the picks are ready.
+    kernels::gpu_stamp(graph_times(m_times_), 0, cs_);
     const bool ok = record_window(R, cs_, rerr);
+    if (ok) kernels::gpu_stamp(graph_times(m_times_), 1, cs_);
     batch_rec_ = false;
     pdl_rec_ = false;
     cudaGraph_t graph = nullptr;

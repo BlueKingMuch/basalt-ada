@@ -33,8 +33,9 @@ namespace {
 
 // y = x * rsqrt(mean(x^2) + eps) * w, in place, one block per row, and y's q8_1 blocks (n is a multiple of 32: a warp
 // holds whole blocks).
-__global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* w, int n, float eps,
+__global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const float* w, float eps,
                                                             kernels::Q81Fm* xq) {
+    constexpr int n = kAttnQRank;
     float* row = x + (size_t) blockIdx.x * n;
     float ss = 0.f;
     for (int i = threadIdx.x; i < n; i += 256) ss = fmaf(row[i], row[i], ss);
@@ -46,8 +47,11 @@ __global__ void __launch_bounds__(256) rms_norm_rows_kernel(float* x, const floa
     float tot = 0.f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) tot += part[i];
-    const float scale = rsqrtf(tot / (float) n + eps);
-    for (int i = threadIdx.x; i < n; i += 256) {
+    const float scale = rsqrtf(kernels::q8_1_fdiv_rn(tot, (float) n) + eps);
+    // A whole number of CTA tiles, so all lanes reach every quantizer shuffle.
+    static_assert(n % 256 == 0);
+    for (int base = 0; base < n; base += 256) {
+        const int i = base + threadIdx.x;
         const float y = row[i] * scale * w[i];
         row[i] = y;
         kernels::q8_1_store_fm(y, xq, ((size_t) blockIdx.x * n + i) / 32, threadIdx.x & 31);
@@ -61,7 +65,7 @@ size_t q_path_scratch_bytes(int n_tokens) { return kernels::native_q8_1_bytes(kA
 void q_latent(const void* x_q8_1, const QPathWeights& w, int n_tokens, float* qr, void* qr_q8_1, void* stream) {
     if (n_tokens < 1 || n_tokens > kAttnMaxRows) throw std::invalid_argument("q_latent: n_tokens");
     kernels::native_mmvq(w.wq_a_type, w.wq_a, x_q8_1, qr, kAttnEmbd, kAttnQRank, n_tokens, stream);
-    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, kAttnQRank, w.rms_eps,
+    rms_norm_rows_kernel<<<n_tokens, 256, 0, (cudaStream_t) stream>>>(qr, w.q_norm, w.rms_eps,
                                                                        static_cast<kernels::Q81Fm*>(qr_q8_1));
 }
 

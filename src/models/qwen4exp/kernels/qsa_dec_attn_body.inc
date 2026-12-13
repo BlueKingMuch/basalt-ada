@@ -518,7 +518,7 @@ __device__ __forceinline__ void attn_merge_dev(const AttnArgs& a, int h, int qi,
         acc = fmaf(pa[(size_t) c * cs], w, acc);
     }
     const int n_head = a.n_kv_heads * G;
-    float o = L > 0.0f ? acc / L : 0.0f;
+    float o = L > 0.0f ? q8_1_fdiv_rn(acc, L) : 0.0f;
     if (a.rot_out) o = fwht256_cta(o, d, s_rot);
     a.attn[((size_t) qi * n_head + h) * HD + d] = o;
     if (a.attn_gated != nullptr) {
@@ -795,7 +795,7 @@ __global__ void __launch_bounds__(THREADS) draft_merge(AttnArgs a) {
     const float Lt = s_L[0] + s_L[1] + s_L[2] + s_L[3];
     const float tot = (sacc[0][t] + sacc[1][t]) + (sacc[2][t] + sacc[3][t]);
     const int n_head = a.n_kv_heads * G;
-    const float o = Lt > 0.0f ? tot / Lt : 0.0f;
+    const float o = Lt > 0.0f ? q8_1_fdiv_rn(tot, Lt) : 0.0f;
     a.attn[((size_t) qi * n_head + h) * HD + t] = o;
     if (a.attn_gated != nullptr) {
         const float raw = a.q_full[((size_t) qi * n_head + h) * 2 * HD + HD + t];
@@ -1268,7 +1268,7 @@ __global__ void __launch_bounds__(THREADS) verify_attn_merge(AttnArgs a) {
         acc = fmaf(pa[(size_t) c * cs], w, acc);
     }
     const int n_head = a.n_kv_heads * G;
-    float o = L > 0.0f ? acc / L : 0.0f;
+    float o = L > 0.0f ? q8_1_fdiv_rn(acc, L) : 0.0f;
     if (a.rot_out) o = fwht256_cta(o, d, s_rot);
     a.attn[((size_t) qi * n_head + h) * HD + d] = o;
     if (a.attn_gated != nullptr) {

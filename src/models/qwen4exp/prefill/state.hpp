@@ -41,6 +41,7 @@ struct Prefill::Impl {
     int64_t hist_n = 0, hist_tokens = 0;
     bool hist_on = false;
     cudaStream_t cs = nullptr, copy = nullptr;
+    std::deque<CopyQueue> copy_times;
     Gemm gemm;
     std::vector<void*> owned;
     // chunk buffers

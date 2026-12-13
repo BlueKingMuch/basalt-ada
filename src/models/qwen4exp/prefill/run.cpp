@@ -56,7 +56,11 @@ bool Prefill::Run::execute() {
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);
-        if (owner.on_sample) chunk.timing = &timings.emplace_back(chunk.p0, chunk.T, m.cs);
+        if (owner.on_sample) {
+            const size_t index = timings.size();
+            if (index == m.copy_times.size()) m.copy_times.emplace_back();
+            chunk.timing = &timings.emplace_back(chunk.p0, chunk.T, m.cs, m.copy_times[index]);
+        }
         if (!chunk.execute()) return false;
         const int flow = chunk.finish();
         if (flow < 0) return false;

@@ -150,8 +150,8 @@ struct Prefill::Run::Chunk {
         return status;
     }
     void wait_copy(cudaStream_t stream, size_t slot) {
-        if (timing) timing->copies.need(stream, slot);
-        cudaStreamWaitEvent(stream, m.copied[slot], 0);
+        const auto done = timing ? timing->copies.need(stream, slot) : nullptr;
+        cudaStreamWaitEvent(stream, done ? done : m.copied[slot], 0);
     }
     void wait_issued(size_t k) {
         while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();

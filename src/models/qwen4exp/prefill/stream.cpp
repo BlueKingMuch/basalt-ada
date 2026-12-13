@@ -233,7 +233,7 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
-    if (timing) timing->copies.through.resize((size_t) m.ring);
+    if (timing) timing->copies.reset((size_t) m.ring);
     if (stream_all && first_stage && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
         const size_t elems = (size_t) g.n_layers * g.n_expert;
         const size_t bytes = elems * sizeof(uint32_t);
@@ -296,7 +296,7 @@ bool Prefill::Run::Chunk::start_stream() {
     chunk_stager_done.st = stream_all ? m.stager.get() : nullptr;
     peer_async = remote_device >= 0 && m.peer_stage.setup(remote_device, (size_t) MAXBLOB());
     if (!m.build_kv_lookahead(LB, LE, qsa_index, p0, T, s, stream_all, seq_start, err)) return false;
-    if (timing) timing->kv.through.resize(m.kv_la.layer_ord.size());
+    if (timing) timing->kv.reset(m.kv_la.layer_ord.size());
     if (threaded_issue) {
         issuer = std::thread([this] {
             const core::OnDevice od(m.device);
@@ -357,9 +357,8 @@ bool Prefill::Run::Chunk::start_stream() {
                         m.stager->issued_one(en.job, m.copy);
                     }
                 }
-                if (timing) timing->copies.publish(m.copy, sl, skip);
-                // Preserve the ring dependency even when routing proves the copy is unnecessary.
-                cudaEventRecord(m.copied[sl], m.copy);
+                if (!timing || !timing->copies.publish(m.copy, sl, skip))
+                    cudaEventRecord(m.copied[sl], m.copy);
                 // Flush the copy stream periodically so queued copies and their events reach the compute stream.
                 if ((idx & 15) == 15 || idx + 1 == seq.size() || en.job >= 0) (void) cudaStreamQuery(m.copy);
                 m.stage_live[sl] = true;

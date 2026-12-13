@@ -38,6 +38,7 @@ void Prefill::release() {
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->cpu_s) cudaStreamSynchronize(impl_->cpu_s);
+    impl_->copy_times.clear();
     impl_->peer_stage.release();
     impl_->stager.reset();
     for (int i = 0; i < RING_MAX; ++i) {

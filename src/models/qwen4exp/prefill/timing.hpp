@@ -17,13 +17,15 @@ struct Mark {
     Mark(const Mark&) = delete;
     Mark& operator=(const Mark&) = delete;
     ~Mark() { if (event) cudaEventDestroy(event); }
-    void record(cudaStream_t stream) {
-        if (!event && cudaEventCreate(&event) != cudaSuccess) return;
-        (void) cudaEventRecord(event, stream);
+    bool recorded = false;
+    bool record(cudaStream_t stream) {
+        recorded = (event || cudaEventCreate(&event) == cudaSuccess) &&
+                   cudaEventRecord(event, stream) == cudaSuccess;
+        return recorded;
     }
     double until(const Mark& end) const {
         float ms = 0;
-        if (!event || !end.event || cudaEventElapsedTime(&ms, event, end.event) != cudaSuccess) return 0;
+        if (!recorded || !end.recorded || cudaEventElapsedTime(&ms, event, end.event) != cudaSuccess) return 0;
         return std::max(0.0, (double) ms);
     }
 };
@@ -50,31 +52,57 @@ struct Service {
 // Keep producer and consumer logs separate until both streams are done.
 struct CopyQueue {
     struct Demand { Mark ready; size_t through; };
+    struct Slot { size_t through = 0; cudaEvent_t done = nullptr; };
     std::deque<Service> sent;
     std::deque<Demand> waits;
-    std::vector<size_t> through;
+    std::vector<Slot> slots;
+    size_t issued = 0, needed = 0;
 
+    // Reuse records after the previous run drained both streams. Each
+    // chunk keeps its own marks until the run collects all observations.
+    void reset(size_t count) {
+        slots.assign(count, {});
+        issued = needed = 0;
+    }
     void start(cudaStream_t stream, uint64_t bytes, int device) {
-        sent.emplace_back(stream, bytes, device, false);
+        if (issued == sent.size()) {
+            sent.emplace_back(stream, bytes, device, false);
+        } else {
+            auto& s = sent[issued];
+            s.bytes = bytes;
+            s.device = device;
+            s.start.record(stream);
+        }
+        ++issued;
     }
-    void publish(cudaStream_t stream, size_t slot, bool skipped = false) {
-        if (!skipped) sent.back().end.record(stream);
-        through[slot] = sent.size();
+    // A timed copy already has a completion event. Use that very event
+    // as the ring dependency. Skipped copies still need the ordinary one.
+    bool publish(cudaStream_t stream, size_t slot, bool skipped = false) {
+        cudaEvent_t done = nullptr;
+        if (!skipped) {
+            auto& end = sent[issued - 1].end;
+            if (end.record(stream)) done = end.event;
+        }
+        slots[slot] = {issued, done};
+        return done != nullptr;
     }
-    void need(cudaStream_t stream, size_t slot) {
-        if (!through[slot] || (!waits.empty() && through[slot] <= waits.back().through)) return;
-        auto& wait = waits.emplace_back();
-        wait.through = through[slot];
-        wait.ready.record(stream);
+    cudaEvent_t need(cudaStream_t stream, size_t slot) {
+        const auto [through, done] = slots[slot];
+        if (through && (!needed || through > waits[needed - 1].through)) {
+            if (needed == waits.size()) waits.emplace_back();
+            auto& wait = waits[needed++];
+            wait.through = through;
+            wait.ready.record(stream);
+        }
+        return done;
     }
     void collect(core::plan::Observation& sample) const {
-        auto w = waits.begin();
-        size_t index = 0;
-        for (const auto& s : sent) {
-            while (w != waits.end() && w->through <= index) ++w;
+        size_t w = 0;
+        for (size_t i = 0; i < issued; ++i) {
+            while (w < needed && waits[w].through <= i) ++w;
+            const auto& s = sent[i];
             auto& link = s.device < 0 ? sample.host : sample.peer(s.device);
-            link.record(s.bytes, s.start.until(s.end), w == waits.end() ? 0.0 : w->ready.until(s.end));
-            ++index;
+            link.record(s.bytes, s.start.until(s.end), w == needed ? 0.0 : waits[w].ready.until(s.end));
         }
     }
 };
@@ -103,14 +131,15 @@ struct ChunkTiming {
     Clock::time_point begin = Clock::now(), finish;
     core::plan::Observation sample;
     Mark first, last;
-    CopyQueue copies, kv;
+    CopyQueue& copies;
+    CopyQueue kv;
     Service* ple = nullptr;
     std::deque<Service> work;
     // The issuer can still own a callback during cancellation.
     std::vector<std::shared_ptr<PeerTiming>> peers;
     struct Cpu { Mark join, resume; double ms = 0; };
     std::deque<Cpu> cpu;
-    ChunkTiming(int64_t start, int64_t rows, cudaStream_t stream) : pos(start) {
+    ChunkTiming(int64_t start, int64_t rows, cudaStream_t stream, CopyQueue& queue) : pos(start), copies(queue) {
         sample.begin(core::plan::Phase::Prefill, 1, rows);
         sample.tokens = rows;
         first.record(stream);

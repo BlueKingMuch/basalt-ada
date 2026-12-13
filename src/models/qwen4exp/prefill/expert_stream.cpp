@@ -81,9 +81,8 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
         cudaMemcpyAsync(m.stage_dev[sl], host, bytes, cudaMemcpyHostToDevice, m.copy);
         if (!pinned) m.stager->issued_one(job_of[j], m.copy);
     }
-    if (timing) timing->copies.publish(m.copy, sl);
     if (via || pinned) ++owner.stats_.experts_dma;
-    cudaEventRecord(m.copied[sl], m.copy);
+    if (!timing || !timing->copies.publish(m.copy, sl)) cudaEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;
     stage_of[j] = sl;
     owner.stats_.ms_experts_host += ms_since(th);

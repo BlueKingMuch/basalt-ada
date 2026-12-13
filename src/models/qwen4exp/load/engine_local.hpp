@@ -181,9 +181,6 @@ struct GpuStage {
     basalt::core::Verifier ver;
     basalt::core::Verifier ver_b;                        ///< the second chain's verifier (pipelined windows)
     basalt::prefill::Prefill sp;
-    cudaStream_t adapt_stream = nullptr;
-    cudaEvent_t adapt_ev = nullptr;
-    bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
 };
 /// One stage of a prompt-time layer split over the expert tier cards: for a long prompt the main card reads layers

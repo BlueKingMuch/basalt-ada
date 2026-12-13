@@ -118,7 +118,7 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         {
             if (xq_stage != 0) {
                 const int was = xq_stage;
-                ok = xq_advance(true);
+                ok = xq_advance();
                 // the copies are taken here, on the windows' thread, so the next window's launch cannot reach
                 // for them while the worker runs them
                 if (ok && was == 1 && xq_stage == 2)

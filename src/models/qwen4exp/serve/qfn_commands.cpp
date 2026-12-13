@@ -143,9 +143,7 @@ QfnEngine::~QfnEngine() {
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
-        if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
-        if (xq_pin != nullptr) { cudaFreeHost(xq_pin); xq_pin = nullptr; }
         if (pair_snap != nullptr) { cudaFree(pair_snap); pair_snap = nullptr; }
         if (vis_own_buf_ != nullptr) { cudaFree(vis_own_buf_); vis_own_buf_ = nullptr; }
     }

@@ -314,13 +314,9 @@ private:
     std::vector<double> heat{};
     Clock::time_point profile_saved_at{};
     cudaStream_t adapt_stream{};
-    // swaps in flight - (residency index, slot) admitted when adapt_ev has completed
-    std::vector<std::pair<int32_t, int32_t>> pending{};
-    std::vector<std::array<int32_t, 3>> promoted{};   // (layer, in, out) of swaps from the peer
     cudaEvent_t adapt_ev{};
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
-    std::vector<std::pair<int32_t, int32_t>> pending_spare{};   // the RAM places the incoming experts free once resident
     // the VRAM tier follows the conversation
     // the peer's experts are candidates too, so the ones a workload routes most move to
     // CUDA0 (from their RAM copy, as any other swap) and its coldest go to the CPU
@@ -349,19 +345,7 @@ private:
     // since the start: the swaps the rounds queued, and those a round left for a later one (no free RAM place)
     int64_t xq_swapped{};
     int64_t xq_noplace{};
-    // The landed words (Verifier::landed_words): a round's incoming copies are queued in layer order, each layer's
-    // followed by a 4-byte copy of the round's number into the layer's word.  The copies' sources are a pinned
-    // ring of rounds (every layer's word, then the round's number).
-    static constexpr int kXqPinRounds = 4;
-    uint32_t xq_no{};
-    bool xq_words{};
-    uint32_t* xq_pin{};
-    cudaEvent_t p2p_ev{};
-    bool xq_unsettled{};
-    std::vector<std::pair<int32_t, int32_t>> xq_released{};
-    std::vector<std::pair<int32_t, int32_t>> xq_spare_released{};
     std::vector<uint8_t> xq_copy_ok{};
-    bool xq_word_failed{};
     int S{};
     int S_mtp{};
     std::vector<int32_t> res_at_start{};
@@ -522,13 +506,11 @@ private:
     PeerSwapInputs peer_last_{};
     int peer_last_budget_ = 0, peer_last_swaps_ = 0;
     std::string peer_planner_note() const;
-    void apply_pending(bool wait, bool exchanges = true);
+    void apply_pending(bool wait);
     void rank_swaps(std::vector<Swap>& swaps, bool across);
     void rank_once(std::vector<Swap>& swaps, size_t room);
-    bool adapt();
-    void xq_settle();
-    bool xq_round(std::vector<Swap>* ranked = nullptr);
-    bool xq_advance(bool wait);
+    bool xq_round();
+    bool xq_advance();
     bool xq_drain();
     void save_profile(const char* why);
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);

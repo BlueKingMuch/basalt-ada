@@ -12,7 +12,10 @@ void QfnEngine::save_profile(const char* why) {
     if (heat.empty()) return;
     std::vector<uint8_t> resident(host_res.size(), 0);
     for (size_t i = 0; i < host_res.size(); ++i) resident[i] = host_res[i] >= 0;
-    for (const auto& p : pending) resident[(size_t) p.first] = 1;
+    for (const XSwap& x : xq) {
+        resident[(size_t) x.lout * g.n_expert + x.out] = 0;
+        resident[(size_t) x.layer * g.n_expert + x.in] = 1;
+    }
     std::string e;
     const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                            profile_loaded);

@@ -100,7 +100,7 @@ void QfnEngine::reset_migration() {
     }
 }
 
-void QfnEngine::observe_migration(double staged_ms) {
+void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_stage) {
     // Smooth over the geometric mean of the routing recurrence interval
     // and the remaining request lifetime. A large batch revisits sooner.
     const auto& usage = drive.d.usage;
@@ -137,9 +137,11 @@ void QfnEngine::observe_migration(double staged_ms) {
     } else {
         const auto& obs = window_;
         w.cover_ms = obs.gpu_core_ms;
-        main.occupied_bytes = obs.host.covered.bytes + obs.host.exposed.bytes;
+        // The stage tail was already subtracted from gpu_core_ms.
+        // Only the covered share competes with refills during that span.
+        main.occupied_bytes = obs.host.bytes_during_core(exposed_stage);
         const double cpu = std::min(obs.cpu_tail_ms, obs.host.marginal_ms);
-        w.host_per_hit_ms = host ? (cpu + staged_ms) / host : 0;
+        w.host_per_hit_ms = host ? (cpu + exposed_stage.ms) / host : 0;
         // An exchange also consumes host memory bandwidth. Price its
         // overlap with the measured CPU duty cycle at the exposed rate.
         const double ram = host_bytes && obs.wall_ms > 0
@@ -431,7 +433,8 @@ int QfnEngine::init_tiers() {
     }
 
     // Evict to RAM, refill the slot, then publish the new mapping at a window boundary.
-    adapt_fast = !multi_gpu;
+    // A non-captured or cacheless engine has no mutable graph mapping.
+    adapt_fast = !multi_gpu && !host_res.empty() && !all_experts_resident;
     fast_decay = o.adapt_decay;
     reset_migration();
 

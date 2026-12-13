@@ -472,7 +472,7 @@ private:
     double migration_remaining_ = 0, refill_charge_ms_ = 0;
     int64_t learned_windows_ = 0, planned_windows_ = 0;
     void reset_migration();
-    void observe_migration(double staged_ms);
+    void observe_migration(const basalt::core::plan::Traffic& exposed_stage);
     std::string migration_note() const;
     void apply_pending(bool wait);
     bool xq_round();

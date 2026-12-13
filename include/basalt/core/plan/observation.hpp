@@ -31,6 +31,11 @@ struct Link {
         covered.add(bytes - on_path, ms - tail);
         exposed.add(on_path, tail);
     }
+    // The stage tail occupies time outside the core interval. Include
+    // other traffic such as the mapped row reads executed by the kernels.
+    uint64_t bytes_during_core(const Traffic& stage_tail) const {
+        return covered.bytes + (exposed.bytes - stage_tail.bytes);
+    }
     void merge(const Link& other) {
         covered.add(other.covered.bytes, other.covered.ms);
         exposed.add(other.exposed.bytes, other.exposed.ms);

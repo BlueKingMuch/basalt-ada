@@ -29,6 +29,12 @@ int main() {
     CHECK(w.peers.empty() && w.host.covered.bytes == 76 && w.host.exposed.bytes == 25);
     CHECK(w.host.covered.ms == 3 && w.host.exposed.ms == 1 && w.cpu_tail_ms == 4);
 
+    const auto stage_tail = w.host.exposed;
+    CHECK(w.host.bytes_during_core(stage_tail) == 76);
+    w.host.record(20, 2, 2);
+    CHECK(w.host.bytes_during_core(stage_tail) == 96);
+    CHECK(w.host.bytes_during_core({}) == 121);
+
     w.begin(Phase::Decode, 4, 24);
     CHECK(w.slots == 4 && w.rows == 24 && !w.tokens && !w.gpu_ms && !w.wall_ms && !w.cpu_ms);
     CHECK(!w.host.covered.bytes && !w.host.exposed.ms);

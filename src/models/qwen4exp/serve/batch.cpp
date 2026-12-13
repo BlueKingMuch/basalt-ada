@@ -336,9 +336,9 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         observe_decode_window(R, n, tier2, ms);
     }
     window_.wall_ms = ms;
-    const double staged = window_.host.exposed.ms;
+    const auto staged = window_.host.exposed;
     ver.batch_work(window_);
-    window_.gpu_core_ms = std::max(0.0, window_.gpu_core_ms - staged);
+    window_.gpu_core_ms = std::max(0.0, window_.gpu_core_ms - staged.ms);
     if (learn && (!captured || o.reproducible)) observe_migration(staged);
     bt_run += ms;
     draft_round_ms_ += ms;

@@ -1407,6 +1407,23 @@ void FileExpertSource::advise_cpu(int64_t layer, const int32_t* ids, int64_t n) 
     w.cv.notify_one();
 }
 
+std::pair<uint64_t, uint64_t> FileExpertSource::pinned_pool() const {
+    uint64_t capacity = pinned_bytes() + (top_pinned_ ? top_bytes_ : 0);
+    for (const auto& h : homes_) if (h.pinned) capacity += h.bytes;
+    uint64_t free = 0;
+    for (const auto& [off, bytes] : spare_free_) {
+        if (off < complement_bytes_) {
+            if (off < pinned_bytes()) free += std::min(bytes, pinned_bytes() - off);
+        } else if (off < homes_start()) {
+            if (top_pinned_) free += bytes;
+        } else {
+            const int i = detail::home_region_find(homes_, off, bytes);
+            if (i >= 0 && homes_[(size_t) i].pinned) free += bytes;
+        }
+    }
+    return {capacity, free};
+}
+
 bool FileExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (!complement_ready_ || layer < 0 || expert < 0 || layer >= n_layers_ || expert >= n_expert_) return false;
     const size_t index = (size_t) layer * (size_t) n_expert_ + (size_t) expert;

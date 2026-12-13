@@ -804,7 +804,6 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         const bool resident = every_expert_vram();
         QfnRead rd(*this, &view, ids, last);
         bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
-        if (ok) ok = rd.refill(e);
         const auto count = sp.stats().chunks - chunks;
         if (ok && count > 0 && !multi_gpu) {
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();

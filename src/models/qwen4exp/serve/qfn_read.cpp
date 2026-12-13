@@ -6,43 +6,39 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-// the batched path's slots are lent just before its first run and given back (refilled) before a window
-// reads - so the windows always see the whole expert cache - or once the prompt is read
-// Every participant gives its loan back here: the rows it lent are refilled into the same slots from the
-// arena, the residency table is restored, and one upload puts it on every device.  A stage refills through
-// its own cache and its own device - a slot refilled into the wrong cache would leave that stage's cache
-// holding an expert it does not own, which is silent and produces plausible tokens.
-// (split in two halves so a layer split can queue every stage's copies before it waits for any)
-bool QfnRead::refill_issue(PfPart& p, std::string& e, bool assign) {
-    const basalt::core::OnDevice on(p.dev);
-    for (const auto& [i, slot] : p.lent) {   // queued, one wait
-        const uint8_t* b = rt_.srcp->blob(i / rt_.g.n_expert, i % rt_.g.n_expert);
-        const int64_t nb = (int64_t) basalt::kernels::cpu::expert_layout().blob_bytes(i / rt_.g.n_expert);
-        if (b == nullptr || !(p.cache->fill_slot_queued(slot, b, e, nb)))
-            return false;
-        if (assign) rt_.host_res[(size_t) i] = slot;
+// Only publish restored slots after the last participant has drained its copies.
+bool QfnRead::publish(std::string& e) {
+    const auto put = [&](int32_t* dst) {
+        if (!dst) return true;
+        const auto status = rt_.res_put(dst);
+        if (status == cudaSuccess) return true;
+        e = std::string("prefill: residency upload failed: ") + cudaGetErrorString(status);
+        return false;
+    };
+    bool ok = put(rt_.d_res);
+    for (auto& st : rt_.stages) {
+        const basalt::core::OnDevice on(st->dev);
+        if (!put(st->d_res)) ok = false;
     }
-    return true;
+    return ok;
 }
 
-bool QfnRead::refill_wait(PfPart& p, std::string& e) {
-    const basalt::core::OnDevice on(p.dev);
-    if (!p.cache->sync_queued(e)) return false;
-    p.lent.clear();
-    p.lent_chunk = 0;
-    return true;
-}
-
-bool QfnRead::refill_one(PfPart& p, std::string& e) {
-    if (p.lent.empty()) return true;
-    if (ov_copied) {
-        for (const auto& [i, slot] : p.lent) rt_.host_res[(size_t) i] = slot;
-        p.lent.clear();
-        p.lent_chunk = 0;
-        ov_copied = false;
-        return true;
-    }
-    return refill_issue(p, e) && refill_wait(p, e);
+// Count the managed arenas, including alignment tails. Driver allocations
+// outside these pools are not loans. Room for a private buffer is sampled
+// once by the fit test, after any CLOCK reclaim, and includes reusable bytes.
+bool QfnRead::snapshot(basalt::core::plan::Pools& out) const {
+    const auto cache = [&](int dev, const basalt::core::ExpertCache& c) {
+        const auto mapped = c.mapped_bytes(), live = c.bytes();
+        return mapped >= live && out.vram[dev].add(live, mapped - live, 0);
+    };
+    if (!cache(0, rt_.xcache) || !out.vram[0].add(0, rt_.ver.gdn_ring_mapped_bytes(), room_)) return false;
+    for (auto& st : rt_.stages)
+        if (!cache(st->dev, st->cache)) return false;
+    if (rt_.peer.valid() && !cache(rt_.peer.device(), rt_.peer.cache())) return false;
+    for (auto& peer : rt_.xpeers)
+        if (peer->valid() && !cache(peer->device(), peer->cache())) return false;
+    const auto [pinned, free] = rt_.src.pinned_pool();
+    return free <= pinned && out.pinned.add(pinned - free, basalt::core::qsa_kv_host_bytes(), free) && out.valid();
 }
 
 // the memory a read beside the decoding slots holds its buffers in, given back: Prefill exposes no wait for the
@@ -59,40 +55,91 @@ void QfnRead::free_own(PfPart& p) {
     p.first_now = -1;   // laid out again at the next loan
 }
 
-// with several stages every stage's copies go out first (each card on its own link), then each is waited
-// for - the same copies into the same slots, so the same cache; one stage: refill_one exactly.
 bool QfnRead::refill(std::string& e) {
     const auto start = Clock::now();
-    const bool copied = ov_copied;
     uint64_t bytes = 0;
-    int64_t n_lent = 0, n_parts = 0;
-    for (PfPart& p : rt_.pf_parts)
-        if (!p.lent.empty()) {
-            n_lent += (int64_t) p.lent.size();
-            ++n_parts;
-            for (const auto& entry : p.lent)
-                bytes += basalt::kernels::cpu::expert_layout().blob_bytes(entry.first / rt_.g.n_expert);
+    size_t count = 0;
+    const auto issue = [&](PfPart& p) {
+        const basalt::core::OnDevice on(p.dev);
+        for (const auto& [i, slot] : p.lent) {
+            const auto layer = i / rt_.g.n_expert;
+            const auto* b = rt_.srcp->blob(layer, i % rt_.g.n_expert);
+            const auto size = basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+            if (!b) { e = "prefill: missing expert during refill"; return false; }
+            if (!p.cache->fill_slot_queued(slot, b, e, (int64_t) size)) return false;
+            bytes += size;
+            ++count;
         }
-    if (n_parts > 1) {
-        for (PfPart& p : rt_.pf_parts)
-            if (!p.lent.empty() && !refill_issue(p, e)) return false;
-        for (PfPart& p : rt_.pf_parts)
-            if (!p.lent.empty() && !refill_wait(p, e)) return false;
-    } else {
-        for (PfPart& p : rt_.pf_parts)
-            if (!p.lent.empty() && !refill_one(p, e)) return false;
-    }
-    if (n_parts > 0) {
-        rt_.res_upload();
+        return true;
+    };
+    const auto wait = [&](PfPart& p) {
+        const basalt::core::OnDevice on(p.dev);
+        return p.cache->sync_queued(e);
+    };
+    if (!basalt::core::plan::return_slots(rt_.pf_parts, rt_.host_res, issue, wait, [&] { return publish(e); }))
+        return false;
+    if (bytes) {
         refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-        if (bytes > 0 && !copied) {
-            const double rate = refill_ms / bytes;
-            rt_.refill_ms_per_byte_ = rt_.refill_ms_per_byte_ > 0.0 ? (rt_.refill_ms_per_byte_ + rate) / 2.0 : rate;
-        }
-        basalt::log::info("basalt resource", "prefill refill experts=%lld bytes=%llu ms=%.3f",
-                          (long long) n_lent, (unsigned long long) (copied ? 0 : bytes), refill_ms);
+        const double rate = refill_ms / bytes;
+        rt_.refill_ms_per_byte_ = rt_.refill_ms_per_byte_ > 0.0 ? (rt_.refill_ms_per_byte_ + rate) / 2.0 : rate;
+        basalt::log::info("basalt resource", "prefill refill experts=%zu bytes=%llu ms=%.3f",
+                          count, (unsigned long long) bytes, refill_ms);
     }
-    ov_copied = false;
+    return true;
+}
+
+bool QfnRead::close_read(bool success, int64_t pos, int64_t rows, std::string& e) {
+    if (!success) {
+        // A cancelled run can leave writes on the compute and copy streams.
+        for (auto& p : rt_.pf_parts) {
+            const basalt::core::OnDevice on(p.dev);
+            if (!p.lent.empty()) (void) cudaDeviceSynchronize();
+            p.first_now = -1;
+        }
+    }
+    const bool restored = refill(e);
+    for (auto& p : rt_.pf_parts) {
+        if (!success || !restored || rt_.read_others_) free_own(p);
+        p.lent_chunk = 0;
+    }
+    if (!restored) return false;
+    if (!original_.empty()) {
+        if (rt_.host_res != original_) { e = "prefill: host residency changed during refill"; return false; }
+        if (rt_.read_others_ || !success) {
+            std::vector<int32_t> mirror(original_.size());
+            const auto check = [&](const int32_t* d) {
+                if (!d) return true;
+                if (cudaMemcpy(mirror.data(), d, mirror.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                    mirror == original_) return true;
+                e = "prefill: restored device residency does not match host";
+                return false;
+            };
+            if (!check(rt_.d_res)) return false;
+            for (auto& st : rt_.stages) {
+                const basalt::core::OnDevice on(st->dev);
+                if (!check(st->d_res)) return false;
+            }
+        }
+    }
+    if (before_.vram.empty()) return true;
+    const auto active = pools_;
+    basalt::core::plan::Pools after;
+    if (!loans_.settle() || pools_ != before_ || !snapshot(after) || after != pools_) {
+        e = "prefill: pool balance changed during refill";
+        return false;
+    }
+    const auto report = [&](int dev, const auto& start, const auto& held, const auto& end) {
+        const auto drift = end.free >= start.free ? end.free - start.free : start.free - end.free;
+        basalt::log::info("basalt resource",
+            "pool pos=%lld rows=%lld interleaved=%d ok=%d device=%d capacity=%llu resident=%llu scratch=%llu "
+            "taken=%llu loaned=%llu free_before=%llu free=%llu drift=%llu",
+            (long long) pos, (long long) rows, (int) rt_.read_others_, (int) success, dev,
+            (unsigned long long) end.capacity, (unsigned long long) end.resident, (unsigned long long) end.scratch,
+            (unsigned long long) held.loaned, (unsigned long long) end.loaned, (unsigned long long) start.free,
+            (unsigned long long) end.free, (unsigned long long) drift);
+    };
+    for (const auto& [dev, pool] : after.vram) report(dev, before_.vram.at(dev), active.vram.at(dev), pool);
+    report(-1, before_.pinned, active.pinned, after.pinned);
     return true;
 }
 
@@ -218,6 +265,8 @@ uint64_t QfnEngine::read_room_wanted(int slot, int64_t tokens, bool window_eligi
 // participant's own cache, and marking only that participant's own layers
 // `chunk` > 0: that chunk (a split read's), its first one `head` tokens (0: none)
 bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, int64_t pos0, int64_t pos_end) {
+    if (!snapshot(before_)) { e = "prefill: invalid pool geometry"; return false; }
+    pools_ = before_;
     if (rt_.pf_parts.empty()) return true;
     const int depth = rt_.read_depth();
     const auto priced_pos = std::exchange(rt_.priced_pos_, -1);
@@ -294,6 +343,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             // Try the same chunk with lookahead, then one stage, then the
             // existing smaller grid candidates. A split read fixes its chunk.
             const uint64_t avail = free_b + p.own_bytes;
+            room_ = avail;
+            if (!before_.vram.at(0).add(0, 0, avail) || !pools_.vram.at(0).add(0, 0, avail)) {
+                e = "prefill: private buffer pool overflow";
+                return false;
+            }
             auto own = layout;
             while (p.own_bytes < own.bytes) {
                 if (mem_read && own_buffers_fit(avail, own_floor, own.bytes)) {
@@ -317,15 +371,14 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             if (p.own && p.own_bytes >= own.bytes) {
                 rt_.ba_join();
                 if (!rt_.xq_drain()) { e = "an adaptive refill failed"; return false; }
-                if (!p.lent.empty()) {
-                    if (!refill_one(p, e)) return false;
-                    rt_.res_upload();
-                }
                 if ((p.own_now && own.covers(*p.sp)) || p.sp->relayout(own, p.own, own.bytes, e)) {
                     if (own.chunk < want) rt_.sp.set_head_chunk(0);
                     p.own_now = true;
                     p.first_now = -1;
-                    p.lent_chunk = 0;
+                    if (!loans_.take(pools_.vram.at(0), 0, p.own_bytes)) {
+                        e = "prefill: private buffer loan exceeds free bytes";
+                        return false;
+                    }
                     continue;
                 }
                 basalt::log::warn("basalt batch", "a read cannot lay its buffers "
@@ -348,7 +401,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             if (p.cache->slots() - smaller >= p.first) { layout = one; slots_need = smaller; }
         }
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots_need));
-        if (!p.lent.empty() && !refill_one(p, e)) return false;
+        if (!p.lent.empty()) { e = "prefill: previous loan still outstanding"; return false; }
         if (first != p.first_now || !layout.covers(*p.sp)) {
             p.first_now = -1;
             const auto bind = [&] {
@@ -363,6 +416,11 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             free_own(p);
             p.first_now = first;
         }
+        if (!loans_.take(pools_.vram.at(std::max(0, p.dev)), rt_.part_bytes(p, first), 0)) {
+            e = "prefill: cache loan exceeds backing storage";
+            return false;
+        }
+        if (original_.empty()) original_ = rt_.host_res;
         size_t count = 0;
         uint64_t bytes = 0;
         for (int64_t l = p.lb; l < p.le; ++l)              // this participant's layers only
@@ -380,8 +438,7 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
         if (count > 0)
             basalt::log::info("basalt resource", "prefill loan experts=%zu bytes=%llu", count, (unsigned long long) bytes);
     }
-    if (any) rt_.res_upload();
-    return true;
+    return !any || publish(e);
 }
 
 
@@ -404,6 +461,11 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         return true;
     };
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
+    bool success = false;
+    basalt::core::plan::LoanGuard guard([&] {
+        head.on_chunk = nullptr;
+        return close_read(success, a0, b0 - a0, e);
+    });
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     const auto start = Clock::now();
@@ -422,7 +484,8 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             ok = read_part(a0, b0, e);
         }
     }
-    head.on_chunk = nullptr;
+    success = ok;
+    if (!guard.close()) { success = false; return false; }
     return ok;
 }
 

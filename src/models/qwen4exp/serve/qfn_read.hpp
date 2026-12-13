@@ -3,6 +3,7 @@
 #pragma once
 
 #include "qfn_engine.hpp"
+#include "basalt/core/plan/pools.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -18,9 +19,6 @@ public:
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
     /// The prompt is read: every lent slot gets its expert back and the memory of its own goes.
     bool finish(std::string& e);
-    /// Return any cache-slot loans held by an interleaved prompt chunk before decode windows run.
-    bool refill(std::string& e);
-
     struct SplitPlan {
         int64_t chunk = 0, head = 0;
         int stages = 0;
@@ -31,9 +29,14 @@ public:
     friend class QfnEngine;
 
 private:
-    bool refill_issue(PfPart& p, std::string& e, bool assign = true);
-    bool refill_wait(PfPart& p, std::string& e);
-    bool refill_one(PfPart& p, std::string& e);
+    bool publish(std::string& e);
+    bool refill(std::string& e);
+    bool snapshot(basalt::core::plan::Pools& out) const;
+    uint64_t room_ = 0;
+    std::vector<int32_t> original_;
+    bool close_read(bool success, int64_t pos, int64_t rows, std::string& e);
+    basalt::core::plan::Pools before_, pools_;
+    basalt::core::plan::Loans loans_;
     void free_own(PfPart& p);
     bool read_part(int64_t a0, int64_t b0, std::string& e);
     bool lend(int64_t tokens, std::string& e, int64_t chunk = 0, int64_t head = 0,
@@ -48,7 +51,6 @@ private:
     std::function<void(int64_t)> progress_;
     double loan_layout_ms = 0.0;
     double refill_ms = 0.0;
-    bool ov_copied = false;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

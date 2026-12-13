@@ -89,16 +89,26 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         if (st->tier_at == 0) rt_.peer_landing = false;
         else rt_.xlanding[st->tier_at - 1] = 0;
     }
-    auto give_back_now = [&](PromptStage& st) {
-        std::string ge;
-        const basalt::core::OnDevice on(st.dev);
-        (void) cudaDeviceSynchronize();
-        (void) cudaGetLastError();
-        (void) (st.tier->give_back(st.lent, ge) && st.tier->give_back_wait(st.lent, ge));
-    };
-    auto give_back_all = [&]() {
-        for (PromptStage* st : run) give_back_now(*st);
-    };
+    // A setup failure can fall back to the main card only after all tier
+    // writes have stopped and their residency has been published again.
+    bool issued = false;
+    basalt::core::plan::LoanGuard peers([&] {
+        bool ok = true;
+        for (PromptStage* st : run) {
+            if (st->lent.empty()) continue;
+            const basalt::core::OnDevice on(st->dev);
+            std::string ge;
+            if (issued && st->tier->give_back_wait(st->lent, ge)) continue;
+            (void) cudaDeviceSynchronize();
+            (void) cudaGetLastError();
+            if (!st->tier->give_back(st->lent, ge) || !st->tier->give_back_wait(st->lent, ge)) {
+                ran = true;
+                e = "prompt split: could not return tier slots: " + ge;
+                ok = false;
+            }
+        }
+        return ok;
+    });
     for (size_t i = 0; i < run.size(); ++i) {
         PromptStage& st = *run[i];
         const basalt::core::OnDevice on(st.dev);
@@ -111,7 +121,10 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         st.lent_slots = serve_loans::cache_slots_for(pc, (uint64_t) (base + pc.bytes() - b_at));
         const int32_t first = (int32_t) (pc.slots() - st.lent_slots);
         if (!st.tier->lend(first, st.lent, e)) {
-            give_back_all();
+            return false;
+        }
+        if (!loans_.take(pools_.vram.at(st.dev), (uint64_t) (pc.bytes() - pc.bytes_of(first)), 0)) {
+            e = "prompt split: tier loan exceeds backing storage";
             return false;
         }
         if (st.tier_at == 0) rt_.peer_due_lent(st.lent);
@@ -126,7 +139,6 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         if (cudaMemcpyAsync(w_at, st.image, (size_t) st.image_bytes, cudaMemcpyHostToDevice, st.stream) !=
             cudaSuccess) {
             e = std::string("prompt split: the weights' upload: ") + cudaGetErrorString(cudaGetLastError());
-            give_back_all();
             return false;
         }
         basalt::core::prompt_session_clear(st.ss, rt_.g, (void*) st.stream);
@@ -149,7 +161,6 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         for (PromptStage* st : run) ok = ok && st->state_in.wait(e);
         if (!ok) {
             if (e.empty()) e = "prompt split: a stage's state from the main session";
-            give_back_all();
             return false;
         }
     }
@@ -160,7 +171,6 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         const basalt::core::OnDevice on(st->dev);
         st->sp.set_stage(st->l0, st == &last ? -1 : st->l1, nullptr);
         if (!st->sp.relayout(plan.regions[i].layout, st->buf, st->buf_bytes, e)) {
-            give_back_all();
             return false;
         }
     }
@@ -237,9 +247,9 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         given_at = c_end;
         ms_copy = std::chrono::duration<double, std::milli>(Clock::now() - tc).count();
         refill_issue = std::async(std::launch::async, [&] {
-            bool issued = true;
-            for (PromptStage* st : run) issued = st->tier->give_back(st->lent, refill_err) && issued;
-            return issued;
+            bool queued = true;
+            for (PromptStage* st : run) queued = st->tier->give_back(st->lent, refill_err) && queued;
+            return queued;
         });
         return true;
     };
@@ -342,15 +352,8 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     }
     rt_.sp.set_stage(0, -1, nullptr);
     rt_.sp.set_peer_share(true);
-    {
-        const bool issued = refill_issue.valid() && refill_issue.get();
-        for (PromptStage* st : run) {
-            const basalt::core::OnDevice on(st->dev);
-            std::string ge;
-            if (!st->lent.empty() && !(ok && issued && st->tier->give_back_wait(st->lent, ge)))
-                give_back_now(*st);   // stopped early: nothing of the stage may still write the slots
-        }
-    }
+    issued = refill_issue.valid() && refill_issue.get();
+    if (!peers.close()) return false;
     rt_.split_hist.clear();
     rt_.split_hist_tokens = 0;
     if (!rt_.drive.d.usage.empty())

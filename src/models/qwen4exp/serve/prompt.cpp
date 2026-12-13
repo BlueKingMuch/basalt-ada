@@ -50,8 +50,12 @@ bool QfnEngine::split_region(PromptStage& st, int64_t cells, int64_t chunk, int6
     const basalt::core::ExpertCache& pc = st.tier->cache();
     uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
     auto down = [](uint8_t* p) { return (uint8_t*) ((uintptr_t) p & ~(uintptr_t) 255); };
+    if (!base || pc.bytes() <= 0 || st.image_bytes > (uint64_t) pc.bytes()) return false;
     w_at = down(base + pc.bytes() - st.image_bytes);
-    s_at = down(w_at - basalt::core::prompt_session_bytes(g, cells, l0, l1));
+    const auto session = basalt::core::prompt_session_bytes(g, cells, l0, l1);
+    if (w_at < base || session > (uint64_t) (w_at - base)) return false;
+    s_at = down(w_at - session);
+    if (s_at < base) return false;
     basalt::core::prompt_session_carve(g, cells, K, s_at, st.ss, l0, l1);
     layout = basalt::prefill::Prefill::plan(g, st.ss, chunk);
     if (layout.bytes > (uint64_t) (s_at - base)) return false;

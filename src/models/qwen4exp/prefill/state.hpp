@@ -24,7 +24,11 @@
 namespace basalt::prefill {
 using namespace detail;
 
+namespace detail { struct Alloc; }
+
 struct Prefill::Impl {
+    bool carve_buffers(Alloc& alloc, size_t tokens, const core::SessionState& state, bool with_source,
+                       int64_t end, int stages, int depth, uint64_t* stage_bytes = nullptr);
     const core::WeightTable* wt = nullptr;
     const core::ModelGeometry* g = nullptr;
     core::SessionState* ss = nullptr;

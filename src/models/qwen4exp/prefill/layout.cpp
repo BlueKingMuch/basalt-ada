@@ -468,17 +468,19 @@ uint64_t moe_set_bytes_impl(size_t T, int64_t n_expert, bool fused, bool fp4_fus
     }
     return a.used;
 }
-uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
-    return moe_set_bytes_impl(T, n_expert, fused, fp4_fused, true);
-}
-
-}
+}  // namespace detail
 
 bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, int ring) {
-    Impl& m = *impl_;
-    Alloc& o = *static_cast<Alloc*>(alloc);
-    const core::ModelGeometry& g = *m.g;
-    core::SessionState& ss = *m.ss;
+    return impl_->carve_buffers(*static_cast<Alloc*>(alloc), T, *impl_->ss, impl_->src != nullptr,
+                                kv_cells_end, kv_stages, ring);
+}
+
+// Counting and binding walk the same allocation sequence. Only the internal
+// aliases in the already-sized scratch region need a real base pointer.
+bool Prefill::Impl::carve_buffers(Alloc& o, size_t T, const core::SessionState& ss, bool has_src,
+                                   int64_t kv_cells_end, int kv_stages, int ring, uint64_t* stage_bytes) {
+    auto& m = *this;
+    const auto& g = *m.g;
     bool ok = true;
     m.R = o.take<float>(T * D, ok);
     m.Rb = (uint16_t*) m.R;
@@ -503,7 +505,6 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, 
     m.qsa_bf16 = qsa_bf16_layout(ss, s, m.cap);
     {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
-        const bool has_src = m.src != nullptr;
         const bool fz = fused_layout(T, has_src);
         const bool fp4_fz = fp4_fused_layout(T, has_src);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz, has_src);
@@ -520,7 +521,8 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, 
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
-        {
+        if (!o.count_only) {
+            if (!base) return false;
             // the hyper-connection's rows are only live between one half's end and the next half's mix, when the
             // region holds no scratch, and the embedding rows before the first layer's: they sit at its start, except
             // the normed rows' image, written by the hc read that still sums the MoE set's rows (hc_set_bytes)
@@ -536,50 +538,49 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, 
             Alloc e;
             e.base = base; e.cap = region; e.owned = &m.owned;
             m.emb = e.take<float>(T * N, ok);
+            Alloc a;
+            a.base = base; a.cap = region; a.owned = &m.owned;
+            m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
+            m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
+            m.y = a.take<uint16_t>(T * ZV, ok);
+            if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
+            m.gdn_stage = gdn_stage_b > 0 ? reinterpret_cast<float*>(a.take<uint8_t>(gdn_stage_b, ok)) : nullptr;
+            Alloc b;
+            b.base = base; b.cap = region; b.owned = &m.owned;
+            if (m.qsa_bf16) {
+                m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
+                m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok); m.qb = b.take<uint16_t>(T * ZV, ok);
+                m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
+                m.attn_bytes = qsa_attn_bytes(T);
+                m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
+                m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
+                m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+            } else {
+                m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
+                m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
+                m.attn_bytes = (uint64_t) T * ZV * sizeof(float);
+                m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
+                m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
+                m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+                m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+            }
+            Alloc c;
+            c.base = base; c.cap = region; c.owned = &m.owned;
+            m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
+            m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
+            const MmqPlan& mp = mmq_plan();
+            m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
+            m.GU = c.take<float>(mb.gu, ok);
+            m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
+            m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
+            m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
+            m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
+            if (mp.any) {
+                m.Xq = c.take<uint8_t>(mb.xq, ok);
+                m.H = c.take<float>(mb.h, ok);
+                m.Hq = c.take<uint8_t>(mb.hq, ok);
+            }
         }
-        Alloc a;
-        a.base = base; a.cap = region; a.owned = &m.owned;
-        m.qkv = a.take<uint16_t>(T * C, ok); m.z = a.take<uint16_t>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
-        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.gdn_work = a.take<uint8_t>(gdn_work_bytes((int64_t) T, (int) HV), ok);
-        m.y = a.take<uint16_t>(T * ZV, ok);
-        if (m.g->native_dense) m.yn = a.take<uint16_t>(T * ZV, ok);
-        m.gdn_stage = gdn_stage_b > 0 ? reinterpret_cast<float*>(a.take<uint8_t>(gdn_stage_b, ok)) : nullptr;
-        Alloc b;
-        b.base = base; b.cap = region; b.owned = &m.owned;
-        if (m.qsa_bf16) {
-            m.Kb = b.take<uint16_t>(T * 512, ok); m.Vb = b.take<uint16_t>(T * 512, ok);
-            m.Qfb = b.take<uint16_t>(T * 2 * ZV, ok); m.qb = b.take<uint16_t>(T * ZV, ok);
-            m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = qsa_attn_bytes(T);
-            m.attn = (float*) b.take<uint8_t>(m.attn_bytes, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
-            m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-            m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-        } else {
-            m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 2 * ZV, ok);
-            m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * IDXD, ok); m.q_idx = b.take<float>(T * IDXQ, ok);
-            m.attn_bytes = (uint64_t) T * ZV * sizeof(float);
-            m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
-            m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
-            m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
-            m.attn_scratch = b.take<float>((size_t) m.attn_batch * basalt::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
-        }
-        Alloc c;
-        c.base = base; c.cap = region; c.owned = &m.owned;
-        m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
-        m.slot_dev = c.take<int32_t>(T * K, ok); m.src_dev = c.take<int32_t>(T * K, ok);
-        const MmqPlan& mp = mmq_plan();
-        m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
-        m.GU = c.take<float>(mb.gu, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
-        m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
-        m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
-        m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
-        if (mp.any) {
-            m.Xq = c.take<uint8_t>(mb.xq, ok);
-            m.H = c.take<float>(mb.h, ok);
-            m.Hq = c.take<uint8_t>(mb.hq, ok);
-        }
-        if (base == nullptr) ok = false;
     }
     if (mmq_plan().fallback) {
         for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
@@ -594,7 +595,7 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, 
         m.grp_d = o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
         // (written at every run's start, not here: when serving, these are live expert-cache slots until a request
         // lends them - a write now would corrupt a resident expert)
-        if (!m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
+        if (!o.count_only && !m.mmq_ctx) m.mmq_ctx = std::make_unique<mmq::Context>();
     }
     m.ring = ring > 0 ? ring : ring_slots(T);
     for (int i = 0; i < m.ring; ++i) {
@@ -604,7 +605,9 @@ bool Prefill::carve(size_t T, void* alloc, int64_t kv_cells_end, int kv_stages, 
     }
     m.ple_emb = o.take<float>(T * N, ok);
     m.ple_norm = o.take<float>((size_t) basalt::kernels::ple_hc_dim(), ok);
+    const uint64_t before = o.used;
     const KvStageSpec ksp = take_stages(o, ss, s, kv_cells_end, kv_stages, m.stage, ok);
+    if (stage_bytes) *stage_bytes = (o.used - before) / ksp.count;
     m.stage_count = ksp.count;
     m.stage_cells = ksp.cells;
     m.kv_stage_used_live[0] = m.kv_stage_used_live[1] = false;
@@ -636,7 +639,8 @@ bool Prefill::relayout(const Layout& layout, void* borrow, uint64_t borrow_bytes
     uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     void* ws = o.take<uint8_t>(GEMM_WS, ok);
     if (ok) m.gemm.rebind(gs, GEMM_SCRATCH, ws, GEMM_WS);
-    if (!ok || !carve((size_t) chunk, &o, layout.end, layout.stages, layout.ring)) {
+    if (!ok || !carve((size_t) chunk, &o, layout.end, layout.stages, layout.ring) ||
+        !layout.covers(*this) || o.used > layout.bytes) {
         err = "prefill: device buffers for a chunk of " + std::to_string(chunk) + " tokens do not fit";
         return false;
     }
@@ -679,42 +683,12 @@ Prefill::Layout Prefill::plan(const core::ModelGeometry& g, const core::SessionS
     o.count_only = true;
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
-    auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: R, inj, the row scales, mixed, mixed_bf, mixed_h, bo, steps, the int8
-    // activations (the other hyper-connection rows live in the region).
-    f(T * D);
-    f(T * HC); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
-    o.take<int32_t>(T * basalt::kernels::kStepCount, ok);
-    if (!g.native_dense || !g.hc_bf16) o.take<uint8_t>(i8::plane_bytes((int64_t) T, D), ok);
-    if (g.native_dense) f(native_floats());
-    basalt::kernels::QsaShapes s = basalt::kernels::qsa_real_shapes();
-    s.n_head = g.n_head; s.n_head_kv = g.n_head_kv; s.head_dim = g.head_dim; s.idx_n_head = g.idx_q_heads;
-    s.idx_dim = g.idx_key_dim;
-    s.idx_top_k = g.idx_top_k; s.idx_block = g.idx_block; s.n_rot = g.n_rot;
-    const int64_t cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, s);
-    const int64_t max_blocks = ss.qsa_states[ss.qsa_primary()].max_cells / s.idx_block + 2;
-    const size_t gdn_stage_b = g.n_gdn_layers() > 0 ? (size_t) core::gdn_rec_bytes(g, ss.gdn_bf16) : 0;
-    o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T, g.native_dense, gdn_stage_b), qsa_set_bytes(T, cap, max_blocks, 256, 32, s, qsa_bf16_layout(ss, s, cap)),
-                                       moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
-                                       hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
-    if (mmq_plan().fallback) {
-        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
-    }
-    if (mmq_plan().any) {
-        const MmqPlan& mp = mmq_plan();
-        o.take<int32_t>(T * K, ok);
-        o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.gu_max + MMQ_TAIL, ok);
-        o.take<uint8_t>(MMQ_GROUP * mp.d_max + MMQ_TAIL + MMQ_SCALES, ok);
-    }
+    Impl layout;
+    layout.g = &g;
     const int ring = ring_slots(T, depth);
-    for (int i = 0; i < ring; ++i) o.take<uint8_t>((size_t) MAXBLOB(), ok);
-    f(T * N);
-    f((size_t) basalt::kernels::ple_hc_dim());
-    basalt::kernels::KvHostPools stage[2];
-    const uint64_t before = o.used;
-    const auto spec = take_stages(o, ss, s, kv_cells_end, kv_stages, stage, ok);
-    return {chunk, kv_cells_end, spec.cells, spec.count, ring, o.used + kSizingSlack, (o.used - before) / spec.count};
+    uint64_t stage_bytes = 0;
+    if (!ok || !layout.carve_buffers(o, T, ss, true, kv_cells_end, kv_stages, ring, &stage_bytes)) return {};
+    return {chunk, kv_cells_end, layout.stage_cells, layout.stage_count, ring, o.used + kSizingSlack, stage_bytes};
 }
 
 bool Prefill::layout_fits(const core::ModelGeometry& g, core::SessionState& ss, int64_t chunk, bool with_source,

@@ -11,7 +11,7 @@ static int failures;
 
 enum class Failure { None, Abort, Throw, Issue, Wait, Publish };
 
-static void read(Pools& pools, Failure failure) {
+static void read(Pools& pools, Failure failure, bool cancel = false) {
     struct Part { std::vector<std::pair<int, int>> lent; };
     std::array<Part, 2> parts;
     const auto before = pools;
@@ -52,7 +52,7 @@ static void read(Pools& pools, Failure failure) {
             CHECK(nested.take(pools.pinned, 0, 38));
             CHECK(!nested.take(pools.pinned, 0, 1));
             CHECK(pools.valid() && pools.vram.at(7).loaned == 858);
-            if (failure == Failure::Abort) return;
+            if (cancel || failure == Failure::Abort) return;
             if (failure == Failure::Throw) throw std::runtime_error("cancelled");
         }
         CHECK(during == pools);
@@ -77,6 +77,7 @@ int main() {
     CHECK(!(Pool{UINT64_MAX, UINT64_MAX, 1, 0, UINT64_MAX}).valid());
     for (auto f : {Failure::None, Failure::Abort, Failure::Issue, Failure::Wait, Failure::Publish, Failure::Throw, Failure::None}) {
         read(pools, f);
+        if (f == Failure::Issue || f == Failure::Wait || f == Failure::Publish) read(pools, f, true);
         CHECK(pools == initial);
     }
     return failures != 0;

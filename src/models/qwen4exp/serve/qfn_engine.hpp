@@ -209,7 +209,7 @@ private:
         // owner, including the device to release it on, outlives the read.
         struct Release {
             int device;
-            bool operator()(void* ptr) const;
+            bool operator()(void* ptr, bool* synced = nullptr) const;
         };
         std::unique_ptr<void, Release> own{nullptr, Release{dev}};
         uint64_t own_bytes = 0;

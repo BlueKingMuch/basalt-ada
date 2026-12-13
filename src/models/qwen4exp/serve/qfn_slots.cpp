@@ -884,7 +884,20 @@ bool QfnEngine::read_finish(int b, std::string& e) {
     reading_.erase(b);
     sp.set_ple_warm(nullptr, 0, 0, 0);
     QfnRead rd(*this, nullptr, nullptr, 0);
-    const bool ok = rd.finish(e);
+    bool ok = rd.finish(e);
+    if (ok) {
+        uint64_t held = 0;
+        for (const auto& p : pf_parts) held += p.own_bytes;
+        size_t outstanding = 0;
+        for (const auto& p : pf_parts) outstanding += p.lent.size();
+        for (const auto& st : pstages) outstanding += st->lent.size();
+        basalt::log::info("basalt resource", "prompt end slot=%d outstanding_slots=%zu idle_private_bytes=%llu",
+                          b, outstanding, (unsigned long long) held);
+        if (outstanding || (!keep_own_ && held)) {
+            e = "prefill: prompt ended with buffers still lent";
+            ok = false;
+        }
+    }
     sp.set_session(ss);
     for (auto& st : stages) st->sp.set_session(st->ss);
     if (mtp_on) mtp.set_ple_session(&ss);

@@ -91,6 +91,8 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     }
     // A setup failure can fall back to the main card only after all tier
     // writes have stopped and their residency has been published again.
+    std::vector<std::vector<int32_t>> prior;
+    for (auto* st : run) prior.push_back(st->tier->residency());
     bool issued = false;
     basalt::core::plan::LoanGuard peers([&] {
         bool ok = true;
@@ -107,6 +109,14 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
                 ok = false;
             }
         }
+        for (size_t i = 0; i < run.size(); ++i) {
+            run[i]->sp.should_stop = nullptr;
+            if (run[i]->tier->residency() != prior[i]) {
+                ran = true;
+                e = "prompt split: tier residency changed during refill";
+                ok = false;
+            }
+        }
         return ok;
     });
     for (size_t i = 0; i < run.size(); ++i) {
@@ -120,6 +130,7 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
         uint8_t* base = const_cast<uint8_t*>(pc.device_slot(0));
         st.lent_slots = serve_loans::cache_slots_for(pc, (uint64_t) (base + pc.bytes() - b_at));
         const int32_t first = (int32_t) (pc.slots() - st.lent_slots);
+        st.lent.reserve((size_t) st.lent_slots);
         if (!st.tier->lend(first, st.lent, e)) {
             return false;
         }

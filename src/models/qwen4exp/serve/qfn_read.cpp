@@ -42,23 +42,27 @@ bool QfnRead::snapshot(basalt::core::plan::Pools& out) const {
     return free <= pinned && out.pinned.add(pinned - free, basalt::core::qsa_kv_host_bytes(), free) && out.valid();
 }
 
-bool QfnEngine::PfPart::Release::operator()(void* ptr) const {
+bool QfnEngine::PfPart::Release::operator()(void* ptr, bool* synced) const {
     const basalt::core::OnDevice on(device);
     // Draft and staging streams can still be reading the last chunk.
     const auto sync = cudaDeviceSynchronize();
     const auto freed = cudaFree(ptr);
+    if (synced) *synced = sync == cudaSuccess;
     if (sync == cudaSuccess && freed == cudaSuccess) return true;
     basalt::log::error("basalt resource", "prefill buffer release: sync=%s free=%s",
                        cudaGetErrorString(sync), cudaGetErrorString(freed));
-    return false;
+    return freed == cudaSuccess;
 }
 
 bool QfnEngine::PfPart::release_own() {
     if (!own) return true;
+    bool synced = false;
+    if (!own.get_deleter()(own.get(), &synced)) return false;
+    (void) own.release();
     own_bytes = 0;
     own_now = false;
     first_now = -1;
-    return own.get_deleter()(own.release());
+    return synced;
 }
 
 bool QfnRead::refill(std::string& e) {
@@ -130,26 +134,24 @@ bool QfnRead::close_read(bool success, int64_t pos, int64_t rows, std::string& e
         if (!st->lent.empty()) { e = "prefill: tier loan still outstanding"; return false; }
     if (!original_.empty()) {
         if (rt_.host_res != original_) { e = "prefill: host residency changed during refill"; return false; }
-        if (rt_.read_others_ || !success) {
-            std::vector<int32_t> mirror(original_.size());
-            const auto check = [&](const int32_t* d) {
-                if (!d) return true;
-                if (cudaMemcpy(mirror.data(), d, mirror.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
-                    mirror == original_) return true;
-                e = "prefill: restored device residency does not match host";
-                return false;
-            };
-            if (!check(rt_.d_res)) return false;
-            for (auto& st : rt_.stages) {
-                const basalt::core::OnDevice on(st->dev);
-                if (!check(st->d_res)) return false;
-            }
+        std::vector<int32_t> mirror(original_.size());
+        const auto check = [&](const int32_t* d) {
+            if (!d) return true;
+            if (cudaMemcpy(mirror.data(), d, mirror.size() * sizeof(int32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                mirror == original_) return true;
+            e = "prefill: restored device residency does not match host";
+            return false;
+        };
+        if (!check(rt_.d_res)) return false;
+        for (auto& st : rt_.stages) {
+            const basalt::core::OnDevice on(st->dev);
+            if (!check(st->d_res)) return false;
         }
     }
     if (before_.vram.empty()) return true;
     const auto active = pools_;
     basalt::core::plan::Pools after;
-    if (!loans_.settle() || pools_ != before_ || !snapshot(after) || after != pools_) {
+    if (!active.valid() || !loans_.settle() || pools_ != before_ || !snapshot(after) || after != pools_) {
         e = "prefill: pool balance changed during refill";
         return false;
     }
@@ -157,11 +159,12 @@ bool QfnRead::close_read(bool success, int64_t pos, int64_t rows, std::string& e
         const auto drift = end.free >= start.free ? end.free - start.free : start.free - end.free;
         basalt::log::info("basalt resource",
             "pool pos=%lld rows=%lld interleaved=%d ok=%d device=%d capacity=%llu resident=%llu scratch=%llu "
-            "taken=%llu loaned=%llu free_before=%llu free=%llu drift=%llu",
+            "taken=%llu loaned=%llu free_before=%llu free=%llu drift=%llu resident_held=%llu free_held=%llu",
             (long long) pos, (long long) rows, (int) rt_.read_others_, (int) success, dev,
             (unsigned long long) end.capacity, (unsigned long long) end.resident, (unsigned long long) end.scratch,
             (unsigned long long) held.loaned, (unsigned long long) end.loaned, (unsigned long long) start.free,
-            (unsigned long long) end.free, (unsigned long long) drift);
+            (unsigned long long) end.free, (unsigned long long) drift, (unsigned long long) held.resident,
+            (unsigned long long) held.free);
     };
     for (const auto& [dev, pool] : after.vram) report(dev, before_.vram.at(dev), active.vram.at(dev), pool);
     report(-1, before_.pinned, active.pinned, after.pinned);
@@ -427,6 +430,10 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
         }
         const int32_t first = std::max<int32_t>(p.first, (int32_t) (p.cache->slots() - slots_need));
         if (!p.lent.empty()) { e = "prefill: previous loan still outstanding"; return false; }
+        if (first < 0 || first >= p.cache->slots()) { e = "prefill: cache has no lendable slots"; return false; }
+        // Reserve before unpublishing any entry so unwinding never has
+        // to reconstruct a slot index lost to a growing vector.
+        p.lent.reserve((size_t) (p.cache->slots() - first));
         if (first != p.first_now || !layout.covers(*p.sp)) {
             p.first_now = -1;
             const auto bind = [&] {

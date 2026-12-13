@@ -83,7 +83,11 @@ public:
     explicit LoanGuard(Return restore) : restore_(std::move(restore)) {}
     LoanGuard(const LoanGuard&) = delete;
     LoanGuard& operator=(const LoanGuard&) = delete;
-    ~LoanGuard() { close(); }
+    ~LoanGuard() {
+        // Cancellation can unwind before the normal explicit close. A
+        // partial issue must still drain and retry its unpublished return.
+        if (!close()) (void) close();
+    }
     bool close() {
         if (open_ && restore_()) open_ = false;
         return !open_;

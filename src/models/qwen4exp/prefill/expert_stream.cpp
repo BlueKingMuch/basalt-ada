@@ -68,24 +68,21 @@ bool Prefill::Run::Chunk::Experts::Group::stage_one(size_t j) {
     const bool pinned = via == nullptr && m.src->pinned(l, e);
     const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
     if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
-    if (via != nullptr) {
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, (size_t) lay.blob_bytes(l), m.copy);
-        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device,
-                                 (size_t) lay.blob_bytes(l), m.copy);
-        ++owner.stats_.experts_dma;
-    } else if (pinned) {
-        // DMA straight from the page-locked arena: the copy stream only waits for the slot
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-        ++owner.stats_.experts_dma;
+    // The stager hands back pinned memory only after its host copy.
+    const uint8_t* host = via || pinned ? b : m.stager->wait(job_of[j]);
+    if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+    auto* timing = experts.chunk.timing;
+    const auto bytes = (size_t) lay.blob_bytes(l);
+    if (timing) timing->copies.start(m.copy, bytes, via ? remote_device : -1);
+    if (via) {
+        if (peer_async) m.peer_stage.copy(m.stage_dev[sl], via, bytes, m.copy);
+        else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, via, remote_device, bytes, m.copy);
     } else {
-        // copied to a pinned buffer by the stager (waits only if it is behind), then DMA
-        const uint8_t* hb = m.stager->wait(job_of[j]);
-        if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
-        cudaMemcpyAsync(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice, m.copy);
-        m.stager->issued_one(job_of[j], m.copy);
+        cudaMemcpyAsync(m.stage_dev[sl], host, bytes, cudaMemcpyHostToDevice, m.copy);
+        if (!pinned) m.stager->issued_one(job_of[j], m.copy);
     }
+    if (timing) timing->copies.publish(m.copy, sl);
+    if (via || pinned) ++owner.stats_.experts_dma;
     cudaEventRecord(m.copied[sl], m.copy);
     m.stage_live[sl] = true;
     stage_of[j] = sl;
@@ -113,7 +110,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const uint8_t* bd = rs >= 0 && m.cache ? m.cache->device_slot(rs) : m.ring_peer->slot_ptr(l, e);
                 if (!compute(j, bd, -1)) return false;
             } else {
-                cudaStreamWaitEvent(m.cs, m.copied[stage_of[j]], 0);
+                experts.chunk.wait_copy(m.cs, stage_of[j]);
                 if (!compute(j, m.stage_dev[stage_of[j]], stage_of[j])) return false;
             }
         }
@@ -139,7 +136,7 @@ bool Prefill::Run::Chunk::Experts::Group::walk() {
                 const int sl = (int) (k % (size_t) m.ring);
                 wait_issued(k);
                 if (!group_gather) {
-                    cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
+                    experts.chunk.wait_copy(m.cs, sl);
                 }
                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                 consumed = ++k;

@@ -230,6 +230,7 @@ bool Prefill::Run::Chunk::publish_route(int64_t layer) {
 }
 
 bool Prefill::Run::Chunk::start_stream() {
+    if (timing) timing->copies.through.resize((size_t) m.ring);
     if (stream_all && first_stage && LB == 0 && LE == g.n_layers && !ppc && m.hist_on) {
         const size_t elems = (size_t) g.n_layers * g.n_expert;
         const size_t bytes = elems * sizeof(uint32_t);
@@ -338,6 +339,8 @@ bool Prefill::Run::Chunk::start_stream() {
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
                 if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
                 if (!skip) {
+                    const uint8_t* hb = en.pdev || en.job < 0 ? nullptr : m.stager->wait(en.job);
+                    if (timing) timing->copies.start(m.copy, bytes, en.pdev ? remote_device : -1);
                     if (en.pdev != nullptr) {
                         if (peer_async) m.peer_stage.copy(m.stage_dev[sl], en.pdev, bytes, m.copy);
                         else cudaMemcpyPeerAsync(m.stage_dev[sl], m.device, en.pdev, remote_device, bytes, m.copy);
@@ -346,11 +349,11 @@ bool Prefill::Run::Chunk::start_stream() {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
                     } else {
-                        const uint8_t* hb = m.stager->wait(en.job);
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
                 }
+                if (timing) timing->copies.publish(m.copy, sl, skip);
                 // Preserve the ring dependency even when routing proves the copy is unnecessary.
                 cudaEventRecord(m.copied[sl], m.copy);
                 // Flush the copy stream periodically so queued copies and their events reach the compute stream.

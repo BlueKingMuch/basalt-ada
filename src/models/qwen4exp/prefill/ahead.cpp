@@ -53,7 +53,9 @@ void Prefill::Run::Chunk::copy_ahead(int64_t L) {
         if (bl == nullptr) continue;
         const int sl = STAGE + b * ahead_n + k++;
         if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[m.used_of[sl]], 0);
+        if (timing) timing->copies.start(m.copy, lay0.blob_bytes(L), -1);
         cudaMemcpyAsync(m.stage_dev[sl], bl, (size_t) lay0.blob_bytes(L), cudaMemcpyHostToDevice, m.copy);
+        if (timing) timing->copies.publish(m.copy, sl);
         cudaEventRecord(m.copied[sl], m.copy);
         m.stage_live[sl] = true;
         slot_of[(size_t) e] = sl;

@@ -71,7 +71,7 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         if (tma) b.dm16 = reinterpret_cast<uint16_t*>(m.Dm);
         if (k > k0) {
             wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            chunk.wait_copy(m.cs, (k - 1) % (size_t) m.ring);
         }
         core::progress_beat();
         fp4::run_batch(b, m.cs);
@@ -127,7 +127,7 @@ bool Prefill::Run::Chunk::Experts::e4m3_fused() {
         const int n = e - e0;
         if (k > k0) {
             wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            chunk.wait_copy(m.cs, (k - 1) % (size_t) m.ring);
         }
         core::progress_beat();
         f16::put_ptr_table(ep.table, n, ptrs, m.cs);
@@ -180,7 +180,7 @@ bool Prefill::Run::Chunk::Experts::e4m3_fused() {
 
 void Prefill::Run::Chunk::Experts::Group::fp4_flush() {
     if (fp4_n == 0) return;
-    if (gg_nslots > 0) cudaStreamWaitEvent(m.cs, m.copied[gg_slots[gg_nslots - 1]], 0);
+    if (gg_nslots > 0) experts.chunk.wait_copy(m.cs, gg_slots[gg_nslots - 1]);
     const Fp4Ptrs fp = fp4_ptrs(m.Xq, m.Hq, m.T, m.g->n_expert);
     // runs of consecutive experts of at most the rows H holds: H indexes a run's own rows, the
     // layer's Dm and row -> token table the absolute ones

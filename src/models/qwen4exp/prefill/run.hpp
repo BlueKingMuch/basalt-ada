@@ -144,6 +144,10 @@ struct Prefill::Run::Chunk {
     const uint8_t* remote_blob(int64_t l, int32_t e) { return run.remote_blob(l, e); }
     void copy_ahead(int64_t L);
     // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
+    void wait_copy(cudaStream_t stream, size_t slot) {
+        if (timing) timing->copies.need(stream, slot);
+        cudaStreamWaitEvent(stream, m.copied[slot], 0);
+    }
     void wait_issued(size_t k) {
         while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
     }

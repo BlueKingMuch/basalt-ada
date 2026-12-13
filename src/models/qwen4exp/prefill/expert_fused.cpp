@@ -45,7 +45,7 @@ bool Prefill::Run::Chunk::Experts::fused() {
         if (k > k0) {
             // one copy stream, in order: the batch's last blob covers the others
             wait_issued(k - 1);
-            cudaStreamWaitEvent(m.cs, m.copied[(k - 1) % (size_t) m.ring], 0);
+            chunk.wait_copy(m.cs, (k - 1) % (size_t) m.ring);
         }
         if (fused_nat) {
             const auto& f = lay.fmt[(size_t) l];

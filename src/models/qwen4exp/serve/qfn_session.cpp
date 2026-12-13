@@ -198,6 +198,8 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         return {Status::Error, err};
     }
     rt.bt_commit += std::chrono::duration<double, std::milli>(Clock::now() - c0).count();
+    for (int i = 0; i < n; ++i) rt.window_.tokens += kept[i];
+    rt.record_observation(rt.window_);
     return {};
 }
 

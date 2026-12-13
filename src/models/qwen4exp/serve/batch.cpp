@@ -307,6 +307,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         if (decode_usage_.size() != d.usage.size()) decode_usage_.assign(d.usage.size(), 0.0f);
         prior_usage_ = d.usage;
     }
+    window_.begin(verify_read_ ? basalt::core::plan::Phase::Prefill : basalt::core::plan::Phase::Decode, n, R);
     const Clock::time_point w0 = Clock::now();
     const uint64_t captures0 = ver.batch_captures();
     const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
@@ -333,6 +334,8 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         for (int i = 0; i < n; ++i) tier2 += slot_state(slots[i]).gdn_tier2 ? 1 : 0;
         observe_decode_window(R, n, tier2, ms);
     }
+    window_.wall_ms = ms;
+    ver.batch_work(window_);
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;
@@ -341,22 +344,44 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     return true;
 }
 
+// One record per committed slot window or completed prompt chunk. The
+// scheduler continues to price windows with its original counters above.
+void QfnEngine::record_observation(const Observation& sample, bool chunk) {
+    static const bool trace = basalt::core::exp_flag("resource_trace", 0) != 0;
+    if (!trace && !chunk) return;
+    const auto report = [&](int device, const basalt::core::plan::Link& link) {
+        basalt::log::info("basalt resource",
+            "sample phase=%s slots=%d rows=%lld tokens=%lld wall_ms=%.4f gpu_ms=%.4f cpu_ms=%.4f cpu_tail_ms=%.4f "
+            "link=%d covered_bytes=%llu exposed_bytes=%llu covered_ms=%.4f exposed_ms=%.4f",
+            sample.phase == basalt::core::plan::Phase::Decode ? "decode" : "prefill", sample.slots,
+            (long long) sample.rows, (long long) sample.tokens, sample.wall_ms, sample.gpu_ms, sample.cpu_ms,
+            sample.cpu_tail_ms, device, (unsigned long long) link.covered.bytes,
+            (unsigned long long) link.exposed.bytes, link.covered.ms, link.exposed.ms);
+    };
+    report(-1, sample.host);
+    for (const auto& peer : sample.peers) report(peer.device, peer.link);
+}
+
 void QfnEngine::measure_link() {
     const std::vector<int32_t>& fg = drive.d.fetch_groups;
     measured_link_ms_ = 0.0;
     const bool live = drive.d.live_pcie_fraction >= 0.0;
-    if (o.reproducible || fg.empty() ||
-        (!live && win_rows <= (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT))) return;
+    const bool price = !o.reproducible &&
+        (live || win_rows > (ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT));
+    if (fg.empty() || (!price && std::none_of(fg.begin(), fg.end(), [](int n) { return n > 0; }))) return;
     std::vector<unsigned long long> st;
     if (!ver.link_stamps(st)) return;
     const auto& lay = basalt::kernels::cpu::expert_layout();
     double bytes = 0.0, ns = 0.0;
     for (size_t l = 0; l < fg.size() && 2 * l + 1 < st.size(); ++l) {
         if (fg[l] <= 0 || st[2 * l] == 0 || st[2 * l + 1] <= st[2 * l]) continue;
-        bytes += (double) fg[l] * (double) lay.blob_bytes((int64_t) l);
+        const uint64_t payload = (uint64_t) fg[l] * lay.blob_bytes((int64_t) l);
+        const double ms = (st[2 * l + 1] - st[2 * l]) * 1e-6;
+        window_.host.record(payload, ms, ver.staged_tail_ms(l, st[2 * l + 1], ms));
+        bytes += (double) payload;
         ns += (double) (st[2 * l + 1] - st[2 * l]);
     }
-    if (ns <= 0.0 || bytes <= 0.0 || (!live && bytes < 24e6)) return;
+    if (!price || ns <= 0.0 || bytes <= 0.0 || (!live && bytes < 24e6)) return;
     if (live) measured_link_ms_ = ns / 1e6;
     const double rate = bytes / ns;
     if (link_n_ == 0) link_gbps_ = rate;

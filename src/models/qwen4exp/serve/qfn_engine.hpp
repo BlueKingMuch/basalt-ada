@@ -451,6 +451,10 @@ private:
     /// After a batch window: the rate the staged copies reached beside the pool (the GPU's own stamps and the host planner's copy counts),
     /// a running mean that sets the bus share of both planners.
     void measure_link();
+    using Observation = basalt::core::plan::Observation;
+    Observation window_;
+    bool verify_read_ = false;
+    void record_observation(const Observation& sample, bool chunk = false);
     double link_gbps_ = 0.0;
     int64_t link_n_ = 0;
     double bt_draft{};

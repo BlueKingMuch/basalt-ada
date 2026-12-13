@@ -841,6 +841,8 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // of the cache and no stall of a window's worth of other slots): every token is committed and the picks are discarded, then the
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
+    verify_read_ = true;
+    basalt::core::plan::LoanGuard done([this] { verify_read_ = false; return true; });
     basalt::model::ModelSession* ms = &self;
     std::vector<int32_t> win((size_t) S), nxt((size_t) S);
     const int step_cap = slot_state(self.slot()).gdn_tier2 ? 1 : S;

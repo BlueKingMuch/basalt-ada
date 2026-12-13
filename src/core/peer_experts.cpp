@@ -580,6 +580,8 @@ bool PeerExperts::launch_layout(int64_t layer, const kernels::NativeExpertLayout
     launched_rows_ = rows;
     On on(device_);
     const cudaStream_t s = stream_;
+    submitted_ = std::chrono::steady_clock::now();
+    service_bytes_ += (uint64_t) (n_tok + rows) * n_embd_ * sizeof(float) + sizeof(Meta);
     // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * n_embd_) * sizeof(float));
     if (!ck(cudaMemcpyAsync(d_x_, direct ? x : h_x_, (size_t) (n_tok * n_embd_) * sizeof(float), cudaMemcpyHostToDevice, s), "input", err) ||
@@ -621,6 +623,10 @@ bool PeerExperts::finish(float* out, std::string& err) {
     if (armed_ && !raise(0, nullptr, nullptr, err)) return false;
     if (launched_rows_ == 0) return true;
     if (!idle(err)) return false;
+    if (submitted_ != std::chrono::steady_clock::time_point{}) {
+        service_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - submitted_).count();
+        submitted_ = {};
+    }
     if (launched_direct_) { launched_rows_ = 0; return true; }
     for (size_t r = 0; r < row_of_.size(); ++r)
         std::memcpy(out + (size_t) row_of_[r] * n_embd_, h_out_ + r * n_embd_, (size_t) n_embd_ * sizeof(float));

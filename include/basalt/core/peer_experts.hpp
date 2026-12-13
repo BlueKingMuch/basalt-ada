@@ -21,6 +21,7 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -237,9 +238,15 @@ public:
     };
     /// Read on the tier's owning thread, outside the decode loop.
     SlotStats slot_stats() const;
+    // Host-planned MoE service, including mapped output writes.
+    double service_ms() const { return service_ms_; }
+    uint64_t service_bytes() const { return service_bytes_; }
     double ms_wait = 0;                               ///< host time spent in finish() waiting for the peer
 
 private:
+    std::chrono::steady_clock::time_point submitted_{};
+    uint64_t service_bytes_ = 0;
+    double service_ms_ = 0;
     int device_ = -1;
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;

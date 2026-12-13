@@ -435,6 +435,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             route_tail_skip(v_.ids_, v_.w_, held, n * (int) K, (int) K, v_.route_tail_skip_, (int) g.n_expert,
                             v_.dm_->route_counts, cs);
     }
+    auto* times = v_.batch_rec_ && !v_.ar_on() ? v_.m_times_ + (l - v_.lb_) : nullptr;
+    if (times) gpu_stamp(&times->send, 0, cs);
     if (dm) {   // the tiers, CUDA0's plan, the q8_1 rows and the rings in one launch
         DmRouteArgs ra;
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
@@ -456,6 +458,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         ra.ring = (uint32_t) (r + 1); ra.ctr = v_.dm_->ctr;
         ra.stats = v_.dm_->wstat;
+        if (times && !ra.stats) ra.stats = &times->published;
         ra.peer_cap = 0;
         ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
         if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || n >= 2)) {   // speculative solo & batch windows with enough misses
@@ -508,6 +511,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         doorbell_publish_res(xm, v_.ids_, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                              v_.m_x_, v_.m_ids_, v_.m_seq_, cs);
     }
+    if (times && (!dm || v_.dm_->wstat)) gpu_stamp(&times->published, 0, cs);
     stamp(l, 17);
     {
         const WeightRef *wgi = need(v, "ffn_gate_inp_shexp.weight", err), *wsg = need(v, "ffn_gate_shexp.weight", err),

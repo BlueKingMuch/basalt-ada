@@ -26,6 +26,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/core/plan/observation.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/kernels/sampler.hpp"
@@ -460,6 +461,9 @@ public:
     void set_staged_link(double gbps);
     bool set_staged_fraction(double fraction);
     /// The last batch window's staged-copy stamps (ns, two a layer: start, end; 0: no copy that layer); false before any.
+    // Collect only after a successful slot window. Uses the existing joins.
+    void batch_work(plan::Observation& out) const;
+    double staged_tail_ms(size_t layer, unsigned long long end, double ms) const;
     bool link_stamps(std::vector<unsigned long long>& out);
 
     // ---- PIPELINED WINDOWS (a layer split of two stages with two chains of verifiers over the same sessions, A and B).
@@ -732,6 +736,25 @@ private:
     bool prof_on_ = false;
     /// Batch windows' staged copies timed on the GPU (two stamps a layer, written around the copy when it runs inline) and the link rate they imply.
     unsigned long long* link_st_ = nullptr;
+    // All four primary timestamps use one GPU clock. Never compare the epochs
+    // of two cards. The peer kernel reports durations from its own doorbell.
+    struct LayerTimes {
+        unsigned long long send, published, join, received, stage_join;
+    };
+    struct PoolTimes {
+        double work = 0, peer_wait = 0, peer_ms = 0;
+        uint64_t host_rows = 0, peer_bytes = 0;
+    };
+    std::vector<PoolTimes> pool_times_;
+    LayerTimes* h_times_ = nullptr;
+    LayerTimes* m_times_ = nullptr;
+    // DmPeerArgs reserves eight stamps for each expert and mixer ring.
+    unsigned long long* peer_times(size_t index) const {
+        return h_times_ ? reinterpret_cast<unsigned long long*>(h_times_ + (le_ - lb_)) +
+                              index * (le_ - lb_) * 2 * 8 : nullptr;
+    }
+    cudaEvent_t batch_start_ = nullptr, batch_end_ = nullptr;
+    bool batch_used_dm_ = false, batch_used_pool_ = false;
     double link_gbps_ = 18.0;
     bool time_device_stage_ = false;
     static std::vector<int32_t> staged_table(int64_t blob, int stage_slots, double link_gbps);

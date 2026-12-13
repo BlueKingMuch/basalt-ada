@@ -32,9 +32,11 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         dm_->tag_dirty = false;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    size_t peer_index = 0;
     if (dm_->pdev >= 0) {
         const OnDevice on(dm_->pdev);
         basalt::kernels::DmPeerArgs pa;
+        pa.stamps_m = peer_times(peer_index++);
         pa.rings_m = dm_->h_ring; pa.xq_m = dm_->h_xq; pa.xq_stride = dm_->xq_stride;
         pa.seq_m = dm_->h_w + 0; pa.done_m = dm_->h_w + 16; pa.rows_m = dm_->h_rows;
         pa.ptr = dm_->ptab; pa.lay = dm_->lay; pa.n_expert = (int) g_->n_expert; pa.k = (int) ss_->k;
@@ -58,6 +60,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const OnDevice on(x.dev);
         basalt::kernels::DmPeerArgs pa;
+        pa.stamps_m = peer_times(peer_index++);
         pa.rings_m = x.h_ring; pa.xq_m = dm_->h_xq; pa.xq_stride = dm_->xq_stride;
         pa.seq_m = x.h_w + 0; pa.done_m = x.h_w + 16; pa.rows_m = dm_->h_rows;
         pa.ptr = x.ptab; pa.lay = x.lay; pa.n_expert = (int) g_->n_expert; pa.k = (int) ss_->k;

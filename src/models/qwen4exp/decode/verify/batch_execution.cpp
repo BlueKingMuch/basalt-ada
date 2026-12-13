@@ -29,6 +29,73 @@
 namespace basalt::core {
 using namespace verify_detail;
 
+// The graph's own stream is complete by the time the picks are visible.
+// The host and peer clocks have unrelated epochs. Anchor each measured
+// duration at the ring publication, subtract local work up to the join
+// and bound the exposed remainder by the actual wait/consume interval.
+void Verifier::batch_work(plan::Observation& out) const {
+    const OnDevice on(device_);
+    float gpu = 0;
+    if (cudaEventElapsedTime(&gpu, batch_start_, batch_end_) == cudaSuccess) out.gpu_ms += gpu;
+    if (next_) next_->batch_work(out);
+    if (!batch_used_pool_) return;
+    const auto span = [](auto a, auto b) { return b > a ? (b - a) * 1e-6 : 0.0; };
+    const auto row = (uint64_t) g_->n_embd * sizeof(float);
+    const auto x = (uint64_t) last_t_ * row;
+    const auto xq = batch_used_dm_ ? (uint64_t) last_t_ * dm_->xq_stride / dm_rows_ : 0;
+    for (size_t i = 0; i < pool_times_.size(); ++i) {
+        const auto& t = h_times_[i];
+        const auto& pool = pool_times_[i];
+        const double cover = span(t.published, t.join), wait = span(t.join, t.received);
+        const double send = span(t.send, t.published);
+        const auto tail = [&](double service) { return std::clamp(service - cover, 0.0, wait); };
+        const double cpu = std::max(0.0, pool.work - pool.peer_wait);
+        double blocked = tail(pool.work);
+        uint64_t input = x + last_t_ * ss_->k * sizeof(int32_t);
+        uint64_t output = pool.host_rows * row;
+        if (batch_used_dm_) {
+            const auto& ring = dm_->h_ring[i];
+            if (ring.n_cpu) out.cpu(cpu, tail(cpu));
+            else blocked = 0;
+            uint64_t peers = 0;
+            size_t index = 0;
+            const bool warm = dm_->rq || dm_->warm;
+            const auto account = [&](int dev, const basalt::kernels::DmRing& r) {
+                auto& link = out.peer(dev);
+                const auto* p = peer_times(index++) + 8 * i;
+                if (!r.n_peer && !warm) return;
+                const double read = span(p[0], p[1]);
+                link.record(sizeof(r) + xq, read, tail(read));
+                if (!r.n_peer) return;
+                peers += r.n_peer;
+                // The persistent kernel writes results directly to mapped
+                // rows. Service includes their projection and the final fence.
+                const double service = span(p[0], p[4]);
+                link.record(r.n_peer * row, span(p[1], p[4]), tail(service) - tail(read));
+                blocked = std::max(blocked, tail(service));
+            };
+            if (dm_->pdev >= 0) account(dm_->pdev, ring);
+            for (const auto& peer : dm_->xp) account(peer.dev, peer.h_ring[i]);
+            const auto header = (5 + 2 * last_t_ * ss_->k) * sizeof(int32_t);
+            input = header * (1 + dm_->xp.size()) + (ring.n_cpu ? x : 0) + (peers || warm ? xq : 0);
+            output = (ring.n_cpu + peers) * row;
+        } else {
+            if (pool.host_rows) out.cpu(cpu, tail(cpu));
+            if (peer_) out.peer(peer_->device()).record(pool.peer_bytes, pool.peer_ms,
+                                                        std::min(pool.peer_wait, blocked));
+        }
+        out.host.record(input, send, send);
+        // Remove the producer tail before attributing the mapped read.
+        out.host.record(output, wait - blocked, wait - blocked);
+    }
+}
+
+double Verifier::staged_tail_ms(size_t layer, unsigned long long end, double ms) const {
+    if (!batch_used_dm_ || layer >= pool_times_.size()) return ms;   // inline fetch
+    const auto ready = h_times_[layer].stage_join;
+    return end > ready ? std::min(ms, (end - ready) * 1e-6) : 0.0;
+}
+
 bool Verifier::batch_wave_fits(int S, const int* lens, const int64_t* pos0) const {
     using namespace basalt::kernels;
     // A streamed window resolves and attends all its rows in one wave when every QSA layer's CLOCK pool, at its live
@@ -281,7 +348,12 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     const bool eager_ar = ar_on() && ple_defer_n_ == 0;
     if (eager_ar) ar_handoff();
+    batch_used_dm_ = dm;
+    batch_used_pool_ = !ar_on();
+    if (batch_used_pool_) std::fill(pool_times_.begin(), pool_times_.end(), PoolTimes{});
+    (void) cudaEventRecord(batch_start_, cs_);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+    (void) cudaEventRecord(batch_end_, cs_);
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
@@ -334,6 +406,9 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         cur_layer_ = want - 1;
         set_plan_slot();
         progress_at("verify batch: the CPU experts of layer", l);
+        const auto* hp = !dm ? peer_ : nullptr;
+        const double wait = hp ? hp->ms_wait : 0, service = hp ? hp->service_ms() : 0;
+        const auto transferred = hp ? hp->service_bytes() : 0;
         if (dm) {   // the ring's own rows and tiers: the pool computes the CPU's entries only
             const basalt::kernels::DmRing& Rg = dm_->h_ring[k];
             sink_.ext_kind = Rg.kind;
@@ -379,7 +454,19 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
             warm_pool_->idle_start(&warm_job, &w);
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        auto& sample = pool_times_[(size_t) k];
+        sample.work = ms_since(b);
+        ms_pool += sample.work;
+        if (hp) {
+            sample.peer_wait = hp->ms_wait - wait;
+            sample.peer_ms = hp->service_ms() - service;
+            sample.peer_bytes = hp->service_bytes() - transferred;
+        }
+        if (!dm) {
+            const auto entries = (uint64_t) (R * ss_->k);
+            sample.host_rows = device_plan_ || !sink_.counts ? entries :
+                               entries - std::min(entries, (uint64_t) sink_.counts[1]);
+        }
     }
     if (dm && dm_->warm != nullptr) warm_pool_->idle_stop();
     if (taps_hook_) {

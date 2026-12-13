@@ -40,6 +40,15 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
         }
     }
     const basalt::kernels::QsaShapes s = shapes_of(*g_);
+    const size_t layers = (size_t) (le_ - lb_);
+    const size_t peers = dm_ ? (dm_->pdev >= 0) + dm_->xp.size() : 0;
+    const size_t timing_bytes = layers * (sizeof(LayerTimes) + peers * 2 * 8 * sizeof(unsigned long long));
+    if (cudaEventCreate(&batch_start_) != cudaSuccess || cudaEventCreate(&batch_end_) != cudaSuccess ||
+        !mapped(timing_bytes, (void**) &h_times_, (void**) &m_times_)) {
+        err = "verify: the batch timing buffers failed";
+        return false;
+    }
+    pool_times_.resize(layers);
     const int64_t S = (int64_t) slots.size(), CB = 2 + max_t_;
     const int64_t TS = (s.idx_block - 1) * g_->idx_key_dim, nQ = g_->n_qsa_layers();
     void* d = nullptr;

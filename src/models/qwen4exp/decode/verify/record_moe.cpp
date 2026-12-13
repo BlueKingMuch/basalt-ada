@@ -64,6 +64,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
     float* hit_out = v_.hit_out_;
     float* parts_out = v_.parts_;
     const auto& lay = basalt::kernels::cpu::expert_layout();
+    auto* times = v_.batch_rec_ && !v_.ar_on() ? v_.m_times_ + (l - v_.lb_) : nullptr;
     bool pk_ran = false;
     bool sh_joined = false;
     // the VRAM groups now; the PCIe groups once the copy engine has landed them in staging.
@@ -158,6 +159,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             project_groups(L, {P->ptr, P->start, P->counts, P->dst, P->tok, (int) cap}, gx, parts_out, 0);
         }
         if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || n >= 2)) {   // the staged share, once its copy is in staging
+            if (times) gpu_stamp(&times->stage_join, 0, cs);
             cudaStreamWaitEvent(cs, v_.dm_->st_join, 0);
             PdlScope pst(false);
             project_groups(L, {P->sptr, P->sstart, P->scounts, P->sdst, P->stok, (int) cap}, gx, parts_out, kPcieGroupRows);
@@ -241,6 +243,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // share is 0), so its launch is kPcieGroupRows block rows striding over the groups, not cap of them
         grouped(p_ptr2, p_start2, p_counts + 2, kPcieGroupRowsHost, hit_out);
         stamp(l, 22);
+        if (times) gpu_stamp(&times->join, 0, cs);
         if (v_.device_plan_) {   // no CPU share when the device planned the group: its rows are zeros
             wait_flag_ge_or(v_.m_flag_, ring, v_.skip_, cs);
             copy_or_zero_from_mapped(parts_out, v_.m_ymiss_, (long long) n * K * N,
@@ -252,6 +255,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
             copy_rows_from_mapped(parts_out, v_.m_ymiss_, (int64_t) n * K, N,
                                   p_dst, p_counts + 1, cs);
         }
+        if (times) gpu_stamp(&times->received, 0, cs);
         moe_hit_add(parts_out, hit_out, p_dst, p_counts + 1, cap, N, cs);
     }
     if (!v_.prof_on_ && v_.sh_cs_ != nullptr && v_.ev_fork_ != nullptr && v_.ev_join_ != nullptr) {
@@ -263,6 +267,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
         // the combine polls the peers' rows themselves (with further peers always: the wait counts one done word);
         // one peer's done word also ends the poll, but with further peers only a release does (word 60).  Without
         // --wait-stats it also waits for the CPU pool's word itself, with no wait launch before it.
+        if (times) gpu_stamp(&times->join, 0, cs);
         const bool dm_tag = v_.dm_->tags || (v_.dm_->tag && (v_.dm_->wstat == nullptr || !v_.dm_->xp.empty()));
         const volatile uint32_t* tag_done = !dm_tag ? nullptr : v_.dm_->xp.empty() ? v_.dm_->m_w + 16 : v_.dm_->m_w + 60;
         if (!v_.dm_->tags) {
@@ -275,6 +280,7 @@ bool Verifier::WindowRecorder::post(int64_t l) {
                             ring, cs, !v_.dm_->tags, tag_done, v_.dm_->tags ? v_.m_flag_ : nullptr, v_.dm_->cseen,
                             sh_read ? v_.sh_g_ : nullptr);
         } catch (const std::exception& e) { err = "verify combine: " + std::string(e.what()); return false; }
+        if (times) gpu_stamp(&times->received, 0, cs);
     } else if (n == 1 && l + 1 < v_.le_ && !cvec().covers(l) && dec_hc && K <= 16) {
         // a one-token step: the next layer's first read forms it (flush_comb when that read does not apply it); a
         // wide window keeps the kernel, whose work the read would repeat per token

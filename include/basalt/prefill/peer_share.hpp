@@ -69,6 +69,10 @@ public:
         std::function<void(const std::vector<std::pair<const uint8_t*, bool>>& blobs, uint8_t* stage, void* stream)> stage;
         /// The step between the MMQ products: gu [rows][2 n_ff] -> h [rows][n_ff].
         std::function<void(const float* gu, float* h, const Launch& l, void* stream)> act;
+        // Optional observation on main-device streams. The result callback
+        // runs on the issuer before and after each mapped row copy.
+        std::function<void(void* stream, size_t activation_bytes, size_t peer_bytes)> uploaded;
+        std::function<void(void* stream, size_t bytes, bool complete)> result;
     };
     /// An expert (or a piece of one) the second card computes: its blob on the second card, or in pinned portable host
     /// memory; its row i reads row tok[i] of x (it may have none). `group`: it starts a new group, and so a new launch.

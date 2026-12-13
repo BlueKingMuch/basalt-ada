@@ -468,6 +468,12 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
             take(cudaMemcpy2DAsync((uint8_t*) m.hxq + (size_t) r0 * bb, (size_t) n_tokens * bb, m.dxq, (size_t) nr * bb,
                                    (size_t) nr * bb, kb, cudaMemcpyDeviceToHost, m.s_main));
         }
+        if (L.uploaded) {
+            // The producer uploads each token once. The peer gathers a
+            // quantized activation per routed row and returns float rows.
+            const size_t payload = (size_t) r * (kb * bb + d.n_embd * sizeof(float));
+            L.uploaded(m.s_main, n_tokens * kb * bb, payload + (r + nb) * sizeof(int32_t));
+        }
         take(cudaEventRecord(m.ev_xq, m.s_main));
         const cudaError_t q = cudaStreamQuery(m.s_main);
         if (q != cudaSuccess && q != cudaErrorNotReady) take(q);
@@ -528,7 +534,9 @@ bool PeerShare::run(const Layer& L, const float* x, int n_tokens, const std::vec
                 m.flush_stream(so);
                 const core::OnDevice om(m.main);
                 m.note_err(cudaStreamWaitEvent(mr, m.ev_out[b], 0));
+                if (L.result) L.result(mr, bytes, false);
                 kernels::copy_from_mapped(dst + (size_t) l.r0 * (size_t) d.n_embd, m.hrows[b], (int64_t) (bytes / 4), mr);
+                if (L.result) L.result(mr, bytes, true);
                 m.note_err(cudaGetLastError());
                 m.note_err(cudaEventRecord(m.ev_rows[b], mr));
                 m.flush_stream(mr);

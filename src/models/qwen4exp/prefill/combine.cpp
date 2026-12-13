@@ -33,6 +33,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
         owner.stats_.experts_cpu += n_cpu;
         owner.stats_.cpu_share = m.cpu_share_now;
     }
+    if (peer_now && chunk.timing) chunk.timing->peers.back()->demand.record(m.cs);
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
     if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
     if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF)) {

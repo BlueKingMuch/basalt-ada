@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <chrono>
 #include <deque>
+#include <memory>
 #include <vector>
 
 namespace basalt::prefill::detail {
@@ -78,6 +79,24 @@ struct CopyQueue {
     }
 };
 
+// Timing starts on the primary producer and ends on the primary return
+// stream. Both timestamps therefore share an epoch even for indirect peers.
+struct PeerTiming {
+    struct Result { Mark start, end; uint64_t bytes; };
+    Mark start, uploaded, demand;
+    uint64_t input = 0, payload = 0;
+    int device = -1;
+    std::deque<Result> rows;
+    void collect(core::plan::Observation& sample) const {
+        if (rows.empty()) return;
+        sample.host.record(input, start.until(uploaded), demand.until(uploaded));
+        const auto& done = rows.back().start;
+        sample.peer(device).record(payload, uploaded.until(done), demand.until(done));
+        for (const auto& r : rows)
+            sample.host.record(r.bytes, r.start.until(r.end), demand.until(r.end));
+    }
+};
+
 struct ChunkTiming {
     using Clock = std::chrono::steady_clock;
     const int64_t pos;
@@ -87,6 +106,8 @@ struct ChunkTiming {
     CopyQueue copies, kv;
     Service* ple = nullptr;
     std::deque<Service> work;
+    // The issuer can still own a callback during cancellation.
+    std::vector<std::shared_ptr<PeerTiming>> peers;
     struct Cpu { Mark join, resume; double ms = 0; };
     std::deque<Cpu> cpu;
     ChunkTiming(int64_t start, int64_t rows, cudaStream_t stream) : pos(start) {
@@ -101,6 +122,7 @@ struct ChunkTiming {
         for (const auto& s : work) s.collect(sample);
         copies.collect(sample);
         kv.collect(sample);
+        for (const auto& peer : peers) peer->collect(sample);
     }
 };
 

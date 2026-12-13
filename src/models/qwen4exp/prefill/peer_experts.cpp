@@ -68,6 +68,25 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
         mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
     };
+    if (auto* timing = experts.chunk.timing) {
+        auto p = std::make_shared<PeerTiming>();
+        p->device = P.peer->device();
+        timing->peers.push_back(p);
+        L.uploaded = [p](void* stream, size_t input, size_t payload) {
+            p->input = input;
+            p->payload = payload;
+            p->uploaded.record((cudaStream_t) stream);
+        };
+        L.result = [p](void* stream, size_t bytes, bool complete) {
+            if (complete) p->rows.back().end.record((cudaStream_t) stream);
+            else {
+                auto& row = p->rows.emplace_back();
+                row.bytes = bytes;
+                row.start.record((cudaStream_t) stream);
+            }
+        };
+        p->start.record(m.cs);
+    }
     return P.share->run(L, m.mixed32(T, m.cs), (int) T, ex, m.Dm + (size_t) rows_local * N, m.cs, err);
 }
 

@@ -101,9 +101,12 @@ void QfnEngine::warm_batch_graphs() {
             // The pool already leaves graph headroom. Once a pair has been captured, price the
             // next one at the largest measured allocation. Keep the headroom for future variants.
             if (before <= reserve + step + pool_headroom()) {
-                if (R > single || !v.graph_room_free || !v.graph_room_free(step) ||
-                    !v.graph_room || !v.graph_room(step, why) ||
-                    basalt::core::gpu_mem_info(&before, &total) != cudaSuccess || before <= reserve + step) break;
+                // graph_room counts only positive free space above the reserve. Startup
+                // allocations may already have used part of it on a fully occupied card.
+                const size_t need = step + (before < reserve ? reserve - before : 0);
+                if (R > single || !v.graph_room_free || !v.graph_room_free(need) ||
+                    !v.graph_room || !v.graph_room(need, why) ||
+                    basalt::core::gpu_mem_info(&before, &total) != cudaSuccess || before < reserve + step) break;
             }
             if (!v.capture_batch_rows(R, why)) break;
             last = R;

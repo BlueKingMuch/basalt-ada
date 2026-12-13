@@ -110,7 +110,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
         }
         if (!ensure_gdn_ring(need_ov, err)) return false;
     }
-    // a row count's graphs are captured by its first window, with room made for them first (they are never warmed). The
+    // A row count not warmed at startup needs room for its graphs before first use. Making
     // room can send experts out of the cache, which turns the window from the zero-doorbell graph to the doorbell one: the
     // graph is chosen again after it, the doorbell graph's room made in turn, and the choice made last (#1566).  The graphs
     // stay while the device has room for them: a row count gives its graphs up only when that room cannot be made.

@@ -71,6 +71,11 @@ inline double equilibrium_pcie_fraction(double misses, double cpu_ms, double pci
     return std::clamp((misses * cpu_ms - other_bus_ms) / (misses * (saved_ms + pcie_ms)), 0.0, 1.0);
 }
 
+// The windows a round of `slots` takes when one holds `rows` rows.
+inline int round_windows(int slots, int rows) {
+    return rows > 0 ? std::max(1, (slots + rows - 1) / rows) : 1;
+}
+
 // A CPU wait in one layer does not hide a transfer that outlasts the CPU on the whole window.
 // Count only the part still available after GPU work and exposed staging.
 inline double gdn_cover_ms(double cpu, double tail, double gpu, double staged) {
@@ -135,6 +140,13 @@ struct RoundRate {
     }
     bool sampled() const { return rounds >= 2; }   // a spread needs two rounds
     double mean_var() const { return rounds >= 2 ? m2 / (rounds - 1) / rounds : INFINITY; }
+    // Older rounds count half as much against what follows, their mean and spread kept.
+    void fade() {
+        if (rounds < 4) return;
+        const int kept = rounds / 2;
+        m2 *= (double) (kept - 1) / (rounds - 1);
+        rounds = kept;
+    }
 };
 
 enum class DraftChoice { Draft, Plain, SamplePlain };
@@ -175,6 +187,84 @@ struct DraftEvidence {
             return DraftChoice::Draft;
         }
         return now == 1 ? DraftChoice::Draft : DraftChoice::Plain;
+    }
+};
+
+// A round of more slots than the device-planned tail holds runs as several device-planned windows or as one
+// host-planned window, by the tokens a ms the rounds of each kind gave. The two rates differ by less than a round's
+// own spread, and a change of kind costs rounds of its own (the peer's kernels start anew, the staged share
+// settles). So the kinds are sampled in turn in blocks of equal length, the device-planned windows first, and the
+// length doubles while the rates stay within their noise. A few rounds do not show that noise: the two standard
+// errors that hold for many widen to Student's quantile at Welch's degrees of freedom (Abramowitz and Stegun
+// 26.7.5). The faster kind then runs for as many rounds as the decision took. After that the other kind runs a
+// short block again, against rounds that count half as much as what follows. The span doubles each time the same
+// kind wins again, and rates that have moved into each other's noise are sampled in turn as at first.
+struct WindowEvidence {
+    RoundRate device;
+    RoundRate host;
+    int winner = -1;        // 1 device-planned windows, 0 one host-planned window, -1 sampling
+    bool sampling = true;   // the kind the current block samples
+    bool probing = false;   // that block tests a standing winner
+    int block = 0;          // its rounds
+    int left = 0;           // those still to plan
+    int since_probe = 0;
+    int probe_period = 0;
+
+    void observe(bool split, double kept, double ms) { (split ? device : host).add(kept, ms); }
+
+    static double errors(double a, double b, int na, int nb) {
+        const double shared = a * a / (na - 1) + b * b / (nb - 1);
+        if (!(shared > 0.0)) return 2.0;
+        const double v = (a + b) * (a + b) / shared;
+        const double z = 2.0, z3 = z * z * z, z5 = z3 * z * z, z7 = z5 * z * z;
+        return z + (z3 + z) / (4.0 * v) + (5.0 * z5 + 16.0 * z3 + 3.0 * z) / (96.0 * v * v) +
+               (3.0 * z7 + 19.0 * z5 + 17.0 * z3 - 15.0 * z) / (384.0 * v * v * v);
+    }
+    // 1 or 0 once the rates differ by more than their noise, else -1.
+    int faster() const {
+        if (!device.sampled() || !host.sampled()) return -1;
+        const double a = device.mean_var(), b = host.mean_var();
+        if (std::abs(device.mean - host.mean) <= errors(a, b, device.rounds, host.rounds) * std::sqrt(a + b)) return -1;
+        return device.mean > host.mean ? 1 : 0;
+    }
+
+    bool split() {
+        if (winner >= 0 && !probing) {
+            if (++since_probe < probe_period) return winner == 1;
+            device.fade();
+            host.fade();
+            probing = true;
+            sampling = winner != 1;
+            block = 0;
+        }
+        if (block == 0) block = left = 2;   // a spread needs two rounds
+        if (left > 0) {
+            --left;
+            return sampling;
+        }
+        const int now = faster();
+        if (probing) {
+            probing = false;
+            since_probe = 0;
+            if (now == winner) probe_period *= 2;
+            else if (now >= 0) probe_period = device.rounds + host.rounds;
+            winner = now;
+            if (now >= 0) return now == 1;
+            sampling = true;   // within the noise again: both kinds in turn, in longer blocks
+        } else if (sampling) {
+            sampling = false;
+            left = block - 1;
+            return false;
+        } else if (now >= 0) {
+            winner = now;
+            probe_period = device.rounds + host.rounds;
+            since_probe = 0;
+            return now == 1;
+        }
+        block *= 2;
+        sampling = true;
+        left = block - 1;
+        return true;
     }
 };
 

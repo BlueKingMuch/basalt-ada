@@ -502,9 +502,24 @@ private:
     bool df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out = nullptr, bool admission = false);
     int df_dm_limit() const { return ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT; }
     int round_rows(int slots, int cap, int window) const {
-        if (!ver.zero_doorbell()) return std::min(cap, std::max(slots, df_dm_limit()));
+        if (!ver.zero_doorbell()) {
+            // A wider round cut into device-planned windows runs one row a slot: a second window's commit and
+            // the drafter's rings between two windows of a round cost more than drafts return there.
+            const int dm = df_dm_limit();
+            if (split_rounds_ && slots > dm) return slots;
+            return std::min(cap, std::max(slots, dm));
+        }
         const int want = slots * window;
         return cap > 0 && want >= 2 * cap ? want / cap * cap : cap;
+    }
+    /// The rows of one window of a split round: what the device-planned tail holds. Without a cost plan to share a
+    /// round's rows out evenly, the planned slots' even share of them, so no window is left a few rows.
+    int split_window_rows() const {
+        const int dm = std::min(df_dm_limit(), ver.max_t());
+        const int n = (int) planned_slots_.size();
+        if (batch_spec || n <= dm) return dm;
+        const int windows = round_windows(n, dm);
+        return (n + windows - 1) / windows;
     }
     int df_budget(int running, int eligible) const {
         if (S <= 1 || !df_on) return 0;
@@ -716,6 +731,10 @@ private:
     }
     /// A window of more rows than the device-planned tail holds plans its experts on the host.
     bool host_planned(int rows) const { return ver.dm_rows() == 0 || rows > ver.dm_rows(); }
+    std::vector<WindowEvidence> window_evidence_;   ///< by the slots of a round wider than the device-planned tail
+    bool split_rounds_ = false;    ///< such a round runs as device-planned windows
+    bool evidence_wide_ = false;   ///< the round planned last was one of them
+    Clock::time_point planned_at_{};
     std::vector<double> gdn_cover_ms_;   ///< CPU tail by decode width, excluding prompt windows
     double gdn_h2d_gbps_ = 0.0;
     double gdn_d2h_gbps_ = 0.0;

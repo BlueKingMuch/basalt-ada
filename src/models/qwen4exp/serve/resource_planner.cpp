@@ -427,13 +427,37 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     // Only consecutive probes of the same group can reuse the released drafter context.
     if (df_on && (changed || !plain_sample_)) dflash2.forget_samples();
     planned_slots_ = slots;
+    // The last round scores its width when it ran alone since that plan, captured no graph and moved no state:
+    // a capture, a migration or a fresh drafter ring is a one-off cost, not what a round of its kind costs.
+    const int n = (int) slots.size();
+    const bool clean = rounds_since_plan_ == 1 && !round_dirty_ && ver.batch_captures() == evidence_captures_;
+    const auto planned = Clock::now();
+    // A round of more slots than the device-planned tail holds runs as one host-planned window or as device-planned
+    // windows of the tail's rows, whichever gave more tokens a ms of the whole round. The time between a round's
+    // windows and the state a kind moves are its own cost and count. A capture does not, and a quantum runs a
+    // part of the slots and scores neither.
+    const bool wide = ver.dm_rows() > 0 && !ver.zero_doorbell() && n > ver.dm_rows();
+    if (window_evidence_.size() <= (size_t) std::max(n, evidence_slots_))
+        window_evidence_.resize((size_t) std::max(n, evidence_slots_) + 1);
+    if (rounds_since_plan_ == 1 && ver.batch_captures() == evidence_captures_ && evidence_wide_ &&
+        quantum_width_ == 0 && draft_round_kept_ > 0)
+        window_evidence_[(size_t) evidence_slots_].observe(
+            split_rounds_, (double) draft_round_kept_, std::chrono::duration<double, std::milli>(planned - planned_at_).count());
+    if (wide) {
+        const bool was = split_rounds_;
+        split_rounds_ = window_evidence_[(size_t) n].split();
+        const auto& ev = window_evidence_[(size_t) n];
+        if (was != split_rounds_ || !evidence_wide_)
+            basalt::log::info("basalt resource",
+                "rounds of %d slots: %s, device-planned %.1f tok/s over %d rounds, host-planned %.1f over %d",
+                n, split_rounds_ ? "device-planned windows" : "one host-planned window", 1000.0 * ev.device.mean,
+                ev.device.rounds, 1000.0 * ev.host.mean, ev.host.rounds);
+    }
+    evidence_wide_ = wide;
+    planned_at_ = planned;
     if (df_on || mtp_on) {
-        // The last round scores its width when it ran alone since that plan, captured no graph and moved no state:
-        // a capture, a migration or a fresh drafter ring is a one-off cost, not what drafting costs a round.
-        const int n = (int) slots.size();
         if (draft_evidence_.size() <= (size_t) std::max(n, evidence_slots_))
             draft_evidence_.resize((size_t) std::max(n, evidence_slots_) + 1);
-        const bool clean = rounds_since_plan_ == 1 && !round_dirty_ && ver.batch_captures() == evidence_captures_;
         if (clean && evidence_slots_ > 0 && draft_round_ms_ > 0.0 && draft_round_kept_ > 0 &&
             evidence_drafts_ == (draft_round_offered_ > 0))
             draft_evidence_[(size_t) evidence_slots_].observe(evidence_drafts_, (double) draft_round_kept_, draft_round_ms_);
@@ -447,14 +471,14 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         const DraftChoice choice = (!df_on || df_budget(n, n) > 0) ? ev.choose(tail) : DraftChoice::Plain;
         live_draft_ = choice == DraftChoice::Draft;
         plain_sample_ = choice == DraftChoice::SamplePlain;
-        evidence_slots_ = n;
         evidence_drafts_ = live_draft_;
-        evidence_captures_ = ver.batch_captures();
-        rounds_since_plan_ = 0;
-        round_dirty_ = false;
-        draft_round_ms_ = 0.0;
-        draft_round_kept_ = draft_round_offered_ = 0;
     }
+    evidence_slots_ = n;
+    evidence_captures_ = ver.batch_captures();
+    rounds_since_plan_ = 0;
+    round_dirty_ = false;
+    draft_round_ms_ = 0.0;
+    draft_round_kept_ = draft_round_offered_ = 0;
 
     uint64_t misses = 0;
     double miss_bytes = 0.0;
@@ -475,9 +499,9 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     last_qsa_misses_ = misses;
     const double gdn_ms = std::max(transfer_ms(gdn_bus_bytes, h2d), transfer_ms(gdn_bus_bytes, d2h));
     if (!ver.zero_doorbell() && cpu_miss_ms_ > 0.0 && link > 0.0) {
-        // A round of more slots than the device-planned tail holds is host-planned. A plan that has not run
-        // without a staged copy samples the pool alone first: its own time is what a staged expert is weighed against.
-        const auto& plan = staged_plan_[host_planned((int) slots.size())];
+        // A round run whole past the device-planned tail's rows is host-planned. A plan that has not run without a
+        // staged copy samples the pool alone first: its own time is what a staged expert is weighed against.
+        const auto& plan = staged_plan_[ver.dm_rows() == 0 || (wide && !split_rounds_)];
         const double cpu = plan.cpu_free.per_unit();
         const double bus = staged_link_.units > 0.0 ? staged_link_.per_unit()
             : transfer_ms(basalt::kernels::cpu::expert_layout().max_blob, link);

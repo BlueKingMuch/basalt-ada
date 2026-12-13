@@ -71,6 +71,7 @@ bool QfnSession::measured_rounds() const {
 // a window whose experts the host plans holds at most kVerifyHostMaxT rows (the host dispatch's tables)
 int QfnSession::batch_rows() const {
     if (e_.solo() || e_.turns) return 0;
+    if (e_.split_rounds_ && !e_.ver.zero_doorbell()) return e_.split_window_rows();
     return std::min(e_.ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT : basalt::kernels::kVerifyHostMaxT, e_.ver.max_t());
 }
 int QfnSession::max_window() const {

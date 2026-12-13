@@ -962,7 +962,7 @@ bool Runtime::batch_round() {
     const auto ms_since = [](const Clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
     };
-    const int batch_cap = slot_session(act[0]).batch_rows();
+    int batch_cap = slot_session(act[0]).batch_rows();
     if (batch_cap <= 0) {
         if (act.size() >= 2 && !any_reading && all_act_pipe_ok()) {
             if (!split_pipe_) split_pipe_.reset(new SplitPipe());
@@ -1035,6 +1035,7 @@ bool Runtime::batch_round() {
         }
         const auto r = slot_session(act[0]).prepare_decode_round(act, remaining);
         if (!r.ok()) return failed(r.message);
+        batch_cap = slot_session(act[0]).batch_rows();   // the model may have planned the round's windows anew
     }
     const int n_act = (int) act.size();
     if (const basalt::model::Result r = slot_session(act[0]).round_begin(n_act); !r.ok()) {

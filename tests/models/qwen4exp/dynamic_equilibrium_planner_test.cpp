@@ -67,6 +67,45 @@ int main() {
         part.observe(50, 400, 100, 400, 0.1);
         if (std::abs(whole.mean() - 0.5) > 1e-12 || std::abs(part.mean() - 0.5) > 1e-12) return 1;
     }
+    if (round_windows(16, 12) != 2 || round_windows(12, 12) != 1 || round_windows(13, 12) != 2 ||
+        round_windows(25, 12) != 3 || round_windows(1, 12) != 1 || round_windows(5, 0) != 1) return 1;
+    {   // Device-planned windows are sampled first, then one host-planned window, in blocks of equal length.
+        const auto run = [](WindowEvidence& ev, double device_ms, double host_ms, int rounds, int& device) {
+            for (int j = 0; j < rounds; ++j) {
+                const bool split = ev.split();
+                device += split;
+                // every other round a twelfth slower: a spread of some percent
+                ev.observe(split, 16.0, (split ? device_ms : host_ms) * (j % 2 ? 1.0 : 13.0 / 12.0));
+            }
+        };
+        WindowEvidence ev;
+        int device = 0;
+        run(ev, 128.0, 119.0, 4, device);
+        // Two rounds each do not bear out a difference of some percent: the blocks double.
+        if (device != 2 || ev.winner != -1 || !ev.split() || ev.block != 4) return 1;
+        ev.observe(true, 16.0, 128.0);
+        run(ev, 128.0, 119.0, 7, device);
+        if (device != 5 || ev.winner != -1) return 1;
+        // Six rounds each do. The faster kind runs for as many rounds as the decision took.
+        if (ev.split() || ev.winner != 0 || ev.probe_period != 12) return 1;
+        ev.observe(false, 16.0, 119.0);
+        run(ev, 128.0, 119.0, 11, device);
+        if (device != 5) return 1;
+        // Then the other kind runs a short block again, and the span doubles when the same kind wins again.
+        run(ev, 128.0, 119.0, 2, device);
+        if (device != 7 || !ev.probing) return 1;
+        if (ev.split() || ev.winner != 0 || ev.probe_period != 24 || ev.probing) return 1;
+        // The other way round.
+        WindowEvidence fast;
+        device = 0;
+        run(fast, 119.0, 128.0, 13, device);
+        if (fast.winner != 1 || device != 7) return 1;
+        // Equal rates stay sampled in turn, in ever longer blocks.
+        WindowEvidence even;
+        device = 0;
+        run(even, 120.0, 120.0, 60, device);
+        if (even.winner != -1 || even.block != 16 || device != 30) return 1;
+    }
 
     if (draft_ring_budget(8, 8, 8) || draft_ring_budget(4, 8, 0) ||
         draft_ring_budget(8, 12, 6) != 4 || draft_ring_budget(4, 8, 2) != 2 ||

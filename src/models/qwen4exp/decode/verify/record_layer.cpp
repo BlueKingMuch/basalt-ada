@@ -168,7 +168,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     bool mid_ok = false;
     MidChainArgs ma;
     if (dec_hc && read_q8 && !is_qsa_layer(g, l) && !v_.prof_on_ && !v_.batch_rec_ && !gs_split &&
-        n <= v_.mid_max_t_ && dec_gdnf_mode() != 0 && (dense_tc_mask() & 4)) {
+        n <= v_.mid_max_t_ && dec_gdnf_mode((int) N) != 0 && (dense_tc_mask() & 4)) {
         const WeightRef *wqkv = v.get("attn_qkv.weight"), *wg = v.get("attn_gate.weight"),
                         *wout = v.get("ssm_out.weight"), *wa = v.get("ssm_alpha.weight"),
                         *wb = v.get("ssm_beta.weight"), *wc = v.get("ssm_conv1d.weight"),
@@ -221,9 +221,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             // the GDN qkv+z pair kernel follows (dense_tc_pair_mask & 16): its blocks start on the SMs the read leaves
             h.next_early = mid_ok || (read_q8 && (kernels::dense_tc_pair_mask() & 16) &&
-                           !is_qsa_layer(g, l) && dec_gdn_rec_supported((int) N) &&
-                           (v_.batch_rec_ ? n <= kDecBatchRows : n <= kVerifySegMaxT) &&
-                           dec_gdnf_mode() != 0);
+                           !is_qsa_layer(g, l) && dec_gdnf_mode((int) N) != 0 &&
+                           (v_.batch_rec_ ? n <= kDecBatchRows : n <= kVerifySegMaxT));
             // a QSA layer's query projection follows (qsaf_wide path): its blocks start with the read
             if (read_q8 && is_qsa_layer(g, l) && (N == 2560 || N == 2048) && n <= kVerifySegMaxT) {
                 const QsaState& st0 = ss.qsa_states[qsa_idx[(size_t) l]];

@@ -6,8 +6,8 @@
 //
 // A window never writes the recurrent state, so a rejected draft never touches it and nothing is snapshotted.  Every
 // value is the one the per-stage kernels produce (the same operations on the same values in the same order), so a
-// token's outputs do not depend on T or its column.  Needs thread-block clusters, or compute capability 8.9 at width
-// 2560 (a block per head there).
+// token's outputs do not depend on T or its column.  Needs thread-block clusters, or compute capability 8.9 at a
+// supported width (a block per head there).
 //
 // Geometry: state size 128; key and value heads, the block width (a multiple of 256 up to 5120) and the output
 // gate's activation (GdnGate) are the model's.  State layout [S rows][h_v][S cols] fp32, then the conv history
@@ -146,7 +146,7 @@ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
 /// The verify window's GDN block around native q8_1 + qkv/z/out projections, as run: dec_gdn_rec_split beside the z
 /// projection (z forked after the q8_1, beside qkv too), then dec_gdn_rec_norm.  Mode 1 is dec_gdn_rec after z, 2 forks
 /// z after qkv.
-inline int dec_gdnf_mode() { return dec_gdn_rec_supported(2560) ? 3 : 0; }
+inline int dec_gdnf_mode(int n_embd) { return dec_gdn_rec_supported(n_embd) ? 3 : 0; }
 
 /// history <- the last 3 entries of [history | qkv_0 .. qkv_{n-1}], n = *n_keep (0 leaves it as it was).
 void gdn_conv_commit(float* history, const float* qkv, int channels, const int32_t* n_keep, void* stream);

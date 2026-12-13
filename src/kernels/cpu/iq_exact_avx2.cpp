@@ -1,7 +1,7 @@
 // src/kernels/cpu/iq_exact_avx2.cpp - the i-quant expert rows of limited-SwiGLU layers in 256-bit lanes, bit for bit
 // ggml-cpu's single-token dots.
 //
-// On CPUs without AVX-512 a layer with a SwiGLU limit (DeepSeek-V4.1) took ggml-cpu's single-token AVX2 dots, which
+// On CPUs without AVX-512 a layer with a SwiGLU limit took ggml-cpu's single-token AVX2 dots, which
 // decode the weights again for every token of a verify window.  Here a block is decoded once for up to four tokens and
 // each token takes ggml's own integer steps on it: the integer sums are exact and land in ggml's eight int32 lanes, and
 // each token's float accumulation keeps ggml's order, so every token's result is bit for bit ggml's single-token dot

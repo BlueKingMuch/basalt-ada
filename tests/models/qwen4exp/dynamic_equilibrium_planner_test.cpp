@@ -27,6 +27,12 @@ int main() {
         !gdn_promotion_pays(0, 1, 4, 1, 9, 200) || gdn_promotion_pays(0, 1, 4, 1, 9, 12) ||
         !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
 
+    if (draft_ring_budget(8, 8, 8) || draft_ring_budget(4, 8, 0) ||
+        draft_ring_budget(8, 12, 6) != 4 || draft_ring_budget(4, 8, 2) != 2 ||
+        rings_to_keep(6, 40, -1) != 6 || rings_to_keep(6, 40, 0) != 6 ||
+        rings_to_keep(6, 40, 40) != 5 || rings_to_keep(6, 40, 41) != 4 ||
+        rings_to_keep(6, 40, 300) != 0) return 1;
+
     {   // Drafting is sampled first, then plain rounds; the faster kind wins once it stands out of the noise, and
         // both kinds are sampled again after as many rounds as the decision took, that span doubling while it holds.
         DraftEvidence ev;

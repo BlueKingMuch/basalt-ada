@@ -50,12 +50,7 @@ void QfnSession::reset() {
 // whole draft windows fill two windows or more run as that many full windows a round (a window reads every expert once,
 // so a draft row it holds costs little; one window would cut each slot to a few rows).
 int QfnSession::round_rows(int slots) const {
-    if (e_.ver.zero_doorbell()) {
-        const int b = batch_rows(), want = slots * max_window();
-        return b > 0 && want >= 2 * b ? want / b * b : b;
-    }
-    const int dm = e_.ver.dm_rows() > 0 ? e_.ver.dm_rows() : basalt::kernels::kVerifyDmMaxT;
-    return std::min(batch_rows(), std::max(slots, dm));
+    return e_.round_rows(slots, batch_rows(), max_window());
 }
 
 // the batch windows' row counts captured at the start (QfnEngine::warm_batch_graphs): every count up to
@@ -806,6 +801,7 @@ void QfnSession::end_prompt() {
 Result QfnSession::prepare_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining) {
     std::string err;
     if (!e_.plan_decode_round(slots, remaining, err)) return {Status::Error, err};
+    if (e_.df_on) e_.planned_slots_ = slots;
     return {};
 }
 

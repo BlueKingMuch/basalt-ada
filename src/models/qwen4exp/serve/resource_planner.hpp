@@ -24,6 +24,16 @@ inline bool gdn_promotion_pays(double exposed_ms, double expert_ms, int64_t rema
     return read_saved_ms + (exposed_ms - expert_ms) * windows > copy_ms;
 }
 
+// Each drafter needs at least one row beyond its anchor.
+inline int draft_ring_budget(int slots, int rows, int eligible) {
+    return std::min(eligible, std::max(0, rows - slots));
+}
+
+inline int rings_to_keep(int pooled, uint64_t ring_bytes, int64_t deficit) {
+    if (deficit <= 0 || !ring_bytes) return pooled;
+    return pooled - (int) std::min<uint64_t>(pooled, 1 + (deficit - 1) / ring_bytes);
+}
+
 inline bool draft_pays(double kept, double window_ms, double expert_ms, double plain_tokens_per_ms) {
     return window_ms > 0.0 && kept > (window_ms + expert_ms) * plain_tokens_per_ms;
 }

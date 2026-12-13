@@ -498,18 +498,26 @@ private:
     /// Slots running together keep every expert resident (several slots on the zero-doorbell windows, every expert in
     /// VRAM): then the slots other than `self` that hold cells, else 0
     int resident_peers(const basalt::core::SessionState& self);
-    /// Slot b's drafter ring set, on its first use (its admission, else a read or a window): room for it out of the expert
-    /// cache's budget first, at the bytes the allocation takes on the device.
-    bool df_rings(int b, std::string& e);
-    /// Bounded O(K_draft) ring acquisition: acquires or recycles a DFlash2 ring set only when drafting is active
-    /// (`!df_cobatch_no_draft()`) and the bounded pool has capacity / VRAM headroom; otherwise leaves slot `b` ringless
-    /// without refusing the request. Sets `*fresh_out = true` when a new/recycled ring was bound to `b`.
-    bool df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out = nullptr);
+    // Slots with a draft row share the pool. A fresh binding starts at the restored position.
+    bool df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out = nullptr, bool admission = false);
     int df_dm_limit() const { return ver.dm_rows() > 0 ? ver.dm_rows() : basalt::kernels::kVerifyDmMaxT; }
-    bool df_cobatch_no_draft() const {
-        return !live_draft_ || (!ver.zero_doorbell() && slots_running_ >= df_dm_limit());
+    int round_rows(int slots, int cap, int window) const {
+        if (!ver.zero_doorbell()) return std::min(cap, std::max(slots, df_dm_limit()));
+        const int want = slots * window;
+        return cap > 0 && want >= 2 * cap ? want / cap * cap : cap;
     }
-    int df_ring_cap_ = 0;
+    int df_budget(int running, int eligible) const {
+        if (S <= 1 || !df_on) return 0;
+        if (solo() || turns) return 1;
+        const int cap = std::min(ver.max_t(), ver.zero_doorbell() ? basalt::kernels::kVerifyMaxT
+                                                                 : basalt::kernels::kVerifyHostMaxT);
+        return batch_spec ? draft_ring_budget(running, round_rows(running, cap, S), eligible) : 0;
+    }
+    bool df_cobatch_no_draft() const {
+        const int running = std::max(1, slots_running_);
+        return !live_draft_ || df_budget(running, running) == 0;
+    }
+    bool reclaim_rings(int64_t deficit);
     /// The batch windows' graphs captured at the start, so no round captures (QfnSession::window_rows_class trims a
     /// round's draft rows down to a captured count): every row count up to kBatchGraphDense, then multiples of
     /// kBatchGraphStep up to the verifier's rows, while the VRAM left stays above the reserve.
@@ -707,7 +715,6 @@ private:
     bool clock_retry_ = true;
     bool clock_warming_ = false;
     bool live_draft_ = true;
-    bool plain_sample_ = false;   ///< this round samples plain windows for the draft decision: the slots keep their rings
     std::vector<DraftEvidence> draft_evidence_;   ///< by the number of slots in the round
     int evidence_slots_ = 0;      ///< the width and kind of the round planned last, which the next plan scores
     bool evidence_drafts_ = false;

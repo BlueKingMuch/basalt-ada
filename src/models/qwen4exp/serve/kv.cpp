@@ -317,6 +317,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         }
         if (freed_own) room = read_room();
     }
+    if (shrink && reclaim_rings(add - room - headroom)) room = read_room();
     if (!shrink && add > room) { e.clear(); return false; }
     // Slots running together keep every expert resident: the zero-doorbell windows hold a batch's whole draft rows, and one
     // expert out of VRAM puts them back on the host-planned windows (kVerifyHostMaxT rows, no drafts at width). A grow past
@@ -497,8 +498,14 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
         e = std::string(what) + ": the free VRAM query failed (" + cudaGetErrorString(me) + ")";
         return false;
     }
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20));
+    const int64_t reserve = (int64_t) o.vram_reserve_mib << 20;
     const int64_t add = (int64_t) bytes;
+    if (reclaim_rings(add + reserve - (int64_t) free_b) &&
+        basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
+        e = "free VRAM query after ring reclamation failed";
+        return false;
+    }
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - reserve);
     if (add <= room || !xcache.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
     if (const int others = self != nullptr ? resident_peers(*self) : 0; others > 0) {
@@ -535,28 +542,22 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
     return true;
 }
 
-bool QfnEngine::df_rings(int b, std::string& e) {
-    kv_short = false;
-    if (!df_on || dflash2.has_rings(b)) return true;
-    if (dflash2.has_free_rings()) return dflash2.rings_for(b, e);
-    if (!dflash2.can_acquire_ring(b)) {
-        kv_short = true;
-        e = "a slot's drafter rings: bounded ring pool full";
-        return false;
-    }
-    const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
-    const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;
-    if (graph_room(charge, e, "a slot's drafter rings", &slot_state(b)) && dflash2.rings_for(b, e)) return true;
-    // the KV pool's answer to the request (wait or refusal) does not carry this reason
-    if (kv_short) basalt::log::info("basalt serve", "slot %d's request: %s", b, e.c_str());
-    return false;
+bool QfnEngine::reclaim_rings(int64_t deficit) {
+    if (!df_on || deficit <= 0 || !dflash2.has_free_rings()) return false;
+    const int keep = rings_to_keep(dflash2.free_rings(), dflash2.ring_set_bytes(), deficit);
+    const auto freed = dflash2.trim_free_rings(keep);
+    if (freed) basalt::log::info("basalt dflash2", "reclaimed %zu pooled rings for %lld bytes", freed, (long long) deficit);
+    return freed > 0;
 }
 
-bool QfnEngine::df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out) {
+bool QfnEngine::df_rings_optional(int b, int64_t pos, std::string& e, bool* fresh_out, bool admission) {
     if (fresh_out != nullptr) *fresh_out = false;
     kv_short = false;
     if (!df_on || dflash2.has_rings(b)) return true;
-    if (df_cobatch_no_draft() || !dflash2.can_acquire_ring(b)) return true;
+    const int active = dflash2.active_rings();
+    const int running = admission ? active + 1 : std::max(1, slots_running_);
+    if (!live_draft_ || slot_state(b).gdn_tier2 || active >= df_budget(running, running) ||
+        !dflash2.can_acquire_ring(b)) return true;
     std::string re;
     if (dflash2.has_free_rings()) {
         if (!dflash2.rings_for(b, re)) { e = re; return false; }

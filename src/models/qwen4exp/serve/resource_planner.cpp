@@ -397,11 +397,12 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
             evidence_drafts_ == (draft_round_offered_ > 0))
             draft_evidence_[(size_t) evidence_slots_].observe(evidence_drafts_, (double) draft_round_kept_, draft_round_ms_);
         DraftEvidence& ev = draft_evidence_[(size_t) n];
-        const uint64_t ring_bytes = df_on ? dflash2.ring_set_bytes() * slots.size() : 0;
+        int eligible = 0;
+        for (size_t i = 0; df_on && i < slots.size(); ++i)
+            if (remaining[i] > 1 && !slot_state(slots[i]).gdn_tier2) ++eligible;
+        const uint64_t ring_bytes = df_on ? dflash2.ring_set_bytes() * df_budget(n, eligible) : 0;
         const double tail = ev.draft.sampled() && ev.plain.sampled() ? expert_tail_ms(ring_bytes, false) : 0.0;
-        const DraftChoice choice = ev.choose(tail);
-        live_draft_ = choice == DraftChoice::Draft;
-        plain_sample_ = choice == DraftChoice::SamplePlain;
+        live_draft_ = (!df_on || ring_bytes > 0) && ev.choose(tail) == DraftChoice::Draft;
         evidence_slots_ = n;
         evidence_drafts_ = live_draft_;
         evidence_captures_ = ver.batch_captures();

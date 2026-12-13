@@ -179,9 +179,6 @@ int64_t QfnEngine::slot_cells(const basalt::core::SessionState& u, int64_t posit
 }
 
 Result QfnEngine::slot_kv_back(int b, int64_t positions) {
-    // Do not blindly allocate a DFlash2 ring set at admission when co-batching (slots_running_ >= dm) or the bounded
-    // ring pool is full; rings are acquired lazily only when a slot actually drafts/commits under low concurrency.
-    if (std::string re; !df_rings_optional(b, positions, re)) return {kv_short ? Status::Refused : Status::Error, re};
     if (kv_floor <= 0) return {};
     basalt::core::SessionState& u = slot_state(b);
     const int64_t need = cells_needed(u, positions);
@@ -777,7 +774,9 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         }
     }
     if (df_on && !reading_.count(b)) dflash2.note_prompt(ids32, last + 1);   // its words the draft list lacks
-    if (!df_rings_optional(b, r.pos, e)) return 1;
+    // A group of admissions has no row plan yet. Defer its rings until the width is known.
+    if (((!r.others && !keep_own_) || ver.zero_doorbell() || solo() || turns) &&
+        !df_rings_optional(b, r.pos, e, nullptr, true)) return 1;
     df_read_sess = b;
     reading_.insert(b);
     sp.should_stop = [&] { return r.stop && r.stop(); };

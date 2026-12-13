@@ -38,7 +38,6 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         quantum_group_.clear();
         quantum_left_ = quantum_size_ = quantum_width_ = 0;
         live_draft_ = true;
-        plain_sample_ = false;
         if (o.kv_resident_auto && !o.reproducible && !plan_clock(0, 0.0, true, e)) return false;
         if (regrow_due_ && (!kv_drain(e) || !cache_regrow(e))) return false;
         regrow_due_ = false;
@@ -84,25 +83,19 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     slots_running_ = running;
     ++rounds_since_plan_;
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
-    // Entering 1-row/slot co-batch mode (running >= dm under offloading, or rounds measured faster without drafts):
-    // detach non-slot-0 DFlash2 rings back to the free list.  Their VRAM goes back to the expert cache only when the
-    // cache is short of its full set: with every expert resident the pooled rings stay for the next draft sample.
-    const bool sampling_plain_window = plain_sample_ && quantum_width_ == 0;
-    if (df_on && df_cobatch_no_draft() && !sampling_plain_window) {
-        const int keep = live_draft_ ? 1 : 0;
-        if (dflash2.active_rings() > keep) {
-            if (!df2_flush(e)) return false;
-            const int n_b = bslot_ss.empty() ? 1 : (int) bslot_ss[0].size();
-            for (int b = keep; b < n_b; ++b)
-                if (dflash2.has_rings(b) && !dflash2.detach_rings(b, e)) return false;
-        }
-        if (dflash2.free_rings() > 0 && xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes()) {
-            const size_t freed = dflash2.trim_free_rings(0);
-            if (freed > 0) {
-                basalt::log::info("basalt dflash2", "one-row windows for %d slots: freed %zu pooled rings (%.0f MiB)",
-                                  running, freed, (double) (freed * dflash2.ring_set_bytes()) / 1048576.0);
-                regrow_due_ = true;
+    // A ring detached from an ineligible slot stays available for a narrower round.
+    if (df_on && dflash2.active_rings() > 0 && !solo() && !turns) {
+        int left = live_draft_ ? df_budget(running, running) : 0;
+        bool flushed = false;
+        for (int b = 0; b < (int) bslot_ss[0].size(); ++b) {
+            if (!dflash2.has_rings(b)) continue;
+            if (left > 0 && !slot_state(b).gdn_tier2 && quantum_has_slot(planned_slots_, b)) {
+                --left;
+                continue;
             }
+            if (!flushed && !df2_flush(e)) return false;
+            flushed = true;
+            if (!dflash2.detach_rings(b, e)) return false;
         }
     }
     room_take();
@@ -169,8 +162,9 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     int32_t tok[MR] = {};
     int R = 0, pen_h = 0;
     if (n < 1 || n > MR) { e = "a batch window of " + std::to_string(n) + " segments"; return false; }
-    if (df_on && !df_cobatch_no_draft()) {
+    if (df_on && !verify_read_ && !df_cobatch_no_draft()) {
         for (int i = 0; i < n; ++i) {
+            if (reqs[i].rem_tokens == 1) continue;
             bool fresh = false;
             if (!df_rings_optional(ss[i]->b_, reqs[i].pos, e, &fresh)) return false;
             round_dirty_ = round_dirty_ || fresh;   // a ring bound now drafts from a restored context: not yet evidence

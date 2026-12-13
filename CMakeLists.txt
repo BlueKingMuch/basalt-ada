@@ -998,7 +998,7 @@ basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu src/models/qwen4exp
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp)
+add_library(tiers STATIC src/core/migration.cpp src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -2125,6 +2125,11 @@ basalt_embed_manifest(log_test)
 basalt_cpu_test(NAME log_test COMMAND log_test)
 set_tests_properties(log_test PROPERTIES TIMEOUT 60)
 # the expert tiers' admission and placement rules on synthetic id streams (no GPU)
+add_executable(expert_migration_test tests/core/expert_migration_test.cpp src/core/migration.cpp)
+target_include_directories(expert_migration_test PRIVATE include)
+basalt_embed_manifest(expert_migration_test)
+basalt_cpu_test(NAME expert_migration_test COMMAND expert_migration_test)
+
 add_executable(pool_replay_test tests/core/pool_replay_test.cpp)
 target_include_directories(pool_replay_test PRIVATE include)
 basalt_embed_manifest(pool_replay_test)

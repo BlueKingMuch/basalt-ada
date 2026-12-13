@@ -188,7 +188,18 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     if (need <= basalt::core::session_kv_cells(u)) return {};
     const bool fresh = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
     std::string ke;
-    if (kv_fit(u, slot_cells(u, positions), ke, true, need)) {
+    const int64_t cells = slot_cells(u, positions);
+    if (fresh && u.gdn_device_arena && !u.gdn_device_home && drive.d.live_pcie_fraction >= 0.0) {
+        const auto& arena = *u.gdn_device_arena;
+        const uint64_t state = arena.bytes_for(arena.max_cells());
+        const uint64_t want = basalt::core::session_kv_grow_bytes(u, cells) + (u.gdn_tier2 ? state : 0);
+        // Keep a previous promotion unless the new fit has a competing use for its bytes.
+        const bool host = want > (uint64_t) room_above_reserve() &&
+                          (u.gdn_tier2 || expert_tail_ms(want + pool_headroom(), true) > 0.0);
+        double copy_ms = 0;
+        if (!basalt::core::slot_gdn_migrate(u, host, adapt_stream, copy_ms, ke)) return {Status::Error, ke};
+    }
+    if (kv_fit(u, cells, ke, true, need)) {
         if (fresh) basalt::core::slot_state_remap(u);
         return {};
     }

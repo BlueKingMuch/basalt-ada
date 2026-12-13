@@ -774,7 +774,7 @@ void QfnEngine::fill_accept_args(basalt::kernels::GpuAcceptArgs& aa, const basal
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     e_.drain_auto_draft();
     std::string err;
-    if (r.pos == 0 && !e_.zero_slot(b_, err)) {
+    if ((!reading_ && !e_.admit_gdn(b_, r, err)) || (r.pos == 0 && !e_.zero_slot(b_, err))) {
         (void) e_.release_kept_own();
         return {Status::Error, err};
     }

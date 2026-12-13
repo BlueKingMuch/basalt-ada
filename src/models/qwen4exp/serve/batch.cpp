@@ -334,15 +334,15 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     // a window that captured its graphs times the capture, not the window: it is no sample of the step time
     const bool captured = ver.batch_captures() != captures0;
     round_dirty_ = round_dirty_ || captured;
+    window_.wall_ms = ms;
+    const auto staged = window_.host.exposed;
+    ver.batch_work(window_);
+    window_.gpu_core_ms = std::max(0.0, window_.gpu_core_ms - staged.ms);
     if (d.live_pcie_fraction >= 0.0 && !captured) {
         int tier2 = 0;
         for (int i = 0; i < n; ++i) tier2 += slot_state(slots[i]).gdn_tier2 ? 1 : 0;
         observe_decode_window(R, n, tier2, ms);
     }
-    window_.wall_ms = ms;
-    const auto staged = window_.host.exposed;
-    ver.batch_work(window_);
-    window_.gpu_core_ms = std::max(0.0, window_.gpu_core_ms - staged.ms);
     if (learn && (!captured || o.reproducible)) observe_migration(staged);
     bt_run += ms;
     draft_round_ms_ += ms;

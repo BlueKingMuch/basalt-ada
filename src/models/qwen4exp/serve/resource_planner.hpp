@@ -13,8 +13,15 @@ inline double equilibrium_pcie_fraction(double misses, double cpu_ms, double pci
     return std::clamp((misses * cpu_ms - other_bus_ms) / (misses * (cpu_ms + pcie_ms)), 0.0, 1.0);
 }
 
-inline bool gdn_promotion_pays(double transfer_ms, double expert_ms, int64_t remaining, double copy_ms) {
-    return (transfer_ms - expert_ms) * remaining > copy_ms;
+// Removing one transfer only saves the part of the shared link's work beyond the competing producer.
+inline double gdn_exposed_ms(double transfer_ms, double other_ms, double cover_ms) {
+    return std::clamp(other_ms + transfer_ms - cover_ms, 0.0, transfer_ms);
+}
+
+inline bool gdn_promotion_pays(double exposed_ms, double expert_ms, int64_t remaining, double kept,
+                               double copy_ms, double read_saved_ms = 0.0) {
+    const double windows = std::max<int64_t>(0, remaining) / std::max(1.0, kept);
+    return read_saved_ms + (exposed_ms - expert_ms) * windows > copy_ms;
 }
 
 inline bool draft_pays(double kept, double window_ms, double expert_ms, double plain_tokens_per_ms) {

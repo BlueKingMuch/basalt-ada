@@ -159,8 +159,14 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
     const double d2h = gdn_d2h_gbps_ > 0.0 ? gdn_d2h_gbps_ : link;
     const uint64_t ring_bytes = tier2 * g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
     const double ring_ms = std::max(transfer_ms(ring_bytes, h2d), transfer_ms(ring_bytes, d2h));
-    if (slots > 0 && slots < (int) decode_step_ms_.size() && ms > ring_ms)
-        observe(decode_step_ms_[(size_t) slots], (ms - ring_ms) * slots / rows);
+    if (!verify_read_) {
+        if (gdn_cover_ms_.size() <= (size_t) slots) gdn_cover_ms_.resize(slots + 1, -1.0);
+        auto& cover = gdn_cover_ms_[slots];
+        cover = cover < 0.0 ? window_.cpu_tail_ms : (cover + window_.cpu_tail_ms) / 2.0;
+    }
+    const double exposed = gdn_exposed_ms(ring_ms, 0.0, window_.cpu_tail_ms);
+    if (slots > 0 && slots < (int) decode_step_ms_.size() && ms > exposed)
+        observe(decode_step_ms_[(size_t) slots], (ms - exposed) * slots / rows);
     ++measured_windows_;
     if (cpu_misses > 0 && cpu_ms > 0.0) observe(cpu_miss_ms_, cpu_ms / cpu_misses);
     if (cpu_misses + bus_misses > 0) observe(misses_per_window_, (double) (cpu_misses + bus_misses));
@@ -325,6 +331,38 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
     return true;
 }
 
+// A prompt read is serialized at admission. Compare the cheaper host path (single rows or a
+// batched prompt) with the wide verify read before the slot is zeroed and its view is built.
+bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::string& err) {
+    auto& s = slot_state(b);
+    if (!s.gdn_tier2 || !s.gdn_device_arena || drive.d.live_pcie_fraction < 0.0 || r.beside) return true;
+    const int64_t rows = std::max<int64_t>(r.n_tokens, r.text_remaining);
+    if (rows <= 0 || S <= 1 || !read_windows_ok(r.pos, r.pos + r.n_tokens)) return true;
+    prepare_prefill_rates();
+    const int64_t windows = 1 + (rows - 1) / S;
+    const double wide = windows * verify_read_ms(false);
+    double batch = prefill_cost(r.pos ? PrefillRead::Cached : PrefillRead::Cold).ms(rows);
+    if (!pf_parts.empty() && pf_parts[0].first >= 0) batch += prefill_copy_ms(rows, r.pos + rows);
+    const double host = std::min(rows * verify_read_ms(true), batch);
+    const double saved = o.short_read < 0 || rows <= o.short_read ? std::max(0.0, host - wide) : 0.0;
+    const auto& arena = *s.gdn_device_arena;
+    const uint64_t add = arena.grow_bytes(arena.max_cells());
+    const double price = expert_tail_ms(add, true);
+    const double copy = r.pos == 0 ? 0.0 : transfer_ms(add, gdn_h2d_gbps_ > 0 ? gdn_h2d_gbps_ : decode_link_gbps());
+    if (add > (uint64_t) room_above_reserve() && !gdn_promotion_pays(0, price, windows, 1, copy, saved)) return true;
+    if (!commit_settle(err) || !ver.wait_commit(err)) return false;
+    if (!graph_room(add, err, "GDN admission", &s)) {
+        if (!kv_short) return false;
+        kv_short = false;
+        err.clear();
+        return true;
+    }
+    if (!migrate_gdn(b, false, err, r.pos == 0)) return false;
+    basalt::log::info("basalt resource", "slot %d GDN Tier-1 before read, saved %.2f ms, expert tail %.2f ms/window",
+                      b, saved, price);
+    return true;
+}
+
 bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& err) {
     auto& d = drive.d;
     if (bslot_ss.empty()) return true;
@@ -413,17 +451,31 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         if (quantum_width_ > 0) return true;
     }
 
-    bool released = false;
+    const bool sampled = slots.size() < gdn_cover_ms_.size() && gdn_cover_ms_[slots.size()] >= 0;
+    const double cover = sampled ? gdn_cover_ms_[slots.size()] : 0.0;
+    const double kept = sampled && window_.phase == basalt::core::plan::Phase::Decode && window_.slots == (int) slots.size()
+                          ? std::max(1.0, (double) window_.tokens / window_.slots) : 1.0;
+    double ring = gdn_ms;
+    uint64_t released = 0;
     for (size_t i = 0; i < slots.size(); ++i) {
         auto& s = slot_state(slots[i]);
         if (s.gdn_device_arena == nullptr || basalt::core::session_kv_cells(s) <= 0 ||
             (s.gdn_device_home && !s.gdn_tier2)) continue;
         const uint64_t bytes = s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
         const uint64_t device_bytes = s.gdn_device_arena->bytes_for(s.gdn_device_arena->max_cells());
-        const double window_saved = std::max(transfer_ms(bytes, h2d), transfer_ms(bytes, d2h));
-        const double price = expert_tail_ms(device_bytes, s.gdn_tier2);
-        if (s.gdn_tier2 ? !gdn_promotion_pays(window_saved, price, remaining[i], transfer_ms(bytes, h2d))
-                        : price <= window_saved) continue;
+        const double transfer = std::max(transfer_ms(bytes, h2d), transfer_ms(bytes, d2h));
+        const double window_saved = gdn_exposed_ms(transfer, s.gdn_tier2 ? ring - transfer : ring, cover);
+        const double price = s.gdn_tier2 ? expert_tail_ms(device_bytes, true)
+            : expert_tail_ms(released + device_bytes, false) - expert_tail_ms(released, false);
+        if (s.gdn_tier2) {
+            if ((!sampled || !gdn_promotion_pays(window_saved, price, remaining[i], kept, transfer_ms(bytes, h2d))) &&
+                device_bytes > (uint64_t) room_above_reserve()) continue;
+        } else {
+            // Demotion must also pay for restoring the displaced experts.
+            if (!sampled || !std::isfinite(price) || !gdn_promotion_pays(price, window_saved, remaining[i],
+                    kept, transfer_ms(bytes, d2h) + transfer_ms(device_bytes, link)) ||
+                device_bytes <= (uint64_t) room_above_reserve()) continue;
+        }
         if (!s.gdn_tier2 && !kv_drain(err)) return false;
         if (s.gdn_tier2 && !graph_room(device_bytes, err, "GDN Tier-1 promotion")) {
             if (!kv_short) return false;
@@ -431,25 +483,26 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
             continue;
         }
         if (!migrate_gdn(slots[i], !s.gdn_tier2, err)) return false;
-        released = released || s.gdn_tier2;
+        ring = std::max(0.0, ring + (s.gdn_tier2 ? transfer : -transfer));
+        if (s.gdn_tier2) released += device_bytes;
         basalt::log::info("basalt resource", "slot %d GDN Tier-%d, ring %.2f ms/window, expert tail %.2f ms/window",
                           slots[i], s.gdn_tier2 ? 2 : 1, window_saved, price);
     }
     const int tier2 = (int) std::count_if(slots.begin(), slots.end(),
                                          [&](int b) { return slot_state(b).gdn_tier2; });
-    if (released && !cache_regrow(err)) return false;
+    if (released > 0 && !cache_regrow(err)) return false;
     if (tier2 == 0 && ver.gdn_ring_mapped_bytes() > 0) {
         if (!ver.trim_gdn_ring(0, err) || !cache_regrow(err)) return false;
     }
     return plan_quantum(slots, remaining, err);
 }
 
-bool QfnEngine::migrate_gdn(int b, bool tier2, std::string& err) {
+bool QfnEngine::migrate_gdn(int b, bool tier2, std::string& err, bool discard) {
     auto& s = slot_state(b);
     if (s.gdn_tier2 == tier2) return true;
     finish_window(err);
     double copy_ms = 0.0;
-    if (!basalt::core::slot_gdn_migrate(s, tier2, adapt_stream, copy_ms, err)) return false;
+    if (!basalt::core::slot_gdn_migrate(s, tier2, adapt_stream, copy_ms, err, discard)) return false;
     round_dirty_ = true;
     if (copy_ms > 0.0) {
         const uint64_t bytes = s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
@@ -474,7 +527,8 @@ bool QfnEngine::plan_quantum(std::vector<int>& slots, const std::vector<int64_t>
     const uint64_t state_bytes = ss.gdn_alloc * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
     const double in = transfer_ms(state_bytes, h2d);
     const double out = transfer_ms(state_bytes, d2h);
-    const double ring = step_ms(active) + (active - width) * std::max(in, out);
+    const double cover = active < (int) gdn_cover_ms_.size() ? std::max(0.0, gdn_cover_ms_[active]) : 0.0;
+    const double ring = step_ms(active) + gdn_exposed_ms((active - width) * std::max(in, out), 0.0, cover);
     const double swap = std::min(width, active - width) * (in + out);
     const int64_t horizon = remaining.empty() ? 0 : *std::min_element(remaining.begin(), remaining.end());
     const bool movable = std::all_of(slots.begin(), slots.end(),

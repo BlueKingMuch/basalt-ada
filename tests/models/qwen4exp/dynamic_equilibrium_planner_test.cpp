@@ -21,7 +21,10 @@ int main() {
     }
     if (equilibrium_pcie_fraction(0, 2, 3, 10) != 0 ||
         equilibrium_pcie_fraction(20, 2, 3, 45) != 0 ||
-        !gdn_promotion_pays(4, 1, 24, 9) || gdn_promotion_pays(4, 3, 1, 9) ||
+        !gdn_promotion_pays(4, 1, 24, 2, 9) || gdn_promotion_pays(4, 3, 12, 2, 9) ||
+        gdn_exposed_ms(8, 24, 40) != 0 || gdn_exposed_ms(8, 24, 28) != 4 ||
+        gdn_exposed_ms(8, 24, 20) != 8 || gdn_promotion_pays(0, 1, 24, 1, 0) ||
+        !gdn_promotion_pays(0, 1, 4, 1, 9, 200) || gdn_promotion_pays(0, 1, 4, 1, 9, 12) ||
         !draft_pays(24, 8, 1, 2) || draft_pays(24, 8, 5, 2)) return 1;
 
     {   // Drafting is sampled first, then plain rounds; the faster kind wins once it stands out of the noise, and
@@ -163,6 +166,14 @@ int main() {
             (tier2 ? device.mapped_bytes() != 0 : host.mapped_bytes() != 0)) return 1;
         std::printf("c=%d Tier-%d copy=%.3f ms diff=0\n", concurrency, tier2 ? 2 : 1, copy_ms);
     }
+    // Parking drops the backing, while the preferred tier survives a fresh admission.
+    if (!session_kv_unmap(slot, 0, err) || slot.gdn_tier2 || slot.gdn_host_backed() ||
+        !session_kv_map(slot, 1, err) || !device.mapped_bytes() || host.mapped_bytes()) return 1;
+    double copy = -1;
+    if (!session_kv_unmap(slot, 0, err) || !slot_gdn_migrate(slot, true, stream, copy, err) ||
+        copy != 0 || slot.gdn_host_backed() || !session_kv_map(slot, 1, err) || !slot.gdn_host_backed() ||
+        !slot_gdn_migrate(slot, false, stream, copy, err, true) || copy != 0 || slot.gdn_host_backed() ||
+        slot.gdn_state != reinterpret_cast<float*>(device.array(0))) return 1;
     if (cudaStreamDestroy(stream) != cudaSuccess || !device.unmap(0, err) ||
         kv_host_pinned_bytes() != baseline || device.mapped_bytes() != 0) return 1;
     return 0;

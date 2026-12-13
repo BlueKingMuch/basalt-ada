@@ -67,7 +67,7 @@ struct SessionState {
     bool gdn_tier2 = false;         ///< true when gdn_state lives in Tier-2 host RAM (gdn_conv stays in Tier-1 VRAM)
     KvHostArena* gdn_host_arena = nullptr;   ///< the Tier-2 reservation
     KvArena* gdn_device_arena = nullptr;    ///< optional Tier-1 reservation for the same recurrence
-    bool gdn_device_home = false;           ///< start the next conversation on the device
+    bool gdn_device_home = false;           ///< primary device state outside the overflow pool
 
     bool gdn_host_backed() const;
     uint64_t gdn_layer_words(const ModelGeometry& g) const {
@@ -159,7 +159,8 @@ uint64_t slot_state_init(const ModelGeometry& g, int64_t max_cells, int64_t k, v
 /// A slot whose state was given back and backed again (zeroed): its PLE window as a new session's.
 void slot_state_remap(SessionState& s);
 bool slot_gdn_reserve(SessionState& s, const ModelGeometry& g, bool device_home, std::string& err);
-bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err);
+bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err,
+                      bool discard = false);
 /// Zeroes what a slot's session keeps, as `session_zero` does for a whole one.
 void slot_state_zero(SessionState& s, const ModelGeometry& g, void* stream);
 /// Before the memory `session_init` carved is freed: forgets what points into it from outside the session (the rope

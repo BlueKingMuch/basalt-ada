@@ -647,7 +647,8 @@ private:
     bool plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& e);
     void observe_decode_window(int rows, int slots, int tier2, double ms);
     bool plan_quantum(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& e);
-    bool migrate_gdn(int b, bool tier2, std::string& e);
+    bool admit_gdn(int b, const basalt::model::PrefillRequest& r, std::string& e);
+    bool migrate_gdn(int b, bool tier2, std::string& e, bool discard = false);
     double step_ms(int slots) const;
     bool every_expert_vram() const;
     bool online_prefill() const;
@@ -688,6 +689,7 @@ private:
     double measured_link_ms_ = 0.0;
     double cpu_miss_ms_ = 0.0;
     double pcie_miss_ms_ = 0.0;
+    std::vector<double> gdn_cover_ms_;   ///< CPU tail by decode width, excluding prompt windows
     double gdn_h2d_gbps_ = 0.0;
     double gdn_d2h_gbps_ = 0.0;
     double last_ms_wait_ = 0.0;

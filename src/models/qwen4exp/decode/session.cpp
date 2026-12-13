@@ -270,22 +270,29 @@ bool slot_gdn_reserve(SessionState& s, const ModelGeometry& g, bool device_home,
     return true;
 }
 
-bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err) {
+bool slot_gdn_migrate(SessionState& s, bool tier2, cudaStream_t stream, double& copy_ms, std::string& err,
+                      bool discard) {
+    copy_ms = 0.0;
     if (s.gdn_tier2 == tier2) return true;
     auto& host = *s.gdn_host_arena;
     auto& device = *s.gdn_device_arena;
-    if (tier2 ? !host.map(host.max_cells(), err) : !device.map(device.max_cells(), err)) return false;
     auto* dst = tier2 ? host.array(0) : device.array(0);
-    const auto kind = tier2 ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-    const auto start = std::chrono::steady_clock::now();
-    const auto bytes = host.page_bytes(0) * host.pages();
-    const auto status = KvHostArena::copy_chunked_async(dst, s.gdn_state, 0, bytes, host.chunk_bytes(0), kind, stream);
-    const auto sync = cudaStreamSynchronize(stream);
-    if (status != cudaSuccess || sync != cudaSuccess) {
-        err = std::string("GDN state migration: ") + cudaGetErrorString(status != cudaSuccess ? status : sync);
-        return false;
+    // An empty slot only changes its preferred backing. Its next KV fit maps all arenas together.
+    if (host.mapped_bytes() || device.mapped_bytes()) {
+        if (tier2 ? !host.map(host.max_cells(), err) : !device.map(device.max_cells(), err)) return false;
+        if (!discard) {
+            const auto kind = tier2 ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+            const auto start = std::chrono::steady_clock::now();
+            const auto bytes = host.page_bytes(0) * host.pages();
+            const auto status = KvHostArena::copy_chunked_async(dst, s.gdn_state, 0, bytes, host.chunk_bytes(0), kind, stream);
+            const auto sync = cudaStreamSynchronize(stream);
+            if (status != cudaSuccess || sync != cudaSuccess) {
+                err = std::string("GDN state migration: ") + cudaGetErrorString(status != cudaSuccess ? status : sync);
+                return false;
+            }
+            copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        }
     }
-    copy_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     // Publish the populated backing before releasing the old one.
     s.gdn_state = reinterpret_cast<float*>(dst);
     s.gdn_tier2 = tier2;
@@ -431,12 +438,8 @@ bool session_kv_unmap(SessionState& s, int64_t cells, std::string& err) {
     }
     if (cells <= 0) {
         if (s.gdn_host_arena != nullptr && !s.gdn_host_arena->unmap(0, err)) return false;
-        if (s.gdn_device_arena != nullptr) {
-            if (!s.gdn_device_arena->unmap(0, err)) return false;
-            s.gdn_tier2 = !s.gdn_device_home;
-            auto* next = s.gdn_tier2 ? s.gdn_host_arena->array(0) : s.gdn_device_arena->array(0);
-            s.gdn_state = reinterpret_cast<float*>(next);
-        }
+        // Preserve the selected tier and its stable address across parking. A later fit can reprice it.
+        if (s.gdn_device_arena != nullptr && !s.gdn_device_arena->unmap(0, err)) return false;
     }
     for (KvArena* a : s.kv_extra)
         if (!a->unmap(cells, err)) return false;

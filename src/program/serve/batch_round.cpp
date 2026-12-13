@@ -1160,7 +1160,10 @@ bool Runtime::batch_round() {
         for (size_t gi = 0; gi < group.size(); ++gi) {
             const size_t i = group[gi];
             const int mw = ss[gi]->max_window();
-            if (mw > 1 && wins[i].d.fast_path && !bs[(size_t) act[i]].sfx) {
+            // fast_path already excludes actual suffix proposals. A lone session that can
+            // discard its conditional draft may overlap the next lookup with that draft.
+            if (mw > 1 && wins[i].d.fast_path &&
+                (!bs[(size_t) act[i]].sfx || (group.size() == 1 && ss[gi]->overlap_window_capable()))) {
                 int want = drafts_ahead(wins[i].T, mw);
                 if (wins[i].planned) want = cost->chain() ? want : mw - 1;   // a block drafter makes its whole block
                 else if (confident && want > 0) want = n_act * (kSpecMin + 1) > cap ? std::max(0, (cap + n_act - 1) / n_act - 1) : kSpecMax;

@@ -32,8 +32,10 @@ int Prefill::Run::Chunk::finish() {
         }
         // The current hand-off slot was used two chunks ago.
         float* h = m.hand[owner.hand_buf_];
-        if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
-            cudaStreamSynchronize(m.cs) != cudaSuccess) {
+        if (timing) timing->work.emplace_back(m.cs, (uint64_t) T * D * 4, m.device > 0 ? m.device : -1, true);
+        const auto copied = cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs);
+        if (timing) timing->work.back().end.record(m.cs);
+        if (copied != cudaSuccess || cudaStreamSynchronize(m.cs) != cudaSuccess) {
             err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
             return -1;
         }

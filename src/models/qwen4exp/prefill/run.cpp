@@ -56,9 +56,11 @@ bool Prefill::Run::execute() {
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (owner.should_stop && owner.should_stop()) { err = "cancelled"; return false; }
         Chunk chunk(*this, c0);
+        if (owner.on_sample) chunk.timing = &timings.emplace_back(chunk.p0, chunk.T, m.cs);
         if (!chunk.execute()) return false;
         const int flow = chunk.finish();
         if (flow < 0) return false;
+        if (chunk.timing) chunk.timing->finish = Clock::now();
         if (flow > 0) break;
     }
     return finish();
@@ -83,6 +85,10 @@ bool Prefill::Run::finish() {
                                  basalt::core::exp_flag("qsa_select_3x", 0) == 0;
     if (tp_check) log_two_pass_counts(m.cs);
     owner.stats_.ms_total += ms_since(t_start);
+    for (auto& t : timings) {
+        t.collect();
+        owner.on_sample(t.pos, t.begin, t.finish, t.sample);
+    }
     return true;
 }
 
@@ -97,6 +103,7 @@ bool Prefill::Run::Chunk::execute() {
         if (!m.kv_lookahead_step(l, threaded_issue, err)) return false;
         if (!layer(l)) return false;
     }
+    if (timing) timing->last.record(m.cs);
     prof.mark(m.cs, kProfCount);
     return true;
 }

@@ -49,7 +49,10 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_download() {
         m.mixed32(T, m.cs);
         cudaEventRecord(m.cpu_ev_in, m.cs);
         cudaStreamWaitEvent(m.cpu_s, m.cpu_ev_in, 0);
+        auto* timing = experts.chunk.timing;
+        if (timing) timing->work.emplace_back(m.cpu_s, want * sizeof(float), -1, false);
         cudaMemcpyAsync(m.cpu_x, m.mixed, want * sizeof(float), cudaMemcpyDeviceToHost, m.cpu_s);
+        if (timing) timing->work.back().end.record(m.cpu_s);
         cudaEventRecord(m.cpu_ev_x, m.cpu_s);
         core::progress_at("reading the prompt (batched): layer", l, p0);
     }
@@ -135,8 +138,8 @@ bool Prefill::Run::Chunk::Experts::Group::cpu_start() {
         }
         cpu_fut = std::async(std::launch::async, [&m = m, &cf, &cpu_ms = cpu_ms, q2, T = T, &owner = owner, act_stride]() -> bool {
             const core::OnDevice od(m.device);
-            const auto t0 = Clock::now();
             cudaEventSynchronize(m.cpu_ev_x);   // the activations are on the host
+            const auto t0 = Clock::now();
             for (int64_t t = 0; t < T; ++t) {
                 if (!m.cpu_need[(size_t) t]) continue;
                 if (q2) kc::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);

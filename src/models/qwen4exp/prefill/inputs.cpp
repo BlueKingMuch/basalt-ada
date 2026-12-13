@@ -32,11 +32,13 @@ bool Prefill::Run::Chunk::inputs() {
     // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
     // previous stage handed on
     if (owner.hand_in_ != nullptr) {
+        if (timing) timing->work.emplace_back(m.cs, (uint64_t) T * D * 4, m.device > 0 ? m.device : -1, true);
         if (cudaMemcpyAsync(m.R, owner.hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs) !=
             cudaSuccess) {
             err = "prefill: the layer split's hand-off upload failed";
             return false;
         }
+        if (timing) timing->work.back().end.record(m.cs);
     }
     // the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
     // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path

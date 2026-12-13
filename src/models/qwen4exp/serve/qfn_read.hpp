@@ -49,7 +49,7 @@ private:
     int64_t last;
     std::function<void(int64_t)> progress_;
     double loan_layout_ms = 0.0;
-    double refill_ms = 0.0;
+    QfnEngine::Observation return_work_;
     Clock::time_point read_end{};
 };
 

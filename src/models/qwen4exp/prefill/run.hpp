@@ -1,6 +1,7 @@
 #pragma once
 
 #include "state.hpp"
+#include "timing.hpp"
 #include "layout.hpp"
 #include "stream_copy.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
@@ -47,6 +48,7 @@ struct Prefill::Run {
     const core::ModelGeometry& g = *m.g;
     core::SessionState& ss = *m.ss;
     const Clock::time_point t_start = Clock::now();
+    std::deque<ChunkTiming> timings;
     const int64_t LB = owner.stage_lb_, LE = owner.stage_le_;
     // the card the ring's other-card copies come from (--peer-exclusive's peer, or set_ring_remote's card)
     const int remote_device = m.ring_peer ? m.ring_peer->device() : m.remote_dev;
@@ -179,6 +181,7 @@ struct Prefill::Run::Chunk {
     decltype(Run::owner)& owner = run.owner;
     int64_t c0;
     const int64_t T, p0;
+    ChunkTiming* timing = nullptr;
     bool ple_pending = ple_on;
     cudaEvent_t ple_wait = nullptr;          // the side upload's event the compute stream still has to wait for
     int64_t qsa_index = 0, gdn_index = 0;

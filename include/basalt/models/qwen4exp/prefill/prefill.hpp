@@ -15,6 +15,8 @@
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/core/weights.hpp"
+#include "basalt/core/plan/observation.hpp"
+#include <chrono>
 
 #include <algorithm>
 #include <cstdint>
@@ -191,6 +193,10 @@ public:
     /// T x hc*n_embd, valid until the next chunk) and the chunk's first position; the MTP draft layer builds its
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
+    // Once per physical stage after its streams have drained. A split read
+    // combines the work at each position before accounting for its tokens.
+    std::function<void(int64_t, std::chrono::steady_clock::time_point, std::chrono::steady_clock::time_point,
+                       const core::plan::Observation&)> on_sample;
 
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step

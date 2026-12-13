@@ -3,6 +3,7 @@
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
+#include <mutex>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -64,7 +65,11 @@ bool QfnRead::refill(std::string& e) {
     const auto start = Clock::now();
     uint64_t bytes = 0;
     size_t count = 0;
+    struct Copy { Clock::time_point start; uint64_t bytes = 0; };
+    std::map<int, Copy> copies;
     const auto issue = [&](PfPart& p) {
+        auto& copy = copies[p.dev];
+        copy.start = Clock::now();
         const basalt::core::OnDevice on(p.dev);
         for (const auto& [i, slot] : p.lent) {
             const auto layer = i / rt_.g.n_expert;
@@ -73,18 +78,24 @@ bool QfnRead::refill(std::string& e) {
             if (!b) { e = "prefill: missing expert during refill"; return false; }
             if (!p.cache->fill_slot_queued(slot, b, e, (int64_t) size)) return false;
             bytes += size;
+            copy.bytes += size;
             ++count;
         }
         return true;
     };
     const auto wait = [&](PfPart& p) {
         const basalt::core::OnDevice on(p.dev);
-        return p.cache->sync_queued(e);
+        if (!p.cache->sync_queued(e)) return false;
+        const auto& copy = copies.at(p.dev);
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - copy.start).count();
+        auto& link = p.dev > 0 ? return_work_.peer(p.dev) : return_work_.host;
+        link.record(copy.bytes, ms, ms);
+        return true;
     };
     if (!basalt::core::plan::return_slots(rt_.pf_parts, rt_.host_res, issue, wait, [&] { return publish(e); }))
         return false;
     if (bytes) {
-        refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        const double refill_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
         const double rate = refill_ms / bytes;
         rt_.refill_ms_per_byte_ = rt_.refill_ms_per_byte_ > 0.0 ? (rt_.refill_ms_per_byte_ + rate) / 2.0 : rate;
         basalt::log::info("basalt resource", "prefill refill experts=%zu bytes=%llu ms=%.3f",
@@ -474,11 +485,38 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         return true;
     };
     basalt::prefill::Prefill& head = rt_.multi_gpu ? rt_.stages.back()->sp : rt_.sp;
+    // Pipelines may complete a position on another thread or finish a
+    // kept chunk locally. Count its rows once and union its wall interval.
+    struct Chunk {
+        QfnEngine::Observation sample;
+        Clock::time_point begin, end;
+    };
+    std::map<int64_t, Chunk> chunks;
+    std::mutex mutex;
+    const auto collect = [&](int64_t pos, auto begin, auto end, const auto& work) {
+        std::lock_guard lock(mutex);
+        auto& c = chunks[pos];
+        if (!c.sample.rows) {
+            c.begin = begin;
+            c.sample.begin(work.phase, work.slots, work.rows);
+            c.sample.tokens = work.tokens;
+        }
+        c.begin = std::min(c.begin, begin);
+        c.end = std::max(c.end, end);
+        c.sample.merge_work(work);
+    };
+    const auto each = [&](auto fn) {
+        fn(rt_.sp);
+        for (auto& st : rt_.stages) fn(st->sp);
+        for (auto& st : rt_.pstages) fn(st->sp);
+    };
     bool success = false;
     basalt::core::plan::LoanGuard guard([&] {
+        each([](auto& sp) { sp.on_sample = nullptr; });
         head.on_chunk = nullptr;
         return close_read(success, a0, b0 - a0, e);
     });
+    each([&](auto& sp) { sp.on_sample = collect; });
     head.on_chunk = on_chunk;
     const SplitPlan split = split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
     const auto start = Clock::now();
@@ -501,6 +539,17 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     read_end = Clock::now();
     success = ok;
     if (!guard.close()) { success = false; return false; }
+    if (ok && !chunks.empty()) {
+        chunks.begin()->second.begin = start;
+        auto& last_chunk = chunks.rbegin()->second;
+        last_chunk.end = Clock::now();
+        last_chunk.sample.merge_work(return_work_);
+        for (auto& entry : chunks) {
+            auto& c = entry.second;
+            c.sample.wall_ms = std::chrono::duration<double, std::milli>(c.end - c.begin).count();
+            rt_.record_observation(c.sample, true);
+        }
+    }
     return ok;
 }
 

@@ -508,12 +508,16 @@ bool QfnEngine::graph_room(uint64_t bytes, std::string& e, const char* what, con
     }
     const int64_t reserve = (int64_t) o.vram_reserve_mib << 20;
     const int64_t add = (int64_t) bytes;
-    if (reclaim_rings(add + reserve - (int64_t) free_b) &&
+    // A cold graph is only an estimate. Retire pooled buffers for a slot's actual backing deficit.
+    if (self && reclaim_rings(add + reserve - (int64_t) free_b) &&
         basalt::core::gpu_mem_info(&free_b, &total_b) != cudaSuccess) {
         e = "free VRAM query after ring reclamation failed";
         return false;
     }
-    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - reserve);
+    // Slot state lasts across graph captures. Keep the same headroom as kv_fit so that the next
+    // slot does not have to tear down a ring or evict a graph to map its first KV extent.
+    const int64_t headroom = self && !ver.zero_doorbell() ? pool_headroom() : 0;
+    const int64_t room = std::max<int64_t>(0, (int64_t) free_b - reserve) - headroom;
     if (add <= room || !xcache.segmented()) return true;
     // a slot's own allocation waits beside slots that keep every expert resident, as its KV grow does (kv_fit)
     if (const int others = self != nullptr ? resident_peers(*self) : 0; others > 0) {

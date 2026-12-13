@@ -360,7 +360,7 @@ bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::st
     const double saved = o.short_read < 0 || rows <= o.short_read ? std::max(0.0, host - wide) : 0.0;
     const auto& arena = *s.gdn_device_arena;
     const uint64_t add = arena.grow_bytes(arena.max_cells());
-    const double price = expert_tail_ms(add, true);
+    const double price = expert_tail_ms(add + (ver.zero_doorbell() ? 0 : pool_headroom()), true);
     const double copy = r.pos == 0 ? 0.0 : transfer_ms(add, gdn_h2d_gbps_ > 0 ? gdn_h2d_gbps_ : decode_link_gbps());
     if (add > (uint64_t) room_above_reserve() && !gdn_promotion_pays(0, price, windows, 1, copy, saved)) return true;
     if (!commit_settle(err) || !ver.wait_commit(err)) return false;
@@ -480,7 +480,8 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         const uint64_t device_bytes = s.gdn_device_arena->bytes_for(s.gdn_device_arena->max_cells());
         const double transfer = std::max(transfer_ms(bytes, h2d), transfer_ms(bytes, d2h));
         const double window_saved = gdn_exposed_ms(transfer, s.gdn_tier2 ? ring - transfer : ring, cover);
-        const double price = s.gdn_tier2 ? expert_tail_ms(device_bytes, true)
+        const auto charge = device_bytes + (ver.zero_doorbell() ? 0 : pool_headroom());
+        const double price = s.gdn_tier2 ? expert_tail_ms(charge, true)
             : expert_tail_ms(released + device_bytes, false) - expert_tail_ms(released, false);
         if (s.gdn_tier2) {
             if ((!sampled || !gdn_promotion_pays(window_saved, price, remaining[i], kept, transfer_ms(bytes, h2d))) &&
@@ -492,7 +493,7 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
                 device_bytes <= (uint64_t) room_above_reserve()) continue;
         }
         if (!s.gdn_tier2 && !kv_drain(err)) return false;
-        if (s.gdn_tier2 && !graph_room(device_bytes, err, "GDN Tier-1 promotion")) {
+        if (s.gdn_tier2 && !graph_room(device_bytes, err, "GDN Tier-1 promotion", &s)) {
             if (!kv_short) return false;
             err.clear();
             continue;

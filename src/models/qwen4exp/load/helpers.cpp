@@ -4,6 +4,25 @@
 
 namespace basalt::models::qwen4exp::generate {
 
+// A cache sweep takes slots * blob / memory_rate seconds. Reserve RAM
+// for the evictions that fit on the links during that sweep. This only
+// sizes the compact copy at load. Live windows price each exchange.
+int64_t adaptive_spares(const Options& o, int64_t slots, double link_gbps, bool exclusive) {
+    if (slots <= 0) return 0;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) return 0;
+    const auto rates = basalt::core::device_rates(device);
+    const auto places = [&](double bytes_s, int limit) {
+        const double share = rates.mem_bytes > 0 ? std::min(1.0, bytes_s / rates.mem_bytes) : 1.0;
+        const int64_t count = (int64_t) std::ceil(slots * share);
+        return limit < 0 ? count : std::min<int64_t>(limit, count);
+    };
+    int64_t n = places(link_gbps > 0 ? link_gbps * 1e9 : rates.link_bytes, o.adapt_swaps_set ? o.adapt_swaps : -1);
+    if (exclusive)
+        for (double gbps : o.peer_link_gbps) n += places(gbps * 1e9, o.peer_adapt_swaps);
+    return n;
+}
+
 // A byte count in GiB with one decimal, rounded down (a safe limit must not round up past itself).
 std::string gib_text(uint64_t bytes) {
     char buf[32];

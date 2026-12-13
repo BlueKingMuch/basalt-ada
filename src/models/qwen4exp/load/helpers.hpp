@@ -6,10 +6,6 @@
 namespace basalt::models::qwen4exp::generate {
 
 using basalt::models::qwen4exp::serve::vram_floor_mib;
-using basalt::models::qwen4exp::engine_local::kSatBoost;
-using basalt::models::qwen4exp::engine_local::peer_round_swaps;
-
-
 using Clock = std::chrono::steady_clock;
 
 using basalt::models::qwen4exp::Options;
@@ -32,6 +28,7 @@ using engine_local::peer_hot_share_order;
 
 
 std::string gib_text(uint64_t bytes);
+int64_t adaptive_spares(const Options& o, int64_t slots, double link_gbps, bool exclusive);
 int fatal_start_error(const std::string& text);
 std::string vram_free_note();
 bool for_each_index_name(const basalt::core::FileRange& index, const std::function<void(const std::string&)>& f);

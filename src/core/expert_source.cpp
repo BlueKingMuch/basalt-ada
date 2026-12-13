@@ -572,7 +572,7 @@ bool FileExpertSource::plan_cache_complement(
         }
     }
     // The free places after the experts (see set_spares).  A swap takes a place of its layer's blob size and gives one
-    // of the same size back, so each size keeps its own share of the n places: its layers' share, at least 8.
+    // of the same size back, so each size keeps its own share of the n places: its layers' share, rounded up.
     std::vector<std::pair<uint64_t, int64_t>> spare_sizes;   // (blob bytes, places)
     uint64_t spare_bytes = 0;
     if (spares_want_ > 0 && n_layers_ > 0) {
@@ -583,7 +583,7 @@ bool FileExpertSource::plan_cache_complement(
             else ++it->second;
         }
         for (auto& [b, n] : spare_sizes) {
-            n = std::max<int64_t>(8, (spares_want_ * n + n_layers_ - 1) / n_layers_);
+            n = (spares_want_ * n + n_layers_ - 1) / n_layers_;
             spare_bytes += (uint64_t) n * stride(b);
         }
     }

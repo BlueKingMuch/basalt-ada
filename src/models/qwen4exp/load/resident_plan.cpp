@@ -236,12 +236,12 @@ int resident_plan(Context& context) {
         in.complement_peer_excl = in.complement_full - std::min(in.complement_full, peer_expert_room());
         // the RAM copy also holds the free places the adaptive swaps use (see set_spares)
         const uint64_t blob = basalt::kernels::cpu::expert_layout().max_blob;
-        const uint64_t spares_full = adapt_fast_on ? (uint64_t) o.adapt_swaps * kSatBoost * blob : 0;
-        const uint64_t spares_excl =
-            adapt_fast_on ? (uint64_t) (o.adapt_swaps * kSatBoost +
-                                        peer_round_swaps(o.peer_adapt_swaps, o.adapt_swaps, *context.main_link_gbps,
-                                                         o.peer_link_gbps.empty() ? 0.0 : o.peer_link_gbps.front())) * blob
-                          : 0;
+        const auto spares = [&](bool exclusive) {
+            return adapt_fast_on && in.complement_full
+                ? adaptive_spares(o, xcache.slots(), *context.main_link_gbps, exclusive) * blob : 0;
+        };
+        const uint64_t spares_full = spares(false);
+        const uint64_t spares_excl = in.peer ? spares(true) : spares_full;
         // the lent slots' copies and the spares are kept as far as RAM allows: they do not decide whether the complement fits
         in.extra_full = lent_bytes + spares_full;
         in.extra_peer_excl = lent_bytes + spares_excl;

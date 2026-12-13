@@ -45,12 +45,8 @@ int resident_load(Context& context) {
                 "limit or memory.stat), which the resident RAM mode (--resident-experts) sizes its copy of the "
                 "experts from");
         // --peer-exclusive: peer swaps take places too (an evicted peer expert goes to one)
-        if (adapt_fast_on)
-            src.set_spares(o.peer_exclusive
-                               ? o.adapt_swaps * kSatBoost +
-                                     peer_round_swaps(o.peer_adapt_swaps, o.adapt_swaps, *context.main_link_gbps,
-                                                      o.peer_link_gbps.empty() ? 0.0 : o.peer_link_gbps.front())
-                               : o.adapt_swaps * kSatBoost);
+        if (adapt_fast_on && cache_fill_bytes < expert_total_bytes)
+            src.set_spares(adaptive_spares(o, xcache.slots(), *context.main_link_gbps, o.peer_exclusive));
         // the copy leaves the reserve free (or the legacy headroom, when larger), and the driver's tracking of the
         // buffers whose RAM is held for them
         const uint64_t reserve = basalt::core::plan_reserve(basalt::platform::ram_reserve());

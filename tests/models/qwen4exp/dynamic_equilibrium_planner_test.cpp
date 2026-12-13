@@ -93,6 +93,17 @@ int main() {
         if (drift.choose(0.0) != DraftChoice::Plain) return 1;
     }
 
+    // A six-row prompt tail can seed the next wide read even if the group has since served
+    // single host rows. A full measurement replaces it and no shorter read can distort it.
+    VerifyReadTiming reads[2];
+    reads[0].observe(6, 51.0);
+    reads[1].observe(1, 31.0);
+    if (!verify_read_pays(35, 8, reads[0].window(8), {350, 0}) || reads[1].window(1) != 31.0) return 1;
+    reads[0].observe(8, 60.0);
+    reads[0].observe(6, 90.0);
+    reads[0].observe(8, 70.0);
+    if (reads[0].window(8) != 65.0) return 1;
+
     const PrefillCost resident{6.0, 0.105}, offload{820.0, 0.36};
     if (!verify_read_pays(8, 8, 5.0, resident) || verify_read_pays(32, 8, 5.0, resident) ||
         !verify_read_pays(448, 8, 17.0, offload) || verify_read_pays(480, 8, 17.0, offload) ||

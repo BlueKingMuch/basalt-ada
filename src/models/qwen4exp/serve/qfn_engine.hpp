@@ -678,7 +678,7 @@ private:
     double prefill_sm_hz_ = 0.0;
     double prefill_vram_gbps_ = 0.0;
     int64_t prefill_decode_remaining_ = 1;
-    double verify_read_ms_[2]{};
+    VerifyReadTiming verify_read_timing_[2];
     PrefillTiming prefill_timing_[2][3];  ///< expert residency, prefill read type
     std::vector<int64_t> qsa_window_end_;   ///< logical positions through each slot's next verify window
     int64_t qsa_working_pages_ = 0;

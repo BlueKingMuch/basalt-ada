@@ -120,6 +120,21 @@ struct DraftEvidence {
     }
 };
 
+// Use the widest measured read of the same GDN tier until a full window has run. A single
+// host row pays for a whole pass and cannot predict a wide device read on the next admission.
+struct VerifyReadTiming {
+    int rows = 0;
+    double ms = 0.0;
+
+    void observe(int n, double elapsed) {
+        if (n <= 0 || n < rows || elapsed <= 0.0) return;
+        ms = n > rows ? elapsed : (ms + elapsed) / 2.0;
+        rows = n;
+    }
+
+    double window(int width) const { return rows ? ms * width / rows : 0.0; }
+};
+
 struct PrefillCost {
     double fixed_ms;
     double token_ms;

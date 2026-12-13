@@ -67,15 +67,18 @@ void QfnEngine::observe_prefill_read(const basalt::model::PrefillRequest& r, boo
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
-    if (!o.reproducible && verify_read_ms_[tier2] > 0.0) return verify_read_ms_[tier2];
     const int segment = tier2 ? 1 : S;
+    const auto& timing = verify_read_timing_[tier2];
+    if (!o.reproducible && timing.rows && (timing.rows == segment || !every_expert_vram()))
+        return timing.window(segment);
+    // step_ms excludes exposed ring traffic. A serialized host read pays it on each row.
+    const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
+                                           o.reproducible ? drive.d.bus_gbps : decode_link_gbps()) : 0.0;
     const double decode = o.reproducible ? 0.0 : step_ms(1);
-    if (decode > 0.0) return decode * segment;
+    if (decode > 0.0) return decode * segment + gdn;
     const auto& layout = basalt::kernels::cpu::expert_layout();
     uint64_t weights = g.n_layers * 4 * g.n_embd * g.n_embd;
     for (int64_t l = 0; l < g.n_layers; ++l) weights += layout.blob_bytes(l) * g.n_expert_used;
-    const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
-                                           o.reproducible ? drive.d.bus_gbps : decode_link_gbps()) : 0.0;
     const double routed_fraction = g.dense() ? 0.0 : (double) g.n_expert_used / g.n_expert;
     const auto prior = prefill_cost(PrefillRead::Cold);
     const double routed = prior.fixed_ms * std::min(1.0, segment * routed_fraction);
@@ -96,7 +99,7 @@ double QfnEngine::prefill_refill_ms(uint64_t bytes) const {
 }
 
 void QfnEngine::observe_verify_read(bool tier2, int rows, double ms) {
-    if (rows == (tier2 ? 1 : S)) observe(verify_read_ms_[tier2], ms);
+    verify_read_timing_[tier2].observe(rows, ms);
 }
 
 void QfnEngine::prepare_prefill_rates() {

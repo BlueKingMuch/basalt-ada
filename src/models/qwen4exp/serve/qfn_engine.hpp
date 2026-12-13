@@ -717,6 +717,7 @@ private:
     bool clock_retry_ = true;
     bool clock_warming_ = false;
     bool live_draft_ = true;
+    bool plain_sample_ = false;
     std::vector<DraftEvidence> draft_evidence_;   ///< by the number of slots in the round
     int evidence_slots_ = 0;      ///< the width and kind of the round planned last, which the next plan scores
     bool evidence_drafts_ = false;

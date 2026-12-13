@@ -573,7 +573,9 @@ bool QfnEngine::df_rings_optional(int b, int64_t pos, std::string& e, bool* fres
         !dflash2.can_acquire_ring(b)) return true;
     std::string re;
     if (dflash2.has_free_rings()) {
-        if (!dflash2.rings_for(b, re)) { e = re; return false; }
+        bool resumed = false;
+        if (!dflash2.rings_for(b, re, admission ? nullptr : &resumed)) { e = re; return false; }
+        if (resumed) return true;
     } else {
         const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;

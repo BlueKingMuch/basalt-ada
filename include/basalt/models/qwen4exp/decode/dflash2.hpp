@@ -97,11 +97,12 @@ public:
     bool has_free_rings() const { return !free_ring_bufs_.empty(); }
     /// Whether `rings_for(sess)` can succeed without exceeding `max_rings_` (already held, free-list hit, or under cap).
     bool can_acquire_ring(int sess) const;
-    /// Allocates (or recycles from the free list) session `sess`'s ring set, zeroed before it returns, unless it holds one;
-    /// on failure nothing is held. The caller makes room for new allocations first (when `!has_free_rings()`).
-    bool rings_for(int sess, std::string& err);
-    /// Detaches session `sess`'s ring set back to the free list (0 allocations on next reuse) and invalidates its graphs.
-    bool detach_rings(int sess, std::string& err);
+    /// Bind a zeroed ring set unless already bound. With `resumed`, recover a plain probe's context
+    /// if its buffer is still free. The caller makes room for new allocations first.
+    bool rings_for(int sess, std::string& err, bool* resumed = nullptr);
+    /// A plain probe leaves a hint in the free list. Neither the session nor its graphs hold the buffer.
+    bool detach_rings(int sess, std::string& err, bool sample = false);
+    void forget_samples();
     /// Frees pooled rings in the free list down to `keep` buffers (synchronizes device first); returns count freed.
     size_t trim_free_rings(int keep = 0);
     /// The target's head (int8 rows, Q8_0 bit planes, Q6_K vhead, or GGUF blocks the native MMVQ takes) and its vocabulary.
@@ -240,7 +241,12 @@ private:
     std::vector<Layer> L_;
     std::vector<std::vector<Ring>> rings_;   // [session][layer]
     std::vector<void*> ring_buf_;            // [session] owned device buffer for that session's ring set, or null
-    std::vector<void*> free_ring_bufs_;      // pooled ring buffers returned by detach_rings()
+    struct FreeRing {
+        void* data;
+        int sample = -1;
+        int64_t first = 0;
+    };
+    std::vector<FreeRing> free_ring_bufs_;
     int max_rings_ = 0;                      // cap on allocated ring sets (0: unlimited)
     std::vector<int64_t> min_pos_;           // [session] earliest valid position in ring after unparked restore
     const NativeHead* head_ = nullptr;

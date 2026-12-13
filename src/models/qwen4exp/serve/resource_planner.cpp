@@ -399,6 +399,8 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
     if (!df2_flush(err) || !commit_settle(err)) return false;
 
     const bool changed = planned_slots_ != slots;
+    // Only consecutive probes of the same group can reuse the released drafter context.
+    if (df_on && (changed || !plain_sample_)) dflash2.forget_samples();
     planned_slots_ = slots;
     if (df_on || mtp_on) {
         // The last round scores its width when it ran alone since that plan, captured no graph and moved no state:
@@ -416,7 +418,10 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
             if (remaining[i] > 1 && !slot_state(slots[i]).gdn_tier2) ++eligible;
         const uint64_t ring_bytes = df_on ? dflash2.ring_set_bytes() * df_budget(n, eligible) : 0;
         const double tail = ev.draft.sampled() && ev.plain.sampled() ? expert_tail_ms(ring_bytes, false) : 0.0;
-        live_draft_ = (!df_on || ring_bytes > 0) && ev.choose(tail) == DraftChoice::Draft;
+        // The width can support drafts even when everyone is on their last token.
+        const DraftChoice choice = (!df_on || df_budget(n, n) > 0) ? ev.choose(tail) : DraftChoice::Plain;
+        live_draft_ = choice == DraftChoice::Draft;
+        plain_sample_ = choice == DraftChoice::SamplePlain;
         evidence_slots_ = n;
         evidence_drafts_ = live_draft_;
         evidence_captures_ = ver.batch_captures();
@@ -588,7 +593,7 @@ bool QfnEngine::plan_quantum(std::vector<int>& slots, const std::vector<int64_t>
     }
     quantum_width_ = width;
     quantum_left_ = std::min(quantum_left_, choice.windows) - 1;
-    live_draft_ = false;
+    live_draft_ = plain_sample_ = false;
     slots = quantum_group_;
     return true;
 }

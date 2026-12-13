@@ -233,8 +233,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     destroy_graphs();
     for (void* p : ring_buf_)
         if (p) cudaFree(p);
-    for (void* p : free_ring_bufs_)
-        if (p) cudaFree(p);
+    for (const auto& ring : free_ring_bufs_) cudaFree(ring.data);
     for (void* p : allocs_) cudaFree(p);
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_ids_) cudaFreeHost(h_ids_);
@@ -907,18 +906,15 @@ void Dflash2Drafter::note_prompt(const int32_t* ids, int64_t n) {
 }
 
 void Dflash2Drafter::zero_session(int sess) {
-    std::string ignored;
-    (void) join_early(nullptr, ignored);
-    if (sess >= 0 && (size_t) sess < min_pos_.size()) {
-        min_pos_[(size_t) sess] = 0;
-        invalidate_graphs(sess);
-    }
+    restore_session(sess, 0);
 }
 
 void Dflash2Drafter::restore_session(int sess, int64_t pos) {
     std::string ignored;
     (void) join_early(nullptr, ignored);
     if (sess >= 0 && (size_t) sess < min_pos_.size()) {
+        for (auto& ring : free_ring_bufs_)
+            if (ring.sample == sess) ring.sample = -1;
         min_pos_[(size_t) sess] = std::max<int64_t>(0, pos);
         invalidate_graphs(sess);
     }
@@ -1063,7 +1059,12 @@ bool Dflash2Drafter::can_acquire_ring(int sess) const {
     return max_rings_ <= 0 || allocated_rings() < max_rings_;
 }
 
-bool Dflash2Drafter::rings_for(int sess, std::string& err) {
+void Dflash2Drafter::forget_samples() {
+    for (auto& ring : free_ring_bufs_) ring.sample = -1;
+}
+
+bool Dflash2Drafter::rings_for(int sess, std::string& err, bool* resumed) {
+    if (resumed) *resumed = false;
     if (sess < 0 || (size_t) sess >= rings_.size()) {
         err = "dflash2: rings for a session the drafter does not hold";
         return false;
@@ -1073,8 +1074,18 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
     const uint64_t one = (uint64_t) cap_ * (uint64_t) c_.n_kv * (uint64_t) c_.head_dim * 2, bytes = ring_set_bytes();
     void* p = nullptr;
     bool reused = false;
+    int64_t first = 0;
     if (!free_ring_bufs_.empty()) {
-        p = free_ring_bufs_.back();
+        for (auto& ring : free_ring_bufs_) {
+            if (ring.sample != sess) continue;
+            std::swap(ring, free_ring_bufs_.back());
+            if (resumed) {
+                *resumed = true;
+                first = free_ring_bufs_.back().first;
+            }
+            break;
+        }
+        p = free_ring_bufs_.back().data;
         free_ring_bufs_.pop_back();
         reused = true;
     } else {
@@ -1087,9 +1098,10 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
             return false;
         }
     }
-    if (cudaMemset(p, 0, bytes) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+    if (!(resumed && *resumed) &&
+        (cudaMemset(p, 0, bytes) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess)) {
         err = std::string("dflash2: zeroing a session's rings: ") + cudaGetErrorString(cudaGetLastError());
-        if (reused) free_ring_bufs_.push_back(p);
+        if (reused) free_ring_bufs_.push_back({p});
         else cudaFree(p);
         return false;
     }
@@ -1100,7 +1112,7 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
         rs[l].k = (uint16_t*) (base + (2 * l) * one);
         rs[l].v = (uint16_t*) (base + (2 * l + 1) * one);
     }
-    min_pos_[(size_t) sess] = 0;
+    min_pos_[(size_t) sess] = first;
     invalidate_graphs(sess);
     if (sess > 0 && !reused)
         basalt::log::info("basalt dflash2", "session %d's ring set: %.1f MiB on the device (pool %d/%d)", sess,
@@ -1108,15 +1120,15 @@ bool Dflash2Drafter::rings_for(int sess, std::string& err) {
     return true;
 }
 
-bool Dflash2Drafter::detach_rings(int sess, std::string& err) {
+bool Dflash2Drafter::detach_rings(int sess, std::string& err, bool sample) {
     if (sess < 0 || (size_t) sess >= ring_buf_.size() || ring_buf_[(size_t) sess] == nullptr) return true;
     if (!join_early(nullptr, err)) return false;
     invalidate_graphs(sess);
     void* p = ring_buf_[(size_t) sess];
     ring_buf_[(size_t) sess] = nullptr;
     for (Ring& rg : rings_[(size_t) sess]) rg = Ring{};
+    free_ring_bufs_.push_back({p, sample ? sess : -1, min_pos_[(size_t) sess]});
     min_pos_[(size_t) sess] = 0;
-    free_ring_bufs_.push_back(p);
     return true;
 }
 
@@ -1128,7 +1140,7 @@ size_t Dflash2Drafter::trim_free_rings(int keep) {
     (void) cudaDeviceSynchronize();
     size_t freed = 0;
     while (free_ring_bufs_.size() > want) {
-        void* p = free_ring_bufs_.back();
+        void* p = free_ring_bufs_.back().data;
         free_ring_bufs_.pop_back();
         if (p != nullptr) cudaFree(p);
         ++freed;

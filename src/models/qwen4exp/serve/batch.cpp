@@ -39,6 +39,8 @@ bool QfnEngine::round_begin(int running, std::string& e) {
         quantum_group_.clear();
         quantum_left_ = quantum_size_ = quantum_width_ = 0;
         live_draft_ = true;
+        plain_sample_ = false;
+        if (df_on) dflash2.forget_samples();
         if (o.kv_resident_auto && !o.reproducible && !plan_clock(0, 0.0, true, e)) return false;
         if (regrow_due_ && (!kv_drain(e) || !cache_regrow(e))) return false;
         regrow_due_ = false;
@@ -86,17 +88,18 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     kv_keep_routed = running > 1;   // a fit while slots decode keeps their routed experts
     // A ring detached from an ineligible slot stays available for a narrower round.
     if (df_on && dflash2.active_rings() > 0 && !solo() && !turns) {
-        int left = live_draft_ ? df_budget(running, (int) draft_slots_.size()) : 0;
+        int left = df_budget(running, (int) draft_slots_.size());
         bool flushed = false;
         for (int b = 0; b < (int) bslot_ss[0].size(); ++b) {
             if (!dflash2.has_rings(b)) continue;
-            if (left > 0 && quantum_has_slot(draft_slots_, b)) {
+            const bool eligible = left > 0 && quantum_has_slot(draft_slots_, b);
+            if (eligible) {
                 --left;
-                continue;
+                if (live_draft_) continue;
             }
             if (!flushed && !df2_flush(e)) return false;
             flushed = true;
-            if (!dflash2.detach_rings(b, e)) return false;
+            if (!dflash2.detach_rings(b, e, eligible && plain_sample_)) return false;
         }
     }
     room_take();

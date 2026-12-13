@@ -324,6 +324,7 @@ bool Verifier::WindowRecorder::dense_ffn(int64_t l, const LayerView& v) {
         !native_of(wd, v.name("ffn_down.weight"), err))
         return false;
     NativeSharedWeights nsw;
+    nsw.width_invariant = v_.width_invariant_;
     nsw.gate_type = wg->native_type; nsw.gate_data = wg->native_data;
     nsw.up_type = wu->native_type; nsw.up_data = wu->native_data;
     nsw.down_type = wd->native_type; nsw.down_data = wd->native_data;

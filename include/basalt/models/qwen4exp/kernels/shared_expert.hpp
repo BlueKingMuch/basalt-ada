@@ -28,6 +28,7 @@ namespace basalt::kernels {
 /// must survive graph execution; use one ordered nonnull stream with no overlap.
 struct NativeSharedWeights {
     int gate_type = -1, up_type = -1, down_type = -1;
+    bool width_invariant = false;  ///< Use the same I8 gate/up reduction at every window width.
     const void* gate_data = nullptr;
     const void* up_data = nullptr;
     const void* down_data = nullptr;
@@ -58,8 +59,8 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const SForm& gat
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32 = nullptr,
                    const NativeSharedWeights* native = nullptr);
 
-/// The shared expert for `n_tok` <= 8 tokens (a verify window) with all three projections native:
-/// multi-column MMVQ, so the weights are read once; every token is bitwise `shared_expert` on that token.
+/// The shared expert for a verify window with all three projections native.
+/// Wide windows can pair the gate and up projections, which changes the I8 reduction order.
 /// `x` (n_tok, n_embd) f32, `gate`/`up`
 /// (n_tok, n_ff) scratch, `g` n_tok floats, `out` (n_tok, n_embd).  `nw.q8_1` must hold n_tok columns of n_embd.
 /// A null `gate_inp_bf16`: `g` already holds the per-token gate inputs (bf16_gemv_fp32_mmvf's, as from the router's

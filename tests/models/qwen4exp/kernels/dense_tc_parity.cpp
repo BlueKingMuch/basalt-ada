@@ -13,6 +13,7 @@
 // --bench: native_mmvq and dense_tc timed per T as CUDA graphs over enough weight copies that the L2 holds none
 // (launched as programmatic dependents under PDL=1).
 #include "basalt/models/qwen4exp/kernels/dense_tc.hpp"
+#include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -521,6 +522,62 @@ void bench_a3b_i8(cudaStream_t s) {
 
 }  // namespace
 
+// Compare both projections before SwiGLU can hide a change in reduction order.
+bool shared_gate_up_identity(cudaStream_t s) {
+    using namespace basalt::kernels;
+    constexpr int ne = 2048, nf = 512, rows = 16;
+    std::mt19937 rng(4242);
+    const Case proj{"gate/up", kNativeI8Row, ne, nf, 32, {-1, -1}};
+    const auto gate = make_weights(proj, rng), up = make_weights(proj, rng);
+    const auto down = make_weights({"down", kNativeI8Row, nf, ne, 32, {-1, -1}}, rng);
+    std::vector<float> x(rows * ne);
+    std::normal_distribution<float> nd;
+    for (float& v : x) v = nd(rng);
+
+    void *dg = nullptr, *du = nullptr, *dd = nullptr, *q = nullptr;
+    float *dx = nullptr, *out = nullptr, *pair = nullptr, *actual = nullptr;
+    const auto upload = [](void** d, const auto& w) {
+        return ck(cudaMalloc(d, w.size()), "weight allocation") &&
+               ck(cudaMemcpy(*d, w.data(), w.size(), cudaMemcpyHostToDevice), "weight upload");
+    };
+    if (!upload(&dg, gate) || !upload(&du, up) || !upload(&dd, down) ||
+        !ck(cudaMalloc(&dx, x.size() * sizeof(float)), "input") ||
+        !ck(cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice), "input upload") ||
+        !ck(cudaMalloc(&out, x.size() * sizeof(float)), "down") ||
+        !ck(cudaMalloc(&q, native_q8_1_bytes(ne, rows)), "q8_1") ||
+        !ck(cudaMalloc(&pair, 2 * rows * nf * sizeof(float)), "reference") ||
+        !ck(cudaMalloc(&actual, 2 * rows * nf * sizeof(float)), "projections")) return false;
+
+    NativeSharedWeights nw;
+    nw.gate_type = nw.up_type = nw.down_type = kNativeI8Row;
+    nw.gate_data = dg; nw.up_data = du; nw.down_data = dd; nw.q8_1 = q;
+    bool ok = true;
+    for (bool replay : {false, true}) {
+        nw.width_invariant = replay;
+        for (int t : {7, 8, rows}) {
+            native_quantize_q8_1(dx, q, ne, t, s);
+            if (!replay && t >= 8) {
+                dense_tc_pair(kNativeI8Row, dg, pair, nf, kNativeI8Row, du, pair + t * nf, nf, q, ne, t, s);
+            } else {
+                const I8RowMat m[] = {{dg, pair, nf}, {du, pair + t * nf, nf}};
+                native_i8row_mmvq_multi(m, 2, q, ne, t, s);
+            }
+            shared_expert_multi_rows(t, nw, actual, actual + t * nf, out, ne, nf, s);
+            std::vector<float> want(2 * t * nf), got(want.size());
+            const auto bytes = want.size() * sizeof(float);
+            if (!ck(cudaStreamSynchronize(s), "gate/up") ||
+                !ck(cudaMemcpy(want.data(), pair, bytes, cudaMemcpyDeviceToHost), "reference") ||
+                !ck(cudaMemcpy(got.data(), actual, bytes, cudaMemcpyDeviceToHost), "gate/up")) return false;
+            const bool same = std::memcmp(got.data(), want.data(), bytes) == 0;
+            std::printf("shared I8 gate/up T=%d width_invariant=%d %s\n", t, replay, same ? "PASS" : "FAIL");
+            ok = ok && same;
+        }
+    }
+    cudaFree(dg); cudaFree(du); cudaFree(dd); cudaFree(q);
+    cudaFree(dx); cudaFree(out); cudaFree(pair); cudaFree(actual);
+    return ok;
+}
+
 // The shared expert's down projection: native_i8row_swiglu_down (1 to 3 columns, one launch) against the unfused
 // native_swiglu_quantize_q8_1 + native_mmvq of the same rows inside windows of 1, 3, 4, 8 and 32 columns: every column
 // has the same bits at every window width.
@@ -657,6 +714,7 @@ int main(int argc, char** argv) {
     }
     bool ok = true;
     if (!only_bench) {
+        ok = shared_gate_up_identity(s) && ok;
         if (i8_quick) {
             for (const Case& c : CASES)
                 if (c.type == 1001 && (c.n_out == 512 || c.n_out == 2048 || c.n_out == 8192)) ok = parity(c, s) && ok;

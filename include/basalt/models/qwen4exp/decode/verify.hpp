@@ -142,6 +142,8 @@ public:
     void set_route_tail_skip(int rank) { route_tail_skip_ = rank; }
     /// Residency-biased routing: see `kernels::route_prior_top10` (0 = off).
     void set_route_prior(float lambda) { route_prior_ = lambda; }
+    /// Set before init so every captured graph uses the same I8 projection policy.
+    void set_width_invariant(bool enabled) { width_invariant_ = enabled; }
     /// Legacy DFlash 2 tap compatibility no-op (active taps use set_dflash2_taps).
     void set_df2_tap(bool, const std::vector<int>& = {}) {}
     const float* df2_tap() const { return df2_tap_; }
@@ -872,6 +874,7 @@ private:
     GpuPlanSink sink_;
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;
+    bool width_invariant_ = false;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
     void set_plan_slot();

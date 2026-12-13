@@ -134,19 +134,20 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
 }
 void gate_up_multi(int n_tok, const NativeSharedWeights& nw, const void* x_q8_1, float* gate, float* up,
                    int64_t n_embd, int64_t n_ff, void* stream, void* stream2 = nullptr, void* join = nullptr) {
-    // Keep the I8 row reduction order across batch widths. The generic paired projection
-    // accumulates its partial sums differently and can change a token at a width boundary.
-    if (nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row) {
-        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
-        return;
-    }
-    const bool pair_tc = n_tok >= 8 && dense_tc_pair_supported(nw.gate_type, nw.up_type, (int) n_embd) &&
+    // The paired kernel reduces I8 partial sums in a different order than narrow windows.
+    const bool i8_pair = nw.gate_type == kNativeI8Row && nw.up_type == kNativeI8Row;
+    const bool pair_tc = n_tok >= 8 && !(i8_pair && nw.width_invariant) &&
+                         dense_tc_pair_supported(nw.gate_type, nw.up_type, (int) n_embd) &&
                          ((uintptr_t) nw.gate_data & 15) == 0 && ((uintptr_t) nw.up_data & 15) == 0 &&
                          ((uintptr_t) x_q8_1 & 3) == 0;
     if (pair_tc) {
         dense_tc_pair(nw.gate_type, nw.gate_data, gate, (int) n_ff, nw.up_type, nw.up_data, up, (int) n_ff,
                       x_q8_1, (int) n_embd, n_tok, stream);
+        return;
+    }
+    if (i8_pair) {
+        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+        native_i8row_mmvq_multi(m, 2, x_q8_1, (int) n_embd, n_tok, stream);
         return;
     }
     native_mmvq(nw.gate_type, nw.gate_data, x_q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);

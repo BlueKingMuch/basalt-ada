@@ -517,6 +517,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             !native_of(wsd, v.name("ffn_down_shexp.weight"), err))
             return false;
         NativeSharedWeights nsw;
+        nsw.width_invariant = v_.width_invariant_;
         nsw.gate_type = wsg->native_type; nsw.gate_data = wsg->native_data;
         nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
         nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;

@@ -1128,7 +1128,13 @@ int main(int argc, char** argv) {
             cudaFree(dmeta);
             cudaFree(dkv);
         }
+        // The normal distribution is library-specific. Both sets were obtained with
+        // the pre-fetch kernel (parent of 72f5f753c) and the original seed and shapes.
+#if BASALT_CUDA_CC == 89 && defined(__GLIBCXX__)
+        const unsigned long long frozen[4] = {0xec78e5deba2e2dfbull, 0x493718b7e4c861d4ull, 0x8752e49cc5f0b348ull, 0xb0eaf8f13b4c89f0ull};
+#else
         const unsigned long long frozen[4] = {0x430a8888287f57faull, 0xb6471ecdf9c79b73ull, 0x1c64ae81d108b6b5ull, 0x24e2ead0c780fabeull};
+#endif
         std::printf("decode hashes: %016llx %016llx %016llx %016llx (dev %016llx)\n", hash[0], hash[1], hash[2], hash[3], hash_dev);
         bool frozen_ok = hash_dev == frozen[3];
         for (int i = 0; i < 4; ++i) frozen_ok = frozen_ok && hash[i] == frozen[i];

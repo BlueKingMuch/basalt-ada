@@ -66,17 +66,14 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
     auto move = [&](int in, int out, const uint8_t* blob) {
         check(peer.reassign(in / experts, in % experts, out / experts, out % experts, blob, err), err);
     };
-    std::vector<int32_t> main(layers * experts, -1);
-    std::vector<float> usage(layers * experts, 0);
-    main[0] = 0;
-    usage[0] = 100;
-    usage[2] = 3;
     move(0, 1, src.blob(0, 1));         // already on the peer
     verify(0, 1);
     move(0, 2, nullptr);                // no source for the proposed handoff
     verify(0, 1);
     move(4, 2, src.blob(0, 2));          // the promotion source has no peer mapping
-    check(peer.adapt(usage.data(), main.data(), 1, err), err);
+    check(!peer.queue_swaps({{0, 2, 0, 0}, {1, 0, 0, 0}}, err), "duplicate victim");
+    verify(0, 1);
+    check(peer.queue_swaps({{0, 2, 0, 0}}, err), err);
     if (exclusive) {
         const auto eviction = peer.slot_stats();
         check(eviction.mapped == 2 && eviction.in_flight == 1 && eviction.unaccounted == 0,
@@ -103,10 +100,13 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
     check(skips.no_source_mapping == 1 && skips.destination_mapped == 1 && skips.missing_host_copy == 1 &&
           skips.destination_in_flight == (exclusive ? 2 : 1) && skips.source_in_flight == (exclusive ? 1 : 0),
           "promotion refill skip counts");
-    if (!exclusive) {
-        move(1, experts, src.blob(1, 0));   // equal-sized slots may move across layers
-        peer.apply_pending(true);
-        verify(experts, 3);
+    check(peer.queue_swaps({{1, 0, 0, 1}}, err), err);
+    peer.apply_pending(true);
+    verify(experts, 3);
+    if (exclusive) {
+        check(src.has_resident(0, 1) && !src.has_resident(1, 0), "cross-layer RAM ownership");
+        check(src.blob(0, 1)[0] == 2, "wrong layer in exclusive eviction");
+    } else {
         std::vector<std::pair<int32_t, int32_t>> lent;
         check(peer.lend(0, lent, err), err);
         const auto borrowed = peer.slot_stats();

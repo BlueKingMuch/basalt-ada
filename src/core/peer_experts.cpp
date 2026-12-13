@@ -717,36 +717,55 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         inflight.assign((size_t) (n_layers_ * n_expert_), 0);
         for (const auto& p : pending_) inflight[(size_t) p.first] = 1;
     }
-    const auto& lay = basalt::kernels::cpu::expert_layout();
     const std::vector<Swap> swaps = plan_swaps(usage, res0, res_.data(), hold_.data(), inflight.empty() ? nullptr : inflight.data(),
                                                n_layers_, n_expert_, max_swaps, net_gain_ms);
+    std::vector<Exchange> moves;
+    for (const auto& s : swaps) moves.push_back({s.layer, s.in, s.layer, s.out});
+    return queue_swaps(moves, err);
+}
+
+bool PeerExperts::queue_swaps(const std::vector<Exchange>& swaps, std::string& err) {
     if (swaps.empty()) return true;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    std::vector<uint8_t> busy(res_.size());
+    for (size_t i : incoming()) busy[i] = 1;
+    for (const auto& s : swaps) {
+        const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.lout * n_expert_ + s.out);
+        if (!evicting_.empty() || (uint32_t) s.layer >= n_layers_ || (uint32_t) s.lout >= n_layers_ ||
+            (uint32_t) s.in >= n_expert_ || (uint32_t) s.out >= n_expert_ ||
+            lay.blob_bytes(s.layer) != lay.blob_bytes(s.lout) || busy[in] || busy[out] ||
+            res_[in] >= 0 || res_[out] < 0 || hold_[out]) {
+            err = "peer experts: invalid or conflicting exchange";
+            return false;
+        }
+        busy[in] = busy[out] = 1;
+    }
     On on(device_);
     if (fsrc_ != nullptr) {
         // exclusive: a victim without a RAM place is copied into a free one first (it stays resident and computing
         // meanwhile); one that has a place already (a slot reassigned from the primary) needs no copy.  Either way
         // the slot is refilled at apply_pending, once the copy has landed
-        for (const Swap& s : swaps) {
-            const int32_t slot = res_[(size_t) (s.layer * n_expert_ + s.out)];
+        for (const Exchange& s : swaps) {
+            const int32_t slot = res_[(size_t) (s.lout * n_expert_ + s.out)];
             if (slot < 0 || !fsrc_->has_resident(s.layer, s.in)) continue;
             uint64_t off = kHasPlace;
-            if (!fsrc_->has_resident(s.layer, s.out)) {
-                uint8_t* dst = fsrc_->spare_take(s.layer, off);
+            if (!fsrc_->has_resident(s.lout, s.out)) {
+                uint8_t* dst = fsrc_->spare_take(s.lout, off);
                 if (dst == nullptr) continue;
                 copy_begin();
                 copy_bytes_ += copy_open_ ? (double) lay.blob_bytes(s.layer) : 0.0;
                 if (!ck(cudaMemcpyAsync(dst, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer),
                                         cudaMemcpyDeviceToHost, refill_), "evict", err)) {
-                    fsrc_->spare_return(s.layer, off);
+                    fsrc_->spare_return(s.lout, off);
                     return false;
                 }
             }
-            evicting_.push_back({s.layer, s.in, s.out, slot, off});
+            evicting_.push_back({s.layer, s.in, s.lout, s.out, slot, off});
         }
         return evicting_.empty() || ck(cudaEventRecord(evict_ev_, refill_), "evict event", err);
     }
-    for (const Swap& s : swaps) {
-        const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
+    for (const Exchange& s : swaps) {
+        const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.lout * n_expert_ + s.out);
         const int32_t slot = res_[out];
         const uint8_t* b = src_->blob(s.layer, s.in);
         if (slot < 0 || b == nullptr) continue;
@@ -972,13 +991,13 @@ bool PeerExperts::issue_pending(bool wait) {
     for (const Evict& x : evicting_) {
         const bool placed = x.off == kHasPlace;
         // the slot may have been reassigned or its victim promoted since the round was planned
-        if (res_[(size_t) (x.layer * n_expert_ + x.out)] != x.slot || (placed && !fsrc_->has_resident(x.layer, x.out))) {
-            if (!placed) fsrc_->spare_return(x.layer, x.off);
+        if (res_[(size_t) (x.lout * n_expert_ + x.out)] != x.slot || (placed && !fsrc_->has_resident(x.lout, x.out))) {
+            if (!placed) fsrc_->spare_return(x.lout, x.off);
             continue;
         }
         const uint8_t* b = src_->blob(x.layer, x.in);
-        if (!placed && !fsrc_->spare_land(x.layer, x.out, x.off)) {
-            fsrc_->spare_return(x.layer, x.off);   // the victim got a place meanwhile: try again next round
+        if (!placed && !fsrc_->spare_land(x.lout, x.out, x.off)) {
+            fsrc_->spare_return(x.lout, x.off);   // the victim got a place meanwhile: try again next round
             continue;
         }
         copy_bytes_ += copy_open_ ? (double) lay.blob_bytes(x.layer) : 0.0;
@@ -989,7 +1008,7 @@ bool PeerExperts::issue_pending(bool wait) {
                          (int) x.in);
             continue;
         }
-        res_[(size_t) (x.layer * n_expert_ + x.out)] = kNotResident;
+        res_[(size_t) (x.lout * n_expert_ + x.out)] = kNotResident;
         pending_.emplace_back((int32_t) (x.layer * n_expert_ + x.in), x.slot);
         ++swaps_;
     }

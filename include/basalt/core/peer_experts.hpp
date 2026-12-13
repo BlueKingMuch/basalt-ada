@@ -184,6 +184,9 @@ public:
     /// net_gain_ms(layer, its count, the slot's count) is positive (a slot whose expert the primary holds too counts
     /// -1), and when the layers' swaps exceed `max_swaps` those of the largest gain are made.
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err, const NetGain& net_gain_ms = {});
+    /// One preselected exchange. Slots may move between layers of equal blob size.
+    struct Exchange { int32_t layer, in, lout, out; };
+    bool queue_swaps(const std::vector<Exchange>& moves, std::string& err);
     /// A round's copies once they have landed: their bytes and the ms from the first to the last on the refill stream
     /// (the rate the link reached beside the windows).  False when no timed round has landed since the last call.
     bool copy_time(double& bytes, double& ms);
@@ -262,7 +265,7 @@ private:
     std::vector<uint8_t> hold_;                       ///< [n_layers * n_expert]: not to be evicted
     /// `off` is the RAM place the victim is copied to, or `kHasPlace` when the victim already has one
     static constexpr uint64_t kHasPlace = ~0ull;
-    struct Evict { int32_t layer, in, out, slot; uint64_t off; };
+    struct Evict { int32_t layer, in, lout, out, slot; uint64_t off; };
     std::vector<Evict> evicting_;                     ///< exclusive swaps whose victim is still being copied to RAM
     cudaEvent_t evict_ev_ = nullptr;
     int64_t resident_ = 0, entries_ = 0, experts_ = 0, swaps_ = 0;

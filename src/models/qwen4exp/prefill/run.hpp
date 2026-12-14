@@ -209,7 +209,7 @@ struct Prefill::Run::Chunk {
     }
     const basalt::kernels::cpu::ExpertLayout& lay0 = basalt::kernels::cpu::expert_layout();
     // the peer takes the rows of a routed-only chunk up to its buffers' size
-    PeerPrefill* const ppc = m.pp && m.peer_share && T <= m.pp->T_max ? m.pp.get() : nullptr;
+    PeerPrefill* const ppc = T <= owner.peer_routed_rows_max() ? m.pp.get() : nullptr;
     const bool all_resident = ppc == nullptr && check_all_resident(m, LB, LE);
     const bool stream_all = !all_resident && m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
     std::vector<StreamEntry> seq;

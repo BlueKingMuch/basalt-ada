@@ -368,9 +368,10 @@ int64_t interleaved_prefill_rows(int64_t rows, int64_t cap, int64_t peer_rows, P
     return best;
 }
 
-// A complete round serves every waiting slot. Additional rounds only
-// reduce the sum of completion times if a stream finishes before the next
-// chunk. Only those discrete endpoints can improve on the first round.
+// Between completions, another round costs the prompt round_ms and
+// amortizes the next pause over one more window per active stream.
+// Minimize r * round_ms + waiting(r) * next_ms / r. Its only minima
+// are at a completion or adjacent to the stationary point.
 struct DecodeService {
     std::vector<int64_t> finish;
     double round_ms;
@@ -384,10 +385,24 @@ struct DecodeService {
     struct Turn { int64_t rounds; double delay_ms; };
     Turn turn(double next_ms) const {
         if (finish.empty() || next_ms <= 0.0) return {};
-        Turn best{1, round_ms + next_ms * finish.size()};
+        Turn best{1, INFINITY};
+        const auto consider = [&](int64_t rounds, size_t waiting) {
+            const double delay = rounds * round_ms + waiting * next_ms / rounds;
+            if (delay < best.delay_ms) best = {rounds, delay};
+        };
+        int64_t first = 1;
         for (size_t i = 0; i < finish.size(); ++i) {
-            const double delay = finish[i] * round_ms + (finish.size() - i - 1) * next_ms;
-            if (delay < best.delay_ms) best = {finish[i], delay};
+            const auto waiting = finish.size() - i;
+            if (first < finish[i] && (i == 0 || finish[i] != finish[i - 1])) {
+                const double r = round_ms > 0 ? std::sqrt(waiting * next_ms / round_ms) : 1.0;
+                const auto lo = (int64_t) std::clamp(r, (double) first, (double) (finish[i] - 1));
+                consider(lo, waiting);
+                if (lo + 1 < finish[i]) consider(lo + 1, waiting);
+            }
+            if (i + 1 == finish.size() || finish[i + 1] != finish[i]) {
+                consider(finish[i], waiting - 1);
+                if (i + 1 < finish.size()) first = finish[i] + 1;
+            }
         }
         return best;
     }

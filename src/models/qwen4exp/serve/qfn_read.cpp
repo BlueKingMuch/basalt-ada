@@ -295,8 +295,9 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
     // With a peer, protect the service interval achievable at its buffer
     // boundary. A wider local chunk may win if it also fits that interval.
     // Without one, balance marginal row work against a single sweep.
+    const auto minimum = std::min(rows, serve_loans::request_chunk(1, cap));
     const double interval = edge > 0 ? routed.ms(std::min({rows, cap, edge}))
-                                     : local.sweep_ms + std::hypot(local.sweep_ms, service.round_ms);
+                                     : std::max(local.ms(minimum), local.sweep_ms + std::hypot(local.sweep_ms, service.round_ms));
     PfPart* p = pf_parts.size() == 1 && pf_parts[0].first >= 0 ? &pf_parts[0] : nullptr;
     size_t free = 0, total = 0;
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
@@ -316,7 +317,7 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
     const auto chunk = interleaved_prefill_rows(rows, cap, edge, [&](int64_t n) -> double {
         const auto& c = cost(n);
         const double ms = c.ms(n);
-        if (!resident && ms > interval && n > std::min<int64_t>(rows, 256)) return INFINITY;
+        if (!resident && ms > interval) return INFINITY;
         ReadLayout layout;
         double refill = 0, tail = 0;
         if (p) {
@@ -334,7 +335,7 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
         }
         const int64_t next = std::min(n, rows - n);
         const auto turn = service.turn(next ? cost(next).ms(next) : 0.0);
-        const double delay = turn.rounds * service.round_ms;
+        const double delay = turn.delay_ms;
         // Count each stream's blocked time up to its last round. The last
         // short chunk pays its own union and may run in a different regime.
         const auto gaps = (rows - 1) / n;

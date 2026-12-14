@@ -49,7 +49,24 @@ void prompt_windows() {
     using basalt::models::qwen4exp::serve::DecodeService;
     const DecodeService idle({}, 1, 2), busy({100}, 2, 2), short_jobs({4, 6, 100}, 2, 2);
     check(idle.turn(12).rounds == 0 && busy.turn(0).rounds == 0, "no gap without a waiting slot and a next chunk");
-    check(busy.turn(12).rounds == 1, "a long stream receives one full round");
+    check(busy.turn(12).rounds == 2 && busy.turn(128).rounds == 8,
+          "a longer next pause buys more service");
+    check(DecodeService({100}, 2, 8).turn(128).rounds == 4 &&
+          DecodeService({100, 100, 100, 100}, 2, 2).turn(128).rounds == 16,
+          "service reflects measured window time and ready slots");
+    bool minimum = true;
+    for (double cost : {0.5, 1.0, 3.5, 11.0}) {
+        const DecodeService mixed({4, 4, 15, 50}, 1, cost);
+        for (int wait = 1; wait <= 200; ++wait) {
+            const auto turn = mixed.turn(wait);
+            for (int r = 1; r <= 50; ++r) {
+                size_t pending = 0;
+                for (auto finish : mixed.finish) pending += finish > r;
+                minimum &= turn.delay_ms <= r * cost + pending * (double) wait / r;
+            }
+        }
+    }
+    check(minimum, "minimum service delay over every feasible number of rounds");
     check(short_jobs.turn(12).rounds == 3 && short_jobs.turn(1).rounds == 1,
           "finish both short jobs only when their saved waits cover the extra service");
     int windows = 0;

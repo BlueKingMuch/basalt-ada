@@ -173,7 +173,8 @@ bool QfnRead::return_prompt(std::string& e) {
             for (const auto& peer : rt_.xpeers) remote |= peer->valid() && peer->has(l, ex);
             if (!remote) sizes[i] = layout.blob_bytes(l);
         }
-    auto next = guided_refill(p.lent, original_, rt_.prompt_hist_, sizes);
+    auto next = guided_refill(p.lent, original_, sizes, rt_.prompt_hist_, rt_.prompt_hist_tokens_,
+                              rt_.drive.d.usage, n, rt_.g.n_expert_used);
     auto expected = original_;
     uint64_t before = 0, after = 0;
     size_t changes = 0;

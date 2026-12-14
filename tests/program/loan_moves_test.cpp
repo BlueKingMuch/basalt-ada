@@ -142,16 +142,35 @@ Cache random_cache(int32_t layers, int32_t n, int32_t slots) {
 
 int main() {
     {
+        const std::vector<LentEntry> loan{{0, 0}, {1, 1}};
+        const std::vector<int32_t> old{0, 1, -1, -1};
+        const std::vector<uint64_t> bytes{16, 32, 16, 32};
+        const std::vector<float> warm{32, 16, 0, 0};
+        for (int n : {4, 128, 150}) {
+            CHECK(guided_refill(loan, old, bytes, {0, 0, 1, 2}, n, warm, 4, 1) == loan);
+            CHECK(guided_refill(loan, old, bytes, {0, 0, 1, 2}, n, {1, 2, 0, 0}, 4, 1) == loan);
+        }
+        // Decode evidence also counts for a missing expert. A genuine
+        // change in demand may replace an incumbent, even a warm one.
+        CHECK((guided_refill(loan, old, bytes, {0, 0, 0, 0}, 4, {1, 2, 3, 0}, 4, 1) ==
+               std::vector<LentEntry>{{2, 0}, {1, 1}}));
+        for (const auto& usage : {warm, std::vector<float>(old.size())}) {
+            auto next = guided_refill(loan, old, bytes, {0, 0, 8000, 10000}, 18000, usage, 4, 1);
+            CHECK((next == std::vector<LentEntry>{{2, 0}, {3, 1}}));
+            for (size_t j = 0; j < next.size(); ++j) CHECK(bytes[next[j].first] == bytes[loan[j].first]);
+        }
+    }
+    {
         using namespace basalt::core::plan;
         const std::vector<int32_t> old{0, 1, 2, 3, 4, -1, -1, -1, -1, -1};
         const std::vector<uint32_t> use{4, 7, 0, 0, 50, 7, 9, 3, 12, 100};
         const std::vector<uint64_t> sizes{16, 16, 32, 0, 16, 16, 16, 16, 32, 0};
         const std::vector<LentEntry> loan{{0, 0}, {1, 1}, {2, 2}, {3, 3}};
-        const auto selected = guided_refill(loan, old, use, sizes);
+        const auto selected = guided_refill(loan, old, sizes, use, 100, {}, old.size(), 2);
         // Same-sized hottest missing expert, incumbent wins ties, peer
         // and unavailable entries excluded, resident never copied twice.
         CHECK((selected == std::vector<LentEntry>{{6, 0}, {1, 1}, {8, 2}, {3, 3}}));
-        CHECK(guided_refill(loan, old, {}, sizes) == loan);
+        CHECK(guided_refill(loan, old, sizes, {}, 0, {}, old.size(), 2) == loan);
         Pools pools;
         CHECK(pools.vram[0].add(128, 0, 0));
         const auto before = pools;

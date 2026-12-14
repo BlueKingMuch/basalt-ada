@@ -43,7 +43,8 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
 // Only RAM-backed slots and candidates have a nonzero byte class. Select
 // strictly hotter replacements, preserving the original ordering of slots.
 std::vector<LentEntry> guided_refill(const std::vector<LentEntry>& lent, const std::vector<int32_t>& original,
-                                     const std::vector<uint32_t>& counts, const std::vector<uint64_t>& bytes);
+                                     const std::vector<uint64_t>& bytes, const std::vector<uint32_t>& counts,
+                                     int64_t prompt_tokens, const std::vector<float>& usage, int64_t experts, int64_t top_k);
 
 /// Whether a prompt read beside decoding slots can lay its buffers in memory of its own instead of lending cache
 /// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert

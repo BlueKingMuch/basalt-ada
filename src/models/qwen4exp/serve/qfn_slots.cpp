@@ -132,6 +132,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
     drain_auto_draft();
     if (!commit_settle(e)) return false;
     nvme_clean_clear(b);
+    if (batch_adapt) routes_[b] = {};
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, {}, false, e)) return false;

@@ -430,10 +430,15 @@ private:
     Demand demand_;
     struct SlotRoutes {
         Demand::Profile profile;
-        std::vector<uint32_t> prompt;
+        std::vector<uint32_t> prompt, window;
         int64_t prompt_rows = 0;
     };
     std::vector<SlotRoutes> routes_;
+    std::vector<int> route_slots_;
+    static void route_pool(void* user, const float* x, const int32_t* ids, int64_t rows, int64_t k,
+                           float* out, int64_t layer);
+    bool route_begin(const int* slots, const int* lens, int n, std::string& err);
+    void route_end(const int* slots, const int* lens, int n);
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};

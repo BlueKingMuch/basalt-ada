@@ -5,9 +5,11 @@
 #include <cstdio>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 using basalt::core::plan::Migration;
+using basalt::core::plan::SessionDemand;
 void check(bool ok, const char* message) {
     if (!ok) throw std::runtime_error(message);
 }
@@ -16,15 +18,22 @@ struct Fixture {
     Migration planner;
     Migration::Window window{1, 24, 0.06, {{0, 8000, 0, 0, 0.005}, {1, 4000, 0, 0.01, 0.004}}};
     std::vector<int> owners;
-    std::vector<float> zero, routes;
+    SessionDemand demand;
+    SessionDemand::Profile profile;
+    std::vector<uint32_t> routes, row;
     int primary = 0, peer = 0, promoted = 0;
 
-    explicit Fixture(size_t n) : owners(n, Migration::host), zero(n), routes(n) {
+    explicit Fixture(size_t n) : owners(n, Migration::host), routes(n), row(n) {
         planner.reset({1000, 1000}, n / 2);
+        demand.reset(2, n / 2, n / 32);
         std::fill_n(owners.begin(), n / 4, 0);
         std::fill_n(owners.begin() + n / 4, n / 4, 1);
     }
-    void sample() { planner.observe(zero, routes, 0.9, 0.9); }
+    void sample() {
+        std::transform(routes.begin(), routes.end(), row.begin(), [](auto hits) { return hits != 0; });
+        demand.observe(profile, row, 1, false);
+        demand.predict({{&profile, 1}}, planner.forecast);
+    }
     int step() {
         sample();
         const auto moves = planner.select(window, owners);
@@ -40,7 +49,6 @@ struct Fixture {
 };
 
 void prediction() {
-    using basalt::core::plan::SessionDemand;
     SessionDemand demand;
     demand.reset(2, 64, 4, {{0, 0}, {0, 1}});
     SessionDemand::Profile a, b;
@@ -74,7 +82,7 @@ void prediction() {
     bytes[0]++;
     check(!demand.load(copy, bytes.data(), bytes.size()), "unknown profile version");
     demand.reset(48, 512, 10);
-    check(demand.bytes() == 48 * 1024 + sizeof(double) + sizeof(uint32_t), "checkpoint footprint");
+    check(demand.bytes() == 48 * 1024 + sizeof(double) + sizeof(uint32_t) + sizeof(float), "checkpoint footprint");
 
     // Predict before observing. Change the slot and the planned width
     // independently of the parity of the global ranking fold.
@@ -100,6 +108,43 @@ void prediction() {
     }
     std::printf("held-out Brier session %.8f global %.8f\n", local / 25600, global / 25600);
     check(local < global, "session forecast lost to the global window EWMA");
+}
+
+void periodic() {
+    for (int cards : {1, 2}) {
+        for (std::string_view pattern : {"ABAB", "BABA", "AABB", "ABBA"}) {
+            Fixture f(128);
+            if (cards == 1) f.window.lanes.resize(1);
+            std::fill(f.owners.begin(), f.owners.end(), Migration::host);
+            for (int base : {0, 64}) {
+                std::fill_n(f.owners.begin() + base, 16, 0);
+                if (cards == 2) std::fill_n(f.owners.begin() + base + 16, 16, 1);
+            }
+            std::vector<int> total(128);
+            int misses = 0, moves = 0;
+            for (int t = 0; t < 200; ++t) {
+                std::fill(f.routes.begin(), f.routes.end(), 0);
+                const int group = pattern[t % pattern.size()] == 'A' ? 32 : 36;
+                for (int base : {0, 64}) {
+                    for (int i = base + group; i < base + group + 4; ++i) {
+                        ++f.routes[i];
+                        ++total[i];
+                        misses += f.owners[i] == Migration::host;
+                    }
+                }
+                moves += f.step();
+            }
+            int active = 0, resident = 0;
+            for (size_t i = 0; i < total.size(); ++i) if (total[i]) {
+                check(total[i] == 100, "bad periodic workload");
+                ++active;
+                resident += f.owners[i] >= 0;
+            }
+            std::printf("GPUs=%d pattern=%s moves=%d active_on_gpu=%d/16 host=%d/1600\n",
+                        cards, pattern.data(), moves, resident, misses);
+            check(active == 16 && resident == 16, "periodic aliasing");
+        }
+    }
 }
 
 void shift() {
@@ -129,6 +174,7 @@ void noise() {
         for (auto& v : f.routes) v = rng() % 16 == 0;
         check(!f.step(), "stationary noise displaced established experts");
     }
+    std::puts("noise 32768 x 400: 0 moves");
     std::fill(f.routes.begin(), f.routes.end(), 0);
     std::fill_n(f.routes.begin() + 20000, 256, 1);
     for (int i = 0; i < 10; ++i) f.step();
@@ -159,7 +205,7 @@ void victims() {
     // A resident working set on the peer survives a short change in topic.
     std::fill(f.routes.begin(), f.routes.end(), 0);
     std::fill_n(f.routes.begin() + 96, 8, 1);
-    for (int i = 0; i < 16; ++i) f.planner.observe(f.zero, f.routes, 0.1, 0.99);
+    for (int i = 0; i < 16; ++i) f.sample();
     for (int i = 0; i < 8; ++i) f.step();
     check(f.owners[100] == 1, "a real second topic could not claim a peer slot");
 }
@@ -169,25 +215,24 @@ void reuse() {
     f.window.lanes[0].limit = 0;
     f.window.lanes[1].bytes_ms = 4000;
     std::fill_n(f.routes.begin() + 64, 4, 1);
-    for (int i = 0; i < 32; ++i) f.planner.observe(f.zero, f.routes, 0.1, 0.99);
+    for (int i = 0; i < 32; ++i) f.sample();
     for (size_t i = 64; i < 68; ++i) f.planner.evicted(i);
     std::fill(f.routes.begin(), f.routes.end(), 0);
     std::fill_n(f.routes.begin() + 80, 16, 1);
-    for (int i = 0; i < 16; ++i) f.planner.observe(f.zero, f.routes, 0.1, 0.99);
+    for (int i = 0; i < 16; ++i) f.sample();
     const auto moves = f.planner.select(f.window, f.owners);
-    check(moves.size() == 4, "peer forgot the previous working set");
+    check(moves.size() == 4, "peer budget went unused");
     for (const auto& m : moves)
-        check(m.to == 1 && m.in >= 64 && m.in < 68, "lost a recurrent primary eviction");
-    // Displacing a never-used expert does not promote it, even if a
-    // prompt happens to contain it in every row.
+        check(m.to == 1 && m.in >= 80 && m.in < 96, "old evictions outranked active demand");
+    f.planner.parked.assign(128, 0);
+    for (auto m : moves) f.planner.parked[m.out] = 1;
+    for (auto m : f.planner.select(f.window, f.owners))
+        check(!f.planner.parked[m.out], "parked evidence did not protect equal victims");
     Fixture single(128);
-    std::vector<uint32_t> hist(128);
-    std::fill_n(hist.begin() + 64, 24, 1000);
-    single.planner.prompt(hist, 1000);
     std::fill_n(single.routes.begin() + 64, 24, 1000);
     single.sample();
     std::fill(single.routes.begin(), single.routes.end(), 0);
-    check(!single.step(), "prompt or burst manufactured held-out hits");
+    check(!single.step(), "a single burst triggered migration");
 }
 
 void budgets() {
@@ -221,7 +266,7 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { prediction(); shift(); noise(); victims(); reuse(); budgets(); }
+    try { prediction(); periodic(); noise(); shift(); victims(); reuse(); budgets(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

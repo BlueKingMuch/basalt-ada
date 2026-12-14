@@ -807,7 +807,6 @@ void QfnSession::end_prompt() {
     }
     if (e_.batch_adapt) {
         auto& routes = e_.routes_[b_];
-        e_.migration_.prompt(routes.prompt, routes.prompt_rows);
         routes.prompt.clear();
         routes.prompt_rows = 0;
     }

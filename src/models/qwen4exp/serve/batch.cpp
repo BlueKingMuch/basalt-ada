@@ -127,17 +127,6 @@ bool QfnEngine::round_begin(int running, std::string& e) {
                     }
                 acted = true;
             }
-            // Publishing a completed refill leaves the copy stream free
-            // for the next eviction. Peer endpoints remain reserved until
-            // their mappings have also landed.
-            if (ok && !xq_stage && ba_win % o.adapt_every == 0 && learned_windows_ > planned_windows_) {
-                const int64_t np0 = xq_noplace;
-                ok = xq_round();
-                ba_swaps += (int64_t) xq.size();
-                ba_noplace += xq_noplace - np0;
-                ++ba_rounds;
-                acted = acted || !xq.empty();
-            }
         }
         std::string perr;
         if (ok && acted && !ver.dm_presync(perr)) basalt::log::warn("basalt serve", "%s", perr.c_str());
@@ -155,6 +144,59 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     planner_telemetry_note();
     bt_up += std::chrono::duration<double, std::milli>(Clock::now() - rb0).count();
     return true;
+}
+
+// The verifier already exposes every row's routing IDs to the CPU pool,
+// including GPU and peer hits. Attribute them before the ring is released.
+void QfnEngine::route_pool(void* user, const float* x, const int32_t* ids, int64_t rows, int64_t k,
+                           float* out, int64_t layer) {
+    auto& rt = *static_cast<QfnEngine*>(user);
+    for (int64_t r = 0; r < rows && r < (int64_t) rt.route_slots_.size(); ++r) {
+        auto* counts = rt.routes_[rt.route_slots_[r]].window.data() + layer * rt.g.n_expert;
+        for (int64_t j = 0; j < k; ++j) {
+            const int id = ids[r * k + j];
+            if (id >= 0 && id < rt.g.n_expert) ++counts[id];
+        }
+    }
+    rt.win_pool_fn(rt.win_pool_user, x, ids, rows, k, out, layer);
+}
+
+bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::string& err) {
+    route_slots_.clear();
+    for (int i = 0; i < n; ++i) {
+        routes_[slots[i]].window.assign(demand_.size(), 0);
+        route_slots_.insert(route_slots_.end(), lens[i], slots[i]);
+    }
+    if (verify_read_) {
+        prior_usage_ = drive.d.usage;
+        return true;
+    }
+    // Only now are the segments of this verifier window known. Other
+    // windows in the same round do not share its expert dispatch.
+    if (held_read_ || xq_stage || ba_win % o.adapt_every || learned_windows_ <= planned_windows_) return true;
+    const auto start = Clock::now();
+    std::vector<Demand::Active> hot;
+    for (int i = 0; i < n; ++i) hot.push_back({&routes_[slots[i]].profile, lens[i]});
+    demand_.predict(hot, migration_.forecast);
+    const int64_t np0 = xq_noplace;
+    if (!xq_round()) { err = "an adaptive refill failed"; return false; }
+    ba_swaps += (int64_t) xq.size();
+    ba_noplace += xq_noplace - np0;
+    ++ba_rounds;
+    ba_ms += std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    return xq.empty() || ver.dm_presync(err);
+}
+
+void QfnEngine::route_end(const int* slots, const int* lens, int n) {
+    if (verify_read_) drive.d.usage = prior_usage_;
+    for (int i = 0; i < n; ++i) {
+        auto& r = routes_[slots[i]];
+        demand_.observe(r.profile, r.window, lens[i], verify_read_);
+        if (!verify_read_) continue;
+        if (r.prompt.empty()) r.prompt.resize(r.window.size());
+        for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
+        r.prompt_rows += lens[i];
+    }
 }
 
 // One window of the slots' segments on the verifier: segment i is reqs[i] in slot ss[i]'s state.  The last window's
@@ -310,12 +352,15 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         last_ms_wait_ = ver.ms_wait;
         if (decode_usage_.size() != d.usage.size()) decode_usage_.assign(d.usage.size(), 0.0f);
     }
+    const bool track = demand_.size() && !every_expert_vram();
+    if (track && !route_begin(slots, lens, n, e)) return false;
     const bool learn = batch_adapt && !verify_read_ && !every_expert_vram();
-    if (learn || d.live_pcie_fraction >= 0.0) prior_usage_ = d.usage;
+    if (!verify_read_ && (learn || d.live_pcie_fraction >= 0.0)) prior_usage_ = d.usage;
     window_.begin(verify_read_ ? basalt::core::plan::Phase::Prefill : basalt::core::plan::Phase::Decode, n, R);
     const Clock::time_point w0 = Clock::now();
     const uint64_t captures0 = ver.batch_captures();
-    const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e);
+    const bool ok = ver.run_slot_segs(slots, lens, n, tok, pos, track ? route_pool : win_pool_fn,
+                                      track ? this : win_pool_user, win_out, e);
     ver.set_post_accept_hook(nullptr);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();
@@ -344,6 +389,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         observe_decode_window(R, n, tier2, ms);
     }
     if (learn && (!captured || o.reproducible)) observe_migration(staged);
+    if (track) route_end(slots, lens, n);
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;

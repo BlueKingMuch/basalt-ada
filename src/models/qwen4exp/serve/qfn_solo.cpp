@@ -166,7 +166,12 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     const bool auto_draft = r.auto_draft && r.fast_path && !r.logits && overlap_window_capable() &&
                             dflash2.has_rings(df_sess) && r.n_tokens <= basalt::kernels::kPipeMaxT;
     if (auto_draft) arm_auto_draft(df_sess);
-    const bool ran = ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e);
+    const bool track = demand_.size() && !every_expert_vram();
+    const int rows = r.n_tokens;
+    if (track && !route_begin(&b, &rows, 1, e)) return {Status::Error, e};
+    const bool ran = ver.run(rows, r.tokens, r.pos, track ? route_pool : win_pool_fn,
+                             track ? this : win_pool_user, solo_out, e);
+    if (track && ran) route_end(&b, &rows, 1);
     ver.set_post_accept_hook(nullptr);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();

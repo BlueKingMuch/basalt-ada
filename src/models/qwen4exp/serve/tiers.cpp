@@ -174,12 +174,6 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             }
         }
     }
-    // Retain a working set on peers over the time required to refill the
-    // mapped primary cache. Use only routed work and device rates in replay.
-    const double service = w.cover_ms * main.bytes_ms;
-    const double refill = migration_peers_.empty() || service <= 0 ? 0 : xcache.mapped_bytes() / service;
-    const double reuse = refill > 0 ? std::max<double>(fast_decay, std::exp(-1 / refill)) : fast_decay;
-    migration_.observe(prior_usage_, usage, fast_decay, reuse);
     // A primary exchange publishes after the eviction and refill windows.
     w.useful_windows = std::min(std::max(0.0, migration_remaining_ - 2), 1.0 / (1.0 - fast_decay));
 }

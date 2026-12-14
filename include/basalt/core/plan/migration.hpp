@@ -14,6 +14,7 @@ public:
     struct Profile {
         std::vector<float> p;
         double mass = 0;
+        float prior = 0;
     };
     struct Active { const Profile* profile; int rows; };
     struct Forecast {
@@ -64,40 +65,18 @@ struct Migration {
         double net_ms;
     };
 
-    // Flattened expert indices. Each route is a Bernoulli event per
-    // window, regardless of how many rows selected the same expert.
     void reset(const std::vector<size_t>& layer_bytes, size_t experts);
-    void prompt(const std::vector<uint32_t>& hist, int64_t tokens);
-    void observe(const std::vector<float>& before, const std::vector<float>& after,
-                 double retain, double reuse_retain);
-    // Mark only published primary evictions. Location and both independent
-    // observations are checked again before any peer transfer.
-    void evicted(size_t i) { evidence_[i].evicted = evidence_[i].reuse.rank > 0; }
+    SessionDemand::Forecast forecast;
+    std::vector<float> parked;
+    void evicted(size_t i) { evicted_[i] = true; }
     uint64_t confirmed_victims() const { return confirmed_victims_; }
     std::vector<Move> select(const Window& window, const std::vector<int>& location,
                              const std::vector<int32_t>& primary_slots = {});
 
 private:
-    struct Probability { float rank = 0, check = 0; };
-    struct Evidence {
-        Probability current, reuse;
-        float prompt = 0;
-        bool evicted = false;
-    };
-    struct Samples {
-        double mass = 0, squares = 0;
-        double update(double retain);
-    };
-    struct History {
-        Samples rank, check;
-        double previous = 1;
-        double update(bool validation, double retain);
-    };
-    std::vector<Evidence> evidence_;
+    std::vector<uint8_t> evicted_;
     std::vector<size_t> classes_, sizes_;
-    History current_, reuse_;
     uint64_t confirmed_victims_ = 0;
-    bool validation_ = false;
 };
 
 }  // namespace basalt::core::plan

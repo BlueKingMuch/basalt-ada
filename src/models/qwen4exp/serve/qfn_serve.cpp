@@ -55,7 +55,7 @@ int QfnEngine::init_slots() {
     solo_rule_.adapt.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
-    if (batch_adapt) routes_.resize(rviews.size());
+    if (batch_adapt) routes_.resize((size_t) std::max(o.batch, 1));
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = 0;
     ba_ms = 0;
     ba_job = false;

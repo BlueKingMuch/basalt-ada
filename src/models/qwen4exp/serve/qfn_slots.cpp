@@ -810,7 +810,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }
     const int64_t eff_short = slot.gdn_tier2 ? std::min<int64_t>(short_cap, 4) : short_cap;
     const bool use_window = o.short_read < 0
-                                ? auto_short_read(r.pos, std::max<int64_t>(r.n_tokens, r.text_remaining), slot.gdn_tier2)
+                                ? auto_short_read(r.pos, std::max<int64_t>(r.n_tokens, r.text_remaining), slot.gdn_tier2, r.cached_prefix)
                                 : r.n_tokens <= eff_short;
     const bool window = self != nullptr && use_window && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
@@ -822,14 +822,12 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const auto read_prompt = [&] {
         const auto start = Clock::now();
         const auto chunks = sp.stats().chunks;
-        const bool resident = every_expert_vram();
         QfnRead rd(*this, &view, ids, last);
+        rd.delta_ = r.cached_prefix;
         bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
         const auto count = sp.stats().chunks - chunks;
         if (ok && count > 0 && !multi_gpu) {
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-            const double read_ms = std::chrono::duration<double, std::milli>(rd.read_end - start).count();
-            observe_prefill_read(r, resident, count, read_ms - rd.loan_layout_ms);
             basalt::log::info("basalt resource", "batched read pos=%lld rows=%d chunks=%lld ms=%.3f",
                               (long long) r.pos, r.n_tokens, (long long) count, wall);
         }

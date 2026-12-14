@@ -188,7 +188,7 @@ int main() {
         !verify_read_pays(8, 8, 5.0, {5.0, 0.0}) || verify_read_pays(9, 8, 5.0, {5.0, 0.0}) ||
         verify_read_pays(8, 1, 5.0, {5.0, 0.0})) return 1;
     const auto chunk = [](PrefillCost cost, double decode_ms, int64_t cap) {
-        return interleaved_prefill_rows(32768, cap, [&](int64_t rows) {
+        return interleaved_prefill_rows(32768, cap, 0, [&](int64_t rows) {
             return interleaved_prefill_price(rows, 4, decode_ms, cost);
         });
     };
@@ -197,20 +197,29 @@ int main() {
     // A single width determines time at that width, but cannot distinguish the intercept from token work.
     const PrefillCost vram_prior{28.0, 0.14};
     PrefillTiming vram;
-    for (int j = 0; j < 8; ++j) vram.observe(256, 58.0);
-    const auto vram_fit = vram.estimate(vram_prior, vram_prior.fixed_ms);
-    if (vram_fit.fixed_ms != 28.0 || vram_fit.ms(256) != 58.0 ||
-        chunk(vram_fit, 1600.0, 4096) != 1280) return 1;
-    vram.observe(1024, 137.0);
-    if (vram.estimate(vram_prior, vram_prior.fixed_ms).fixed_ms < vram_prior.fixed_ms) return 1;
+    for (int j = 0; j < 8; ++j) vram.observe(256, 58.0, vram_prior);
+    const auto vram_fit = vram.estimate(vram_prior);
+    if (vram_fit.sweep_ms != 28.0 || vram_fit.ms(256) != 58.0) return 1;
 
+    const PrefillCost hybrid{820, 0.36, 3.0 / 128};
+    if (hybrid.fraction(0) != 0 || std::abs(hybrid.fraction(1) - hybrid.picked) > 1e-12 ||
+        std::abs(hybrid.fraction(19) - (1 - std::pow(1 - hybrid.picked, 19))) > 1e-12 ||
+        hybrid.ms(1024) >= 2 * hybrid.ms(512)) return 1;
     PrefillTiming timing;
-    for (int j = 0; j < 80; ++j) {
-        const int rows = j % 2 == 0 ? 256 : 4096;
-        timing.observe(rows, offload.ms(rows));
+    timing.observe(512, hybrid.ms(512), hybrid);
+    if (timing.estimate(hybrid).sweep_ms < 819) return 1;
+    for (int rows : {9, 40, 1000, 3000}) timing.observe(rows, hybrid.ms(rows), hybrid);
+    const auto fit = timing.estimate(hybrid);
+    if (std::abs(fit.sweep_ms - hybrid.sweep_ms) > 1e-6 || std::abs(fit.token_ms - hybrid.token_ms) > 1e-6) return 1;
+    for (int edge : {577, 1501, 2000}) {
+        if (prefill_regime(true, 9, edge) != PrefillRead::Cached ||
+            prefill_regime(false, 9, edge) != PrefillRead::Peer ||
+            prefill_regime(false, edge + 1, edge) != PrefillRead::Local) return 1;
+        const auto best = interleaved_prefill_rows(4096, 4096, edge, [&](int64_t n) {
+            return (n <= edge ? hybrid.ms(n) : 10 * hybrid.ms(n)) / n;
+        });
+        if (best != edge) return 1;
     }
-    const auto fit = timing.estimate({1000.0, 0.1});
-    if (std::abs(fit.fixed_ms - offload.fixed_ms) > 20 || std::abs(fit.token_ms - offload.token_ms) > 0.01) return 1;
 
     const auto fast_bus = decode_quantum(32, 16, 512, 64.0, 40.0, 100.0);
     const auto slow_bus = decode_quantum(64, 16, 768, 900.0, 40.0, 260.0);

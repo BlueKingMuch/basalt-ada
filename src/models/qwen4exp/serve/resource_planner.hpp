@@ -283,11 +283,19 @@ struct VerifyReadTiming {
     double window(int width) const { return rows ? ms * width / rows : 0.0; }
 };
 
+// Only the first use of an expert in a chunk moves its weights. The peer
+// receives activations and returns rows, so its link cost scales with rows.
 struct PrefillCost {
-    double fixed_ms;
-    double token_ms;
+    double sweep_ms = 0.0, token_ms = 0.0;
+    double picked = 0.0, peer_token_ms = 0.0, copy_ms = 0.0;
 
-    double ms(int64_t rows) const { return fixed_ms + rows * token_ms; }
+    double fraction(int64_t rows) const {
+        if (rows <= 0) return 0.0;
+        return picked > 0.0 && picked < 1.0 ? -std::expm1(rows * std::log1p(-picked)) : 1.0;
+    }
+    double ms(int64_t rows) const {
+        return copy_ms + std::max(sweep_ms * fraction(rows) + rows * token_ms, rows * peer_token_ms);
+    }
 };
 
 inline bool verify_read_pays(int64_t rows, int segment, double verify_ms, PrefillCost prefill) {
@@ -295,38 +303,42 @@ inline bool verify_read_pays(int64_t rows, int segment, double verify_ms, Prefil
            (1 + (rows - 1) / segment) * verify_ms <= prefill.ms(rows);
 }
 
-// Fit elapsed chunk time against its rows. An observed single width cannot distinguish
-// fixed cost from marginal cost. Use the resident bandwidth floor to anchor that fit.
-struct PrefillTiming {
-    double rows = 0.0;
-    double elapsed = 0.0;
-    double row_variance = 0.0;
-    double covariance = 0.0;
+enum class PrefillRead { Local, Peer, Cached };
 
-    void observe(double chunk_rows, double ms) {
-        if (chunk_rows <= 0.0 || ms <= 0.0) return;
-        const double weight = rows > 0.0 ? 0.125 : 1.0;
-        const double dx = chunk_rows - rows;
-        const double dy = ms - elapsed;
-        row_variance = (1.0 - weight) * (row_variance + weight * dx * dx);
-        covariance = (1.0 - weight) * (covariance + weight * dx * dy);
-        rows += weight * dx;
-        elapsed += weight * dy;
+inline PrefillRead prefill_regime(bool delta, int64_t rows, int64_t peer_rows) {
+    return delta ? PrefillRead::Cached : rows <= peer_rows ? PrefillRead::Peer : PrefillRead::Local;
+}
+
+// Least squares in (expected union, rows). One physical sweep and one
+// recurrence interval anchor the two coefficients until both are observed.
+// A single width therefore cannot turn all the traffic into compute.
+struct PrefillTiming {
+    double uu = 0, ur = 0, rr = 0, ut = 0, rt = 0;
+
+    void observe(int64_t rows, double ms, const PrefillCost& cost) {
+        if (rows <= 0 || ms <= 0.0) return;
+        const double u = cost.fraction(rows), r = (double) rows;
+        uu += u * u;
+        ur += u * r;
+        rr += r * r;
+        ut += u * ms;
+        rt += r * ms;
     }
 
-    PrefillCost estimate(PrefillCost prior, double fixed_floor_ms = 0.0) const {
-        if (rows == 0.0) return prior;
-        // An affine model learned over very similar sizes should stay close to the physical slope.
-        constexpr double grid_variance = 256.0 * 256.0;
-        const double slope = (covariance + grid_variance * prior.token_ms) / (row_variance + grid_variance);
-        if (fixed_floor_ms > 0.0) {
-            const double fitted_fixed_ms = std::max(fixed_floor_ms, elapsed - rows * slope);
-            const double confidence = row_variance / (row_variance + grid_variance);
-            const double fixed_ms = std::lerp(prior.fixed_ms, fitted_fixed_ms, confidence);
-            return {fixed_ms, elapsed > fixed_ms ? (elapsed - fixed_ms) / rows : prior.token_ms};
+    PrefillCost estimate(PrefillCost prior) const {
+        if (rr == 0) return prior;
+        if (prior.picked == 0.0) {
+            // Resident weights have a bandwidth floor, even for one row.
+            prior.token_ms = std::max(0.0, (rt - ur * prior.sweep_ms) / rr);
+            return prior;
         }
-        const double token_ms = std::clamp(slope, std::min(prior.token_ms, elapsed / rows), elapsed / rows);
-        return {std::max(0.0, elapsed - rows * token_ms), token_ms};
+        const double scale = 1.0 / prior.picked;
+        const double a = uu + 1.0, b = rr + scale * scale;
+        const double x = ut + prior.sweep_ms, y = rt + scale * scale * prior.token_ms;
+        const double det = a * b - ur * ur;
+        prior.token_ms = std::clamp((a * y - ur * x) / det, 0.0, y / b);
+        prior.sweep_ms = std::max(0.0, (x - ur * prior.token_ms) / a);
+        return prior;
     }
 };
 
@@ -338,16 +350,21 @@ inline double interleaved_prefill_price(int64_t rows, int active, double decode_
 }
 
 template <class Price>
-int64_t interleaved_prefill_rows(int64_t rows, int64_t cap, Price&& price) {
-    int64_t best = 256;
+int64_t interleaved_prefill_rows(int64_t rows, int64_t cap, int64_t peer_rows, Price&& price) {
+    const int64_t limit = std::min(rows, cap);
+    int64_t best = 0;
     double best_price = INFINITY;
-    for (int64_t chunk = 256; chunk <= cap && chunk - 256 < rows; chunk += 256) {
-        const double candidate = price(std::min(rows, chunk));
+    const auto consider = [&](int64_t chunk) {
+        const double candidate = price(chunk);
         if (candidate < best_price) {
             best = chunk;
             best_price = candidate;
         }
-    }
+    };
+    // Size scratch on its allocation grid, but dispatch the actual row count.
+    if (peer_rows > 0 && peer_rows < limit) consider(peer_rows);
+    for (int64_t chunk = 256; chunk < limit; chunk += 256) consider(chunk);
+    consider(limit);
     return best;
 }
 

@@ -194,7 +194,9 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
     if (basalt::core::exp_flag("b7b_legacy_prefill", 0) != 0) return std::min<int64_t>(cap, 1024);
     if (!online_prefill()) return cap;
     prepare_prefill_rates();
-    const auto cost = prefill_cost(pos == 0 ? PrefillRead::Cold : PrefillRead::Interleaved);
+    const auto edge = sp.peer_routed_rows_max();
+    const auto local = prefill_cost(PrefillRead::Local, false);
+    const auto routed = edge > 0 ? prefill_cost(PrefillRead::Peer, true) : local;
     const int active = std::clamp(slots_running_, 1, (int) decode_step_ms_.size() - 1);
     const double decode_ms = std::max(step_ms(active), verify_read_ms(false) / S);
     // Resident decode is closed-loop: pending tokens do not arrive at the one-window rate during a pause.
@@ -203,8 +205,8 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
                                 ? decode_ms * std::max(1.0, (double) prefill_decode_remaining_ / active)
                                 : decode_ms;
     if (pf_parts.size() != 1 || pf_parts[0].first < 0)
-        return interleaved_prefill_rows(rows, cap, [&](int64_t chunk) {
-            return interleaved_prefill_price(chunk, active, pause_ms, cost);
+        return interleaved_prefill_rows(rows, cap, edge, [&](int64_t chunk) {
+            return interleaved_prefill_price(chunk, active, pause_ms, chunk <= edge ? routed : local);
         });
 
     auto& p = pf_parts[0];
@@ -222,12 +224,12 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
     // optional lookahead stage, until the scheduler hands us this segment.
     double best = INFINITY;
     ReadLayout chosen;
-    const auto chunk = interleaved_prefill_rows(rows, cap, [&](int64_t chunk_rows) {
+    const auto chunk = interleaved_prefill_rows(rows, cap, edge, [&](int64_t chunk_rows) {
         const auto padded = serve_loans::request_chunk(chunk_rows, cap);
         const auto layout = basalt::prefill::Prefill::plan(g, *p.ses, padded, pos < 0 ? 0 : pos + chunk_rows,
                                                            0, kRingDecoding);
         const auto need = layout.single().bytes;
-        auto priced = cost;
+        auto priced = chunk_rows <= edge ? routed : local;
         if (p.own_bytes < need && !own_buffers_fit(free_room, floor, need)) {
             if (need > loan_room) return INFINITY * 1.0;
             // A transient loan is restored before the next decode round. Charge its refill and
@@ -236,16 +238,17 @@ int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved)
             double hits = 0.0;
             for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
                 if (host_res[j] >= first_loan) hits += decode_usage_[j];
-            priced.fixed_ms += prefill_refill_ms(need) + hits * miss_ms_;
+            priced.copy_ms += prefill_refill_ms(need) + hits * miss_ms_;
         }
         const double price = interleaved_prefill_price(chunk_rows, active, pause_ms, priced);
         if (price < best) { best = price; chosen = layout; }
         return price;
     });
+    const auto& cost = chunk <= edge ? routed : local;
     if (pos >= 0) { priced_pos_ = pos; priced_layout_ = chosen; }
-    basalt::log::info("basalt resource", "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld fixed_ms=%.3f token_ms=%.6f verify_ms=%.3f",
+    basalt::log::info("basalt resource", "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld peer_max=%lld sweep_ms=%.3f token_ms=%.6f verify_ms=%.3f",
                       (long long) pos, (long long) rows, active, (long long) chunk,
-                      cost.fixed_ms, cost.token_ms, verify_read_ms(false));
+                      (long long) edge, cost.sweep_ms, cost.token_ms, verify_read_ms(false));
     return chunk;
 }
 
@@ -511,6 +514,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         c.begin = std::min(c.begin, begin);
         c.end = std::max(c.end, end);
         c.sample.merge_work(work);
+        c.sample.wall_ms = std::chrono::duration<double, std::milli>(c.end - c.begin).count();
     };
     const auto each = [&](auto fn) {
         fn(rt_.sp);
@@ -542,8 +546,11 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             ok = read_part(a0, b0, e);
         }
     }
-    // Exclude the return, audit and cleanup from the existing read-rate estimator.
-    read_end = Clock::now();
+    // Physical chunks can straddle the peer boundary. Learn before adding
+    // layout and refill traffic to the first and last trace records.
+    if (ok && !rt_.multi_gpu && !split.chunk)
+        for (const auto& entry : chunks)
+            rt_.observe_prefill_read(entry.second.sample, delta_ && chunks.size() == 1);
     success = ok;
     if (!guard.close()) { success = false; return false; }
     if (ok && !chunks.empty()) {

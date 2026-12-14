@@ -50,7 +50,7 @@ private:
     std::function<void(int64_t)> progress_;
     double loan_layout_ms = 0.0;
     QfnEngine::Observation return_work_;
-    Clock::time_point read_end{};
+    bool delta_ = false;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

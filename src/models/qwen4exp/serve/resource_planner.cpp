@@ -30,40 +30,58 @@ bool QfnEngine::online_prefill() const {
     return o.prefill_auto_fit && basalt::core::exp_flag("b7b_legacy_prefill", 0) == 0;
 }
 
-PrefillCost QfnEngine::prefill_cost(PrefillRead read) const {
+PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
     const bool resident = every_expert_vram();
     const auto& layout = basalt::kernels::cpu::expert_layout();
-    uint64_t all_bytes = 0;
-    for (int64_t l = 0; l < g.n_layers; ++l) all_bytes += layout.blob_bytes(l) * g.n_expert;
-    const double missing = resident ? 0.0 : 1.0 - (double) xcache.slots() / (g.n_layers * g.n_expert);
-    // Initial placement geometry: the fixed cost streams the nonresident fraction once. The
-    // worker share can overlap with DMA; measured chunk times replace both estimates.
-    const double link = o.reproducible ? drive.d.bus_gbps : decode_link_gbps();
+    uint64_t all_bytes = 0, host_bytes = 0, peer_bytes = 0;
+    int64_t host_count = 0, peer_count = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const auto blob = layout.blob_bytes(l);
+        all_bytes += blob * g.n_expert;
+        if (resident) continue;
+        for (int64_t e = 0; e < g.n_expert; ++e) {
+            const size_t j = (size_t) (l * g.n_expert + e);
+            if (j < host_res.size() && host_res[j] >= 0) continue;
+            if (with_peer && peer.valid() && peer.has(l, e)) {
+                peer_bytes += blob;
+                ++peer_count;
+            } else {
+                host_bytes += blob;
+                ++host_count;
+            }
+        }
+    }
+    const double link = o.reproducible ? main_link_gbps : decode_link_gbps();
     const double cpu_share = !o.no_pool && pool.active_workers() > 0 ? o.prefill_cpu_share : 0.0;
-    const double streamed_ms = transfer_ms((uint64_t) (all_bytes * missing * (1.0 - cpu_share)), link);
-    const double cpu_ms = o.reproducible ? 0.0 : cpu_miss_ms_ * missing * g.n_expert * g.n_layers * cpu_share;
-    const double verify = o.reproducible ? 0.0 : step_ms(1);
-    // Until a decode sample exists, use the layer geometry and device work rate. Each row applies
-    // three FFN projections per picked expert plus the shared FFN and the dense projections.
+    const double streamed_ms = transfer_ms((uint64_t) (host_bytes * (1.0 - cpu_share)), link);
+    const double cpu_ms = o.reproducible ? 0.0 : cpu_miss_ms_ * host_count * cpu_share;
+    const double peer_ms = memory_rates_.size() > 1 && memory_rates_[1] > 0 ? peer_bytes / memory_rates_[1] : 0.0;
+    const double vram_ms = transfer_ms(all_bytes - host_bytes - peer_bytes + prefill_dense_weight_bytes,
+                                       prefill_vram_gbps_);
     const double work = g.n_layers * g.n_embd * (3.0 * g.n_ff * (1 + (g.dense() ? 0 : g.n_expert_used)) +
                                                   4.0 * g.n_embd);
-    const double token_ms = work / (std::max(1.0, prefill_sm_hz_) * 64e-3);
-    const double prior_ms = verify > 0.0 ? std::min(token_ms, verify) : token_ms;
-    const auto& local = prefill_timing_[!resident][(int) read];
-    const auto& cold = prefill_timing_[!resident][(int) PrefillRead::Cold];
-    const double vram_ms = resident ? transfer_ms(all_bytes + prefill_dense_weight_bytes, prefill_vram_gbps_) : 0.0;
-    // Short reads use different accumulation orders on the prompt and window paths. Replay
-    // must use the geometry estimate even after warmup and previous requests supply samples.
-    const PrefillCost prior{std::max({streamed_ms, cpu_ms, vram_ms}), prior_ms};
-    return o.reproducible ? prior : (local.rows > 0.0 ? local : cold).estimate(prior, vram_ms);
+    PrefillCost prior{std::max({streamed_ms, cpu_ms, peer_ms, vram_ms}),
+                      work / (std::max(1.0, prefill_sm_hz_) * 64e-3)};
+    if (!resident) prior.picked = (double) g.n_expert_used / g.n_expert;
+    if (peer_count && prices_.lanes.size() > 1 && prices_.lanes[1].bytes_ms > 0) {
+        const double result_bytes = peer_count * prior.picked * g.n_embd * sizeof(float);
+        prior.peer_token_ms = result_bytes / prices_.lanes[1].bytes_ms;
+    }
+    return o.reproducible ? prior : prefill_timing_[!resident][(int) read].estimate(prior);
 }
 
-void QfnEngine::observe_prefill_read(const basalt::model::PrefillRequest& r, bool resident, int64_t chunks, double ms) {
-    // A continuation that leaves more contiguous text spans the same routing and KV work as the
-    // other body chunks. Short cached tool results touch a different set of experts and fit separately.
-    const auto read = r.pos == 0 ? PrefillRead::Cold : r.text_remaining > r.n_tokens ? PrefillRead::Interleaved
-                                                                                    : PrefillRead::Cached;
-    prefill_timing_[!resident][(int) read].observe((double) r.n_tokens / chunks, ms / chunks);
+PrefillCost QfnEngine::read_cost(int64_t rows, bool delta) const {
+    const auto limit = sp.peer_routed_rows_max();
+    return prefill_cost(prefill_regime(delta, rows, limit), rows <= limit);
+}
+
+void QfnEngine::observe_prefill_read(const Observation& sample, bool delta) {
+    if (o.reproducible) return;
+    const auto read = prefill_regime(delta, sample.rows, sp.peer_routed_rows_max());
+    const bool resident = every_expert_vram();
+    PrefillCost basis;
+    if (!resident) basis.picked = (double) g.n_expert_used / g.n_expert;
+    prefill_timing_[!resident][(int) read].observe(sample.rows, sample.wall_ms, basis);
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
@@ -73,23 +91,23 @@ double QfnEngine::verify_read_ms(bool tier2) const {
         return timing.window(segment);
     // step_ms excludes exposed ring traffic. A serialized host read pays it on each row.
     const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
-                                           o.reproducible ? drive.d.bus_gbps : decode_link_gbps()) : 0.0;
+                                           o.reproducible ? main_link_gbps : decode_link_gbps()) : 0.0;
     const double decode = o.reproducible ? 0.0 : step_ms(1);
     if (decode > 0.0) return decode * segment + gdn;
     const auto& layout = basalt::kernels::cpu::expert_layout();
     uint64_t weights = g.n_layers * 4 * g.n_embd * g.n_embd;
     for (int64_t l = 0; l < g.n_layers; ++l) weights += layout.blob_bytes(l) * g.n_expert_used;
     const double routed_fraction = g.dense() ? 0.0 : (double) g.n_expert_used / g.n_expert;
-    const auto prior = prefill_cost(PrefillRead::Cold);
-    const double routed = prior.fixed_ms * std::min(1.0, segment * routed_fraction);
+    const auto prior = read_cost(segment, false);
+    const double routed = prior.sweep_ms * std::min(1.0, segment * routed_fraction);
     return std::max(prior.token_ms * segment, transfer_ms(weights, prefill_vram_gbps_)) + routed + gdn;
 }
 
-bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2) {
+bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta) {
     prepare_prefill_rates();
-    auto cost = prefill_cost(pos == 0 ? PrefillRead::Cold : PrefillRead::Cached);
+    auto cost = read_cost(rows, delta);
     if (!o.reproducible && !pf_parts.empty() && pf_parts[0].first >= 0)
-        cost.fixed_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
+        cost.copy_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
     return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost);
 }
 
@@ -381,7 +399,7 @@ bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::st
     prepare_prefill_rates();
     const int64_t windows = 1 + (rows - 1) / S;
     const double wide = windows * verify_read_ms(false);
-    double batch = prefill_cost(r.pos ? PrefillRead::Cached : PrefillRead::Cold).ms(rows);
+    double batch = read_cost(rows, r.cached_prefix).ms(rows);
     if (!pf_parts.empty() && pf_parts[0].first >= 0) batch += prefill_copy_ms(rows, r.pos + rows);
     const double host = std::min(rows * verify_read_ms(true), batch);
     const double saved = o.short_read < 0 || rows <= o.short_read ? std::max(0.0, host - wide) : 0.0;

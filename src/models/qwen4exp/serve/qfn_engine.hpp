@@ -676,11 +676,11 @@ private:
     bool every_expert_vram() const;
     bool online_prefill() const;
     double prefill_copy_ms(int64_t rows, int64_t end);
-    bool auto_short_read(int64_t pos, int64_t rows, bool tier2);
+    bool auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta = false);
     int64_t prefill_read_cap(int64_t rows, int64_t pos, bool interleaved);
-    enum class PrefillRead { Cold, Cached, Interleaved };
-    PrefillCost prefill_cost(PrefillRead read) const;
-    void observe_prefill_read(const basalt::model::PrefillRequest& r, bool resident, int64_t chunks, double ms);
+    PrefillCost prefill_cost(PrefillRead read, bool with_peer) const;
+    PrefillCost read_cost(int64_t rows, bool delta) const;
+    void observe_prefill_read(const Observation& sample, bool delta);
     double prefill_refill_ms(uint64_t bytes) const;
     double refill_ms_per_byte_ = 0.0;
     double loan_layout_ms_ = 0.0;
@@ -694,7 +694,7 @@ private:
     double prefill_vram_gbps_ = 0.0;
     int64_t prefill_decode_remaining_ = 1;
     VerifyReadTiming verify_read_timing_[2];
-    PrefillTiming prefill_timing_[2][3];  ///< expert residency, prefill read type
+    PrefillTiming prefill_timing_[2][3];  ///< residency and PrefillRead
     std::vector<int64_t> qsa_window_end_;   ///< logical positions through each slot's next verify window
     int64_t qsa_working_pages_ = 0;
     std::array<double, basalt::kernels::kMaxBatchSlots + 1> decode_step_ms_{};

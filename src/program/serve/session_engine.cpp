@@ -1879,6 +1879,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.text_remaining = text_end - at;
+            pr.cached_prefix = at == read_from && read_from > 0 && !resumed_partial && end == text_end;
             pr.more = end < n - 1;
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;

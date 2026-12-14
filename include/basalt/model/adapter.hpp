@@ -168,6 +168,7 @@ struct PrefillRequest {
     std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
+    bool cached_prefix = false;        ///< first span after restoring a conversation prefix
     int64_t text_remaining = 0;         ///< rows remaining in the scheduler's contiguous text span
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true

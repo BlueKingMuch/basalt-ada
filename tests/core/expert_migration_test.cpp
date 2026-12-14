@@ -1,6 +1,7 @@
 #include "basalt/core/plan/migration.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -37,6 +38,69 @@ struct Fixture {
         return (int) moves.size();
     }
 };
+
+void prediction() {
+    using basalt::core::plan::SessionDemand;
+    SessionDemand demand;
+    demand.reset(2, 64, 4, {{0, 0}, {0, 1}});
+    SessionDemand::Profile a, b;
+    SessionDemand::Forecast forecast;
+    std::vector<uint32_t> x(128), y(128);
+    for (int l : {0, 64}) {
+        std::fill_n(x.begin() + l, 4, 20000);
+        std::fill_n(y.begin() + l + 4, 4, 1);
+    }
+    demand.observe(a, x, 20000, true);
+    check(a.mass <= demand.recurrence() && a.p.front() > 0.99, "long prompt lost its direction");
+    b = a;
+    demand.observe(a, y, 1, false);
+    check(a.mass <= demand.recurrence() + 1 && a.p[4] > a.p[0], "domain surprise retained prompt mass");
+    for (int i = 0; i < 16; ++i) demand.observe(a, y, 1, false);
+    check(a.p[4] > a.p[0] && b.p.front() > 0.99, "answer did not replace prompt or crossed slots");
+    demand.predict({{&a, 2}, {&b, 3}}, forecast);
+    for (size_t i = 0; i < x.size(); ++i) {
+        const double hit = 1 - std::pow(1 - a.p[i], 2) * std::pow(1 - b.p[i], 3);
+        check(std::abs(forecast.hit[i] - hit) < 1e-6 && forecast.variance[i] >= 0, "window union");
+    }
+    std::vector<uint8_t> bytes(demand.bytes());
+    demand.save(a, bytes.data());
+    SessionDemand::Profile copy;
+    check(demand.load(copy, bytes.data(), bytes.size()) && copy.mass == a.mass, "evidence restore");
+    for (int l : {0, 64}) {
+        double sum = 0;
+        for (int i = l; i < l + 64; ++i) sum += copy.p[i];
+        check(std::abs(sum - 4) < 1e-6, "checkpoint is not token normalized");
+    }
+    bytes[0]++;
+    check(!demand.load(copy, bytes.data(), bytes.size()), "unknown profile version");
+    demand.reset(48, 512, 10);
+    check(demand.bytes() == 48 * 1024 + sizeof(double) + sizeof(uint32_t), "checkpoint footprint");
+
+    // Predict before observing. Change the slot and the planned width
+    // independently of the parity of the global ranking fold.
+    demand.reset(2, 64, 4);
+    a = b = {};
+    std::vector<double> ewma(128);
+    double mass = 0, local = 0, global = 0;
+    for (int t = 0; t < 200; ++t) {
+        const int rows = t % 3 + 1;
+        auto& current = (t / 2) % 2 ? a : b;
+        const auto& hits = (t / 2) % 2 ? x : y;
+        demand.predict({{&current, rows}}, forecast);
+        if (!(t % 2)) mass = 0.9 * 0.9 * mass + 1;
+        std::vector<uint32_t> counts(128);
+        for (size_t i = 0; i < hits.size(); ++i) {
+            const double actual = hits[i] > 0;
+            local += std::pow(actual - forecast.hit[i], 2);
+            global += std::pow(actual - ewma[i], 2);
+            if (!(t % 2)) ewma[i] += (actual - ewma[i]) / mass;
+            counts[i] = actual ? rows : 0;
+        }
+        demand.observe(current, counts, rows, false);
+    }
+    std::printf("held-out Brier session %.8f global %.8f\n", local / 25600, global / 25600);
+    check(local < global, "session forecast lost to the global window EWMA");
+}
 
 void shift() {
     Fixture f(128);
@@ -157,7 +221,7 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { shift(); noise(); victims(); reuse(); budgets(); }
+    try { prediction(); shift(); noise(); victims(); reuse(); budgets(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

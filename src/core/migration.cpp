@@ -35,7 +35,7 @@ void SessionDemand::reset(size_t layers, size_t experts, size_t k,
 }
 
 void SessionDemand::observe(Profile& slot, const std::vector<uint32_t>& counts, int64_t rows,
-                            bool prompt, const std::vector<float>& suffix) {
+                            bool prompt, int64_t rem_tokens, const std::vector<float>& suffix) {
     if (rows <= 0 || counts.size() != size() || !size()) return;
     if (slot.p.empty()) {
         slot.p.resize(size());
@@ -50,19 +50,25 @@ void SessionDemand::observe(Profile& slot, const std::vector<uint32_t>& counts, 
         old = std::min(old, recurrence_) * keep;
         add = recurrence_ * (1 - keep);
     } else {
-        // Score the prediction before incorporating any of these rows.
-        // A surprised prior falls back to one uniform recurrence. Feeding
-        // the population back here could reintroduce the very same prompt.
-        double got = 0, expected = 0, routed = 0, predicted = 0;
+        // Count only surprise beyond the sampling noise of the score
+        // sum(count * p). A deterministic prediction has zero variance.
+        double got = 0, squared = 0, routed = 0, predicted = 0, variance = 0;
         for (size_t i = 0; i < size(); ++i) {
-            got += counts[i] * slot.p[i];
+            const double p = slot.p[i];
+            got += counts[i] * p;
             routed += counts[i];
-            predicted += slot.p[i];
-            expected += slot.p[i] * slot.p[i];
+            predicted += p;
+            squared += p * p;
+            variance += p * p * p * std::max(0.0, 1 - p);
         }
-        const double keep = routed && expected ? std::min(1.0, got * predicted / (routed * expected)) : 0;
-        old *= keep;
-        prior = (1 - keep) * recurrence_;
+        const double mean = predicted ? routed * squared / predicted : 0;
+        const double margin = std::sqrt(2 * std::log1p(old) * rows * variance);
+        old *= mean ? std::clamp((got + margin) / mean, 0.0, 1.0) : 0;
+        // Beyond the geometric horizon the update is a row-weighted
+        // moving average. Only refill missing evidence after a shift.
+        const double horizon = std::sqrt(recurrence_ * std::max(recurrence_, (double) rem_tokens));
+        old = std::min(old, std::max(0.0, horizon - add));
+        prior = std::max(0.0, recurrence_ - (old + add));
     }
     slot.prior = (float) (slot.prior * (old / slot.mass) + prior);
     slot.mass = old + prior + add;
@@ -102,7 +108,7 @@ void SessionDemand::finish_prompt(Profile& slot, Prompt& part) {
             weighted[i] = (float) (rows * (share * part.suffix[i] / recent +
                                            (1 - share) * (part.counts[i] - part.suffix[i]) / (rows - recent)));
     }
-    observe(slot, part.counts, rows, true, weighted);
+    observe(slot, part.counts, rows, true, 0, weighted);
     part = {};
 }
 
@@ -250,6 +256,7 @@ struct Route {
     size_t format;
     int from, to;
     double gain, fee;   // ms per unit probability and ms per exchange
+    bool victim;
     double value() const { return gain - fee; }
 };
 }  // namespace
@@ -257,11 +264,24 @@ struct Route {
 std::vector<Migration::Move> Migration::select(const Window& w, const std::vector<int>& location,
                                                const std::vector<int32_t>& primary_slots) {
     std::vector<Move> moves;
-    if (forecast.hit.size() != classes_.size() || w.cover_ms <= 0 || w.useful_windows <= 0 || location.size() != classes_.size()) return moves;
+    if (location.empty() || location.size() != classes_.size() || forecast.hit.size() != location.size() ||
+        forecast.variance.size() != location.size() || w.cover_ms <= 0 || w.useful_windows <= 0) return moves;
+    bool evicted = false;
+    double total = 0, squares = 0, noise = 0;
     for (size_t i = 0; i < location.size(); ++i) {
+        const double p = forecast.hit[i];
+        total += p;
+        squares += p * p;
+        noise += forecast.variance[i];
         if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
         if (location[i] >= 0) evicted_[i] = false;
+        evicted |= evicted_[i];
     }
+    // Ranking and scoring the same observations sorts even pure noise
+    // into an apparent gain. Require positive between-expert variance
+    // after subtracting the mean sampling variance before ranking.
+    const double experts = (double) location.size();
+    if (experts * squares - total * total <= (experts - 1) * noise) return moves;
     Budget budget(w);
     std::vector<Route> routes;
     for (size_t c = 0; c < sizes_.size(); ++c) {
@@ -275,7 +295,10 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             const double fee = cost(to) + (from == host ? 0 : cost(from));
             const double gain = price * w.useful_windows;
             if (gain <= fee) return;
-            routes.push_back({c, from, to, gain, fee});
+            // Displaced primary experts have first claim at the same
+            // peer price, subject to the same evidence and budget.
+            if (to && evicted) routes.push_back({c, from, to, gain, fee, true});
+            routes.push_back({c, from, to, gain, fee, false});
         };
         for (int i = 0; i < (int) w.lanes.size(); ++i) {
             add(host, i, w.host_per_hit_ms - w.lanes[i].tail_per_hit_ms);
@@ -299,17 +322,24 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         if (room < 1) continue;
         hot.clear();
         cold.clear();
+        float lowest = 1;
         for (size_t i = 0; i < location.size(); ++i) {
-            if (taken[i] || classes_[i] != path.format) continue;
+            if (location[i] != path.to || taken[i] || classes_[i] != path.format) continue;
             const float p = forecast.hit[i];
-            if (location[i] == path.from && p > 0) hot.push_back({p, 0, i});
-            if (location[i] == path.to) cold.push_back({p, parked.empty() ? 0 : parked[i], i});
+            lowest = std::min(lowest, p);
+            cold.push_back({p, parked.empty() ? 0 : parked[i], i});
+        }
+        if (cold.empty()) continue;
+        for (size_t i = 0; i < location.size(); ++i) {
+            if (location[i] != path.from || taken[i] || classes_[i] != path.format) continue;
+            if (path.to && path.victim != evicted_[i]) continue;
+            const float p = forecast.hit[i];
+            if (p > lowest) hot.push_back({p, 0, i});
         }
         const size_t n = (size_t) std::min(room, (double) std::min(hot.size(), cold.size()));
         if (!n) continue;
-        std::partial_sort(hot.begin(), hot.begin() + n, hot.end(), [&](auto a, auto b) {
+        std::partial_sort(hot.begin(), hot.begin() + n, hot.end(), [](auto a, auto b) {
             if (a.probability != b.probability) return a.probability > b.probability;
-            if (path.to && evicted_[a.id] != evicted_[b.id]) return evicted_[a.id] > evicted_[b.id];
             return a.id < b.id;
         });
         // Identical unseen probabilities should not empty entire layers
@@ -318,20 +348,26 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         std::partial_sort(cold.begin(), cold.begin() + n, cold.end(), [&](auto a, auto b) {
             if (a.probability != b.probability) return a.probability < b.probability;
             if (a.protection != b.protection) return a.protection < b.protection;
-            if (primary && !a.probability) return primary_slots[a.id] > primary_slots[b.id];
+            if (primary) return primary_slots[a.id] > primary_slots[b.id];
             return a.id < b.id;
         });
 
-        // A selected prefix is biased by the ranking itself. Charge the
-        // simultaneous uncertainty to each exchange before spending any
-        // channel budget. A displaced or parked expert has no extra vote.
+        // The profitable exchanges form a prefix. Sum their variances
+        // before charging the simultaneous uncertainty of that prefix.
         const double penalty = 2 * std::log1p((double) hot.size() * routes.size());
-        for (size_t j = 0; j < n && hot[j].probability > cold[j].probability; ++j) {
+        double sum = 0, variance = 0, best = 0;
+        size_t count = 0;
+        for (size_t j = 0; j < n; ++j) {
+            const double gain = (hot[j].probability - cold[j].probability) * path.gain - path.fee;
+            if (gain <= 0) break;
+            sum += gain;
+            variance += forecast.variance[hot[j].id] + forecast.variance[cold[j].id];
+            const double net = sum - path.gain * std::sqrt(penalty * variance);
+            if (net > best) { count = j + 1; best = net; }
+        }
+        for (size_t j = 0; j < count; ++j) {
             const size_t in = hot[j].id, out = cold[j].id;
-            const double delta = forecast.hit[in] - forecast.hit[out];
-            const double risk = std::sqrt(penalty * (forecast.variance[in] + forecast.variance[out]));
-            const double net = (delta - risk) * path.gain - path.fee;
-            if (net <= 0) continue;
+            const double net = (hot[j].probability - cold[j].probability) * path.gain - path.fee;
             moves.push_back({in, out, path.from, path.to, net});
             taken[in] = taken[out] = 1;
             budget.spend(path.to, bytes);

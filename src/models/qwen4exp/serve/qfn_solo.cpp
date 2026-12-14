@@ -171,7 +171,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (track && !route_begin(&b, &rows, 1, e)) return {Status::Error, e};
     const bool ran = ver.run(rows, r.tokens, r.pos, track ? route_pool : win_pool_fn,
                              track ? this : win_pool_user, solo_out, e);
-    if (track && ran) route_end(&b, &rows, 1);
+    if (track && ran && !drive.d.failed && solo_early_err_.empty()) route_end(&b, &r, 1);
     ver.set_post_accept_hook(nullptr);
     ver.set_taps_hook(nullptr);
     ver.clear_fast_accept();

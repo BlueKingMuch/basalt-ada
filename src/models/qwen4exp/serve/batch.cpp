@@ -188,16 +188,16 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
     return xq.empty() || ver.dm_presync(err);
 }
 
-void QfnEngine::route_end(const int* slots, const int* lens, int n) {
+void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n) {
     if (conversations_) conversations_->advance_epoch(route_slots_.size());
     if (verify_read_) drive.d.usage = prior_usage_;
     for (int i = 0; i < n; ++i) {
         auto& r = routes_[slots[i]];
-        demand_.observe(r.profile, r.window, lens[i], verify_read_);
+        demand_.observe(r.profile, r.window, reqs[i].n_tokens, verify_read_, reqs[i].rem_tokens);
         if (!verify_read_) continue;
         if (r.prompt.empty()) r.prompt.resize(r.window.size());
         for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
-        r.prompt_rows += lens[i];
+        r.prompt_rows += reqs[i].n_tokens;
     }
 }
 
@@ -391,7 +391,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         observe_decode_window(R, n, tier2, ms);
     }
     if (learn && (!captured || o.reproducible)) observe_migration(staged);
-    if (track) route_end(slots, lens, n);
+    if (track) route_end(slots, reqs, n);
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;

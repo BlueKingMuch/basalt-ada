@@ -36,7 +36,7 @@ public:
     // A long prompt supplies the exponentially weighted suffix separately.
     // The population always sees all actual routes, in token units.
     void observe(Profile& slot, const std::vector<uint32_t>& counts, int64_t rows, bool prompt,
-                 const std::vector<float>& suffix = {});
+                 int64_t rem_tokens = 0, const std::vector<float>& suffix = {});
     void predict(const std::vector<Active>& hot, Forecast& out) const;
     size_t bytes() const;
     void save(const Profile& slot, uint8_t* dst) const;

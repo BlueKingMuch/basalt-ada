@@ -253,14 +253,18 @@ bool QfnEngine::resume_fence(std::string& err) {
 bool QfnEngine::wake_prefix() {
     const auto r = std::exchange(resume_, {});
     if (!r.remaining || held_read_ || xq_stage || every_expert_vram() || prices_.cover_ms <= 0) return true;
-    // Only the first row is guaranteed before drafting has started.
-    std::vector<Demand::Active> hot{{&r.prefix, 1}};
+    // Estimate the first speculative window from accepted rows, bounded
+    // by this turn's remaining tokens and the verifier's actual width.
+    const double kept = bt_slotwin ? std::max(1.0, (double) bt_tokens / bt_slotwin) : 1;
+    const bool draft = S > 1 && (df_on ? !df_cobatch_no_draft() : draft_cells());
+    const int rows = draft ? std::clamp((int) std::lround(kept), 1, (int) std::min<int64_t>(r.remaining, S)) : 1;
+    std::vector<Demand::Active> hot{{&r.prefix, rows}};
     for (int b : r.active) hot.push_back({&routes_[b].profile, 1});
     demand_.predict(hot, migration_.forecast);
-    return xq_round(r.remaining);
+    return xq_round(r.remaining, draft ? kept : 1);
 }
 
-bool QfnEngine::xq_round(int64_t remaining) {
+bool QfnEngine::xq_round(int64_t remaining, double kept) {
     // All candidates in this round see the same mappings. A peer refill
     // owns both endpoints until it publishes, including the evict phase.
     xq.clear();
@@ -298,7 +302,6 @@ bool QfnEngine::xq_round(int64_t remaining) {
     Migration::Window restore;
     if (wake) {
         restore = prices_;
-        const double kept = bt_slotwin ? std::max(1.0, (double) bt_tokens / bt_slotwin) : 1;
         restore.useful_windows = remaining / kept;
         // An admission may spend at most one observed window of slack.
         // Price even covered transfers at full cost. A compact primary

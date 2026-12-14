@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string_view>
@@ -130,6 +131,82 @@ void prediction() {
     check(local < global, "session forecast lost to the global window EWMA");
 }
 
+void zipf() {
+    constexpr int layers = 48, experts = 512, k = 10, windows = 200;
+    SessionDemand demand;
+    demand.reset(layers, experts, k);
+    SessionDemand::Profile slot;
+    Migration planner;
+    planner.reset(std::vector<size_t>(layers, 1000), experts);
+    Migration::Window window{1, 24, 0.06, {{0, layers * 1000, 0, 0, 0.005}}};
+    std::vector<int> owners(demand.size(), Migration::host), order(experts);
+    std::vector<uint32_t> row(demand.size());
+    std::vector<double> truth(experts);
+    std::iota(order.begin(), order.end(), 0);
+    for (int i : order) truth[i] = std::pow(i + 1, -0.85);
+    const double scale = k / std::accumulate(truth.begin(), truth.end(), 0.0);
+    for (auto& p : truth) p *= scale;
+    check(truth.front() < 1, "invalid Zipf inclusion probabilities");
+    for (int l = 0; l < layers; ++l)
+        std::fill_n(owners.begin() + l * experts + experts / 2, experts / 2, 0);
+
+    // Random systematic sampling without replacement. Each shuffled
+    // interval is shorter than one and contains a point with probability
+    // exactly its length. The k unit-spaced points give k distinct IDs.
+    std::minstd_rand rng(77);
+    const double recurrence = demand.recurrence();
+    const double horizon = std::sqrt(recurrence * windows);
+    double retained = recurrence, mass = recurrence;
+    int first = 0, on_primary = 0;
+    for (int t = 1; t <= windows; ++t) {
+        std::fill(row.begin(), row.end(), 0);
+        for (int l = 0; l < layers; ++l) {
+            std::shuffle(order.begin(), order.end(), rng);
+            double point = std::generate_canonical<double, 53>(rng);
+            int drawn = 0;
+            for (int i : order) {
+                point -= truth[i];
+                if (point < 0) {
+                    point += 1;
+                    row[l * experts + i] = 1;
+                    ++drawn;
+                }
+            }
+            check(drawn == k, "wrong routing width");
+        }
+        const int remaining = windows - t + 1;
+        const double limit = std::sqrt(recurrence * std::max(recurrence, (double) remaining));
+        const double old = std::min(mass, limit - 1);
+        retained *= old / mass;
+        mass = old + 1;
+        demand.observe(slot, row, 1, false, remaining);
+        check(slot.mass == mass && std::abs(slot.prior - retained) < 1e-4, "Zipf horizon or prior drift");
+        demand.predict({{&slot, 1}}, planner.forecast);
+        for (auto m : planner.select(window, owners)) std::swap(owners[m.in], owners[m.out]);
+        on_primary = 0;
+        for (int l = 0; l < layers; ++l)
+            for (int i = 0; i < k; ++i) on_primary += owners[l * experts + i] == 0;
+        if (!first && on_primary == layers * k) first = t;
+    }
+
+    // Average independent layers at each rank. Allow one recurrence
+    // of sampling variance plus the residual bias of the initial prior.
+    double error = 0, variance = 0, head = 0, expected = 0;
+    for (int i : order) {
+        double mean = 0;
+        for (int l = 0; l < layers; ++l) mean += slot.p[l * experts + i] / layers;
+        error += (mean - truth[i]) * (mean - truth[i]);
+        const double bias = retained / recurrence * (1 / recurrence - truth[i]);
+        variance += truth[i] * (1 - truth[i]) / (layers * recurrence) + bias * bias;
+        if (i < k) { head += mean; expected += truth[i]; }
+    }
+    std::printf("Zipf head %.5f/%.5f squared error %.8f reference %.8f mass %.3f prior %.3f "
+                "primary %d/%d first %d\n", head, expected, error, variance, slot.mass, slot.prior,
+                on_primary, layers * k, first);
+    check(error < variance, "stationary routing was diluted");
+    check(first && first <= horizon && on_primary == layers * k, "slow Zipf admissions");
+}
+
 void periodic() {
     for (int cards : {1, 2}) {
         for (std::string_view pattern : {"ABAB", "BABA", "AABB", "ABBA"}) {
@@ -207,6 +284,26 @@ void noise() {
     }
 }
 
+void prefixes() {
+    // Each improvement alone falls short of its penalty. Together they
+    // cover the risk, with the highest physical slots breaking nonzero ties.
+    Fixture f(128);
+    f.window.lanes.resize(1);
+    auto& q = f.planner.forecast;
+    q.hit.assign(128, 0.1f);
+    q.variance.assign(128, 0.01f);
+    std::fill_n(q.hit.begin() + 64, 8, 0.3f);
+    std::fill_n(q.hit.begin() + 16, 8, 1.0f);
+    std::vector<int32_t> slots(128);
+    std::iota(slots.begin(), slots.end(), 0);
+    f.window.lanes[0].limit = 1;
+    check(f.planner.select(f.window, f.owners, slots).empty(), "a single uncertain pair passed");
+    f.window.lanes[0].limit = 8;
+    const auto moves = f.planner.select(f.window, f.owners, slots);
+    check(moves.size() == 8, "jointly profitable prefix was rejected");
+    for (auto m : moves) check(m.out >= 24 && m.out < 32, "ignored the slot order of equally likely victims");
+}
+
 void victims() {
     Fixture f(128);
     f.window.lanes[0].limit = 0;
@@ -221,6 +318,18 @@ void victims() {
     check(f.owners[100] == Migration::host, "unused eviction alone created evidence");
     check(f.step() == 4, "host admissions froze after victim promotion");
     check(f.planner.confirmed_victims() == 4, "counted unpublished peer victims");
+
+    // Victims retain priority even when a host candidate ranks higher.
+    Fixture near(128);
+    near.window.lanes[0].limit = 0;
+    near.planner.forecast.hit.assign(128, 0.1f);
+    near.planner.forecast.variance.assign(128, 0);
+    near.planner.forecast.hit[64] = 0.9f;
+    near.planner.forecast.hit[65] = 0.8f;
+    near.planner.evicted(65);
+    near.window.lanes[1].limit = 1;
+    const auto picked = near.planner.select(near.window, near.owners);
+    check(picked.size() == 1 && picked.front().in == 65, "peer priority required a probability tie");
 
     // A resident working set on the peer survives a short change in topic.
     std::fill(f.routes.begin(), f.routes.end(), 0);
@@ -286,7 +395,7 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { spans(); prediction(); periodic(); noise(); shift(); victims(); reuse(); budgets(); }
+    try { spans(); prediction(); zipf(); periodic(); noise(); shift(); prefixes(); victims(); reuse(); budgets(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

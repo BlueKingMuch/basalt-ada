@@ -447,7 +447,7 @@ private:
     static void route_pool(void* user, const float* x, const int32_t* ids, int64_t rows, int64_t k,
                            float* out, int64_t layer);
     bool route_begin(const int* slots, const int* lens, int n, std::string& err);
-    void route_end(const int* slots, const int* lens, int n);
+    void route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n);
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};
@@ -499,7 +499,7 @@ private:
     void observe_migration(const basalt::core::plan::Traffic& exposed_stage);
     std::string migration_note() const;
     void apply_pending(bool wait);
-    bool xq_round(int64_t remaining = 0);
+    bool xq_round(int64_t remaining = 0, double kept = 1);
     bool xq_advance();
     bool xq_drain();
     void save_profile(const char* why);

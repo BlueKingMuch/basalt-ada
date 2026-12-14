@@ -194,7 +194,7 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     rt_.sp.set_keep_last(true);
     for (PromptStage* st : run) {
         st->sp.should_stop = rt_.sp.should_stop;
-        if (!rt_.drive.d.usage.empty()) st->sp.route_hist_reset();   // its layers' routed entries, counted apart
+        if (rt_.batch_adapt) st->sp.route_hist_reset(suffix_start_);   // its layers' routed entries, counted apart
     }
     // `BYIELD <slot>` (a shorter request waits): at the end of a chunk's first layers the main card keeps that
     // chunk as the last one and reads its later layers once the stages' state is back; the slot then holds
@@ -365,10 +365,12 @@ bool QfnRead::read_split(int64_t a0, int64_t b0, const SplitPlan& plan, bool& ra
     rt_.sp.set_peer_share(true);
     issued = refill_issue.valid() && refill_issue.get();
     if (!peers.close()) return false;
-    rt_.split_hist.clear();
-    rt_.split_hist_tokens = 0;
-    if (!rt_.drive.d.usage.empty())
-        for (PromptStage* st : run) st->sp.route_hist_take(rt_.split_hist, rt_.split_hist_tokens);
+    if (ok && rt_.batch_adapt)
+        for (PromptStage* st : run)
+            if (!st->sp.route_hist_take(rt_.split_hist, rt_.split_suffix, rt_.split_hist_tokens)) {
+                e = "prefill: missing stage route counts";
+                return false;
+            }
     if (!ok) return false;
     const basalt::prefill::PrefillStats& sm1 = rt_.sp.stats();
     std::string where, cards;

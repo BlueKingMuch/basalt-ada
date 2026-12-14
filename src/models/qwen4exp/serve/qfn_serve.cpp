@@ -55,6 +55,7 @@ int QfnEngine::init_slots() {
     solo_rule_.adapt.use_top1 = solo_rule_on_ && basalt::core::exp_flag("mtp_top1", 0) != 0;
     // adaptive tier rounds in the batch windows (routing counts from every row of every slot)
     batch_adapt = adapt_fast && !drive.d.usage.empty();
+    if (batch_adapt) routes_.resize(rviews.size());
     ba_win = ba_swaps = ba_rounds = ba_swaps_l = ba_rounds_l = ba_h_l = ba_m_l = ba_noplace = 0;
     ba_ms = 0;
     ba_job = false;
@@ -193,6 +194,11 @@ int QfnEngine::serve() {
     // Calibrate prompt reads before reserving permanent graph memory. Once an
     // expert tail has been unmapped, slot_room_wanted includes its replacement
     // cost even for a prompt that fits in the cells already backed on slot 0.
+    // Calibration prompts are not observations of the serving population.
+    if (batch_adapt) {
+        demand_.reset(g.n_layers, g.n_expert, g.n_expert_used, o.expert_profile.empty()
+                      ? std::vector<std::pair<int32_t, int32_t>>{} : profile);
+    }
     warm_batch_graphs();
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();

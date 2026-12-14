@@ -56,7 +56,12 @@ bool Prefill::Run::Chunk::moe(int64_t l, const core::LayerView& v) {
         return false;
     }
     route(m.logits, m.ids, m.w, T, ne, K, m.cs, m.g->norm_topk);
-    if (m.hist_on) route_count(m.ids, T * K, m.hist + l * ne, (int) ne, m.cs);
+    if (m.hist_on) {
+        route_count(m.ids, T * K, m.hist + l * ne, (int) ne, m.cs);
+        const int64_t first = std::max<int64_t>(0, m.suffix_start - p0);
+        if (first < T)
+            route_count(m.ids + first * K, (T - first) * K, m.hist + m.hist_n + l * ne, (int) ne, m.cs);
+    }
     if (!publish_route(l)) return false;
     if (ahead_n > 0 && l + 1 < LE) {   // the next layer's routing guessed (the logits are free again)
         const core::LayerView vn(*m.wt, l + 1);

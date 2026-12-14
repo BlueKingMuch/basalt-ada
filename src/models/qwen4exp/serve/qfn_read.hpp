@@ -55,6 +55,8 @@ private:
     bool delta_ = false, final_text_ = false;
     bool return_prompt(std::string& e);
     int64_t begin_ = 0, end_ = 0, span_end_ = 0, rounds_ = 0;
+    int slot_ = 0;
+    int64_t suffix_start_ = 0;
     bool keep_tail() const;
     bool covers(int64_t start, int64_t end) const;
     double tail_ms() const;

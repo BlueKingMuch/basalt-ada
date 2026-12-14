@@ -230,7 +230,7 @@ private:
     static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
     int64_t split_chunk_max{};
     bool split_ready{};
-    std::vector<uint32_t> split_hist{};   // the routed entries the stages counted in the last split read
+    std::vector<uint32_t> split_hist, split_suffix;   // scratch for one synchronous read across stages
     int64_t split_hist_tokens{};
     // the penalty-history buffer: one row per verify-window row (`penalty_rows`), each the last `penalty_last_n`
     // tokens that row's pick follows, -1 padded in front.  Allocated once at the cap for the widest window; a
@@ -426,9 +426,14 @@ private:
     int64_t bt_dr_acc{};
     bool logit_hash{};
     std::vector<float> lh_buf{};
-    // A guided return consumes the same histogram as the decode seed.
-    std::vector<uint32_t> prompt_hist_;
-    int64_t prompt_hist_tokens_ = 0;
+    using Demand = basalt::core::plan::SessionDemand;
+    Demand demand_;
+    struct SlotRoutes {
+        Demand::Profile profile;
+        std::vector<uint32_t> prompt;
+        int64_t prompt_rows = 0;
+    };
+    std::vector<SlotRoutes> routes_;
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};

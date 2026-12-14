@@ -156,9 +156,10 @@ bool QfnRead::refill(std::string& e) {
 
 bool QfnRead::return_prompt(std::string& e) {
     if (!final_text_ || end_ != span_end_ || rt_.o.reproducible || !rt_.batch_adapt ||
-        rt_.pf_parts.size() != 1 || rt_.pf_parts.front().lent.empty() || !rt_.prompt_hist_.empty() ||
-        (rt_.sp.should_stop && rt_.sp.should_stop()) ||
-        !rt_.sp.route_hist_take(rt_.prompt_hist_, rt_.prompt_hist_tokens_)) return refill(e);
+        rt_.pf_parts.size() != 1 || rt_.pf_parts.front().lent.empty() ||
+        (rt_.sp.should_stop && rt_.sp.should_stop())) return refill(e);
+    const auto& routes = rt_.routes_[slot_];
+    if (!routes.prompt_rows) return refill(e);
     auto& p = rt_.pf_parts.front();
     const auto& layout = basalt::kernels::cpu::expert_layout();
     const auto n = rt_.g.n_expert;
@@ -173,7 +174,7 @@ bool QfnRead::return_prompt(std::string& e) {
             for (const auto& peer : rt_.xpeers) remote |= peer->valid() && peer->has(l, ex);
             if (!remote) sizes[i] = layout.blob_bytes(l);
         }
-    auto next = guided_refill(p.lent, original_, sizes, rt_.prompt_hist_, rt_.prompt_hist_tokens_,
+    auto next = guided_refill(p.lent, original_, sizes, routes.prompt, routes.prompt_rows,
                               rt_.drive.d.usage, n, rt_.g.n_expert_used);
     auto expected = original_;
     uint64_t before = 0, after = 0;
@@ -723,6 +724,15 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         rt_.loan_layout_ms_ = rt_.loan_layout_ms_ > 0.0 ? (rt_.loan_layout_ms_ + loan_layout_ms) / 2.0 : loan_layout_ms;
     }
     bool ran = true;
+    if (ok && rt_.batch_adapt) {
+        slot_ = rt_.df_read_sess;
+        rt_.split_hist.clear();
+        rt_.split_suffix.clear();
+        rt_.split_hist_tokens = 0;
+        const int64_t recurrence = (rt_.g.n_expert + rt_.g.n_expert_used - 1) / rt_.g.n_expert_used;
+        suffix_start_ = std::max(a0, b0 - recurrence);
+        rt_.sp.route_hist_reset(suffix_start_);
+    }
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
         else ok = read_part(a0, b0, e);
@@ -731,6 +741,34 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             e.clear();
             ok = read_part(a0, b0, e);
         }
+    }
+    // Drain the shared counters before another slot can start a read. A
+    // retained loan still belongs to this slot across interleaved chunks.
+    if (ok && rt_.batch_adapt) {
+        auto& counts = rt_.split_hist;
+        auto& tail = rt_.split_suffix;
+        if (!rt_.sp.route_hist_take(counts, tail, rt_.split_hist_tokens) || rt_.split_hist_tokens != b0 - a0) {
+            e = "prefill: missing route counts";
+            return false;
+        }
+        auto& routes = rt_.routes_[slot_];
+        if (routes.prompt.empty()) routes.prompt.resize(counts.size());
+        for (size_t i = 0; i < counts.size(); ++i) routes.prompt[i] += counts[i];
+        const int64_t rows = b0 - a0;
+        routes.prompt_rows += rows;
+        // Integrate the exponential over two intervals. Keep the final
+        // recurrence separate even if the whole prompt ran in one chunk.
+        std::vector<float> weighted;
+        if (suffix_start_ > a0 && rt_.demand_.size()) {
+            const auto recent = b0 - suffix_start_;
+            const double n = rt_.demand_.recurrence();
+            const double share = std::expm1(-recent / n) / std::expm1(-rows / n);
+            weighted.resize(counts.size());
+            for (size_t i = 0; i < counts.size(); ++i)
+                weighted[i] = (float) (rows * (share * tail[i] / recent +
+                                               (1 - share) * (counts[i] - tail[i]) / (rows - recent)));
+        }
+        rt_.demand_.observe(routes.profile, counts, rows, true, weighted);
     }
     // Physical chunks can straddle the peer boundary. Learn before adding
     // layout and refill traffic to the first and last trace records.

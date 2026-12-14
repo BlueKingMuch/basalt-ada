@@ -157,10 +157,10 @@ public:
 
     /// Starts counting, per (layer, expert), the routed entries of the prompt rows this stage and the stages after it
     /// read, from zero.  Call with the stream idle (between requests).
-    void route_hist_reset();
+    void route_hist_reset(int64_t suffix_start);
     /// Adds the counts since `route_hist_reset` (n_layers x n_expert, each stage fills its own layers) into `out`
     /// and the prompt tokens they cover into `tokens`, and stops counting.  False when counting was not started.
-    bool route_hist_take(std::vector<uint32_t>& out, int64_t& tokens);
+    bool route_hist_take(std::vector<uint32_t>& out, std::vector<uint32_t>& suffix, int64_t& tokens);
 
     /// multi-GPU: the experts the peer GPU holds are computed THERE for every routed-only prompt chunk up to a fixed size,
     /// with the rows crossing through host memory.  Allocates the peer's buffers for those chunks.

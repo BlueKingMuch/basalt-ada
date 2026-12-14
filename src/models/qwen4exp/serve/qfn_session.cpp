@@ -776,9 +776,9 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
         return {Status::Error, err};
     }
     if (!reading_ && e_.batch_adapt) {
-        e_.prompt_hist_.clear();
-        e_.prompt_hist_tokens_ = 0;
-        e_.sp.route_hist_reset();
+        auto& routes = e_.routes_[b_];
+        routes.prompt.clear();
+        routes.prompt_rows = 0;
     }
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
@@ -805,11 +805,11 @@ void QfnSession::end_prompt() {
         const QfnEngine::SlotVision& sv = e_.vis_slot[(size_t) b_];
         (void) e_.vis_set(b_, VisFold{sv.fold}, std::vector<VisImg>(sv.imgs), false, err);
     }
-    // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (e_.batch_adapt) {
-        if (e_.prompt_hist_.empty()) e_.sp.route_hist_take(e_.prompt_hist_, e_.prompt_hist_tokens_);
-        if (e_.prompt_hist_tokens_ > 0 && e_.slots_running_ <= 1)
-            e_.migration_.prompt(e_.prompt_hist_, e_.prompt_hist_tokens_);
+        auto& routes = e_.routes_[b_];
+        e_.migration_.prompt(routes.prompt, routes.prompt_rows);
+        routes.prompt.clear();
+        routes.prompt_rows = 0;
     }
 }
 

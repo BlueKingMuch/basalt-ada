@@ -268,44 +268,62 @@ struct WindowEvidence {
     }
 };
 
-// Use the widest measured read of the same GDN tier until a full window has run. A single
-// host row pays for a whole pass and cannot predict a wide device read on the next admission.
+// A partial verify window still reads the dense weights once. Scale
+// only the remaining per-row work when its width has not been measured.
 struct VerifyReadTiming {
-    int rows = 0;
-    double ms = 0.0;
+    double fixed_ms = 0.0;
+    std::vector<double> ms;
 
     void observe(int n, double elapsed) {
-        if (n <= 0 || n < rows || elapsed <= 0.0) return;
-        ms = n > rows ? elapsed : (ms + elapsed) / 2.0;
-        rows = n;
+        if (n <= 0 || elapsed <= 0.0) return;
+        if ((size_t) n >= ms.size()) ms.resize(n + 1);
+        ms[n] = ms[n] > 0.0 ? (ms[n] + elapsed) / 2.0 : elapsed;
     }
 
-    double window(int width) const { return rows ? ms * width / rows : 0.0; }
+    int widest() const { return ms.empty() ? 0 : (int) ms.size() - 1; }
+
+    double window(int width) const {
+        if (width <= 0 || ms.empty()) return 0.0;
+        if (width <= widest() && ms[width] > 0.0) return ms[width];
+        return fixed_ms + std::max(0.0, ms.back() - fixed_ms) * width / widest();
+    }
+
+    double read_ms(int64_t rows, int segment, double full) const {
+        if (rows <= 0 || segment <= 0 || full <= 0.0) return 0.0;
+        const int tail = (int) (rows % segment);
+        double total = (rows / segment) * full;
+        if (tail) {
+            const double base = std::min(full, fixed_ms);
+            total += tail <= widest() && ms[tail] > 0.0 ? ms[tail] : base + (full - base) * tail / segment;
+        }
+        return total;
+    }
 };
 
-// Only the first use of an expert in a chunk moves its weights. The peer
-// receives activations and returns rows, so its link cost scales with rows.
+// Dense weights and dispatch are paid once per physical chunk. Only
+// routed experts scale with the union. Loan costs are outside the fit.
 struct PrefillCost {
     double sweep_ms = 0.0, token_ms = 0.0;
-    double picked = 0.0, peer_token_ms = 0.0, copy_ms = 0.0;
+    double picked = 0.0, floor_ms = 0.0, peer_token_ms = 0.0, copy_ms = 0.0;
     int64_t full_rows = 0;
     double full_transfer_ms = 0.0;
 
     double fraction(int64_t rows) const {
         if (rows <= 0) return 0.0;
+        if (full_rows > 0 && rows >= full_rows) return 1.0;
         return picked > 0.0 && picked < 1.0 ? -std::expm1(rows * std::log1p(-picked)) : 1.0;
     }
     double ms(int64_t rows) const {
-        // The fixed-order path streams even unselected host experts.
         const bool full = full_rows > 0 && rows >= full_rows;
-        return copy_ms + std::max({sweep_ms * (full ? 1.0 : fraction(rows)) + rows * token_ms,
-                                   rows * peer_token_ms, full ? full_transfer_ms : 0.0});
+        return copy_ms + floor_ms + std::max({sweep_ms * fraction(rows) + rows * token_ms,
+                                              rows * peer_token_ms, full ? full_transfer_ms : 0.0});
     }
 };
 
-inline bool verify_read_pays(int64_t rows, int segment, double verify_ms, PrefillCost prefill) {
-    return rows > 0 && segment > 0 && verify_ms > 0.0 &&
-           (1 + (rows - 1) / segment) * verify_ms <= prefill.ms(rows);
+inline bool verify_read_pays(int64_t rows, int segment, double full, const PrefillCost& prefill,
+                             const VerifyReadTiming& timing = {}) {
+    const double verify = timing.read_ms(rows, segment, full);
+    return verify > 0.0 && verify <= prefill.ms(rows);
 }
 
 enum class PrefillRead { Local, Peer, Cached };
@@ -314,36 +332,60 @@ inline PrefillRead prefill_regime(bool delta, int64_t rows, int64_t peer_rows) {
     return delta ? PrefillRead::Cached : rows <= peer_rows ? PrefillRead::Peer : PrefillRead::Local;
 }
 
-// Least squares in (expected union, rows). Anchor both coefficients
-// with one sweep's work. A single low-diversity chunk cannot distinguish
-// cheap routing from faster token compute.
+// Fit (constant, union, rows). Each chunk observes the full intercept,
+// even if it routes only a small fraction of a sweep.
 struct PrefillTiming {
+    double n = 0, u = 0, r = 0, t = 0;
     double uu = 0, ur = 0, rr = 0, ut = 0, rt = 0;
 
     void observe(int64_t rows, double ms, const PrefillCost& cost) {
         if (rows <= 0 || ms <= 0.0) return;
-        const double u = cost.fraction(rows), r = (double) rows;
-        uu += u * u;
-        ur += u * r;
-        rr += r * r;
-        ut += u * ms;
-        rt += r * ms;
+        const double f = cost.fraction(rows), m = (double) rows;
+        ++n;
+        u += f;
+        r += m;
+        t += ms;
+        uu += f * f;
+        ur += f * m;
+        rr += m * m;
+        ut += f * ms;
+        rt += m * ms;
     }
 
     PrefillCost estimate(PrefillCost prior) const {
-        if (rr == 0) return prior;
+        if (!n) return prior;
         if (prior.picked == 0.0) {
-            // Resident weights have a bandwidth floor, even for one row.
-            prior.token_ms = std::max(0.0, (rt - ur * prior.sweep_ms) / rr);
+            // Resident reads already have a fixed bandwidth floor.
+            prior.token_ms = std::max(0.0, (rt - r * (prior.floor_ms + prior.sweep_ms)) / rr);
             return prior;
         }
+        // Anchor each coefficient with one sweep's work. Eliminate
+        // the intercept first, then refit at the dense bandwidth floor
+        // if the measurements would imply a negative dispatch cost.
         const double recurrence = 1.0 / prior.picked;
         const double scale = prior.token_ms > 0 ? std::max(recurrence, prior.sweep_ms / prior.token_ms) : recurrence;
-        const double a = uu + 1.0, b = rr + scale * scale;
-        const double x = ut + prior.sweep_ms, y = rt + scale * scale * prior.token_ms;
-        const double det = a * b - ur * ur;
-        prior.token_ms = std::clamp((a * y - ur * x) / det, 0.0, y / b);
-        prior.sweep_ms = std::max(0.0, (x - ur * prior.token_ms) / a);
+        const double residual = t - n * prior.floor_ms;
+        const double x = ut - u * prior.floor_ms + prior.sweep_ms;
+        const double y = rt - r * prior.floor_ms + scale * scale * prior.token_ms;
+        const auto solve = [&](double weight) {
+            const double a = uu + 1.0 - weight * u * u, b = rr + scale * scale - weight * r * r;
+            const double c = ur - weight * u * r;
+            const double d = x - weight * u * residual, e = y - weight * r * residual;
+            const double det = a * b - c * c;
+            prior.sweep_ms = (b * d - c * e) / det;
+            prior.token_ms = (a * e - c * d) / det;
+            if (prior.sweep_ms < 0) {
+                prior.sweep_ms = 0;
+                prior.token_ms = std::max(0.0, e / b);
+            } else if (prior.token_ms < 0) {
+                prior.token_ms = 0;
+                prior.sweep_ms = std::max(0.0, d / a);
+            }
+        };
+        solve(1.0 / (n + 1));
+        const double setup = (residual - u * prior.sweep_ms - r * prior.token_ms) / (n + 1);
+        if (setup < 0.0) solve(0.0);
+        else prior.floor_ms += setup;
         return prior;
     }
 };

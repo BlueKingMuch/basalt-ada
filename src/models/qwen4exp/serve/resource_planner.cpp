@@ -56,12 +56,12 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
     const double streamed_ms = transfer_ms((uint64_t) (host_bytes * (1.0 - cpu_share)), link);
     const double cpu_ms = o.reproducible ? 0.0 : cpu_miss_ms_ * host_count * cpu_share;
     const double peer_ms = memory_rates_.size() > 1 && memory_rates_[1] > 0 ? peer_bytes / memory_rates_[1] : 0.0;
-    const double vram_ms = transfer_ms(all_bytes - host_bytes - peer_bytes + prefill_dense_weight_bytes,
-                                       prefill_vram_gbps_);
+    const double vram_ms = transfer_ms(all_bytes - host_bytes - peer_bytes, prefill_vram_gbps_);
     const double work = g.n_layers * g.n_embd * (3.0 * g.n_ff * (1 + (g.dense() ? 0 : g.n_expert_used)) +
                                                   4.0 * g.n_embd);
     PrefillCost prior{std::max({streamed_ms, cpu_ms, peer_ms, vram_ms}),
                       work / (std::max(1.0, prefill_sm_hz_) * 64e-3)};
+    prior.floor_ms = transfer_ms(prefill_dense_weight_bytes, prefill_vram_gbps_);
     if (!resident) {
         prior.picked = (double) g.n_expert_used / g.n_expert;
         if (!with_peer) {
@@ -86,27 +86,27 @@ void QfnEngine::observe_prefill_read(const Observation& sample, bool delta) {
     const auto read = prefill_regime(delta, sample.rows, sp.peer_routed_rows_max());
     const bool resident = every_expert_vram();
     PrefillCost basis;
-    if (!resident) basis.picked = (double) g.n_expert_used / g.n_expert;
+    if (!resident) {
+        basis.picked = (double) g.n_expert_used / g.n_expert;
+        if (sample.rows > sp.peer_routed_rows_max()) basis.full_rows = basalt::prefill::Prefill::full_stream_rows_min();
+    }
     prefill_timing_[!resident][(int) read].observe(sample.rows, sample.wall_ms, basis);
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
     const int segment = tier2 ? 1 : S;
     const auto& timing = verify_read_timing_[tier2];
-    if (!o.reproducible && timing.rows && (timing.rows == segment || !every_expert_vram()))
+    if (timing.widest() && (timing.widest() == segment || !every_expert_vram()))
         return timing.window(segment);
     // step_ms excludes exposed ring traffic. A serialized host read pays it on each row.
     const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
                                            o.reproducible ? main_link_gbps : decode_link_gbps()) : 0.0;
     const double decode = o.reproducible ? 0.0 : step_ms(1);
     if (decode > 0.0) return decode * segment + gdn;
-    const auto& layout = basalt::kernels::cpu::expert_layout();
-    uint64_t weights = g.n_layers * 4 * g.n_embd * g.n_embd;
-    for (int64_t l = 0; l < g.n_layers; ++l) weights += layout.blob_bytes(l) * g.n_expert_used;
-    const double routed_fraction = g.dense() ? 0.0 : (double) g.n_expert_used / g.n_expert;
-    const auto prior = read_cost(segment, false);
-    const double routed = prior.sweep_ms * std::min(1.0, segment * routed_fraction);
-    return std::max(prior.token_ms * segment, transfer_ms(weights, prefill_vram_gbps_)) + routed + gdn;
+    auto prior = read_cost(segment, false);
+    if (!g.dense()) prior.picked = (double) g.n_expert_used / g.n_expert;
+    const double routed = prior.sweep_ms * prior.fraction(segment);
+    return std::max(prior.token_ms * segment, timing.fixed_ms + routed) + gdn;
 }
 
 bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta) {
@@ -114,7 +114,7 @@ bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delt
     auto cost = read_cost(rows, delta);
     if (!o.reproducible && !pf_parts.empty() && pf_parts[0].first >= 0)
         cost.copy_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
-    return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost);
+    return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost, verify_read_timing_[tier2]);
 }
 
 double QfnEngine::prefill_refill_ms(uint64_t bytes) const {
@@ -123,7 +123,7 @@ double QfnEngine::prefill_refill_ms(uint64_t bytes) const {
 }
 
 void QfnEngine::observe_verify_read(bool tier2, int rows, double ms) {
-    verify_read_timing_[tier2].observe(rows, ms);
+    if (!o.reproducible) verify_read_timing_[tier2].observe(rows, ms);
 }
 
 void QfnEngine::prepare_prefill_rates() {
@@ -133,6 +133,8 @@ void QfnEngine::prepare_prefill_rates() {
     const basalt::core::DeviceRates rates = basalt::core::device_rates(dev);
     prefill_sm_hz_ = std::max(1.0, rates.sm_hz);
     prefill_vram_gbps_ = rates.mem_bytes / 1e9;
+    for (auto& timing : verify_read_timing_)
+        timing.fixed_ms = transfer_ms(prefill_dense_weight_bytes, prefill_vram_gbps_);
 }
 
 // The slots every captured resolve counts on. Above them the pool holds copies of pages the pinned host arena holds
@@ -263,7 +265,7 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
     if (cpu_miss_ms_ > 0.0)
         miss_ms_ = bus_ms > 0.0 ? cpu_miss_ms_ * bus_ms / (cpu_miss_ms_ + bus_ms) : cpu_miss_ms_;
 
-    if (prior_usage_.size() == d.usage.size()) {
+    if (!verify_read_ && prior_usage_.size() == d.usage.size()) {
         for (size_t j = 0; j < d.usage.size(); ++j) {
             const float count = std::max(0.0f, d.usage[j] - prior_usage_[j]);
             decode_usage_[j] = (decode_usage_[j] + count) / 2.0f;
@@ -435,10 +437,10 @@ bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::st
     if (rows <= 0 || S <= 1 || !read_windows_ok(r.pos, r.pos + r.n_tokens)) return true;
     prepare_prefill_rates();
     const int64_t windows = 1 + (rows - 1) / S;
-    const double wide = windows * verify_read_ms(false);
+    const double wide = verify_read_timing_[false].read_ms(rows, S, verify_read_ms(false));
     double batch = read_cost(rows, r.cached_prefix).ms(rows);
     if (!pf_parts.empty() && pf_parts[0].first >= 0) batch += prefill_copy_ms(rows, r.pos + rows);
-    const double host = std::min(rows * verify_read_ms(true), batch);
+    const double host = std::min(verify_read_timing_[true].read_ms(rows, 1, verify_read_ms(true)), batch);
     const double saved = o.short_read < 0 || rows <= o.short_read ? std::max(0.0, host - wide) : 0.0;
     const auto& arena = *s.gdn_device_arena;
     const uint64_t add = arena.grow_bytes(arena.max_cells());

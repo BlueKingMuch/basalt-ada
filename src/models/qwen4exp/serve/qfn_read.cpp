@@ -274,7 +274,11 @@ double QfnEngine::prefill_copy_ms(int64_t rows, int64_t end) {
     auto& p = pf_parts[0];
     const basalt::core::OnDevice on(p.dev);
     const int64_t chunk = serve_loans::request_chunk(rows, read_cap());
-    const uint64_t need = basalt::prefill::Prefill::bytes_needed(g, *p.ses, chunk, end, 1);
+    // Returning a loan already held by this span costs both paths equally.
+    if (held_read_ && held_read_->covers(end - rows, end)) return 0.0;
+    auto layout = basalt::prefill::Prefill::plan(g, *p.ses, chunk, end, 0, read_depth());
+    if (end == rows && rows <= chunk) layout = layout.single();
+    const uint64_t need = layout.single().bytes;
     size_t free = 0, total = 0;
     if (p.own_bytes >= need) return 0.0;
     if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) {
@@ -284,7 +288,22 @@ double QfnEngine::prefill_copy_ms(int64_t rows, int64_t end) {
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
     const auto clock = prefill_clock_floor();
     if (own_buffers_fit(free + p.own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0), floor, need)) return 0.0;
-    return prefill_refill_ms(need);
+    auto first = p.cache->slots() - serve_loans::cache_slots_for(*p.cache, layout.bytes);
+    if (first < p.first) first = p.cache->slots() - serve_loans::cache_slots_for(*p.cache, need);
+    first = std::max<int64_t>(first, p.first);
+    // One missed expert per distinct slot in the next decode window.
+    // Charge the actual payload of those slots, excluding padding.
+    const auto& locations = held_read_ ? held_read_->original_ : host_res;
+    uint64_t bytes = 0;
+    double hits = 0.0;
+    for (size_t i = 0; i < locations.size(); ++i) {
+        if (locations[i] < first) continue;
+        const auto layer = i / g.n_expert;
+        if (layer < (size_t) p.lb || layer >= (size_t) p.le) continue;
+        bytes += basalt::kernels::cpu::expert_layout().blob_bytes(layer);
+        if (i < decode_usage_.size()) hits += std::min(1.0f, decode_usage_[i]);
+    }
+    return bytes ? prefill_refill_ms(bytes) + hits * miss_ms_ : 0.0;
 }
 
 basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t pos,
@@ -315,9 +334,10 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
     // boundary. A wider local chunk may win if it also fits that interval.
     // Without one, balance marginal row work against a single sweep.
     const auto minimum = std::min(rows, serve_loans::request_chunk(1, cap));
-    const double interval = resident ? resident_service_ms(local.sweep_ms, active, horizon)
+    const double pass = local.floor_ms + local.sweep_ms;
+    const double interval = resident ? resident_service_ms(pass, active, horizon)
                           : edge > 0 ? routed.ms(std::min({rows, cap, edge}))
-                                     : std::max(local.ms(minimum), local.sweep_ms + std::hypot(local.sweep_ms, service.round_ms));
+                                     : std::max(local.ms(minimum), pass + std::hypot(pass, service.round_ms));
     PfPart* p = pf_parts.size() == 1 && pf_parts[0].first >= 0 ? &pf_parts[0] : nullptr;
     size_t free = 0, total = 0;
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
@@ -387,9 +407,10 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
     if (pos >= 0 && chunk && p) { priced_pos_ = pos; priced_layout_ = chosen; }
     basalt::log::info("basalt resource",
                       "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld peer_max=%lld sweep_ms=%.3f "
-                      "token_ms=%.6f interval_ms=%.3f round_ms=%.3f rounds=%lld",
+                      "token_ms=%.6f interval_ms=%.3f round_ms=%.3f rounds=%lld floor_ms=%.3f",
                       (long long) pos, (long long) rows, active, (long long) chunk, (long long) edge,
-                      cost(chunk).sweep_ms, cost(chunk).token_ms, interval, service.round_ms, (long long) rounds);
+                      cost(chunk).sweep_ms, cost(chunk).token_ms, interval, service.round_ms, (long long) rounds,
+                      cost(chunk).floor_ms);
     return {(int) chunk, rounds};
 }
 

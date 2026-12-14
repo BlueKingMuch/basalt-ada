@@ -182,6 +182,41 @@ int main() {
     reads[0].observe(8, 70.0);
     if (reads[0].window(8) != 65.0) return 1;
 
+    // A partial window pays for dense weights once, then only its own
+    // rows. A host ring still needs a separate transfer for every row.
+    VerifyReadTiming device_read;
+    device_read.fixed_ms = 5;
+    if (device_read.read_ms(4, 9, 50) != 25 || device_read.read_ms(13, 9, 50) != 75 ||
+        device_read.read_ms(18, 9, 50) != 100 || reads[1].read_ms(4, 1, 31) != 124 ||
+        device_read.read_ms(0, 9, 50) != 0 || device_read.read_ms(4, 0, 50) != 0) return 1;
+    device_read.observe(4, 29);
+    device_read.observe(9, 50);
+    if (device_read.read_ms(13, 9, 50) != 79 || device_read.window(4) != 29 ||
+        device_read.window(3) != 20) return 1;
+    PrefillCost cached{970, 0.24, 10.0 / 512, 220};
+    cached.copy_ms = 64;
+    for (int rows : {4, 38, 40, 128, 150, 180, 198})
+        if (!verify_read_pays(rows, 9, 50, cached, device_read)) return 1;
+    for (int rows : {1200, 2048, 18000})
+        if (verify_read_pays(rows, 9, 50, cached, device_read)) return 1;
+    if (!verify_read_pays(4, 1, 31, cached, reads[1]) || verify_read_pays(128, 1, 31, cached, reads[1]) ||
+        !verify_read_pays(4, 9, 50, {0, 0, 0, 29}, device_read) ||
+        verify_read_pays(4, 9, 50, {0, 0, 0, 28}, device_read)) return 1;
+    cached.copy_ms = 0;
+    if (cached.ms(0) != cached.floor_ms || cached.ms(1) < cached.floor_ms ||
+        std::abs(cached.ms(4) - cached.floor_ms - cached.sweep_ms * cached.fraction(4) - 4 * cached.token_ms) > 1e-9)
+        return 1;
+    auto seed = cached;
+    seed.floor_ms = 3;
+    PrefillTiming mixed;
+    mixed.observe(4, 389.6, seed);
+    if (mixed.estimate(seed).floor_ms <= 150) return 1;
+    for (int i = 0; i < 128; ++i)
+        for (int rows : {4, 38, 198, 2048, 8192}) mixed.observe(rows, cached.ms(rows), seed);
+    const auto learned = mixed.estimate(seed);
+    if (std::abs(learned.floor_ms - cached.floor_ms) > 3 || std::abs(learned.sweep_ms - cached.sweep_ms) > 3 ||
+        std::abs(learned.token_ms - cached.token_ms) > 0.001) return 1;
+
     const PrefillCost resident{6.0, 0.105}, offload{820.0, 0.36};
     if (!verify_read_pays(8, 8, 5.0, resident) || verify_read_pays(32, 8, 5.0, resident) ||
         !verify_read_pays(448, 8, 17.0, offload) || verify_read_pays(480, 8, 17.0, offload) ||

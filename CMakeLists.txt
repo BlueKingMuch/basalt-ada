@@ -1418,6 +1418,15 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+# Full-context growth with a real offloaded pack, its own temporary disk arena
+# and more parked conversations than the first two tiers can retain.
+if(BASALT_CONVERSATION_GROWTH_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME conversation_growth_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_growth_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_CONVERSATION_GROWTH_MODEL} ${BASALT_CONVERSATION_GROWTH_ARGS})
+  set_tests_properties(conversation_growth_test PROPERTIES TIMEOUT 3600)
+endif()
+
 # a prompt's pictures read inside its text parts against each read as a part of its own, and a conversation of more
 # pictures than a running state names one by one (runs the real engine on a pack with a vision encoder:
 # -DBASALT_IMAGE_FUSION_MODEL=<pack> and optional -DBASALT_IMAGE_FUSION_ARGS=..., with python3)

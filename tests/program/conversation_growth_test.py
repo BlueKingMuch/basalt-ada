@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""Exercise the serving admission limit, RAM eviction and SSD resume on an offloaded pack."""
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+from conversation_restore_test import Engine, default_fixtures, fixture
+
+
+def run(eng, prompt, output):
+    eng.send(f"BGEN 0 {output} {','.join(map(str, prompt))}")
+    reused, emitted = 0, []
+    while True:
+        line = eng.read()
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[0] == "REUSED":
+            reused = int(fields[1])
+        elif fields[0] == "BT":
+            emitted.extend(map(int, fields[2:]))
+        elif fields[0] == "T":
+            emitted.append(int(fields[1]))
+        elif fields[0] == "BDONE" or (fields[0] == "BADM" and fields[2] == "0"):
+            if not emitted:
+                raise RuntimeError(f"admission failed at {len(prompt)} rows, {line}")
+            print(f"prompt={len(prompt)} reply={len(emitted)} reused={reused}", flush=True)
+            return reused, emitted
+
+
+def test(engine, model, extra):
+    context, running, slots = 262144, 2, 1
+    base = fixture(default_fixtures(model), "prose")
+    prompt = (base * (context // len(base) + 1))[:context]
+    # The arena indexes conversations from two extents. Distinguish the very
+    # first token so even a common-root hit cannot satisfy these assertions.
+    histories = [[i + 1000] + prompt[:1024] for i in range(2 * (running + slots))]
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="kv-growth-") as tmp:
+        log = Path.cwd() / "conversation_growth.log"
+        cmd = [engine, "--model", model, "--serve", "--max-running", str(running),
+               "--max-context", str(context), "--prompt-cache", "4", "--conversation-cache-mib", "2048",
+               "--conversation-cache-slots", str(slots), "--conversation-cache-min-tokens", "0",
+               "--kv-ssd-path", tmp, "--kv-ssd-gb", "8", "--kv-ssd-extent-cells", "256",
+               "--exp", "resource_trace=1", "--stall-seconds", "900", *extra]
+        print(cmd, flush=True)
+        eng = Engine(cmd, log)
+        try:
+            for i, ids in enumerate(histories):
+                _, reply = run(eng, ids, 32)
+                histories[i] = ids + reply + base[:16]
+            for i in (-2, 0):
+                offset = log.stat().st_size
+                reused, _ = run(eng, histories[i], 32)
+                trace = log.read_bytes()[offset:].decode(errors="replace")
+                # The last verify segment can follow the last saved turn.
+                # Require the mounted position itself and its original hash.
+                assert reused > 0 and f"restore slot=0 pos={reused} " in trace, (i, reused)
+                assert ("from disk (kv_ssd)" in trace) == (i == 0), (i, reused)
+            # Request::prepare_prompt reserves eight cells beyond the reply.
+            # Fill the largest legal request, exercising the last KV extent.
+            run(eng, prompt[:context - 8 - 1], 1)
+        finally:
+            eng.stop()
+        text = log.read_text(errors="replace")
+        assert f"slot 0 takes {context - 8 - 2} tokens" in text
+        assert "conversation cache: restored" in text
+        assert re.search(r"(?:from disk|disk hit|disk tier: loaded|loaded .*disk)", text)
+        saved = set()
+        restored = []
+        for op, pos, size, digest, mass in re.findall(
+                r"(save|restore) slot=\d+ pos=(\d+) bytes=(\d+) hash=(\w+) mass=([\d.]+)", text):
+            key = pos, size, digest, mass
+            if op == "save":
+                saved.add(key)
+            else:
+                assert key in saved and float(mass) > 0, key
+                restored.append(key)
+        assert len(set(restored)) >= 2, restored
+        pools = re.findall(r"pool pos=.*?ok=(\d+).*?drift=(\d+)", text)
+        assert pools and set(pools) == {("1", "0")}, set(pools)
+        assert not re.search(r"KV pool.*refused|refused.*KV pool", text, re.I)
+        print(f"histories={len(histories)} restores={restored} pools={len(pools)} context={context}")
+
+
+if __name__ == "__main__":
+    test(sys.argv[1], sys.argv[2], sys.argv[3:])

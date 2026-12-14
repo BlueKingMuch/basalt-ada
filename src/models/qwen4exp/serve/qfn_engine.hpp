@@ -428,6 +428,13 @@ private:
     Demand demand_;
     basalt::core::ConversationCache* conversations_ = nullptr;
     void protect_parked();
+    struct Resume {
+        Demand::Profile prefix;
+        std::vector<int> active;
+        int64_t remaining = 0;
+    } resume_;
+    bool wake_pending_ = false;
+    bool wake_prefix();
     struct SlotRoutes {
         Demand::Profile profile;
         std::vector<uint32_t> prompt, window;
@@ -490,7 +497,7 @@ private:
     void observe_migration(const basalt::core::plan::Traffic& exposed_stage);
     std::string migration_note() const;
     void apply_pending(bool wait);
-    bool xq_round();
+    bool xq_round(int64_t remaining = 0);
     bool xq_advance();
     bool xq_drain();
     void save_profile(const char* why);

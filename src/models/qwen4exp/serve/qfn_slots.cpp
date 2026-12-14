@@ -467,7 +467,14 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
             }
         }
     }
-    return cards_idle("running state", e);
+    if (!cards_idle("running state", e)) return false;
+    // The existing restore fence has completed any eviction. Issue the
+    // pinned refill now, beside the suffix, and publish at a window boundary.
+    if (wake_pending_ && xq_stage == 1) {
+        if (!xq_advance()) { e = "prefix eviction failed"; return false; }
+        ver.flush_post_launch();
+    }
+    return true;
 }
 
 // the cells: each stage's layers in turn, the main card's first, then the draft layer's
@@ -514,6 +521,7 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
         return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
+    if (resume_.remaining && !wake_prefix()) { e = "prefix refill failed"; return false; }
     size_t i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -790,8 +798,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     (void) cudaGetLastError();   // a non-sticky error an earlier call left (the encoder's) is its own, not this read's
     const int32_t* ids32 = r.tokens - r.pos;
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
-    apply_pending(true);
-    if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
+    apply_pending(o.reproducible || !wake_pending_);
+    if (!wake_pending_ && !xq_drain()) { e = "an adaptive refill failed"; return 1; }
     if (r.n_embeddings > 0 && mrope_host.empty()) { e = "qwen4exp: started without --vision"; return kReadFailed; }
     if (!mrope_host.empty()) {
         // a read from an earlier position drops the pictures at or past it, then the part's own join the slot's: one
@@ -902,6 +910,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);
     };
     const auto read_prompt = [&] {
+        // A batched read may lend the exact destination of a wakeup.
+        if (wake_pending_ && !xq_drain()) { e = "prefix refill failed"; return false; }
         const auto start = Clock::now();
         const auto chunks = sp.stats().chunks;
         std::unique_ptr<QfnRead> local;

@@ -389,6 +389,9 @@ public:
     /// (basalt/core/checkpoint_transfer.hpp).  `save`: a checkpoint is about to be taken at `pos`; the session brings its
     /// state to `pos` first, or refuses.
     virtual void bind_conversations(core::ConversationCache*) {}
+    /// The exact checkpoint selected for resumption, before restoring its
+    /// cells (if any) and running state. The advisory work must not own the bytes.
+    virtual void prepare_resume(const uint8_t*, size_t, int64_t, const std::vector<int>&, bool) {}
     virtual size_t running_bytes() const { return 0; }
     virtual Result running_state(int64_t pos, bool save, core::RunningState& s) { (void) pos; (void) save; (void) s; return {Status::NotImplemented, "this model keeps no checkpoint"}; }
     /// The regions of running_state() hold a checkpoint's bytes again, `head` (its size as running_state gave it) the host

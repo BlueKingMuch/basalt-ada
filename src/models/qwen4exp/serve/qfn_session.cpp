@@ -575,6 +575,19 @@ void QfnSession::kv_room_take() { e_.room_take(); }
 
 int64_t QfnSession::kv_ceiling() { return e_.kv_ceiling(); }
 
+void QfnSession::prepare_resume(const uint8_t* data, size_t bytes, int64_t remaining,
+                                const std::vector<int>& active, bool cells) {
+    auto& r = e_.resume_;
+    r = {};
+    if (!e_.demand_.size() || bytes < e_.kHeadBytes || remaining <= 0 ||
+        !e_.demand_.load(r.prefix, data + e_.kHeadBytes, bytes - e_.kHeadBytes) || !r.prefix.mass) return;
+    r.active = active;
+    r.remaining = remaining;
+    // With incoming cells, wait for their existing idle fence before
+    // issuing copies. Without cells the running-state copy is next.
+    if (!cells && !e_.wake_prefix()) basalt::log::warn("basalt demand", "prefix refill failed");
+}
+
 size_t QfnSession::running_bytes() const { return e_.running_bytes(b_); }
 
 Result QfnSession::running_state(int64_t pos, bool save, basalt::core::RunningState& s) {

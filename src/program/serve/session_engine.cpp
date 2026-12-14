@@ -1061,6 +1061,12 @@ public:
 
     basalt::model::ModelSession& session() { return *sessions_[(size_t) active_]; }
     int active_slot() const { return active_; }
+    void prepare_resume(int b, const uint8_t* data, size_t bytes, int64_t remaining, bool cells) {
+        std::vector<int> active;
+        for (int i = 0; i < (int) bs.size(); ++i)
+            if (i != b && bs[i].active && !bs[i].swapped) active.push_back(i);
+        slot_session(b).prepare_resume(data, bytes, remaining, active, cells);
+    }
     void set_active(int slot) { active_ = slot; }
     void set_slot_sampling(int slot, const basalt::kernels::SamplerParams& sp) { slot_sampling[(size_t) slot] = sp; }
     const basalt::model::ModelDesc& desc() const { return model_.desc(); }
@@ -1423,7 +1429,14 @@ private:
         rt_.session().kv_room_take();
         return true;
     }
+    bool prepared_ = false;
+    void prepare(const ConvCheckpoint& c, bool cells) {
+        const auto remaining = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : max_new;
+        rt_.prepare_resume(rt_.active_slot(), c.state_a.data(), c.state_a.size(), remaining, cells);
+        prepared_ = true;
+    }
     bool checkpoint_mount(const ConvCheckpoint& c) override {
+        if (!prepared_) prepare(c, false);
         const basalt::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
         if (!r.ok()) runtime_.err = r.message;
         return r.ok();
@@ -1457,6 +1470,16 @@ private:
         bool sized = incoming->live.state_a.size() == rt_.running_bytes_at(positions);
         for (const ConvCheckpoint& c : incoming->checkpoints)
             sized = sized && c.state_a.size() == rt_.running_bytes_at((int64_t) c.ids.size());
+        // A fork can borrow the cells of a much deeper live branch. Only
+        // the checkpoint at the matched prefix predicts the new branch.
+        if (sized && in_live) prepare(incoming->live, true);
+        else if (sized) {
+            for (const auto& c : incoming->checkpoints) {
+                if ((int64_t) c.ids.size() != in_tokens) continue;
+                prepare(c, true);
+                break;
+            }
+        }
         basalt::model::Result r = sized ? rt_.session().restore_cells(incoming->kv, positions)
                                         : basalt::model::Result{basalt::model::Status::Error, "its running state has another size"};
         if (r.ok()) r = rt_.restore_running_from(incoming->live.state_a, positions);
@@ -1479,6 +1502,7 @@ private:
         bool cvec_out = true;
         basalt::model::Result r = rt_.session().restore_direct_arena(runtime_.disk, m, live_ck, cks, cvec_out);
         const int64_t positions = (int64_t) live_ck.ids.size();
+        if (r.ok()) prepare(live_ck, false);
         if (r.ok()) r = rt_.restore_running_from(live_ck.state_a, positions);
         if (r.ok()) r = rt_.session().set_history(live_ck.ids.data(), positions);
         if (!r.ok()) {
@@ -1603,6 +1627,7 @@ bool SessionRuntime::swap_in(int b) {
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     // idle conversations leave VRAM for it first (pool_back), as for any running slot
     if (pool_back(b, want, true).status == basalt::model::Status::Refused) return false;
+    prepare_resume(b, sl.swap_state.data(), sl.swap_state.size(), sl.max_new - sl.produced, true);
     basalt::model::Result r = s.restore_cells(sl.swap, sl.p);
     basalt::core::RunningState rs;
     if (r.ok()) r = s.running_state(sl.p, false, rs);

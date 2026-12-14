@@ -57,6 +57,8 @@ public:
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     void bind_conversations(basalt::core::ConversationCache* cache) override { e_.conversations_ = cache; }
+    void prepare_resume(const uint8_t* data, size_t bytes, int64_t remaining,
+                        const std::vector<int>& active, bool cells) override;
     size_t running_bytes() const override;
     basalt::model::Result running_state(int64_t pos, bool save, basalt::core::RunningState& s) override;
     basalt::model::Result running_restored(int64_t pos, const uint8_t* head) override;

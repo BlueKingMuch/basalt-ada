@@ -234,14 +234,27 @@ void QfnEngine::protect_parked() {
     }
 }
 
-bool QfnEngine::xq_round() {
+bool QfnEngine::wake_prefix() {
+    const auto r = std::exchange(resume_, {});
+    if (!r.remaining || held_read_ || xq_stage || every_expert_vram() || prices_.cover_ms <= 0) return true;
+    // Only the first row is guaranteed before drafting has started.
+    std::vector<Demand::Active> hot{{&r.prefix, 1}};
+    for (int b : r.active) hot.push_back({&routes_[b].profile, 1});
+    demand_.predict(hot, migration_.forecast);
+    return xq_round(r.remaining);
+}
+
+bool QfnEngine::xq_round(int64_t remaining) {
     // All candidates in this round see the same mappings. A peer refill
     // owns both endpoints until it publishes, including the evict phase.
     xq.clear();
-    planned_windows_ = learned_windows_;
-    for (size_t i = 0; i < heat.size(); ++i) heat[i] += drive.d.usage[i];
-    for (float& v : drive.d.usage) v *= fast_decay;
-    if (prices_.useful_windows <= 0) return true;
+    const bool wake = remaining > 0;
+    if (!wake) {
+        planned_windows_ = learned_windows_;
+        for (size_t i = 0; i < heat.size(); ++i) heat[i] += drive.d.usage[i];
+        for (float& v : drive.d.usage) v *= fast_decay;
+        if (prices_.useful_windows <= 0) return true;
+    }
     std::vector<int> owners(host_res.size(), Migration::host);
     for (size_t i = 0; i < owners.size(); ++i) if (host_res[i] >= 0) owners[i] = 0;
     for (size_t i = 0; i < migration_peers_.size(); ++i) {
@@ -262,8 +275,27 @@ bool QfnEngine::xq_round() {
         }
     }
     protect_parked();
-    const auto moves = migration_.select(prices_, owners, host_res);
-    if (moves.empty()) return true;
+    Migration::Window restore;
+    if (wake) {
+        restore = prices_;
+        const double kept = bt_slotwin ? std::max(1.0, (double) bt_tokens / bt_slotwin) : 1;
+        restore.useful_windows = remaining / kept;
+        // An admission may spend at most one observed window of slack.
+        // Price even covered transfers at full cost. A compact primary
+        // must first send the victim back over the same link.
+        for (size_t i = 0; i < restore.lanes.size(); ++i) {
+            auto& lane = restore.lanes[i];
+            lane.cycle_ms = 0;
+            if (lane.bytes_ms <= 0) continue;
+            const bool exchange = i ? lane.exclusive : src.complement_ready();
+            lane.interference_ms_per_byte += (exchange ? 2 : 1) / lane.bytes_ms;
+            if (!i && exchange) {
+                lane.bytes_ms /= 2;
+                lane.occupied_bytes /= 2;
+            }
+        }
+    }
+    const auto moves = migration_.select(wake ? restore : prices_, owners, host_res);
     const auto& lay = basalt::kernels::cpu::expert_layout();
     using Exchange = basalt::core::PeerExperts::Exchange;
     std::vector<std::vector<Exchange>> peer_moves(migration_peers_.size());
@@ -271,6 +303,10 @@ bool QfnEngine::xq_round() {
     for (const auto& m : moves) {
         const Exchange s{(int32_t) (m.in / g.n_expert), (int32_t) (m.in % g.n_expert),
                          (int32_t) (m.out / g.n_expert), (int32_t) (m.out % g.n_expert)};
+        // A peer-to-primary promotion needs a blocking peer reassignment.
+        // Leave it and any pageable or file-backed transfers to decode.
+        if (wake && (m.from != Migration::host || !srcp->pinned(s.layer, s.in) ||
+                     (src.complement_ready() && !src.complement_pinned()))) continue;
         if (m.to) {
             peer_moves[m.to - 1].push_back(s);
             continue;
@@ -310,6 +346,14 @@ bool QfnEngine::xq_round() {
             return false;
         }
         if (!o.reproducible) sample_rate(prices_.lanes[i + 1].launch_ms, elapsed(queue) / peer_moves[i].size());
+    }
+    if (wake) {
+        wake_pending_ = !xq.empty();
+        size_t peers = 0;
+        for (const auto& p : peer_moves) peers += p.size();
+        if (basalt::core::exp_flag("resource_trace", 0))
+            basalt::log::info("basalt demand", "wake remaining=%lld cover_ms=%.3f proposed=%zu primary=%zu peer=%zu",
+                              (long long) remaining, restore.cover_ms, moves.size(), xq.size(), peers);
     }
     return true;
 }
@@ -427,6 +471,7 @@ bool QfnEngine::xq_advance() {
         sample_rate(prices_.lanes.front().launch_ms, (refill_charge_ms_ + elapsed(start)) / xq.size());
     xq.clear();
     xq_copy_ok.clear();
+    wake_pending_ = false;
     xq_stage = 0;
     return true;
 }

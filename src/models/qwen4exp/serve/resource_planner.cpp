@@ -440,6 +440,11 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
         qsa_working_pages_ += (std::max<int64_t>(0, cells) + page - 1) / page;
         if (s.gdn_tier2) gdn_bus_bytes += s.gdn_alloc * basalt::core::gdn_rec_bytes(g, s.gdn_bf16);
     }
+    if (held_read_ && gdn_bus_bytes) {
+        const auto host = std::count_if(slots.begin(), slots.end(),
+                                         [&](int b) { return slot_state(b).gdn_host_backed(); });
+        if (ver.gdn_ring_grows((int) host) && !return_prefill(err)) return false;
+    }
     if (d.live_pcie_fraction < 0.0) return true;
     if (!df2_flush(err) || !commit_settle(err)) return false;
 
@@ -598,7 +603,7 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
                                          [&](int b) { return slot_state(b).gdn_tier2; });
     if (released > 0 && !cache_regrow(err)) return false;
     if (tier2 == 0 && ver.gdn_ring_mapped_bytes() > 0) {
-        if (!ver.trim_gdn_ring(0, err) || !cache_regrow(err)) return false;
+        if (!return_prefill(err) || !ver.trim_gdn_ring(0, err) || !cache_regrow(err)) return false;
     }
     // Never split a group on the first observation of a new width or to avoid a covered transfer.
     if (slots.size() <= (size_t) ver.max_t() && (changed || !sampled || ring <= cover)) return true;

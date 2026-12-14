@@ -15,15 +15,30 @@ QfnRead::~QfnRead() {
     rt_.held_read_ = nullptr;
 }
 
-bool QfnEngine::return_prefill(std::string& err) {
+bool QfnEngine::return_prefill(std::string& err, bool final) {
     if (!held_read_) return true;
     auto& read = *held_read_;
+    if (final) read.span_end_ = read.end_;  // the remainder will run as verify windows
     basalt::core::plan::LoanGuard guard([&] {
-        if (!read.close_read(false, read.begin_, read.end_ - read.begin_, err)) return false;
+        if (!read.close_read(std::exchange(final, false), read.begin_, read.end_ - read.begin_, err)) return false;
         held_read_ = nullptr;
         return true;
     });
     return guard.close();
+}
+
+bool QfnRead::covers(int64_t start, int64_t end) const {
+    const auto& p = rt_.pf_parts.front();
+    if (start != end_ || end > span_end_ || end - start > p.sp->chunk()) return false;
+    const auto layout = basalt::prefill::Prefill::plan(rt_.g, *p.ses, p.sp->chunk(), end, 0, rt_.read_depth());
+    return layout.covers(*p.sp) || layout.single().covers(*p.sp);
+}
+
+double QfnRead::tail_ms() const {
+    double hits = 0;
+    for (const auto& entry : rt_.pf_parts.front().lent)
+        if ((size_t) entry.first < rt_.decode_usage_.size()) hits += rt_.decode_usage_[entry.first];
+    return hits * rt_.miss_ms_;
 }
 
 bool QfnRead::keep_tail() const {
@@ -31,13 +46,11 @@ bool QfnRead::keep_tail() const {
         rt_.multi_gpu || rt_.ver.zero_doorbell()) return false;
     const auto& p = rt_.pf_parts.front();
     if (p.lent.empty()) return false;
-    double hits = 0;
-    for (const auto& [i, slot] : p.lent) {
-        if (rt_.src.complement_ready() && !rt_.src.has_resident(i / rt_.g.n_expert, i % rt_.g.n_expert)) return false;
-        if ((size_t) i < rt_.decode_usage_.size()) hits += rt_.decode_usage_[i];
-    }
+    if (rt_.src.complement_ready())
+        for (const auto& [i, slot] : p.lent)
+            if (!rt_.src.has_resident(i / rt_.g.n_expert, i % rt_.g.n_expert)) return false;
     const auto bytes = rt_.part_bytes(p, p.first_now);
-    return basalt::core::plan::keep_loan(rounds_, hits * rt_.miss_ms_, rt_.prefill_refill_ms(bytes));
+    return basalt::core::plan::keep_loan(rounds_, tail_ms(), rt_.prefill_refill_ms(bytes));
 }
 
 // Only publish restored slots after the last participant has drained its copies.
@@ -311,6 +324,11 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
         if (src.complement_ready()) first = std::max(first, xcache.full_slots() - src.resident_lent_slots());
         if (first < p->cache->slots()) loan_room = part_bytes(*p, (int32_t) first);
     }
+    // Resize pays for the current tail immediately and the new one at
+    // completion. Reusing the existing layout only pays the final return.
+    const auto* held = p && pos >= 0 ? held_read_ : nullptr;
+    const double held_return = held ? prefill_refill_ms(part_bytes(*p, p->first_now)) : 0.0;
+    const double held_tail = held ? held->tail_ms() : 0.0;
     double best = INFINITY;
     ReadLayout chosen;
     int64_t rounds = 0;
@@ -320,7 +338,11 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
         if (!resident && ms > interval) return INFINITY;
         ReadLayout layout;
         double refill = 0, tail = 0;
-        if (p) {
+        const bool reuse = held && held->covers(pos, pos + n);
+        if (reuse) {
+            refill = held_return;
+            tail = held_tail;
+        } else if (p) {
             layout = basalt::prefill::Prefill::plan(g, *p->ses, serve_loans::request_chunk(n, cap),
                                                      pos < 0 ? 0 : pos + rows, 0, kRingDecoding);
             const auto need = layout.single().bytes;
@@ -330,7 +352,7 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
                 const auto first = p->cache->slots() - serve_loans::cache_slots_for(*p->cache, need);
                 if (!o.reproducible)
                     for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
-                        if (host_res[j] >= first) tail += decode_usage_[j] * miss_ms_;
+                        if ((held ? held->original_ : host_res)[j] >= first) tail += decode_usage_[j] * miss_ms_;
             }
         }
         const int64_t next = std::min(n, rows - n);
@@ -347,6 +369,7 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
             price += std::min(waits, gaps) * ms + (waits > gaps ? last_ms : 0);
         }
         if (resident) price = rows * interleaved_prefill_price(n, active, horizon, c) + gaps * delay + refill;
+        if (!reuse) price += (1 + active) * held_return;
         if (price < best) { best = price; chosen = layout; rounds = turn.rounds; }
         return price;
     });
@@ -586,14 +609,10 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
 bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
     // A compatible tail still contains scratch. No expert has been
     // republished, and a smaller last chunk can use the same layout.
-    bool reuse = rt_.held_read_ == this;
-    if (reuse) {
-        const auto& p = rt_.pf_parts.front();
-        const auto layout = basalt::prefill::Prefill::plan(rt_.g, *p.ses, p.sp->chunk(), b0, 0, rt_.read_depth());
-        reuse = a0 == end_ && b0 <= span_end_ && b0 - a0 <= p.sp->chunk() &&
-                (layout.covers(*p.sp) || layout.single().covers(*p.sp));
-        if (!reuse && !rt_.return_prefill(e)) return false;
-    }
+    const auto start = Clock::now();
+    return_work_ = {};
+    const bool reuse = rt_.held_read_ == this && covers(a0, b0);
+    if (!reuse && rt_.held_read_ == this && !rt_.return_prefill(e)) return false;
     if (!reuse) {
         before_ = {};
         pools_ = {};
@@ -602,7 +621,6 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         begin_ = a0;
     }
     end_ = b0;
-    return_work_ = {};
     progress_ = progress;
     // the drafter's K/V of each chunk's rows, which the prompt path hands over after the chunk
     const auto on_chunk = [this](const float* R_rows, int64_t T, int64_t p0, std::string& ce) -> bool {
@@ -665,11 +683,11 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     each([&](auto& sp) { sp.on_sample = collect; });
     head.on_chunk = on_chunk;
     const SplitPlan split = reuse ? SplitPlan{} : split_plan(a0, b0, rt_.read_no_split_ ? "the read has pictures or the slot's own position table" : nullptr);
-    const auto start = Clock::now();
+    const auto layout_start = Clock::now();
     if (reuse) rt_.priced_pos_ = -1;
     bool ok = reuse || lend(b0 - a0, e, split.chunk, split.head, a0, b0);
     if (!reuse && ok && rt_.pf_parts.size() == 1 && !rt_.pf_parts[0].lent.empty()) {
-        loan_layout_ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        loan_layout_ms = std::chrono::duration<double, std::milli>(Clock::now() - layout_start).count();
         rt_.loan_layout_ms_ = rt_.loan_layout_ms_ > 0.0 ? (rt_.loan_layout_ms_ + loan_layout_ms) / 2.0 : loan_layout_ms;
     }
     bool ran = true;

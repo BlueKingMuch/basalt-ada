@@ -56,6 +56,8 @@ private:
     bool return_prompt(std::string& e);
     int64_t begin_ = 0, end_ = 0, span_end_ = 0, rounds_ = 0;
     bool keep_tail() const;
+    bool covers(int64_t start, int64_t end) const;
+    double tail_ms() const;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

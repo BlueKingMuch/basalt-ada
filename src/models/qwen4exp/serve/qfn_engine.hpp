@@ -212,7 +212,7 @@ private:
     };
     std::vector<PfPart> pf_parts{};
     QfnRead* held_read_ = nullptr;  ///< borrowed from the admitting session until the next chunk or a pool change
-    bool return_prefill(std::string& err);
+    bool return_prefill(std::string& err, bool final = false);
     static constexpr int kRingDecoding = 64;
     int read_depth() const {
         return slots_running_ > 0 || (xcache.full_slots() > 0 && xcache.slots() == xcache.full_slots())

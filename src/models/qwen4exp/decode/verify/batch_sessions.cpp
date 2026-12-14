@@ -241,7 +241,7 @@ uint64_t Verifier::gdn_ring_mapped_bytes() const {
 }
 
 bool Verifier::ensure_gdn_ring(int n_ov, std::string& err) {
-    if (n_ov <= gdn_ring_backed_ || gdn_ring_arena_ == nullptr) return true;
+    if (!gdn_ring_grows(n_ov)) return true;
     const uint64_t add = gdn_ring_arena_->grow_bytes(n_ov);
     if (add > 0 && graph_room && !graph_room(add, err)) return false;
     if (!gdn_ring_arena_->map(n_ov, err)) return false;

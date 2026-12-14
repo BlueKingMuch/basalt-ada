@@ -386,6 +386,7 @@ public:
     bool has_gdn_tier2() const { return gdn_ring_capacity_ > 0; }
     int gdn_tier2_slots() const;
     uint64_t gdn_ring_mapped_bytes() const;
+    bool gdn_ring_grows(int slots) const { return gdn_ring_arena_ && slots > gdn_ring_backed_; }
     bool trim_gdn_ring(int keep_ov, std::string& err);
     int qsa_subslices() const { return qsa_subslices_; }
     /// Captures every window width's graph now (the solo windows, and the batch windows when slots exist), so no

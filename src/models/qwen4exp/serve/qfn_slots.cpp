@@ -817,6 +817,8 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const bool window = self != nullptr && use_window && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
         // A verify read sees all experts and releases any idle private buffers.
+        if (held_read_ && self && self->prompt_read_.get() == held_read_ && r.final_text &&
+            r.n_tokens == r.text_remaining && !return_prefill(e, true)) return false;
         QfnRead back(*this, nullptr, nullptr, 0);
         basalt::log::info("basalt resource", "verify read pos=%lld rows=%d", (long long) r.pos, r.n_tokens);
         return back.finish(e) && read_windows(*self, ids, r.pos, r.pos + r.n_tokens, r, e);

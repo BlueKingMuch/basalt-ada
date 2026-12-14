@@ -349,6 +349,42 @@ void opportunity() {
     std::puts("layer mean, parked opportunity and active override passed");
 }
 
+void restore() {
+    Migration planner;
+    planner.reset({1000, 2000}, 2);
+    // Duplicate parked sessions cannot change the layer's total weight.
+    const std::vector<float> recent{0, 0.9f, 0, 0};
+    for (int copies : {1, 28}) {
+        planner.parked = {0.25f * copies, 0.25f * copies, 0.5f * copies, 0};
+        planner.finish_parked(copies * 0.5, 0.5, 2, recent);
+        check(planner.parked == std::vector<float>({0.4375f, 0.9f, 0.75f, 0}), "parked window risk");
+    }
+    planner.finish_parked(0, 0, 1, recent);
+    check(planner.parked == recent, "empty queue lost recent demand");
+
+    planner.forecast.hit = {1, 0.5f, 0.75f, 0.5f};
+    const std::vector<int> owners{0, 1, Migration::host, Migration::busy};
+    Migration::Window w{0.25, 10, 0, {{0, 1000, 100}, {1, 500}}};
+    w.lanes[1].cycle_ms = 8;
+    auto read = w;
+    // 4000 core bytes cover 1 ms, 1500 host bytes take 1.5 ms.
+    planner.price_wake(read, owners, 4000, false);
+    check(read.host_per_hit_ms == 0.5 / 0.75 && read.cover_ms == w.cover_ms, "wrong forecast or enlarged budget");
+    for (const auto& lane : read.lanes)
+        check(!lane.cycle_ms && !lane.interference_ms_per_byte, "charged an overlapping pinned copy");
+    w.cover_ms = 1.25;
+    w.lanes[1].exclusive = true;
+    planner.price_wake(w, owners, 4000, true);
+    check(w.host_per_hit_ms == 0.25 / 0.75 && w.lanes[0].bytes_ms == 500 && w.lanes[0].occupied_bytes == 50,
+          "exchange changed forecast or missed the return trip");
+    check(w.lanes[0].interference_ms_per_byte == 0.002 && w.lanes[1].interference_ms_per_byte == 0.004,
+          "exchange did not price both directions");
+    read.cover_ms = 2;
+    planner.price_wake(read, owners, 0, false);
+    check(read.host_per_hit_ms == 0.5 / 0.75, "forecast discounted the measured tail");
+    std::puts("parked normalization, recent hits and prefix prices passed");
+}
+
 void prefixes() {
     // Each improvement alone falls short of its penalty. Together they
     // cover the risk, with the highest physical slots breaking nonzero ties.
@@ -466,7 +502,7 @@ void budgets() {
 int main() {
     try {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
-        shift(); prefixes(); opportunity(); victims(); reuse(); budgets();
+        shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets();
     }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;

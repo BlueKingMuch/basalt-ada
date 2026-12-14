@@ -428,7 +428,10 @@ private:
     Demand demand_;
     basalt::core::ConversationCache* conversations_ = nullptr;
     std::map<uint64_t, Demand::Profile> parked_profiles_;
-    void protect_parked();
+    std::vector<float> recent_hit_;
+    double expected_kept() const;
+    int expected_rows(int64_t remaining) const;
+    void protect_parked(int64_t remaining = 0);
     struct Resume {
         Demand::Profile prefix;
         std::vector<int> active;
@@ -501,7 +504,7 @@ private:
     void observe_migration(const basalt::core::plan::Traffic& exposed_stage);
     std::string migration_note() const;
     void apply_pending(bool wait);
-    bool xq_round(int64_t remaining = 0, double kept = 1);
+    bool xq_round(int64_t remaining = 0);
     bool xq_advance();
     bool xq_drain();
     void save_profile(const char* why);

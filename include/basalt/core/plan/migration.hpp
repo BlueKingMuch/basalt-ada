@@ -76,6 +76,9 @@ struct Migration {
     void reset(const std::vector<size_t>& layer_bytes, size_t experts);
     SessionDemand::Forecast forecast;
     std::vector<float> parked;
+    // Convert the sum of age-weighted row profiles in parked to window risk.
+    void finish_parked(double total, double peak, int rows, const std::vector<float>& recent);
+    void price_wake(Window& w, const std::vector<int>& location, double memory_bytes_ms, bool exchange) const;
     void evicted(size_t i) { evicted_[i] = true; }
     uint64_t confirmed_victims() const { return confirmed_victims_; }
     std::vector<Move> select(const Window& window, const std::vector<int>& location,

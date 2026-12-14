@@ -69,6 +69,7 @@ void QfnEngine::reset_migration() {
     std::vector<size_t> bytes;
     for (int64_t l = 0; l < g.n_layers; ++l) bytes.push_back(basalt::kernels::cpu::expert_layout().blob_bytes(l));
     migration_.reset(bytes, g.n_expert);
+    recent_hit_.assign(drive.d.usage.size(), 0);
     prices_ = {};
     learned_windows_ = planned_windows_ = 0;
     migration_peers_.clear();
@@ -174,6 +175,17 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             }
         }
     }
+    // Decay by the fraction of the primary cache that could have been
+    // refilled during this window. A request boundary does not reset it.
+    const double service = w.cover_ms * main.bytes_ms;
+    const auto mapped = xcache.mapped_bytes();
+    if (mapped > 0 && service > 0) {
+        const float step = (float) -std::expm1(-service / mapped);
+        for (size_t i = 0; i < usage.size(); ++i) {
+            const float hit = usage[i] > prior_usage_[i];
+            recent_hit_[i] += step * (hit - recent_hit_[i]);
+        }
+    }
 }
 
 std::string QfnEngine::migration_note() const {
@@ -204,15 +216,24 @@ void QfnEngine::apply_pending(bool wait) {
     }
 }
 
-void QfnEngine::protect_parked() {
+double QfnEngine::expected_kept() const {
+    const bool draft = S > 1 && (df_on ? !df_cobatch_no_draft() : draft_cells());
+    return draft && bt_slotwin ? std::max(1.0, (double) bt_tokens / bt_slotwin) : 1;
+}
+
+int QfnEngine::expected_rows(int64_t remaining) const {
+    const int width = remaining > 0 ? (int) std::min<int64_t>(remaining, S) : S;
+    return std::clamp((int) std::lround(expected_kept()), 1, std::max(1, width));
+}
+
+void QfnEngine::protect_parked(int64_t remaining) {
     auto& score = migration_.parked;
-    score.clear();
-    if (!conversations_ || !conversations_->size() || !demand_.size() || prices_.lanes.empty()) {
+    const double link = prices_.lanes.empty() ? 0 : prices_.lanes.front().bytes_ms;
+    if (!conversations_ || !conversations_->size() || !demand_.size() || link <= 0 || !xcache.mapped_bytes()) {
         parked_profiles_.clear();
+        score = recent_hit_;
         return;
     }
-    const auto link = prices_.lanes.front().bytes_ms;
-    if (link <= 0 || !xcache.mapped_bytes()) return;
     const double refill = xcache.mapped_bytes() / link;
     // In replay, one logical tick is the service time of a routed row
     // using the device's memory bandwidth. Waiting on the user costs zero.
@@ -224,7 +245,8 @@ void QfnEngine::protect_parked() {
     }
     // The RAM queue is in admission order. Merge it with the decoded
     // profiles, dropping departures and unpacking each new admission once.
-    score.resize(demand_.size());
+    score.assign(demand_.size(), 0);
+    double total = 0, peak = 0;
     auto it = parked_profiles_.begin();
     for (const auto& entry : conversations_->entries()) {
         while (it != parked_profiles_.end() && it->first < entry.park_id) it = parked_profiles_.erase(it);
@@ -239,9 +261,12 @@ void QfnEngine::protect_parked() {
         const double idle = o.reproducible ? (conversations_->epoch() - entry.parked_epoch) * row_ms
                                            : (now - entry.parked_at) / 1e6;
         const float weight = (float) (refill / (idle + refill));
+        total += weight;
+        peak = std::max(peak, (double) weight);
         for (size_t i = 0; i < score.size(); ++i) score[i] += weight * parked.p[i];
     }
     parked_profiles_.erase(it, parked_profiles_.end());
+    migration_.finish_parked(total, peak, expected_rows(remaining), recent_hit_);
 }
 
 // Both sides of the KV restore already fence the cards. Reuse those
@@ -265,21 +290,16 @@ bool QfnEngine::resume_fence(std::string& err) {
 bool QfnEngine::wake_prefix() {
     const auto r = std::exchange(resume_, {});
     if (!r.remaining || held_read_ || xq_stage || every_expert_vram() || prices_.cover_ms <= 0) return true;
-    // Estimate the first speculative window from accepted rows, bounded
-    // by this turn's remaining tokens and the verifier's actual width.
-    const double kept = bt_slotwin ? std::max(1.0, (double) bt_tokens / bt_slotwin) : 1;
-    const bool draft = S > 1 && (df_on ? !df_cobatch_no_draft() : draft_cells());
-    const int rows = draft ? std::clamp((int) std::lround(kept), 1, (int) std::min<int64_t>(r.remaining, S)) : 1;
-    std::vector<Demand::Active> hot{{&r.prefix, rows}};
+    std::vector<Demand::Active> hot{{&r.prefix, expected_rows(r.remaining)}};
     for (int b : r.active) {
         flush_slot_routes(b);
         hot.push_back({&routes_[b].profile, 1});
     }
     demand_.predict(hot, migration_.forecast);
-    return xq_round(r.remaining, draft ? kept : 1);
+    return xq_round(r.remaining);
 }
 
-bool QfnEngine::xq_round(int64_t remaining, double kept) {
+bool QfnEngine::xq_round(int64_t remaining) {
     // All candidates in this round see the same mappings. A peer refill
     // owns both endpoints until it publishes, including the evict phase.
     xq.clear();
@@ -313,25 +333,12 @@ bool QfnEngine::xq_round(int64_t remaining, double kept) {
             }
         }
     }
-    protect_parked();
+    protect_parked(remaining);
     Migration::Window restore;
     if (wake) {
         restore = prices_;
-        restore.useful_windows = remaining / kept;
-        // An admission may spend at most one observed window of slack.
-        // Price even covered transfers at full cost. A compact primary
-        // must first send the victim back over the same link.
-        for (size_t i = 0; i < restore.lanes.size(); ++i) {
-            auto& lane = restore.lanes[i];
-            lane.cycle_ms = 0;
-            if (lane.bytes_ms <= 0) continue;
-            const bool exchange = i ? lane.exclusive : src.complement_ready();
-            lane.interference_ms_per_byte += (exchange ? 2 : 1) / lane.bytes_ms;
-            if (!i && exchange) {
-                lane.bytes_ms /= 2;
-                lane.occupied_bytes /= 2;
-            }
-        }
+        restore.useful_windows = remaining / expected_kept();
+        migration_.price_wake(restore, owners, memory_rates_.front(), src.complement_ready());
     }
     const auto moves = migration_.select(wake ? restore : prices_, owners, host_res);
     const auto& lay = basalt::kernels::cpu::expert_layout();
@@ -390,8 +397,9 @@ bool QfnEngine::xq_round(int64_t remaining, double kept) {
         size_t peers = 0;
         for (const auto& p : peer_moves) peers += p.size();
         if (basalt::core::exp_flag("resource_trace", 0))
-            basalt::log::info("basalt demand", "wake remaining=%lld cover_ms=%.3f proposed=%zu primary=%zu peer=%zu",
-                              (long long) remaining, restore.cover_ms, moves.size(), xq.size(), peers);
+            basalt::log::info("basalt demand", "wake remaining=%lld cover_ms=%.3f proposed=%zu primary=%zu peer=%zu "
+                              "previous_host_ms=%.6f host_ms=%.6f", (long long) remaining, restore.cover_ms,
+                              moves.size(), xq.size(), peers, prices_.host_per_hit_ms, restore.host_per_hit_ms);
     }
     return true;
 }

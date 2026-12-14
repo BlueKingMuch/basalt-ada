@@ -112,6 +112,17 @@ void SessionDemand::finish_prompt(Profile& slot, Prompt& part) {
     part = {};
 }
 
+namespace {
+float power(float base, int n) {
+    float result = 1;
+    for (; n > 0; n >>= 1) {
+        if (n & 1) result *= base;
+        base *= base;
+    }
+    return result;
+}
+}  // namespace
+
 void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out) const {
     // Propagate variances through the product. This form also covers p=1
     // and never divides by a vanishing survival probability.
@@ -129,11 +140,7 @@ void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out) const
         for (size_t i = 0; i < size(); ++i) {
             const float p = observed ? slot->p[i] : (float) (population_[i] / rows_);
             const float miss = std::max(0.0f, 1 - p);
-            float slope = 1, base = miss;
-            for (int n = rows - 1; n; n >>= 1) {
-                if (n & 1) slope *= base;
-                base *= base;
-            }
+            const float slope = power(miss, rows - 1);
             const float survive = miss * slope;
             const float d = (1 - out.hit[i]) * rows * slope;
             out.variance[i] = survive * survive * out.variance[i] + d * d * p * miss * inv;
@@ -209,6 +216,53 @@ void Migration::reset(const std::vector<size_t>& layer_bytes, size_t experts) {
         if (it == sizes_.end()) sizes_.push_back(bytes);
     }
     evicted_.resize(classes_.size());
+}
+
+void Migration::finish_parked(double total, double peak, int rows, const std::vector<float>& recent) {
+    if (total <= 0) {
+        parked = recent;
+        return;
+    }
+    // A longer queue splits one returning session's weight among more
+    // prefixes. Recency and a returning prefix can refer to the same hit.
+    const float scale = (float) (peak / total);
+    for (size_t i = 0; i < parked.size(); ++i) {
+        const float miss = std::max(0.0f, 1 - parked[i] * scale);
+        parked[i] = std::max(1 - power(miss, rows), i < recent.size() ? recent[i] : 0.0f);
+    }
+}
+
+void Migration::price_wake(Window& w, const std::vector<int>& location, double memory_bytes_ms, bool exchange) const {
+    if (w.lanes.empty() || location.size() != classes_.size() || forecast.hit.size() != location.size()) return;
+    // The preceding window can be fully covered even when the restored
+    // working set needs more host traffic than fits under its own work.
+    auto& main = w.lanes.front();
+    if (main.bytes_ms > 0) {
+        double core_bytes = 0, host_bytes = 0, misses = 0;
+        for (size_t i = 0; i < location.size(); ++i) {
+            const double p = forecast.hit[i], bytes = p * sizes_[classes_[i]];
+            core_bytes += bytes;
+            if (location[i] == host) {
+                host_bytes += bytes;
+                misses += p;
+            }
+        }
+        const double cover = std::max(w.cover_ms, memory_bytes_ms > 0 ? core_bytes / memory_bytes_ms : 0);
+        const double uncovered = std::max(0.0, host_bytes / main.bytes_ms - cover);
+        if (misses > 0) w.host_per_hit_ms = std::max(w.host_per_hit_ms, uncovered / misses);
+    }
+    // Keep the budget at one observed window. Pinned one-way copies
+    // overlap the read. Only a return trip serializes both directions.
+    for (size_t i = 0; i < w.lanes.size(); ++i) {
+        auto& lane = w.lanes[i];
+        lane.cycle_ms = 0;
+        if (lane.bytes_ms <= 0 || !(i ? lane.exclusive : exchange)) continue;
+        lane.interference_ms_per_byte += 2 / lane.bytes_ms;
+        if (!i) {
+            lane.bytes_ms /= 2;
+            lane.occupied_bytes /= 2;
+        }
+    }
 }
 
 namespace {

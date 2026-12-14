@@ -46,7 +46,6 @@ struct Context {
     int64_t& K;
     std::vector<std::pair<int32_t, int32_t>>& profile;
     double& peer_hot_share;
-    std::vector<std::pair<int32_t, int32_t>>& profile_loaded;
     const bool& pf_borrow;
     basalt::core::WeightTable& wt;
     uint64_t prefill_dense_weight_bytes;

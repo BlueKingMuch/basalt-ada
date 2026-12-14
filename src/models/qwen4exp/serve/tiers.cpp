@@ -439,14 +439,6 @@ int QfnEngine::init_tiers() {
     peer_landing = false;
     xlanding = std::vector<uint8_t>(xpeers.size(), 0);
 
-    // The loaded order is retained for KV loans and profile reloads.
-    prof_rank = std::vector<int32_t>((size_t) (g.n_layers * g.n_expert), (int32_t) profile.size());
-    for (size_t i = 0; i < profile.size(); ++i) {
-        const int64_t pl = profile[i].first, pe = profile[i].second;
-        if (pl >= 0 && pl < g.n_layers && pe >= 0 && pe < g.n_expert && prof_rank[(size_t) (pl * g.n_expert + pe)] == (int32_t) profile.size())
-            prof_rank[(size_t) (pl * g.n_expert + pe)] = (int32_t) i;
-    }
-
     // Evict to RAM, refill the slot, then publish the new mapping at a window boundary.
     // A non-captured or cacheless engine has no mutable graph mapping.
     adapt_fast = !multi_gpu && !host_res.empty() && !all_experts_resident;

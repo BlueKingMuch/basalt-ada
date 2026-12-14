@@ -158,17 +158,11 @@ int model(Context& context) {
         o.prefill_auto = false;
         o.prefill_chunk = 2048;
     }
-    // the whole ranking as loaded, the prior of --expert-profile-save's order (a layer split keeps only CUDA0's pairs
-    // in `profile` below).  Empty without --expert-profile-save.
-    std::vector<std::pair<int32_t, int32_t>> profile_loaded;
-    if (!o.expert_profile_save.empty()) profile_loaded = profile;
-
     context.g = &g;
     context.K = &K;
     context.skip = &skip;
     context.profile = &profile;
     context.peer_hot_share = &peer_hot_share;
-    context.profile_loaded = &profile_loaded;
     return layer_plan(context);
 }
 

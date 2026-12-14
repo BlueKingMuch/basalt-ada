@@ -315,7 +315,6 @@ private:
     bool peer_landing{};
     std::vector<uint8_t> xlanding{};
     cudaEvent_t refill_start{};
-    std::vector<int32_t> prof_rank{};
     bool adapt_fast{};
     float fast_decay{};
     struct XSwap { int32_t layer, in, out, lout, slot; uint64_t off; bool xchg, p2p; int source; };
@@ -331,7 +330,6 @@ private:
     int S_mtp{};
     std::vector<int32_t> res_at_start{};
     std::vector<int32_t> peer_at_start{};
-    std::vector<int32_t> prof_rank_start{};
     int64_t rounds{};
     std::optional<basalt::spec::SuffixDrafter> sfx;
     std::optional<basalt::spec::DraftPolicy> policy;

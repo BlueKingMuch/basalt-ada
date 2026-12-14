@@ -179,18 +179,16 @@ bool QfnEngine::cache_regrow(std::string& e) {
     return true;
 }
 
-// The experts the KV just took CUDA0's slots from take the peer's slots of less-routed experts (by the routing counts,
-// then the profile's rank), so the next most-routed experts stay on a GPU while the KV holds CUDA0's tail.  Between
-// windows: the copies come from the RAM copy and land before it returns.
+// A KV eviction can displace a peer expert only for greater live demand.
 bool QfnEngine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     if (off.empty() || !peer.valid() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
     const auto t0 = Clock::now();
-    auto used = [&](int32_t i) { return drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i]; };
-    auto rank = [&](int32_t i) { return prof_rank.empty() ? 0 : prof_rank[(size_t) i]; };
-    auto better = [&](int32_t a, int32_t b) {
-        const float ua = used(a), ub = used(b);
-        return ua != ub ? ua > ub : rank(a) < rank(b);
+    auto used = [&](int32_t i) {
+        const auto& hit = migration_.forecast.hit;
+        if (!hit.empty()) return hit[i];
+        return drive.d.usage.empty() ? 0.0f : drive.d.usage[i];
     };
+    auto better = [&](int32_t a, int32_t b) { return used(a) > used(b); };
     peer.apply_pending(true);
     const std::vector<int32_t>& pres = peer.residency();
     // one pool when every layer's blobs are one size (a slot takes any layer's expert), else one per layer

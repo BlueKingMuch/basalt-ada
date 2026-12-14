@@ -21,7 +21,6 @@ int dispatch(Context& context) {
     auto& K = *context.K;
     auto& profile = *context.profile;
     auto& peer_hot_share = *context.peer_hot_share;
-    auto& profile_loaded = *context.profile_loaded;
     auto& pf_borrow = *context.pf_borrow;
     auto& wt = *context.wt;
     const uint64_t prefill_dense_weight_bytes = context.prefill_dense_weight_bytes;
@@ -164,7 +163,6 @@ int dispatch(Context& context) {
             .K = K,
             .profile = profile,
             .peer_hot_share = peer_hot_share,
-            .profile_loaded = profile_loaded,
             .pf_borrow = pf_borrow,
             .wt = wt,
             .prefill_dense_weight_bytes = prefill_dense_weight_bytes,   // (not context.: that is the object being initialized)

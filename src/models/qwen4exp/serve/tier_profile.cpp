@@ -17,8 +17,7 @@ void QfnEngine::save_profile(const char* why) {
         resident[(size_t) x.layer * g.n_expert + x.in] = 1;
     }
     std::string e;
-    const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
-                                                           profile_loaded);
+    const auto ranked = basalt::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat, {});
     if (basalt::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
         basalt::log::info("basalt serve", "expert profile saved to %s (%s)", o.expert_profile_save.c_str(),
                      why);
@@ -65,7 +64,6 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
         if (!p.lent.empty()) { e = "PROBE adapt: a prompt's loan is still out"; return false; }
     // the target: (slot, residency index) per tier
     std::vector<std::pair<int32_t, int32_t>> want_main, want_peer;
-    std::vector<int32_t> rank_new = prof_rank_start;
     if (pfile.empty()) {
         for (size_t i = 0; i < res_at_start.size(); ++i)
             if (res_at_start[i] >= 0) want_main.emplace_back(res_at_start[i], (int32_t) i);
@@ -110,11 +108,6 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             if (i >= taken.size() || taken[i]) continue;
             taken[i] = 1;
             want_peer.emplace_back(peer_slots[k++], (int32_t) i);
-        }
-        rank_new.assign(rank_new.size(), (int32_t) q.size());
-        for (size_t r = 0; r < q.size(); ++r) {
-            const size_t i = (size_t) q[r].first * g.n_expert + q[r].second;
-            if (i < rank_new.size() && rank_new[i] == (int32_t) q.size()) rank_new[i] = (int32_t) r;
         }
     }
     if (!ver.wait_commit(e)) return false;
@@ -272,7 +265,6 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     std::fill(heat.begin(), heat.end(), 0.0);
     rounds = 0;
     ba_win = 0;
-    prof_rank = rank_new;
     // (the shared engine's conversations stay as they are: their cells and running state do not depend on where the experts
     // sit; only the policy and routing counts above start again, and the cells every session backed past READY stay backed)
     o.adapt_every = every;

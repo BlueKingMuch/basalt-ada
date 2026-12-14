@@ -43,7 +43,6 @@ struct Context {
     std::set<std::string>* skip = nullptr;
     std::vector<std::pair<int32_t, int32_t>>* profile = nullptr;
     double* peer_hot_share = nullptr;
-    std::vector<std::pair<int32_t, int32_t>>* profile_loaded = nullptr;
     const bool* pf_borrow = nullptr;
     const int64_t* kWindowMib = nullptr;
     std::function<int64_t(int, bool, int64_t)> stage_room;

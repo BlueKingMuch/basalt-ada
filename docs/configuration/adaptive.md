@@ -4,13 +4,17 @@ On Flash-Next, a server with partially resident experts can move work between th
 
 ## How a round works
 
-One decision covers all layers with compatible slot sizes. Each expert gets one vote per decode window in which it was used. Alternating windows rank candidates and test the predicted savings independently. The planner estimates the probability of a hit per window on each set separately. The prompt's per-token probabilities only break ties. A single burst cannot establish recurring use.
+At startup the expert profile seeds both the initial placement and the population estimate. Each serving session then learns its own routing probabilities from batched prompt reads, short verify reads and decode windows. Each layer's probabilities sum to the router's top-k. A long prompt gives more weight to the last rows. Unexpected routes reduce the influence of earlier observations.
 
-The primary follows recent demand. Peers remember use over the time it would take to refill the mapped primary cache. When a primary eviction has landed in RAM, the next round considers it first for a peer slot. It must still show recurring use and save more exposed time than the exchange costs. Unused capacity remains available for other host experts.
+For each planned window the engine estimates the chance that at least one of its rows will need an expert. It combines each session's probability with the number of rows that session contributes. The exchange must pay for its transfer and the uncertainty of the forecast. Only slots of compatible sizes can be exchanged.
+
+## Conversation reuse
+
+Checkpoints carry the session estimate with their running state. A branch starts from the estimate at its shared prefix. While restoring a conversation the engine can start profitable transfers from pinned RAM using available link capacity. Parked RAM conversations can break ties between equally useful victims. Their influence falls to half after the time it would take to refill the mapped cache.
 
 The server prices a move by the exposed work it could save over the remaining windows. At a join, only the gap between the last two producers counts. With no exposed work there is no incentive to swap. GPU work provides time to copy in the background. Transfers on the same PCIe path share a budget. A primary exchange copies the old expert to RAM when necessary, refills the slot, then publishes its new mapping at a window boundary.
 
-CPU and GPU kernels can round differently. For greedy replay use --reproducible, the same initial placement and the same request history. This uses fixed topology and routing costs and waits for each transfer phase at a fixed window. Concurrent requests must be admitted in the same windows.
+CPU and GPU kernels can round differently. For greedy replay use `--reproducible`, the same initial placement and the same request history. This uses fixed topology and routing costs and waits for each transfer phase at a fixed window. The age of parked sessions advances with routed rows. Concurrent requests must be admitted in the same windows.
 
 ## Settings
 
@@ -19,8 +23,8 @@ CPU and GPU kernels can round differently. For greedy replay use --reproducible,
 | `adapt-every` | 1 on a server, 4 with `gpu-mode split` | Fewer, later rounds cost less link, but a topic change or a fresh engine waits N windows. |
 | `adapt-swaps` | automatic in serving | An explicit value limits primary exchanges per round. Zero disables adaptation. |
 | `peer-adapt-swaps` | automatic | Each peer uses its own transfer rate and measured free time. Zero freezes peer placement. |
-| `adapt-decay` | automatic in serving | Per-window retention derives from routing recurrence and the remaining request length. A smaller value forgets sooner. |
-| `expert-profile-save` | off | Saves the placement; a continuing workload starts on it, a different one starts wrong. |
+| `adapt-decay` | automatic in serving | Controls retention of aggregate routing counts and the migration payback horizon. A smaller value shortens the horizon. |
+| `expert-profile-save` | off | Saves a learned ranking for the next start. A different workload may prefer the original ranking. |
 
 `hit=` in the `done` line counts only the main card's VRAM lookups, so a higher `hit` is not always faster. Compare `tg`.
 

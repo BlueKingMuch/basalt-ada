@@ -5,12 +5,14 @@
 // live end is a reply past it, the directory kept to its budget, and only a chat's root and last three turn-end states
 // written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/system.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -1713,6 +1715,366 @@ void test_arena_direct_zerocopy(const std::string& base_dir) {
     remove_dir(dir);
 }
 
+// Twenty-four sessions through three tiers that together hold fewer.
+//   Tier 1, the card: four slots whose K/V extents take the expert cache's tail by the rule its segments are kept
+//     and mapped by (core/expert_cache.hpp), through the head's fine segments, down to the cache's floor. At the
+//     floor the slot idle longest leaves the card.
+//   Tier 2, RAM: a ConversationCache of three conversations and a few MiB that evicts by value and spills.
+//   Tier 3, SSD: a ConversationStore over a preallocated arena of a few conversations, write-once extents
+//     (strict), which drops its least recently used records when it is full.
+// Every session grows over four turns to the full context, an extent at a time, while the others rotate through the
+// slots: a first turn of all 24, then the later turns in groups that take turns among five sessions (back before the
+// RAM gives them up) or among twelve (back from the arena); the first sessions return after the arena dropped them.
+// No growth step and no park is refused. A session comes back bit for bit from the RAM while that holds it and
+// from the arena after the RAM gave it up; one the arena dropped is unknown to every tier, is read again from its
+// first token and goes down through the tiers like any other.
+void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& base_dir) {
+    const std::string dir = base_dir + "-3tier";
+    remove_dir(dir);
+    const auto started = std::chrono::steady_clock::now();
+    constexpr int kSessions = 24, kVramSlots = 4, kTurns = 4;
+    constexpr uint32_t kE = 256;                                       // cells of one K/V extent, on the card and the SSD
+    constexpr size_t kLens[kTurns] = {320, 576, 832, 1024};            // each turn's end; the last is the context
+    constexpr size_t kCtx = 1024, kRootLen = 64;
+    constexpr uint64_t kId = 24680, kUnitBytes = 512ull << 10, kArenaBytes = 32ull << 20;
+
+    // ---- the sessions: each one's K/V over the whole context and its running state at every turn's end, so a turn's
+    // image is the same bytes however often it is built, and a prefix of the next turn's
+    struct Session {
+        std::vector<int32_t> ids;
+        std::vector<ConversationKv> kv;
+        ConversationCheckpoint root, turn[kTurns];
+    };
+    const auto running = [](const std::vector<int32_t>& ids, size_t len, Src source) {
+        ConversationCheckpoint c;
+        c.source = source;
+        c.ids.assign(ids.begin(), ids.begin() + (std::ptrdiff_t) len);
+        fill(c.state_a, (24u << 10) + 123);
+        fill(c.state_b, 1024);
+        fill(c.state_c, 12 * 3 * 64);
+        fill(c.state_d, 12 * 64);
+        fill(c.state_e, 12 * 4);
+        return c;
+    };
+    std::vector<Session> sess((size_t) kSessions);
+    for (int s = 0; s < kSessions; ++s) {
+        Session& x = sess[(size_t) s];
+        x.ids.resize(kCtx);
+        for (size_t i = 0; i < kCtx; ++i) x.ids[i] = (int32_t) (1000 + s * 100000 + (int) i * 7);
+        x.kv.push_back(kv_layer((int64_t) kCtx, true));
+        x.kv.push_back(kv_layer((int64_t) kCtx, true));
+        x.kv.push_back(kv_layer((int64_t) kCtx, false));
+        x.root = running(x.ids, kRootLen, ConversationCheckpoint::kRoot);
+        for (int t = 0; t < kTurns; ++t) x.turn[t] = running(x.ids, kLens[t], ConversationCheckpoint::kTurnEnd);
+    }
+    const auto turn_of = [&](int64_t len) {
+        for (int t = 0; t < kTurns; ++t)
+            if ((int64_t) kLens[t] == len) return t;
+        return -1;
+    };
+    // session `s` as it parks after turn `t`: the root, every turn's end so far, the K/V up to this one
+    const auto image_of = [&](int s, int t) {
+        const Session& x = sess[(size_t) s];
+        const int64_t len = (int64_t) kLens[t];
+        SavedConversation img;
+        for (size_t i = 0; i < img.geometry.size(); ++i) img.geometry[i] = (int64_t) i + 1;
+        img.layer_lo = 0;
+        img.layer_hi = 48;
+        img.cvec = true;
+        img.live = x.turn[t];
+        img.checkpoints.push_back(x.root);
+        for (int u = 0; u <= t; ++u) img.checkpoints.push_back(x.turn[u]);
+        for (const ConversationKv& mk : x.kv) {
+            ConversationKv k;
+            k.format = mk.format;
+            k.heads = mk.heads;
+            k.head_dim = mk.head_dim;
+            k.page_size = mk.page_size;
+            k.idx_dim = mk.idx_dim;
+            k.cells = (len + kPage - 1) / kPage * kPage;
+            k.pooled_rows = mk.pooled_rows > 0 ? len / 4 + 1 : 0;
+            const ConversationBuffer* from[5] = {&mk.k, &mk.v, &mk.k_scale, &mk.v_scale, &mk.pooled};
+            ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+            for (int b = 0; b < 5; ++b) {
+                const uint64_t n = b < 4 ? (from[b]->size() / (uint64_t) mk.cells) * (uint64_t) k.cells
+                                         : (mk.pooled_rows > 0 ? (from[b]->size() / (uint64_t) mk.pooled_rows) * (uint64_t) k.pooled_rows : 0);
+                to[b]->resize_for_overwrite(n);
+                to[b]->visit(0, n, [&](uint8_t* p, size_t c, size_t at) { return from[b]->read(p, at, c); });
+            }
+            img.kv.push_back(std::move(k));
+        }
+        return img;
+    };
+    // the prompt that continues session `s` past `len` tokens
+    const auto prompt_of = [&](int s, size_t len) {
+        std::vector<int32_t> p(sess[(size_t) s].ids.begin(), sess[(size_t) s].ids.begin() + (std::ptrdiff_t) len);
+        p.push_back(-77);
+        return p;
+    };
+    // what a tier gave back against the image that was parked: tokens, running state, every K/V byte
+    const auto same_image = [&](const SavedConversation& got, const SavedConversation& ref) {
+        if (got.live.ids != ref.live.ids || !same_state(got.live, ref.live) || got.geometry != ref.geometry ||
+            got.layer_lo != ref.layer_lo || got.layer_hi != ref.layer_hi || got.cvec != ref.cvec ||
+            got.kv.size() != ref.kv.size() || got.checkpoints.empty() ||
+            got.checkpoints.front().ids != ref.checkpoints.front().ids ||
+            !same_state(got.checkpoints.front(), ref.checkpoints.front()))
+            return false;
+        for (size_t i = 0; i < got.kv.size(); ++i) {
+            const ConversationKv& a = got.kv[i];
+            const ConversationKv& b = ref.kv[i];
+            if (a.cells != b.cells || a.pooled_rows != b.pooled_rows || !(a.k == b.k) || !(a.v == b.v) ||
+                !(a.k_scale == b.k_scale) || !(a.v_scale == b.v_scale) || !(a.pooled == b.pooled))
+                return false;
+        }
+        return true;
+    };
+
+    // ---- tier 3 and tier 2
+    ConversationStore st;
+    st.set_row_cells(4);
+    std::string err;
+    CHECK(open_store(st, true, dir, kId, 0, kArenaBytes, kUnitBytes, err, kE, /*strict=*/true));
+    const size_t full_bytes = image_of(0, kTurns - 1).bytes();
+    constexpr size_t kRamSlots = 3, kRamKeep = 1;
+    ConversationCache ram(full_bytes * 5 / 2, kRamSlots, /*value_eviction=*/true);
+    ram.set_spill(true);
+    CHECK(ram.enabled());
+    int parks = 0, spills = 0, from_ram = 0, from_ssd = 0, restarts = 0, growth_steps = 0, refused = 0;
+    uint64_t peak_ssd = 0;
+    size_t peak_ram = 0;
+    // what the RAM gave up goes to the SSD, and is there once written, whatever the arena had to drop for it
+    const auto drain = [&] {
+        for (SavedConversation& out : ram.take_spilled()) {
+            std::vector<int32_t> p = out.live.ids;
+            const int64_t len = (int64_t) p.size();
+            p.push_back(-77);
+            ++spills;
+            if (!st.put(std::move(out), 1ull << 30)) ++refused;
+            st.flush();
+            if (st.best(p.data(), p.size(), {}, true).tokens != len) ++refused;
+            peak_ssd = std::max<uint64_t>(peak_ssd, st.arena_stats().conversation_count);
+        }
+    };
+
+    // ---- tier 1: the expert cache's segments (a head that ends in fine segments, a tail of one granule each) and
+    // the bytes the slots' extents hold. An extent takes free room, else the cache's last segments by the shrink
+    // rule; the cache keeps kFloorSlots slots.
+    constexpr int64_t kGran = 64 << 10, kBlob = 96 << 10, kFloorSlots = 8;
+    constexpr int64_t kCacheBytes = 80 * kGran, kTailBytes = 24 * kGran, kHeadCap = 16 * kGran;
+    const std::vector<int64_t> seg_size = cache_segment_sizes((uint64_t) kCacheBytes, (uint64_t) (kCacheBytes - kTailBytes),
+                                                              (uint64_t) kGran, (uint64_t) kGran, (uint64_t) kHeadCap);
+    std::vector<int64_t> seg_off;
+    for (int64_t at = 0; const int64_t n : seg_size) {
+        seg_off.push_back(at);
+        at += n;
+    }
+    const auto seg_end = [&](int64_t n) { return n > 0 ? seg_off[(size_t) n - 1] + seg_size[(size_t) n - 1] : int64_t{0}; };
+    int64_t mapped = (int64_t) seg_size.size(), room = 0;
+    CHECK(seg_end(mapped) == kCacheBytes && seg_size.back() == kGran);
+    int64_t ext_bytes = 0;   // one extent of every layer's K/V
+    for (const ConversationKv& k : sess[0].kv)
+        ext_bytes += (int64_t) ((k.k.size() + k.v.size() + k.k_scale.size() + k.v_scale.size()) / (uint64_t) k.cells) * kE;
+    CHECK(ext_bytes % kGran != 0 && 4 * ext_bytes * kVramSlots > kCacheBytes - kFloorSlots * kBlob);   // four full slots do not fit
+    struct Slot {
+        int session = -1;
+        int64_t extents = 0;
+        uint64_t used = 0;
+    };
+    Slot slots[kVramSlots];
+    uint64_t clock = 0;
+    std::vector<int> done((size_t) kSessions, -1);          // the last turn each session finished
+    std::vector<int64_t> parked((size_t) kSessions, 0);     // the tokens it last parked with; 0 while on the card
+    int cache_shrinks = 0, head_shrinks = 0, floor_parks = 0;
+    const auto invariant = [&] {
+        int64_t held = 0;
+        for (const Slot& sl : slots) held += sl.extents * ext_bytes;
+        CHECK(room >= 0 && seg_end(mapped) + held + room == kCacheBytes && seg_end(mapped) / kBlob >= kFloorSlots);
+    };
+    // the slot's session leaves the card: to RAM, and from there whatever the RAM gives up to the SSD
+    const auto park = [&](int si) {
+        const int s = slots[si].session;
+        const size_t len = kLens[done[(size_t) s]];
+        ++parks;
+        ram.put_slot(image_of(s, done[(size_t) s]), kRamKeep);
+        if (ram.best(prompt_of(s, len), {}, true).tokens != (int64_t) len) ++refused;
+        peak_ram = std::max(peak_ram, ram.size());
+        drain();
+        CHECK(ram.size() <= kRamSlots);
+        parked[(size_t) s] = (int64_t) len;
+        room += slots[si].extents * ext_bytes;
+        slots[si] = Slot{};
+    };
+    const auto idle_longest = [&](int but) {
+        int pick = -1;
+        for (int i = 0; i < kVramSlots; ++i)
+            if (i != but && slots[i].session >= 0 && (pick < 0 || slots[i].used < slots[pick].used)) pick = i;
+        return pick;
+    };
+    // one more extent for slot `si`; false only when the card cannot hold it with every other slot gone
+    const auto take_extent = [&](int si) {
+        for (;;) {
+            if (ext_bytes <= room) {
+                room -= ext_bytes;
+                ++slots[si].extents;
+                return true;
+            }
+            const int64_t keep = (seg_end(mapped) - (ext_bytes - room)) / kGran * kGran;
+            const int64_t n = cache_segments_within(seg_off, seg_size, keep);
+            if (seg_end(n) / kBlob >= kFloorSlots) {
+                CHECK(n < mapped && seg_end(n) <= keep);   // the shrink frees at least what the extent is short of
+                if (seg_end(n) < kCacheBytes - kTailBytes) ++head_shrinks;
+                room += seg_end(mapped) - seg_end(n);
+                mapped = n;
+                ++cache_shrinks;
+                continue;
+            }
+            const int victim = idle_longest(si);
+            if (victim < 0) return false;
+            ++floor_parks;
+            park(victim);
+        }
+    };
+    // session `s` runs turn `t`: back on the card from wherever it is, then extent by extent to the turn's end
+    const auto activate = [&](int s, int t) {
+        int si = -1;
+        for (int i = 0; i < kVramSlots; ++i)
+            if (slots[i].session == s) si = i;
+        if (si < 0) {
+            for (int i = 0; i < kVramSlots && si < 0; ++i)
+                if (slots[i].session < 0) si = i;
+            if (si < 0) {
+                si = idle_longest(-1);
+                park(si);
+            }
+            slots[si].session = s;
+            int64_t have = 0;
+            if (parked[(size_t) s] > 0) {
+                const std::vector<int32_t> p = prompt_of(s, kLens[t]);
+                const ConversationCache::Match mr = ram.best(p, {}, true);
+                const ConversationStore::Match ms = st.best(p.data(), p.size(), {}, true);
+                if (mr.tokens > 0 && mr.tokens >= ms.tokens) {
+                    ram.note_hit(mr.index);
+                    const SavedConversation got = ram.take(mr.index);
+                    have = mr.tokens;
+                    CHECK(turn_of(have) >= 0 && same_image(got, image_of(s, turn_of(have))));
+                    ++from_ram;
+                } else if (ms.tokens > 0) {
+                    SavedConversation got;
+                    have = ms.tokens;
+                    CHECK(st.load(ms, got, err));
+                    CHECK(turn_of(have) >= 0 && same_image(got, image_of(s, turn_of(have))));
+                    ++from_ssd;
+                }
+                // not where it parked: only the arena's eviction loses a conversation, and then no tier knows it
+                if (have != parked[(size_t) s]) {
+                    CHECK(have == 0 && st.arena_stats().evicted_records > 0);
+                    ++restarts;
+                }
+            }
+            for (int64_t e = 0; e < (have + kE - 1) / kE; ++e) {
+                ++growth_steps;
+                if (!take_extent(si)) ++refused;
+            }
+        }
+        slots[si].used = ++clock;
+        parked[(size_t) s] = 0;
+        while (slots[si].extents < (int64_t) ((kLens[t] + kE - 1) / kE)) {
+            ++growth_steps;
+            if (!take_extent(si)) {
+                ++refused;
+                break;
+            }
+        }
+        done[(size_t) s] = t;
+        // the cache maps its segments again where the slots left room, by the rule the shrink kept them by
+        const int64_t n = cache_segments_within(seg_off, seg_size, seg_end(mapped) + room);
+        if (n > mapped) {
+            room -= seg_end(n) - seg_end(mapped);
+            mapped = n;
+        }
+        invariant();
+    };
+
+    for (int s = 0; s < kSessions; ++s) activate(s, 0);
+    // the later turns, each group taking turns among its own sessions: [first, last]
+    constexpr int kGroups[3][2] = {{19, 23}, {7, 18}, {0, 6}};
+    for (const auto& grp : kGroups)
+        for (int t = 1; t < kTurns; ++t)
+            for (int s = grp[0]; s <= grp[1]; ++s) activate(s, t);
+    for (int s = 0; s < kSessions; ++s) CHECK(done[(size_t) s] == kTurns - 1);   // every session reached the context
+    for (int i = 0; i < kVramSlots; ++i)
+        if (slots[i].session >= 0) park(i);
+    invariant();
+
+    // ---- nothing was refused, and every tier overflowed into the next
+    CHECK(refused == 0);
+    CHECK(growth_steps >= kSessions * (int) (kCtx / kE) && parks >= kSessions * kTurns);
+    CHECK(cache_shrinks > 0 && head_shrinks > 0 && floor_parks > 0);         // tier 1 went through the head to its floor
+    CHECK(ram.evictions() > 0 && spills > 0 && peak_ram == kRamSlots);        // tier 2 filled and gave to tier 3
+    KvSsdArenaStats ast = st.arena_stats();
+    CHECK(ast.evicted_records > 0 && ast.corrupt_drops == 0 && ast.lineage_mismatch == 0);
+    CHECK(peak_ssd > 0 && (uint64_t) kSessions > kVramSlots + kRamSlots + peak_ssd);   // more sessions than the tiers ever held
+    CHECK(from_ram > 0 && from_ssd > 0 && restarts > 0);
+
+    // ---- where each session is now, and the three ways back
+    int in_ram = -1, on_ssd = -1, gone = -1;
+    uint64_t full_on_ssd = 0;
+    for (int s = 0; s < kSessions; ++s) {
+        const std::vector<int32_t> p = prompt_of(s, kCtx);
+        const int64_t r = ram.best(p, {}, true).tokens, d = st.best(p.data(), p.size(), {}, true).tokens;
+        // the RAM holds a session whole or not at all; the arena holds what the RAM gave it, or (under a newer copy
+        // in RAM) the turn it was last read from
+        CHECK((r == 0 || r == (int64_t) kCtx) && (d == 0 || turn_of(d) >= 0) && (r > 0 || d == 0 || d == (int64_t) kCtx));
+        if (r > 0 && in_ram < 0) in_ram = s;
+        if (r == 0 && d > 0 && on_ssd < 0) on_ssd = s;
+        if (r == 0 && d == 0 && gone < 0) gone = s;
+    }
+    CHECK(in_ram >= 0 && on_ssd >= 0 && gone >= 0);
+    if (in_ram >= 0) {   // still in RAM: taken from there
+        const ConversationCache::Match m = ram.best(prompt_of(in_ram, kCtx), {}, true);
+        CHECK(m.live && m.tokens == (int64_t) kCtx);
+        CHECK(same_image(ram.take(m.index), image_of(in_ram, kTurns - 1)));
+    }
+    if (on_ssd >= 0) {   // out of RAM, in the arena: read from the SSD
+        const std::vector<int32_t> p = prompt_of(on_ssd, kCtx);
+        const ConversationStore::Match m = st.best(p.data(), p.size(), {}, true);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) kCtx && st.load(m, got, err));
+        CHECK(same_image(got, image_of(on_ssd, kTurns - 1)));
+    }
+    if (gone >= 0) {     // dropped by the arena: no tier holds a token of it, and nothing is left locked or broken
+        const std::vector<int32_t> p = prompt_of(gone, kCtx);
+        CHECK(st.best(p.data(), p.size(), {}, true).tokens == 0 && ram.best(p, {}, true).tokens == 0);
+        // it is read again from its first token, grows to the context, and goes down through the tiers as before
+        const int before = restarts;
+        activate(gone, kTurns - 1);
+        CHECK(restarts == before + 1 && refused == 0);
+        for (int i = 0; i < kVramSlots; ++i)
+            if (slots[i].session == gone) {
+                CHECK(slots[i].extents == (int64_t) (kCtx / kE));
+                park(i);
+            }
+        CHECK(ram.best(p, {}, true).tokens == (int64_t) kCtx);
+        ram.clear();   // the RAM gives everything up
+        drain();
+        CHECK(ram.size() == 0 && refused == 0);
+        full_on_ssd = st.arena_stats().conversation_count;   // every conversation the arena holds is a whole context now
+        CHECK(full_on_ssd >= 5 && full_on_ssd <= 8);
+        const ConversationStore::Match m = st.best(p.data(), p.size(), {}, true);
+        SavedConversation got;
+        CHECK(m.tokens == (int64_t) kCtx && st.load(m, got, err));
+        CHECK(same_image(got, image_of(gone, kTurns - 1)));
+    }
+    ast = st.arena_stats();
+    CHECK(ast.corrupt_drops == 0 && ast.lineage_mismatch == 0);
+    std::printf("3 tiers: %d sessions, %d growth steps and %d parks, none refused; %d back from RAM, %d from the SSD, %d read "
+                "again; the arena held at most %llu conversations (%llu of the full context) and dropped %llu records "
+                "(%.0f ms)\n", kSessions, growth_steps, parks, from_ram, from_ssd, restarts, (unsigned long long) peak_ssd,
+                (unsigned long long) full_on_ssd, (unsigned long long) ast.evicted_records,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
+    remove_dir(dir);
+}
+
 int main() {
     const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
                             std::to_string((long long) basalt::platform::process_id());
@@ -1721,6 +2083,7 @@ int main() {
     test_arena_ten_turn_append_tbw(dir);
     test_arena_edge_cases(dir);
     test_arena_direct_zerocopy(dir);
+    test_unbounded_multisession_growth_and_3tier_eviction(dir);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

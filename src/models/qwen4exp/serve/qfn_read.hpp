@@ -52,7 +52,8 @@ private:
     std::function<void(int64_t)> progress_;
     double loan_layout_ms = 0.0;
     QfnEngine::Observation return_work_;
-    bool delta_ = false;
+    bool delta_ = false, final_text_ = false;
+    bool return_prompt(std::string& e);
     int64_t begin_ = 0, end_ = 0, span_end_ = 0, rounds_ = 0;
     bool keep_tail() const;
 };

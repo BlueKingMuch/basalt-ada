@@ -180,6 +180,7 @@ struct PrefillRequest {
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
+    bool final_text = false;           ///< final text span before the response header
     int64_t decode_rounds = 0;         ///< planned service before the next contiguous chunk
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read

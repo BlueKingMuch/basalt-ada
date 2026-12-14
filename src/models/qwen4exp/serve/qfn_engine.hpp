@@ -427,6 +427,9 @@ private:
     int64_t bt_dr_acc{};
     bool logit_hash{};
     std::vector<float> lh_buf{};
+    // A guided return consumes the same histogram as the decode seed.
+    std::vector<uint32_t> prompt_hist_;
+    int64_t prompt_hist_tokens_ = 0;
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};

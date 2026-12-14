@@ -833,6 +833,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         rd.ids = ids;
         rd.last = last;
         rd.delta_ = r.cached_prefix;
+        rd.final_text_ = r.final_text;
         rd.span_end_ = r.pos + r.text_remaining;
         rd.rounds_ = r.decode_rounds;
         bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);

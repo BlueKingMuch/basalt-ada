@@ -40,6 +40,11 @@ struct RoutedTrade {
 int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t* in_ram, const uint8_t* lent_out,
                            int32_t n, int64_t first, std::vector<RoutedTrade>& out);
 
+// Only RAM-backed slots and candidates have a nonzero byte class. Select
+// strictly hotter replacements, preserving the original ordering of slots.
+std::vector<LentEntry> guided_refill(const std::vector<LentEntry>& lent, const std::vector<int32_t>& original,
+                                     const std::vector<uint32_t>& counts, const std::vector<uint64_t>& bytes);
+
 /// Whether a prompt read beside decoding slots can lay its buffers in memory of its own instead of lending cache
 /// slots: `need` bytes must fit in the card's free memory with `reserve` bytes left free after it.  Then no expert
 /// leaves the cache for the read, and the decoding slots compute every expert where they did before it.

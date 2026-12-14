@@ -3,6 +3,7 @@
 // same helpers the engine calls: no trade reads a slot of a loan still out, and every table entry names a slot that
 // holds its expert.
 #include "loan_moves.hpp"
+#include "basalt/core/plan/pools.hpp"
 
 #include <cstdint>
 #include <cstdio>
@@ -140,6 +141,33 @@ Cache random_cache(int32_t layers, int32_t n, int32_t slots) {
 }  // namespace
 
 int main() {
+    {
+        using namespace basalt::core::plan;
+        const std::vector<int32_t> old{0, 1, 2, 3, 4, -1, -1, -1, -1, -1};
+        const std::vector<uint32_t> use{4, 7, 0, 0, 50, 7, 9, 3, 12, 100};
+        const std::vector<uint64_t> sizes{16, 16, 32, 0, 16, 16, 16, 16, 32, 0};
+        const std::vector<LentEntry> loan{{0, 0}, {1, 1}, {2, 2}, {3, 3}};
+        const auto selected = guided_refill(loan, old, use, sizes);
+        // Same-sized hottest missing expert, incumbent wins ties, peer
+        // and unavailable entries excluded, resident never copied twice.
+        CHECK((selected == std::vector<LentEntry>{{6, 0}, {1, 1}, {8, 2}, {3, 3}}));
+        CHECK(guided_refill(loan, old, {}, sizes) == loan);
+        Pools pools;
+        CHECK(pools.vram[0].add(128, 0, 0));
+        const auto before = pools;
+        Loans loans;
+        CHECK(loans.take(pools.vram.at(0), 64, 0));
+        struct Part { std::vector<LentEntry> lent; };
+        std::vector<Part> parts{{selected}};
+        auto host = old, device = old;
+        for (auto [i, slot] : loan) host[i] = -1;
+        CHECK(return_slots(parts, host, [&](Part& p) {
+            for (auto [i, slot] : p.lent) CHECK(sizes[i] == sizes[slot]);
+            return true;
+        }, [](Part&) { return true; }, [&] { device = host; return true; }));
+        CHECK(loans.settle() && pools == before && parts[0].lent.empty());
+        CHECK(host == device && host[0] == -1 && host[2] == -1 && host[6] == 0 && host[8] == 2);
+    }
     // the split: the entries the next loan takes again, and the rest, in their order
     {
         const std::vector<LentEntry> lent = {{3, 90}, {7, 40}, {1, 75}, {9, 60}};

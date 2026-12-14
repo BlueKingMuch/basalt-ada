@@ -141,6 +141,58 @@ bool QfnRead::refill(std::string& e) {
     return true;
 }
 
+bool QfnRead::return_prompt(std::string& e) {
+    if (!final_text_ || end_ != span_end_ || rt_.o.reproducible || !rt_.batch_adapt ||
+        rt_.pf_parts.size() != 1 || rt_.pf_parts.front().lent.empty() || !rt_.prompt_hist_.empty() ||
+        (rt_.sp.should_stop && rt_.sp.should_stop()) ||
+        !rt_.sp.route_hist_take(rt_.prompt_hist_, rt_.prompt_hist_tokens_)) return refill(e);
+    auto& p = rt_.pf_parts.front();
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    const auto n = rt_.g.n_expert;
+    std::vector<uint64_t> sizes(original_.size());
+    for (auto l = p.lb; l < p.le; ++l)
+        for (int64_t ex = 0; ex < n; ++ex) {
+            const size_t i = (size_t) (l * n + ex);
+            if (rt_.host_res[i] != basalt::core::kNotResident ||
+                (rt_.src.complement_ready() && !rt_.src.has_resident(l, ex)) ||
+                (rt_.peer.valid() && rt_.peer.has(l, ex))) continue;
+            bool remote = false;
+            for (const auto& peer : rt_.xpeers) remote |= peer->valid() && peer->has(l, ex);
+            if (!remote) sizes[i] = layout.blob_bytes(l);
+        }
+    auto next = guided_refill(p.lent, original_, rt_.prompt_hist_, sizes);
+    auto expected = original_;
+    uint64_t before = 0, after = 0;
+    size_t changes = 0;
+    for (size_t j = 0; j < next.size(); ++j) {
+        const auto old = p.lent[j].first, pick = next[j].first;
+        if (old == pick) continue;
+        before += sizes[old];
+        after += sizes[pick];
+        expected[old] = basalt::core::kNotResident;
+        expected[pick] = next[j].second;
+        ++changes;
+    }
+    if (before != after) { e = "prefill: incompatible refill sizes"; return false; }
+    // A failed publish may already have written the host table. Restore
+    // the masked entries and let the outer guard retry the original loan.
+    p.lent.swap(next);
+    bool committed = false;
+    basalt::core::plan::LoanGuard rollback([&] {
+        if (!committed) {
+            for (auto [i, slot] : p.lent) rt_.host_res[i] = basalt::core::kNotResident;
+            p.lent.swap(next);
+        }
+        return true;
+    });
+    if (!refill(e)) return false;
+    committed = true;
+    original_.swap(expected);
+    basalt::log::info("basalt resource", "prefill guided replacements=%zu bytes=%llu extra_bytes=%lld",
+                      changes, (unsigned long long) after, (long long) (after - before));
+    return true;
+}
+
 bool QfnRead::close_read(bool success, int64_t pos, int64_t rows, std::string& e) {
     if (!success) {
         // A cancelled run can leave writes on the compute and copy streams.
@@ -150,7 +202,7 @@ bool QfnRead::close_read(bool success, int64_t pos, int64_t rows, std::string& e
             p.first_now = -1;
         }
     }
-    const bool restored = refill(e);
+    const bool restored = success ? return_prompt(e) : refill(e);
     if ((!success || !restored || rt_.read_others_) && !rt_.release_kept_own()) {
         e = "prefill: private buffer release failed";
         return false;

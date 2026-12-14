@@ -1849,6 +1849,12 @@ Flow SessionRequest::read_to(int64_t to) {
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
     const bool has_images = next_block_ < blocks_.size() && blocks_[next_block_].at < to;
     if (at < to) rt_.pool_yield_read(rt_.active_slot(), to - at, !has_images);
+    // A synchronized read may still own scratch during a decode turn.
+    // In particular a failed window can bypass the normal prompt_end().
+    struct PendingRead {
+        basalt::model::ModelSession* owner = nullptr;
+        ~PendingRead() { if (owner) owner->end_prompt(); }
+    } pending;
     bool after_image = false;
     while (at < to) {
         const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
@@ -1889,6 +1895,7 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.text_remaining = text_end - at;
+            pr.final_text = text_end == n - 1 || text_end == turn_at;
             pr.cached_prefix = delta && end == text_end;
             if (gs.between && end < text_end) pr.decode_rounds = plan.rounds;
             pr.more = end < n - 1;
@@ -1923,12 +1930,14 @@ Flow SessionRequest::read_to(int64_t to) {
             const bool beside = gs.beside;
             pr.between = gs.between;
             pr.others = rt_.batch_running();
+            if (pr.decode_rounds > 0) pending.owner = &rt_.session();
             bool failed = false;
             {
                 const basalt::core::trace::Scope cs(basalt::core::trace::Site::prefill_chunk);
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
             }
             if (failed) return Flow::error;
+            if (r.ok() && !pr.decode_rounds) pending.owner = nullptr;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;
                 return park_prompt(give_way.chunk_rows);
@@ -1938,7 +1947,10 @@ Flow SessionRequest::read_to(int64_t to) {
                 at = end;
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
-                if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
+                if (r.ok() && grid > 0 && at < text_end && yield_admission()) {
+                    pending.owner = nullptr;  // already ended by park_prompt
+                    return Flow::quit;
+                }
                 if (r.ok() && at < text_end && !beside) {
                     if (!prompt_decode_windows(pr.decode_rounds, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
@@ -1949,6 +1961,7 @@ Flow SessionRequest::read_to(int64_t to) {
             }
         }
         if (r.status == basalt::model::Status::Refused) {   // no room for this prompt: the engine serves on
+            pending.owner = nullptr;
             rt_.session().end_prompt();
             // beside running slots the room comes back when one ends: the admission waits for it (BWAIT, as admit_room's)
             if (runtime_.admit_slot >= 0 && rt_.batch_running()) {

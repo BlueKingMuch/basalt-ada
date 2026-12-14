@@ -3,6 +3,7 @@
 #include "loan_moves.hpp"
 
 #include <algorithm>
+#include <map>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -33,6 +34,33 @@ int64_t plan_routed_trades(const float* use, const int32_t* slot, const uint8_t*
     for (size_t k = 0; k < hot.size() && k < cold.size() && use[hot[k]] > use[cold[k]]; ++k)
         out.push_back({hot[k], cold[k], slot[hot[k]], slot[cold[k]], lent_out != nullptr && lent_out[hot[k]] != 0});
     return routed;
+}
+
+std::vector<LentEntry> guided_refill(const std::vector<LentEntry>& lent, const std::vector<int32_t>& original,
+                                     const std::vector<uint32_t>& counts, const std::vector<uint64_t>& bytes) {
+    auto out = lent;
+    if (counts.size() != original.size() || bytes.size() != counts.size()) return out;
+    struct Group { std::vector<size_t> tail, available; };
+    std::map<uint64_t, Group> groups;
+    for (size_t j = 0; j < lent.size(); ++j) {
+        const auto size = bytes[lent[j].first];
+        if (size) groups[size].tail.push_back(j);
+    }
+    for (size_t i = 0; i < original.size(); ++i)
+        if (original[i] < 0 && counts[i] && groups.count(bytes[i])) groups[bytes[i]].available.push_back(i);
+    for (auto& entry : groups) {
+        auto& [tail, available] = entry.second;
+        std::stable_sort(tail.begin(), tail.end(), [&](size_t a, size_t b) {
+            return counts[lent[a].first] < counts[lent[b].first];
+        });
+        std::stable_sort(available.begin(), available.end(), [&](size_t a, size_t b) { return counts[a] > counts[b]; });
+        for (size_t j = 0; j < std::min(tail.size(), available.size()); ++j) {
+            auto& target = out[tail[j]].first;
+            if (counts[available[j]] <= counts[target]) break;
+            target = (int32_t) available[j];
+        }
+    }
+    return out;
 }
 
 bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_bytes) {

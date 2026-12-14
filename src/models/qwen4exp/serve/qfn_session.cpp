@@ -775,7 +775,11 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
         (void) e_.release_kept_own();
         return {Status::Error, err};
     }
-    if (!reading_ && e_.batch_adapt) e_.sp.route_hist_reset();   // counts this prompt's routing for the usage seed
+    if (!reading_ && e_.batch_adapt) {
+        e_.prompt_hist_.clear();
+        e_.prompt_hist_tokens_ = 0;
+        e_.sp.route_hist_reset();
+    }
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
@@ -794,10 +798,9 @@ void QfnSession::end_prompt() {
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (e_.batch_adapt) {
-        std::vector<uint32_t> hist;
-        int64_t hist_tokens = 0;
-        if (e_.sp.route_hist_take(hist, hist_tokens) && e_.slots_running_ <= 1)
-            e_.migration_.prompt(hist, hist_tokens);
+        if (e_.prompt_hist_.empty()) e_.sp.route_hist_take(e_.prompt_hist_, e_.prompt_hist_tokens_);
+        if (e_.prompt_hist_tokens_ > 0 && e_.slots_running_ <= 1)
+            e_.migration_.prompt(e_.prompt_hist_, e_.prompt_hist_tokens_);
     }
 }
 

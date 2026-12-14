@@ -111,6 +111,7 @@ class Turn:
     def __init__(self) -> None:
         self.tokens: list[int] = []
         self.hashes: list[str] = []
+        self.profiles: list[tuple[bytes, bytes]] = []
         self.logprobs: list[dict[int, float]] = []   # per generated row: its likeliest tokens
         self.reused = -1
 
@@ -167,6 +168,7 @@ class Engine:
         with self.log_path.open("rb") as log:
             log.seek(start)
             lines = log.read()
+        t.profiles = re.findall(rb"demand: save slot=0 pos=(\d+) bytes=\d+ hash=([0-9a-f]+)", lines)
         first = len(ids) - 1   # the row of the last prompt token gives the first generated token
         for slot, pos, value in re.findall(rb"LH (\d+) (\d+) ([0-9a-f]{16})", lines):
             if int(slot) != 0 or int(pos) < first:
@@ -298,6 +300,10 @@ def main() -> int:
     for name in ("aligned", "aligned next", "aligned next, restored"):
         same_t, same_h = t[name].tokens == a[name].tokens, t[name].hashes == a[name].hashes
         failures += not (same_t and same_h)
+        if t[name].profiles or a[name].profiles:
+            same_p = t[name].profiles == a[name].profiles
+            failures += not same_p
+            print(f"{name}: checkpoint routing profiles {'match' if same_p else 'DIFFER'}")
         print(f"{name}: {len(t[name].tokens)} tokens, reused {t[name].reused}: tokens {'match' if same_t else 'DIFFER'}, "
               f"logit hashes {'match' if same_h else 'DIFFER'}")
     # 2. other chunks: as close as the engine's own chunk sizes are

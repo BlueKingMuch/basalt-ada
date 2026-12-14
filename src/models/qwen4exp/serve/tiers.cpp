@@ -174,8 +174,6 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             }
         }
     }
-    // A primary exchange publishes after the eviction and refill windows.
-    w.useful_windows = std::min(std::max(0.0, migration_remaining_ - 2), 1.0 / (1.0 - fast_decay));
 }
 
 std::string QfnEngine::migration_note() const {
@@ -271,6 +269,10 @@ bool QfnEngine::xq_round(int64_t remaining) {
         planned_windows_ = learned_windows_;
         for (size_t i = 0; i < heat.size(); ++i) heat[i] += drive.d.usage[i];
         for (float& v : drive.d.usage) v *= fast_decay;
+        // The current admission and accepted rows determine the lifetime.
+        // Using the previous window's estimate could publish a short turn's
+        // eviction and refill only after that turn has already ended.
+        prices_.useful_windows = std::min(std::max(0.0, migration_remaining_ - 2), 1.0 / (1.0 - fast_decay));
         if (prices_.useful_windows <= 0) return true;
     }
     std::vector<int> owners(host_res.size(), Migration::host);

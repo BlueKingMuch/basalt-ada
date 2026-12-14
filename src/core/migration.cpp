@@ -76,6 +76,36 @@ void SessionDemand::observe(Profile& slot, const std::vector<uint32_t>& counts, 
     rows_ += rows;
 }
 
+void SessionDemand::Prompt::add(const std::vector<uint32_t>& all, const std::vector<uint32_t>& last,
+                                int64_t n, int64_t tail) {
+    counts.resize(all.size());
+    suffix.resize(all.size());
+    for (size_t i = 0; i < all.size(); ++i) {
+        counts[i] += all[i];
+        if (tail) suffix[i] += last[i];
+    }
+    rows += n;
+    recent += tail;
+}
+
+void SessionDemand::finish_prompt(Profile& slot, Prompt& part) {
+    if (!part.rows) return;
+    // Integrate over two intervals of the whole part. Rounding or
+    // weighting an image and the surrounding text separately would let
+    // the number of prefill calls change an otherwise identical prefix.
+    std::vector<float> weighted;
+    const auto rows = part.rows, recent = part.recent;
+    if (recent && recent < rows) {
+        const double share = std::expm1(-recent / recurrence_) / std::expm1(-rows / recurrence_);
+        weighted.resize(size());
+        for (size_t i = 0; i < size(); ++i)
+            weighted[i] = (float) (rows * (share * part.suffix[i] / recent +
+                                           (1 - share) * (part.counts[i] - part.suffix[i]) / (rows - recent)));
+    }
+    observe(slot, part.counts, rows, true, weighted);
+    part = {};
+}
+
 void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out) const {
     // Propagate variances through the product. This form also covers p=1
     // and never divides by a vanishing survival probability.

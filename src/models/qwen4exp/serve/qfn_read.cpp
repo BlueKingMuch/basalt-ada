@@ -730,7 +730,8 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         rt_.split_suffix.clear();
         rt_.split_hist_tokens = 0;
         const int64_t recurrence = (rt_.g.n_expert + rt_.g.n_expert_used - 1) / rt_.g.n_expert_used;
-        suffix_start_ = std::max(a0, b0 - recurrence);
+        const auto stop = std::max(b0, rt_.routes_[slot_].part.stop);
+        suffix_start_ = std::max(a0, stop - recurrence);
         rt_.sp.route_hist_reset(suffix_start_);
     }
     if (ok) {
@@ -756,19 +757,10 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         for (size_t i = 0; i < counts.size(); ++i) routes.prompt[i] += counts[i];
         const int64_t rows = b0 - a0;
         routes.prompt_rows += rows;
-        // Integrate the exponential over two intervals. Keep the final
-        // recurrence separate even if the whole prompt ran in one chunk.
-        std::vector<float> weighted;
-        if (suffix_start_ > a0 && rt_.demand_.size()) {
-            const auto recent = b0 - suffix_start_;
-            const double n = rt_.demand_.recurrence();
-            const double share = std::expm1(-recent / n) / std::expm1(-rows / n);
-            weighted.resize(counts.size());
-            for (size_t i = 0; i < counts.size(); ++i)
-                weighted[i] = (float) (rows * (share * tail[i] / recent +
-                                               (1 - share) * (counts[i] - tail[i]) / (rows - recent)));
+        if (rt_.demand_.size()) {
+            routes.part.add(counts, tail, rows, std::max<int64_t>(0, b0 - suffix_start_));
+            if (b0 >= routes.part.stop) rt_.demand_.finish_prompt(routes.profile, routes.part);
         }
-        rt_.demand_.observe(routes.profile, counts, rows, true, weighted);
         if (rt_.conversations_) rt_.conversations_->advance_epoch(rows);
     }
     // Physical chunks can straddle the peer boundary. Learn before adding

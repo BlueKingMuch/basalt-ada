@@ -790,6 +790,7 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     }
     if (!reading_ && e_.batch_adapt) {
         auto& routes = e_.routes_[b_];
+        e_.demand_.finish_prompt(routes.profile, routes.part);
         routes.prompt.clear();
         routes.prompt_rows = 0;
     }
@@ -820,6 +821,7 @@ void QfnSession::end_prompt() {
     }
     if (e_.batch_adapt) {
         auto& routes = e_.routes_[b_];
+        e_.demand_.finish_prompt(routes.profile, routes.part);
         routes.prompt.clear();
         routes.prompt_rows = 0;
     }

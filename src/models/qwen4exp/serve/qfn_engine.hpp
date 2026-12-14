@@ -438,6 +438,7 @@ private:
     bool resume_fence(std::string& err);
     struct SlotRoutes {
         Demand::Profile profile;
+        Demand::Prompt part;
         std::vector<uint32_t> prompt, window;
         int64_t prompt_rows = 0;
     };

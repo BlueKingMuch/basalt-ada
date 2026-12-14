@@ -48,6 +48,26 @@ struct Fixture {
     }
 };
 
+void spans() {
+    SessionDemand demand;
+    demand.reset(1, 4, 1);
+    auto split = demand;
+    SessionDemand::Profile a, b;
+    SessionDemand::Prompt whole, pieces;
+    whole.add({6, 2, 1, 1}, {0, 2, 1, 1}, 10, 4);
+    pieces.add({5, 0, 0, 0}, {}, 5, 0);
+    pieces.add({1, 2, 0, 0}, {0, 2, 0, 0}, 3, 2);
+    pieces.add({0, 0, 1, 1}, {0, 0, 1, 1}, 2, 2);
+    demand.finish_prompt(a, whole);
+    split.finish_prompt(b, pieces);
+    check(a.p == b.p && a.mass == b.mass && !pieces.rows, "physical spans changed the logical prompt");
+    check(a.p[1] > a.p[0], "the prompt suffix lost its weight");
+    SessionDemand::Forecast one, many;
+    demand.predict({{nullptr, 1}}, one);
+    split.predict({{nullptr, 1}}, many);
+    check(one.hit == many.hit, "split prompt duplicated population evidence");
+}
+
 void prediction() {
     SessionDemand demand;
     demand.reset(2, 64, 4, {{0, 0}, {0, 1}});
@@ -266,7 +286,7 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { prediction(); periodic(); noise(); shift(); victims(); reuse(); budgets(); }
+    try { spans(); prediction(); periodic(); noise(); shift(); victims(); reuse(); budgets(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

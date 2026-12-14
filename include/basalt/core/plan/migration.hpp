@@ -16,6 +16,14 @@ public:
         double mass = 0;
         float prior = 0;
     };
+    // A checkpoint part may span several text and picture reads.
+    struct Prompt {
+        std::vector<uint32_t> counts, suffix;
+        int64_t stop = 0, rows = 0, recent = 0;
+        void add(const std::vector<uint32_t>& all, const std::vector<uint32_t>& last,
+                 int64_t n, int64_t tail);
+    };
+    void finish_prompt(Profile& slot, Prompt& part);
     struct Active { const Profile* profile; int rows; };
     struct Forecast {
         std::vector<float> hit, variance;

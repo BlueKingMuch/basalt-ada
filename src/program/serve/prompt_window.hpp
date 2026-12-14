@@ -2,7 +2,6 @@
 #pragma once
 
 #include <algorithm>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -61,15 +60,12 @@ bool prompt_window_queue(std::deque<std::string>& lines, std::vector<Slot>& slot
     return false;
 }
 
-/// Between two prompt chunks, run at least one ready window. Start another while less than half the chunk time has elapsed.
-template <class Clock, class Ready, class Next>
-bool prompt_decode_windows(std::chrono::time_point<Clock> chunk_start, Ready ready, Next next) {
-    const auto start = Clock::now();
-    const auto budget = (start - chunk_start) / 2;
-    do {
-        if (!ready()) break;
+// Recheck the command queue between rounds. Stops and admissions can
+// invalidate the plan before the next chunk gets the device back.
+template <class Ready, class Next>
+bool prompt_decode_windows(int64_t rounds, Ready ready, Next next) {
+    for (int64_t i = 0; i < rounds && ready(); ++i)
         if (!next()) return false;
-    } while (Clock::now() - start < budget);
     return true;
 }
 

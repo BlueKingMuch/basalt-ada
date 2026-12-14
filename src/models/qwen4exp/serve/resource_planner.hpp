@@ -368,6 +368,31 @@ int64_t interleaved_prefill_rows(int64_t rows, int64_t cap, int64_t peer_rows, P
     return best;
 }
 
+// A complete round serves every waiting slot. Additional rounds only
+// reduce the sum of completion times if a stream finishes before the next
+// chunk. Only those discrete endpoints can improve on the first round.
+struct DecodeService {
+    std::vector<int64_t> finish;
+    double round_ms;
+
+    DecodeService(const std::vector<int64_t>& remaining, double kept, double ms) : round_ms(ms) {
+        for (auto n : remaining)
+            if (n > 0) finish.push_back((int64_t) std::ceil(n / std::max(1.0, kept)));
+        std::sort(finish.begin(), finish.end());
+    }
+
+    struct Turn { int64_t rounds; double delay_ms; };
+    Turn turn(double next_ms) const {
+        if (finish.empty() || next_ms <= 0.0) return {};
+        Turn best{1, round_ms + next_ms * finish.size()};
+        for (size_t i = 0; i < finish.size(); ++i) {
+            const double delay = finish[i] * round_ms + (finish.size() - i - 1) * next_ms;
+            if (delay < best.delay_ms) best = {finish[i], delay};
+        }
+        return best;
+    }
+};
+
 struct DecodeQuantum {
     int windows = 0;
     double ring_tps = 0.0;

@@ -677,7 +677,7 @@ private:
     bool online_prefill() const;
     double prefill_copy_ms(int64_t rows, int64_t end);
     bool auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta = false);
-    int64_t prefill_read_cap(int64_t rows, int64_t pos, bool interleaved);
+    basalt::model::PrefillSchedule prefill_read_cap(int64_t rows, int64_t pos, const std::vector<int64_t>& remaining);
     PrefillCost prefill_cost(PrefillRead read, bool with_peer) const;
     PrefillCost read_cost(int64_t rows, bool delta) const;
     void observe_prefill_read(const Observation& sample, bool delta);
@@ -692,7 +692,7 @@ private:
     void prepare_prefill_rates();
     double prefill_sm_hz_ = 0.0;
     double prefill_vram_gbps_ = 0.0;
-    int64_t prefill_decode_remaining_ = 1;
+    std::vector<int64_t> prefill_decode_remaining_;
     VerifyReadTiming verify_read_timing_[2];
     PrefillTiming prefill_timing_[2][3];  ///< residency and PrefillRead
     std::vector<int64_t> qsa_window_end_;   ///< logical positions through each slot's next verify window

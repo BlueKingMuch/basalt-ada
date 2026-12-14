@@ -15,7 +15,8 @@ public:
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
     void admissions_follow(bool more) override { e_.keep_own_ = more; }
-    int prefill_window_rows(int64_t pos, int64_t rows) const override;
+    basalt::model::PrefillSchedule prefill_schedule(int64_t pos, int64_t rows, bool delta,
+                                                     const std::vector<int64_t>& remaining) const override;
     bool prefill_window_absolute() const override { return !e_.online_prefill(); }
     int prefill_alone_rows() const override { return 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }

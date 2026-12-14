@@ -157,6 +157,11 @@ struct DecodeRequest {
     int64_t rem_tokens = 0;
 };
 
+struct PrefillSchedule {
+    int rows = 0;
+    int64_t rounds = 0;   ///< complete batch rounds to run before the next synchronous chunk
+};
+
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -175,6 +180,7 @@ struct PrefillRequest {
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may
                                          ///< leave them part of the card
+    int64_t decode_rounds = 0;         ///< planned service before the next contiguous chunk
     bool between = false;                ///< other sessions' decode windows run between this read's chunks (on the same thread)
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
@@ -197,7 +203,9 @@ public:
     /// prefill_chunk makes its card current itself and shares no scratch with decode windows; 0: reads stay exclusive.
     virtual int prefill_window_rows() const { return 0; }
     /// Choose a grid for the remaining contiguous text when there is active decode work.
-    virtual int prefill_window_rows(int64_t, int64_t) const { return prefill_window_rows(); }
+    virtual PrefillSchedule prefill_schedule(int64_t, int64_t, bool, const std::vector<int64_t>& remaining) const {
+        return {prefill_window_rows(), remaining.empty() ? 0 : 1};
+    }
     virtual bool prefill_window_absolute() const { return true; }
     /// Chunk grid of a batch admission while no other slot is actively decoding (still bounded for BYIELD). Defaults to
     /// prefill_window_rows(); streaming-MoE models can return a wider chunk here so solo reads on slots >= 1 do not

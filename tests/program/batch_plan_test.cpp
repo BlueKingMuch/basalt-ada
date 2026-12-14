@@ -2,6 +2,7 @@
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
+#include "models/qwen4exp/serve/resource_planner.hpp"
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
@@ -15,13 +16,6 @@ void check(bool ok, const char* what) {
     std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
     if (!ok) ++failures;
 }
-struct TestClock {
-    using duration = std::chrono::milliseconds;
-    using time_point = std::chrono::time_point<TestClock>;
-    inline static time_point time{};
-    static time_point now() { return time; }
-};
-
 void prompt_windows() {
     using basalt::program::serve::prompt_window_queue;
     struct Slot { bool active, stop; };
@@ -52,21 +46,20 @@ void prompt_windows() {
     check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
 
     using basalt::program::serve::prompt_decode_windows;
-    using namespace std::chrono_literals;
+    using basalt::models::qwen4exp::serve::DecodeService;
+    const DecodeService idle({}, 1, 2), busy({100}, 2, 2), short_jobs({4, 6, 100}, 2, 2);
+    check(idle.turn(12).rounds == 0 && busy.turn(0).rounds == 0, "no gap without a waiting slot and a next chunk");
+    check(busy.turn(12).rounds == 1, "a long stream receives one full round");
+    check(short_jobs.turn(12).rounds == 3 && short_jobs.turn(1).rounds == 1,
+          "finish both short jobs only when their saved waits cover the extra service");
     int windows = 0;
-    const auto next = [&] { ++windows; TestClock::time += 2ms; return true; };
+    const auto next = [&] { ++windows; return true; };
     const auto ready = [] { return true; };
-    auto start = TestClock::now();
-    TestClock::time += 12ms;
-    check(prompt_decode_windows(start, ready, next) && windows == 3, "a twelve-ms chunk gives three two-ms windows");
-    start = TestClock::now();
-    check(prompt_decode_windows(start, ready, next) && windows == 4, "a short chunk still gives a ready slot one window");
-    check(prompt_decode_windows(start, [] { return false; }, next) && windows == 4, "no ready slot takes no window");
-    start = TestClock::now();
-    TestClock::time += 12ms;
-    check(prompt_decode_windows(start, [&] { return windows < 5; }, next) && windows == 5,
-          "a slot that stopped during the first window takes no more");
-    check(!prompt_decode_windows(start, ready, [] { return false; }), "a failed batch window ends the read");
+    check(prompt_decode_windows(short_jobs.turn(12).rounds, ready, next) && windows == 3, "execute planned rounds");
+    check(prompt_decode_windows(3, [] { return false; }, next) && windows == 3, "no ready slot takes no window");
+    check(prompt_decode_windows(3, [&] { return windows < 4; }, next) && windows == 4,
+          "a slot that stopped during the first round takes no more");
+    check(!prompt_decode_windows(1, ready, [] { return false; }), "a failed batch window ends the read");
 
     using basalt::program::serve::plan_prompt_grid;
     using basalt::program::serve::PromptGridSlice;

@@ -1865,10 +1865,20 @@ Flow SessionRequest::read_to(int64_t to) {
             // may still have it give way (BYIELD)
             const auto idle = [&] { return !rt_.bs[(size_t) rt_.active_slot()].active; };
             const bool gridded = (rt_.batch_on() || runtime_.admit_slot > 0) && idle();
-            const bool running = rt_.batch_running();
-            const int window_rows = gridded && running ? rt_.session().prefill_window_rows(at, text_end - at) : 0;
+            std::vector<int64_t> remaining;
+            if (gridded) {
+                for (int b = 0; b < (int) rt_.bs.size(); ++b) {
+                    const auto& sl = rt_.bs[b];
+                    if (sl.active && !sl.stop && !sl.swapped && rt_.slot_ready(b) && sl.max_new > sl.produced)
+                        remaining.push_back(sl.max_new - sl.produced);
+                }
+            }
+            const bool running = !remaining.empty();
+            const bool delta = at == read_from && read_from > 0 && !resumed_partial;
+            const auto plan = running ? rt_.session().prefill_schedule(at, text_end - at, delta, remaining)
+                                      : basalt::model::PrefillSchedule{};
             const PromptGridSlice gs = plan_prompt_grid(
-                at, text_end, gridded, running, window_rows, rt_.session().prefill_alone_rows(),
+                at, text_end, gridded, running, plan.rows, rt_.session().prefill_alone_rows(),
                 rt_.session().prefill_beside_rows(), rt_.session().prefill_window_absolute());
             const int grid = gs.grid;
             const int64_t end = gs.end;
@@ -1879,7 +1889,8 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             pr.text_remaining = text_end - at;
-            pr.cached_prefix = at == read_from && read_from > 0 && !resumed_partial && end == text_end;
+            pr.cached_prefix = delta && end == text_end;
+            if (gs.between && end < text_end) pr.decode_rounds = plan.rounds;
             pr.more = end < n - 1;
             if (gs.next_n > 0) {
                 pr.next_tokens = ids32.data() + end;
@@ -1907,7 +1918,6 @@ Flow SessionRequest::read_to(int64_t to) {
                 };
                 pr.yield = &give_way;
             }
-            const auto start = end < text_end ? Clock::now() : Clock::time_point{};
             // beside running slots the chunk reads while their windows go on (read_beside); alone, or a chunk shorter than
             // the model reads beside, it reads at once and the windows run after it
             const bool beside = gs.beside;
@@ -1930,7 +1940,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) return Flow::quit;
                 if (r.ok() && at < text_end && !beside) {
-                    if (!prompt_decode_windows(start, [&] { return rt_.prompt_window_ready(); },
+                    if (!prompt_decode_windows(pr.decode_rounds, [&] { return rt_.prompt_window_ready(); },
                                                [&] { return rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }

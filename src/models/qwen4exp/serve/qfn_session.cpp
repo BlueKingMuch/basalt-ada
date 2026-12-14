@@ -9,10 +9,11 @@
 
 namespace basalt::models::qwen4exp::serve {
 
-int QfnSession::prefill_window_rows(int64_t pos, int64_t rows) const {
-    if (e_.solo() || e_.turns || !e_.stages.empty()) return 0;
-    if (e_.o.short_read < 0 && e_.auto_short_read(pos, rows, e_.slot_state(b_).gdn_tier2)) return 0;
-    return (int) e_.prefill_read_cap(rows, pos, true);
+basalt::model::PrefillSchedule QfnSession::prefill_schedule(int64_t pos, int64_t rows, bool delta,
+                                                            const std::vector<int64_t>& remaining) const {
+    if (remaining.empty() || e_.solo() || e_.turns || !e_.stages.empty()) return {};
+    if (e_.o.short_read < 0 && e_.auto_short_read(pos, rows, e_.slot_state(b_).gdn_tier2, delta)) return {};
+    return e_.prefill_read_cap(rows, pos, remaining);
 }
 
 using basalt::model::Result;

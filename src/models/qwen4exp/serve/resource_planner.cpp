@@ -424,7 +424,7 @@ bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::st
 bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int64_t>& remaining, std::string& err) {
     auto& d = drive.d;
     if (bslot_ss.empty()) return true;
-    prefill_decode_remaining_ = remaining.empty() ? 1 : std::max<int64_t>(1, *std::min_element(remaining.begin(), remaining.end()));
+    prefill_decode_remaining_ = remaining;
     // The migration horizon: the windows the running requests' remaining tokens take, at the tokens a slot kept a
     // batch window lately (one when not measured: then an upper bound)
     const double kept_per_window = bt_slotwin > 0 ? std::max(1.0, (double) bt_tokens / (double) bt_slotwin) : 1.0;

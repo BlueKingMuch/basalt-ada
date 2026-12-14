@@ -188,68 +188,89 @@ double QfnEngine::prefill_copy_ms(int64_t rows, int64_t end) {
     return prefill_refill_ms(need);
 }
 
-int64_t QfnEngine::prefill_read_cap(int64_t rows, int64_t pos, bool interleaved) {
+basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t pos,
+                                                           const std::vector<int64_t>& remaining) {
     const int64_t cap = read_cap();
-    if (!interleaved) return cap;
-    if (basalt::core::exp_flag("b7b_legacy_prefill", 0) != 0) return std::min<int64_t>(cap, 1024);
-    if (!online_prefill()) return cap;
+    if (remaining.empty()) return {(int) cap, 0};
+    if (basalt::core::exp_flag("b7b_legacy_prefill", 0) != 0) return {(int) std::min<int64_t>(cap, 1024), 1};
+    if (!online_prefill()) return {(int) cap, 1};
     prepare_prefill_rates();
     const auto edge = sp.peer_routed_rows_max();
     const auto local = prefill_cost(PrefillRead::Local, false);
     const auto routed = edge > 0 ? prefill_cost(PrefillRead::Peer, true) : local;
-    const int active = std::clamp(slots_running_, 1, (int) decode_step_ms_.size() - 1);
-    const double decode_ms = std::max(step_ms(active), verify_read_ms(false) / S);
-    // Resident decode is closed-loop: pending tokens do not arrive at the one-window rate during a pause.
-    // Price the delay relative to the shortest remaining decode, shared among the active requests.
-    const double pause_ms = every_expert_vram()
-                                ? decode_ms * std::max(1.0, (double) prefill_decode_remaining_ / active)
-                                : decode_ms;
-    if (pf_parts.size() != 1 || pf_parts[0].first < 0)
-        return interleaved_prefill_rows(rows, cap, edge, [&](int64_t chunk) {
-            return interleaved_prefill_price(chunk, active, pause_ms, chunk <= edge ? routed : local);
-        });
-
-    auto& p = pf_parts[0];
-    const basalt::core::OnDevice on(p.dev);
+    const auto& cost = [&](int64_t n) -> const PrefillCost& { return n <= edge ? routed : local; };
+    const int active = (int) remaining.size();
+    const bool sampled = !o.reproducible && evidence_slots_ == active && draft_round_kept_ > 0 && draft_round_ms_ > 0;
+    const double kept = sampled ? (double) draft_round_kept_ / active : 1.0;
+    const double step = o.reproducible ? 0.0 : step_ms(active);
+    const double decode_ms = std::max(step, verify_read_ms(false) / S);
+    DecodeService service(remaining, kept, sampled ? draft_round_ms_ : decode_ms);
+    const bool resident = every_expert_vram();
+    const double horizon = decode_ms * std::max(1.0, (double) *std::min_element(remaining.begin(), remaining.end()) / active);
+    // With a peer, protect the service interval achievable at its buffer
+    // boundary. A wider local chunk may win if it also fits that interval.
+    // Without one, balance marginal row work against a single sweep.
+    const double interval = edge > 0 ? routed.ms(std::min({rows, cap, edge}))
+                                     : local.sweep_ms + std::hypot(local.sweep_ms, service.round_ms);
+    PfPart* p = pf_parts.size() == 1 && pf_parts[0].first >= 0 ? &pf_parts[0] : nullptr;
     size_t free = 0, total = 0;
-    if (basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) (void) cudaGetLastError();
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
-    const auto clock = prefill_clock_floor();
-    const uint64_t free_room = free + p.own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0);
-    int64_t first = p.first;
-    if (src.complement_ready())
-        first = std::max(first, xcache.full_slots() - src.resident_lent_slots());
-    const uint64_t loan_room = first < p.cache->slots() ? part_bytes(p, (int32_t) first) : 0;
-    // Price one stage as before. Retain the winning geometry, including the
-    // optional lookahead stage, until the scheduler hands us this segment.
+    uint64_t free_room = 0, loan_room = 0;
+    if (p) {
+        const basalt::core::OnDevice on(p->dev);
+        if (!o.reproducible && basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) (void) cudaGetLastError();
+        const auto clock = prefill_clock_floor();
+        free_room = free + p->own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0);
+        int64_t first = p->first;
+        if (src.complement_ready()) first = std::max(first, xcache.full_slots() - src.resident_lent_slots());
+        if (first < p->cache->slots()) loan_room = part_bytes(*p, (int32_t) first);
+    }
     double best = INFINITY;
     ReadLayout chosen;
-    const auto chunk = interleaved_prefill_rows(rows, cap, edge, [&](int64_t chunk_rows) {
-        const auto padded = serve_loans::request_chunk(chunk_rows, cap);
-        const auto layout = basalt::prefill::Prefill::plan(g, *p.ses, padded, pos < 0 ? 0 : pos + chunk_rows,
-                                                           0, kRingDecoding);
-        const auto need = layout.single().bytes;
-        auto priced = chunk_rows <= edge ? routed : local;
-        if (p.own_bytes < need && !own_buffers_fit(free_room, floor, need)) {
-            if (need > loan_room) return INFINITY * 1.0;
-            // A transient loan is restored before the next decode round. Charge its refill and
-            // price recently routed experts in the loan tail at the measured cost of a miss.
-            const auto first_loan = p.cache->slots() - serve_loans::cache_slots_for(*p.cache, need);
-            double hits = 0.0;
-            for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
-                if (host_res[j] >= first_loan) hits += decode_usage_[j];
-            priced.copy_ms += prefill_refill_ms(need) + hits * miss_ms_;
+    int64_t rounds = 0;
+    const auto chunk = interleaved_prefill_rows(rows, cap, edge, [&](int64_t n) -> double {
+        const auto& c = cost(n);
+        const double ms = c.ms(n);
+        if (!resident && ms > interval && n > std::min<int64_t>(rows, 256)) return INFINITY;
+        ReadLayout layout;
+        double refill = 0, tail = 0;
+        if (p) {
+            layout = basalt::prefill::Prefill::plan(g, *p->ses, serve_loans::request_chunk(n, cap),
+                                                     pos < 0 ? 0 : pos + n, 0, kRingDecoding);
+            const auto need = layout.single().bytes;
+            if (p->own_bytes < need && !own_buffers_fit(free_room, floor, need)) {
+                if (need > loan_room && !o.reproducible) return INFINITY;
+                refill = o.reproducible ? 0.0 : prefill_refill_ms(need);
+                const auto first = p->cache->slots() - serve_loans::cache_slots_for(*p->cache, need);
+                if (!o.reproducible)
+                    for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
+                        if (host_res[j] >= first) tail += decode_usage_[j] * miss_ms_;
+            }
         }
-        const double price = interleaved_prefill_price(chunk_rows, active, pause_ms, priced);
-        if (price < best) { best = price; chosen = layout; }
+        const int64_t next = std::min(n, rows - n);
+        const auto turn = service.turn(next ? cost(next).ms(next) : 0.0);
+        const double delay = turn.rounds * service.round_ms;
+        // Count each stream's blocked time up to its last round. The last
+        // short chunk pays its own union and may run in a different regime.
+        const auto gaps = (rows - 1) / n;
+        const auto last = rows - gaps * n;
+        const double last_ms = cost(last).ms(last);
+        double price = gaps * (ms + delay + std::min(refill, turn.rounds * tail)) + last_ms + refill;
+        for (auto finish : service.finish) {
+            const auto waits = turn.rounds ? 1 + (finish - 1) / turn.rounds : 1;
+            price += std::min(waits, gaps) * ms + (waits > gaps ? last_ms : 0);
+        }
+        if (resident) price = rows * interleaved_prefill_price(n, active, horizon, c) + gaps * delay + refill;
+        if (price < best) { best = price; chosen = layout; rounds = turn.rounds; }
         return price;
     });
-    const auto& cost = chunk <= edge ? routed : local;
-    if (pos >= 0) { priced_pos_ = pos; priced_layout_ = chosen; }
-    basalt::log::info("basalt resource", "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld peer_max=%lld sweep_ms=%.3f token_ms=%.6f verify_ms=%.3f",
-                      (long long) pos, (long long) rows, active, (long long) chunk,
-                      (long long) edge, cost.sweep_ms, cost.token_ms, verify_read_ms(false));
-    return chunk;
+    if (pos >= 0 && chunk && p) { priced_pos_ = pos; priced_layout_ = chosen; }
+    basalt::log::info("basalt resource",
+                      "prefill plan pos=%lld remaining=%lld active=%d chunk=%lld peer_max=%lld sweep_ms=%.3f "
+                      "token_ms=%.6f interval_ms=%.3f round_ms=%.3f rounds=%lld",
+                      (long long) pos, (long long) rows, active, (long long) chunk, (long long) edge,
+                      cost(chunk).sweep_ms, cost(chunk).token_ms, interval, service.round_ms, (long long) rounds);
+    return {(int) chunk, rounds};
 }
 
 // What a read of `tokens` tokens on an idle card lacks for buffers of its own (lend's own-memory test, its chunk at the
@@ -265,7 +286,7 @@ uint64_t QfnEngine::read_room_wanted(int slot, int64_t tokens, bool window_eligi
         if (tokens <= o.short_read) return 0;
         if (tokens <= 512 && p.own == nullptr && !ss.ple.ready() && !src.complement_ready()) return 0;
     }
-    const int64_t cap = prefill_read_cap(tokens, -1, slots_running_ > 0);
+    const int64_t cap = slots_running_ > 0 ? prefill_read_cap(tokens, -1, prefill_decode_remaining_).rows : read_cap();
     const basalt::core::OnDevice on(p.dev);
     const int64_t want = serve_loans::one_card_chunks(tokens, cap, true, o.prefill_auto_fit).first;
     const uint64_t need = want > 0 ? basalt::prefill::Prefill::plan(g, *p.ses, want, 0, 0, read_depth()).bytes : 0;

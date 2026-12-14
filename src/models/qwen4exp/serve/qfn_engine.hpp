@@ -427,6 +427,7 @@ private:
     using Demand = basalt::core::plan::SessionDemand;
     Demand demand_;
     basalt::core::ConversationCache* conversations_ = nullptr;
+    std::map<uint64_t, Demand::Profile> parked_profiles_;
     void protect_parked();
     struct Resume {
         Demand::Profile prefix;
@@ -440,14 +441,15 @@ private:
         Demand::Profile profile;
         Demand::Prompt part;
         std::vector<uint32_t> prompt, window;
-        int64_t prompt_rows = 0;
+        int64_t prompt_rows = 0, window_rows = 0, last_rem_tokens = 0;
     };
     std::vector<SlotRoutes> routes_;
     std::vector<int> route_slots_;
     static void route_pool(void* user, const float* x, const int32_t* ids, int64_t rows, int64_t k,
                            float* out, int64_t layer);
     bool route_begin(const int* slots, const int* lens, int n, std::string& err);
-    void route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n);
+    void flush_slot_routes(int b, bool prompt = false);
+    void route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n, bool ok);
     bool batch_adapt{};
     int64_t ba_win{};
     int64_t ba_swaps{};

@@ -25,6 +25,21 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 
 int run_conversation_cache_test() {
     {
+        ConversationCache cache(1024, 2);
+        check(cache.put(image({1})), "park at first epoch");
+        const auto first = cache.entries().front().park_id;
+        cache.put_slot(image({2}), 1);
+        const auto second = cache.entries().back().park_id;
+        auto incoming = cache.take(0);
+        check(cache.put(std::move(incoming)), "re-park within one epoch");
+        check(cache.entries().front().park_id == second && first < second &&
+              cache.entries().back().park_id > second, "park identity followed position or epoch");
+        const auto last = cache.entries().back().park_id;
+        cache.clear();
+        cache.put_slot(image({3}), 1);
+        check(cache.entries().front().park_id > last, "clear recycled a parked identity");
+    }
+    {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
         const size_t peak = bytes.allocation_peak(first);

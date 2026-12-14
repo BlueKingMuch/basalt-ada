@@ -133,7 +133,10 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
     drain_auto_draft();
     if (!commit_settle(e)) return false;
     nvme_clean_clear(b);
-    if (batch_adapt) routes_[b] = {};
+    if (batch_adapt) {
+        flush_slot_routes(b);
+        routes_[b] = {};
+    }
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
     if (!mrope_host.empty() && !vis_set(b, {}, {}, false, e)) return false;
@@ -211,6 +214,7 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     if (positions <= 0) {
+        if (batch_adapt) flush_slot_routes(b);
         if ((size_t) b < qsa_window_end_.size()) qsa_window_end_[b] = 0;
         std::erase(quantum_fifo_, b);
         std::erase(quantum_group_, b);
@@ -392,6 +396,7 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
         std::memcpy(s.head.data(), u.ple_prev, 2 * sizeof(int32_t));
         if (demand_.size()) {
             auto* dst = s.head.data() + kHeadBytes;
+            flush_slot_routes(b);
             demand_.save(routes_[b].profile, dst);
             if (basalt::core::exp_flag("resource_trace", 0))
                 basalt::log::info("basalt demand", "save slot=%d pos=%lld bytes=%zu hash=%llx mass=%.3f", b,
@@ -428,6 +433,7 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     nvme_clean_invalidate_from(b, pos);
     basalt::core::SessionState& u = slot_state(b);
     if (demand_.size()) {
+        flush_slot_routes(b);
         const auto* src = head + kHeadBytes;
         if (!demand_.load(routes_[b].profile, src, demand_.bytes())) {
             e = "invalid routing checkpoint";
@@ -789,6 +795,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         return released && returned;
     });
     finish_window(e);
+    if (batch_adapt) flush_slot_routes(b);
     nvme_clean_invalidate_from(b, r.pos);
     last_window_end_ = Clock::time_point{};
     round_rb0_ = Clock::time_point{};

@@ -4,9 +4,9 @@ On Flash-Next, a server with partially resident experts can move work between th
 
 ## How a round works
 
-At startup the expert profile seeds both the initial placement and the population estimate. Each serving session then learns its own routing probabilities from batched prompt reads, short verify reads and decode windows. Each layer's probabilities sum to the router's top-k. A long prompt gives more weight to the last rows. Unexpected routes reduce the influence of earlier observations.
+At startup the expert profile seeds both the initial placement and the population estimate. Each serving session then learns its own routing probabilities from batched prompt reads, short verify reads and decode windows. Each layer's probabilities sum to the router's top-k. A long prompt gives more weight to the last rows. A change beyond the expected sampling noise reduces the influence of earlier observations. During decode, the remaining token budget bounds how much history the estimate keeps.
 
-For each planned window the engine estimates the chance that at least one of its rows will need an expert. It combines each session's probability with the number of rows that session contributes. The exchange must pay for its transfer and the uncertainty of the forecast. Only slots of compatible sizes can be exchanged.
+For each planned window the engine estimates the chance that at least one of its rows will need an expert. It combines each session's probability with the number of rows that session contributes. The planner accumulates row counts until the next decision or checkpoint. It checks that differences between experts exceed the estimated sampling noise, then chooses the most profitable prefix of compatible exchanges after transfer costs and uncertainty. A peer considers displaced primary experts first.
 
 ## Conversation reuse
 

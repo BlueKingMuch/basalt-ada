@@ -207,7 +207,10 @@ void QfnEngine::apply_pending(bool wait) {
 void QfnEngine::protect_parked() {
     auto& score = migration_.parked;
     score.clear();
-    if (!conversations_ || !conversations_->size() || !demand_.size() || prices_.lanes.empty()) return;
+    if (!conversations_ || !conversations_->size() || !demand_.size() || prices_.lanes.empty()) {
+        parked_profiles_.clear();
+        return;
+    }
     const auto link = prices_.lanes.front().bytes_ms;
     if (link <= 0 || !xcache.mapped_bytes()) return;
     const double refill = xcache.mapped_bytes() / link;
@@ -219,17 +222,26 @@ void QfnEngine::protect_parked() {
         const auto& layout = basalt::kernels::cpu::expert_layout();
         for (int l = 0; l < g.n_layers; ++l) row_ms += layout.blob_bytes(l) * g.n_expert_used / memory_rates_[0];
     }
+    // The RAM queue is in admission order. Merge it with the decoded
+    // profiles, dropping departures and unpacking each new admission once.
     score.resize(demand_.size());
+    auto it = parked_profiles_.begin();
     for (const auto& entry : conversations_->entries()) {
-        const auto& bytes = entry.live.state_a;
-        if (bytes.size() < kHeadBytes + demand_.bytes()) continue;
-        Demand::Profile parked;
-        if (!demand_.load(parked, bytes.data() + kHeadBytes, bytes.size() - kHeadBytes) || !parked.mass) continue;
+        while (it != parked_profiles_.end() && it->first < entry.park_id) it = parked_profiles_.erase(it);
+        if (it == parked_profiles_.end() || it->first != entry.park_id) {
+            it = parked_profiles_.try_emplace(it, entry.park_id);
+            const auto& bytes = entry.live.state_a;
+            if (bytes.size() >= kHeadBytes + demand_.bytes())
+                demand_.load(it->second, bytes.data() + kHeadBytes, bytes.size() - kHeadBytes);
+        }
+        const auto& parked = (it++)->second;
+        if (!parked.mass) continue;
         const double idle = o.reproducible ? (conversations_->epoch() - entry.parked_epoch) * row_ms
                                            : (now - entry.parked_at) / 1e6;
         const float weight = (float) (refill / (idle + refill));
         for (size_t i = 0; i < score.size(); ++i) score[i] += weight * parked.p[i];
     }
+    parked_profiles_.erase(it, parked_profiles_.end());
 }
 
 // Both sides of the KV restore already fence the cards. Reuse those
@@ -259,7 +271,10 @@ bool QfnEngine::wake_prefix() {
     const bool draft = S > 1 && (df_on ? !df_cobatch_no_draft() : draft_cells());
     const int rows = draft ? std::clamp((int) std::lround(kept), 1, (int) std::min<int64_t>(r.remaining, S)) : 1;
     std::vector<Demand::Active> hot{{&r.prefix, rows}};
-    for (int b : r.active) hot.push_back({&routes_[b].profile, 1});
+    for (int b : r.active) {
+        flush_slot_routes(b);
+        hot.push_back({&routes_[b].profile, 1});
+    }
     demand_.predict(hot, migration_.forecast);
     return xq_round(r.remaining, draft ? kept : 1);
 }

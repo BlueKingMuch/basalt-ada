@@ -165,7 +165,9 @@ void QfnEngine::route_pool(void* user, const float* x, const int32_t* ids, int64
 bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::string& err) {
     route_slots_.clear();
     for (int i = 0; i < n; ++i) {
-        routes_[slots[i]].window.assign(demand_.size(), 0);
+        auto& r = routes_[slots[i]];
+        if (verify_read_ || r.window_rows > UINT32_MAX - lens[i]) flush_slot_routes(slots[i]);
+        r.window.resize(demand_.size());
         route_slots_.insert(route_slots_.end(), lens[i], slots[i]);
     }
     if (verify_read_) {
@@ -177,7 +179,11 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
     if (held_read_ || xq_stage || ba_win % o.adapt_every || learned_windows_ <= planned_windows_) return true;
     const auto start = Clock::now();
     std::vector<Demand::Active> hot;
-    for (int i = 0; i < n; ++i) hot.push_back({&routes_[slots[i]].profile, lens[i]});
+    hot.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        flush_slot_routes(slots[i]);
+        hot.push_back({&routes_[slots[i]].profile, lens[i]});
+    }
     demand_.predict(hot, migration_.forecast);
     const int64_t np0 = xq_noplace;
     if (!xq_round()) { err = "an adaptive refill failed"; return false; }
@@ -188,16 +194,35 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
     return xq.empty() || ver.dm_presync(err);
 }
 
-void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n) {
-    if (conversations_) conversations_->advance_epoch(route_slots_.size());
+// Accumulate integer counts until a forecast or a checkpoint needs the
+// profile. Verify reads stay separate from the preceding decode interval.
+void QfnEngine::flush_slot_routes(int b, bool prompt) {
+    auto& r = routes_[b];
+    if (!r.window_rows) return;
+    demand_.observe(r.profile, r.window, r.window_rows, prompt, r.last_rem_tokens);
+    if (prompt) {
+        if (r.prompt.empty()) r.prompt.resize(r.window.size());
+        for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
+        r.prompt_rows += r.window_rows;
+    }
+    std::fill(r.window.begin(), r.window.end(), 0);
+    r.window_rows = 0;
+}
+
+void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n, bool ok) {
+    if (ok && conversations_) conversations_->advance_epoch(route_slots_.size());
     if (verify_read_) drive.d.usage = prior_usage_;
     for (int i = 0; i < n; ++i) {
         auto& r = routes_[slots[i]];
-        demand_.observe(r.profile, r.window, reqs[i].n_tokens, verify_read_, reqs[i].rem_tokens);
-        if (!verify_read_) continue;
-        if (r.prompt.empty()) r.prompt.resize(r.window.size());
-        for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
-        r.prompt_rows += reqs[i].n_tokens;
+        if (!ok) {
+            // A failed verifier may have counted only a subset of layers.
+            r.window.clear();
+            r.window_rows = 0;
+            continue;
+        }
+        r.window_rows += reqs[i].n_tokens;
+        r.last_rem_tokens = reqs[i].rem_tokens;
+        if (verify_read_) flush_slot_routes(slots[i], true);
     }
 }
 
@@ -368,6 +393,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
     ver.clear_fast_accept();
     ver.clear_gpu_penalty();
     if (!ok || drive.d.failed || !batch_early_err_.empty()) {
+        if (track) route_end(slots, reqs, n, false);
         drain_auto_draft();
         if (!batch_early_err_.empty()) e = batch_early_err_;
         for (int i = 0; i < n; ++i) ss[i]->gpu_pen_ = false;
@@ -391,7 +417,7 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
         observe_decode_window(R, n, tier2, ms);
     }
     if (learn && (!captured || o.reproducible)) observe_migration(staged);
-    if (track) route_end(slots, reqs, n);
+    if (track) route_end(slots, reqs, n, true);
     bt_run += ms;
     draft_round_ms_ += ms;
     ++bt_windows;

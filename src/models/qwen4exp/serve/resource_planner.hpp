@@ -355,6 +355,13 @@ inline double interleaved_prefill_price(int64_t rows, int active, double decode_
     return ms * (1.0 + active * ms / (2.0 * decode_ms)) / rows;
 }
 
+// For resident weights, minimizing the elapsed and accumulated waiting
+// time per row above gives (rows * token_ms)^2 = sweep^2 + 2*sweep*horizon/active.
+// Preserve that service interval for the entire cycle, including decode.
+inline double resident_service_ms(double sweep, int active, double horizon) {
+    return sweep + std::sqrt(sweep * (sweep + 2.0 * horizon / active));
+}
+
 template <class Price>
 int64_t interleaved_prefill_rows(int64_t rows, int64_t cap, int64_t peer_rows, Price&& price) {
     const int64_t limit = std::min(rows, cap);

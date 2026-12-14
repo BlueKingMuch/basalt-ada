@@ -194,6 +194,14 @@ int main() {
     };
     if (chunk(resident, 25.0, 4096) != 256 || chunk(offload, 70.0, 4096) != 2304 ||
         chunk(offload, 70.0, 1024) != 1024) return 1;
+    // A wide resident read must leave room for its planned turn. With
+    // less decode work left or more waiters the service interval shrinks.
+    const double interval = resident_service_ms(resident.sweep_ms, 1, 2000);
+    const auto optimum = (int64_t) std::round((interval - resident.sweep_ms) / resident.token_ms);
+    const auto loss = [&](int64_t n) { return interleaved_prefill_price(n, 1, 2000, resident); };
+    if (loss(optimum) > loss(optimum + 1) || loss(optimum) > loss(optimum - 1) ||
+        resident_service_ms(resident.sweep_ms, 2, 2000) >= interval ||
+        resident_service_ms(resident.sweep_ms, 1, 1000) >= interval) return 1;
     // A single width determines time at that width, but cannot distinguish the intercept from token work.
     const PrefillCost vram_prior{28.0, 0.14};
     PrefillTiming vram;

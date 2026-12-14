@@ -304,12 +304,18 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
     const double decode_ms = std::max(step, verify_read_ms(false) / S);
     DecodeService service(remaining, kept, sampled ? draft_round_ms_ : decode_ms);
     const bool resident = every_expert_vram();
-    const double horizon = decode_ms * std::max(1.0, (double) *std::min_element(remaining.begin(), remaining.end()) / active);
+    // A single short acceptance can exaggerate the remaining time. Use
+    // the measured throughput of the cohort as well when the width agrees.
+    double token_ms = std::min(decode_ms, service.round_ms / kept);
+    if (resident && !o.reproducible && bt_tokens > 0 && bt_run > 0 && bt_slotwin == active * bt_windows)
+        token_ms = std::min(token_ms, bt_run * active / bt_tokens);
+    const double horizon = token_ms * std::max(1.0, (double) *std::min_element(remaining.begin(), remaining.end()) / active);
     // With a peer, protect the service interval achievable at its buffer
     // boundary. A wider local chunk may win if it also fits that interval.
     // Without one, balance marginal row work against a single sweep.
     const auto minimum = std::min(rows, serve_loans::request_chunk(1, cap));
-    const double interval = edge > 0 ? routed.ms(std::min({rows, cap, edge}))
+    const double interval = resident ? resident_service_ms(local.sweep_ms, active, horizon)
+                          : edge > 0 ? routed.ms(std::min({rows, cap, edge}))
                                      : std::max(local.ms(minimum), local.sweep_ms + std::hypot(local.sweep_ms, service.round_ms));
     PfPart* p = pf_parts.size() == 1 && pf_parts[0].first >= 0 ? &pf_parts[0] : nullptr;
     size_t free = 0, total = 0;
@@ -368,7 +374,11 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
             const auto waits = turn.rounds ? 1 + (finish - 1) / turn.rounds : 1;
             price += std::min(waits, gaps) * ms + (waits > gaps ? last_ms : 0);
         }
-        if (resident) price = rows * interleaved_prefill_price(n, active, horizon, c) + gaps * delay + refill;
+        if (resident) {
+            const double available = std::max(c.ms(minimum), interval - turn.rounds * service.round_ms);
+            if (ms > available) return INFINITY;
+            price = rows * interleaved_prefill_price(n, active, horizon, c) + gaps * delay + refill;
+        }
         if (!reuse) price += (1 + active) * held_return;
         if (price < best) { best = price; chosen = layout; rounds = turn.rounds; }
         return price;

@@ -38,4 +38,4 @@ Printed only when a value beats the built-in default by more than the measured n
 With `--serve`, `PROBE rates` on stdin between requests answers in about half a second with `PROBE begin rates v1`, lines
 `PROBE <section> key=value` (sections `gpu`, `host`, `pack`, `link`, `gpu_mem`, `host_mem`, `cpu_expert`, `peer`, `copy`) and
 `PROBE end ms=`. It changes no engine state. `PROBE set workers=K share=F` sets the pool's worker count and the prompt CPU share;
-`PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE]` resets the tiers and sets the adaptive settings for the next request.
+`PROBE adapt [every=N] [swaps=N] [decay=F]` resets the tiers and sets the adaptive settings for the next request. The saved-profile trial starts a fresh engine with `--expert-profile FILE`.

@@ -123,7 +123,7 @@ long long peer_experts_from_log(const std::string& log_path) {
 // weighs in as it does there. Fills `t.tps`; a setting left at 0 is the engine's and is read back.
 constexpr long long kAdaptTokens[2] = {1200, 400};
 constexpr double kAdaptBandFloor = 0.03;   // two passes of the same setting on this sequence spread up to this much
-bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures, const std::string& saved, AdaptTrial& t,
+bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures, AdaptTrial& t,
                  std::string& err) {
     std::string cmd = "PROBE adapt swaps=" + std::to_string(t.swaps);
     char b[64];
@@ -132,7 +132,6 @@ bool adapt_trial(Engine& eng, const std::vector<std::vector<int64_t>>& fixtures,
         std::snprintf(b, sizeof b, " decay=%.4f", t.decay);
         cmd += b;
     }
-    if (t.saved) cmd += " profile=" + saved;
     std::vector<std::string> blk;
     if (!eng.command(cmd, "PROBE end", blk, err)) return false;
     std::string ms = "?", moved = "?", peer_moved = "0", kept = "0";
@@ -399,20 +398,28 @@ int main(int argc, char** argv) {
         std::vector<AdaptTrial> trials;
         AdaptTrial base_t{0, base_swaps, 0, false, 0};
         std::string aerr;
-        bool ok = adapt_trial(eng, ids, saved_profile, base_t, aerr);
+        bool ok = adapt_trial(eng, ids, base_t, aerr);
         if (ok) trials.push_back(base_t);
         for (AdaptTrial t : kAdaptTried) {
             if (!ok) break;
             if (t.decay <= 0) t.decay = base_t.decay;
             if (t.every == base_t.every && t.swaps == base_t.swaps && std::fabs(t.decay - base_t.decay) < 1e-6) continue;
-            ok = adapt_trial(eng, ids, saved_profile, t, aerr);
+            ok = adapt_trial(eng, ids, t, aerr);
             if (ok) trials.push_back(t);
         }
         AdaptTrial again = base_t;
-        if (ok && (ok = adapt_trial(eng, ids, saved_profile, again, aerr))) trials.push_back(again);
+        if (ok && (ok = adapt_trial(eng, ids, again, aerr))) trials.push_back(again);
         AdaptTrial saved_t = base_t;
         saved_t.saved = true;
-        if (ok && !saved_profile.empty() && (ok = adapt_trial(eng, ids, saved_profile, saved_t, aerr))) trials.push_back(saved_t);
+        if (ok && !saved_profile.empty()) {
+            eng.stop();
+            Engine fresh;
+            fresh.label = "basalt-probe";
+            set_arg(args, "--expert-profile", saved_profile);
+            ok = fresh.start(engine_bin, args, (fs::path(work) / "saved.log").string(), aerr) &&
+                 adapt_trial(fresh, ids, saved_t, aerr);
+            if (ok) trials.push_back(saved_t);
+        }
         if (!ok) {
             basalt::log::warn("basalt-probe", "adapt test: %s", aerr.c_str());
         } else {

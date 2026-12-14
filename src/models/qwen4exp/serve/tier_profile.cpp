@@ -26,11 +26,8 @@ void QfnEngine::save_profile(const char* why) {
     profile_saved_at = Clock::now();
 }
 
-// PROBE adapt [every=N] [swaps=N] [decay=F] [profile=FILE], between requests (basalt-probe): the expert tiers
-// go back to their placement at READY, or with FILE to its ranking placed rank for rank into the same slots;
-// the routing counts, the round counter and the draft policy start again; the session's cached prompts are
-// dropped; the adaptive tier's settings apply to the requests that follow.  Only slots whose expert differs
-// are copied, in rounds of as many as the RAM copy has free places for.
+// PROBE adapt resets the trial to READY. A different profile requires a
+// new process so no ranking file can override an active population.
 bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     const auto t0 = Clock::now();
     if (drive.d.usage.empty() || !adapt_fast || host_res.empty()) {
@@ -44,7 +41,6 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     }
     int every = o.adapt_every, swaps_n = o.adapt_swaps;
     float decay = fast_decay;
-    std::string pfile;
     std::istringstream kvs(cmd.substr(11));
     for (std::string kv; kvs >> kv;) {
         const size_t eq = kv.find('=');
@@ -53,7 +49,6 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
         if (key == "every" && !val.empty()) every = std::atoi(val.c_str());
         else if (key == "swaps" && !val.empty()) swaps_n = std::atoi(val.c_str());
         else if (key == "decay" && !val.empty()) decay = (float) std::atof(val.c_str());
-        else if (key == "profile" && !val.empty()) pfile = val;
         else { e = "PROBE adapt: bad setting " + kv; return false; }
     }
     if (every < 1 || swaps_n < 1 || !(decay > 0.0f && decay < 1.0f)) {
@@ -64,52 +59,10 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
         if (!p.lent.empty()) { e = "PROBE adapt: a prompt's loan is still out"; return false; }
     // the target: (slot, residency index) per tier
     std::vector<std::pair<int32_t, int32_t>> want_main, want_peer;
-    if (pfile.empty()) {
-        for (size_t i = 0; i < res_at_start.size(); ++i)
-            if (res_at_start[i] >= 0) want_main.emplace_back(res_at_start[i], (int32_t) i);
-        for (size_t i = 0; i < peer_at_start.size(); ++i)
-            if (peer_at_start[i] >= 0) want_peer.emplace_back(peer_at_start[i], (int32_t) i);
-    } else {
-        const auto& lay = basalt::kernels::cpu::expert_layout();
-        for (int64_t l = 1; l < g.n_layers; ++l)
-            if (lay.blob_bytes(l) != lay.blob_bytes(0)) { e = "PROBE adapt: profile= needs one blob size"; return false; }
-        if (xcache.per_layer_admission()) { e = "PROBE adapt: profile= needs a cache shared by all layers"; return false; }
-        std::vector<std::pair<int32_t, int32_t>> q;
-        int64_t qslots = 0;
-        if (!basalt::core::read_expert_profile(basalt::core::FileRange(pfile), g.n_layers, g.n_expert, q, qslots, e)) {
-            e = "PROBE adapt: " + e;
-            return false;
-        }
-        if (peer_hot_share > 0) {
-            size_t at = 0, fill = 0;
-            (void) peer_hot_share_order(q, peer_hot_share, at, fill);
-        }
-        // the start's slots in its ranking's order take the file's ranks in order
-        std::vector<int32_t> main_slots, peer_slots;
-        for (const auto& pr : profile) {
-            const size_t i = (size_t) pr.first * g.n_expert + pr.second;
-            if (i >= res_at_start.size()) continue;
-            if (res_at_start[i] >= 0) main_slots.push_back(res_at_start[i]);
-            else if (i < peer_at_start.size() && peer_at_start[i] >= 0) peer_slots.push_back(peer_at_start[i]);
-        }
-        std::vector<uint8_t> taken(res_at_start.size(), 0);
-        size_t k = 0;
-        for (const auto& pr : q) {
-            const size_t i = (size_t) pr.first * g.n_expert + pr.second;
-            if (k >= main_slots.size()) break;
-            if (i >= taken.size() || taken[i]) continue;
-            taken[i] = 1;
-            want_main.emplace_back(main_slots[k++], (int32_t) i);
-        }
-        k = 0;
-        for (const auto& pr : q) {
-            const size_t i = (size_t) pr.first * g.n_expert + pr.second;
-            if (k >= peer_slots.size()) break;
-            if (i >= taken.size() || taken[i]) continue;
-            taken[i] = 1;
-            want_peer.emplace_back(peer_slots[k++], (int32_t) i);
-        }
-    }
+    for (size_t i = 0; i < res_at_start.size(); ++i)
+        if (res_at_start[i] >= 0) want_main.emplace_back(res_at_start[i], (int32_t) i);
+    for (size_t i = 0; i < peer_at_start.size(); ++i)
+        if (peer_at_start[i] >= 0) want_peer.emplace_back(peer_at_start[i], (int32_t) i);
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "PROBE adapt: an adaptive swap failed"; return false; }
@@ -274,6 +227,9 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
     o.adapt_decay_set = true;
     fast_decay = decay;
     reset_migration();
+    demand_.reset(g.n_layers, g.n_expert, g.n_expert_used, o.expert_profile.empty()
+                  ? std::vector<std::pair<int32_t, int32_t>>{} : profile);
+    for (auto& r : routes_) r = {};
     std::printf("PROBE end adapt every=%d swaps=%d decay=%.3f moved=%lld peer_moved=%lld kept=%lld ms=%.0f\n",
                 every, swaps_n, (double) decay, (long long) moved, (long long) peer_moved, (long long) kept,
                 std::chrono::duration<double, std::milli>(Clock::now() - t0).count());

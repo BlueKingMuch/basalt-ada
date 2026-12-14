@@ -234,6 +234,24 @@ void QfnEngine::protect_parked() {
     }
 }
 
+// Both sides of the KV restore already fence the cards. Reuse those
+// publication boundaries if the preceding request left a copy in flight.
+// Never drain a new eviction merely to start a wakeup.
+bool QfnEngine::resume_fence(std::string& err) {
+    if (!resume_.remaining) return true;
+    if (xq_stage) {
+        if (xq_stage == 2 && std::any_of(xq.begin(), xq.end(), [](const auto& x) { return x.source > 0; }))
+            return true;  // leave synchronous peer reassignment to its ordinary boundary
+        if (!xq_advance()) { err = "pending prefix exchange failed"; return false; }
+        if (xq_stage == 2) {
+            ver.flush_post_launch();
+            return true;
+        }
+    }
+    if (!wake_prefix()) { err = "prefix refill failed"; return false; }
+    return true;
+}
+
 bool QfnEngine::wake_prefix() {
     const auto r = std::exchange(resume_, {});
     if (!r.remaining || held_read_ || xq_stage || every_expert_vram() || prices_.cover_ms <= 0) return true;

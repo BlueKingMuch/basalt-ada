@@ -435,6 +435,7 @@ private:
     } resume_;
     bool wake_pending_ = false;
     bool wake_prefix();
+    bool resume_fence(std::string& err);
     struct SlotRoutes {
         Demand::Profile profile;
         std::vector<uint32_t> prompt, window;

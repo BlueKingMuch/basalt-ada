@@ -51,7 +51,7 @@ def test(engine, model, extra):
                 histories[i] = ids + reply + base[:16]
             for i in (-2, 0):
                 offset = log.stat().st_size
-                reused, _ = run(eng, histories[i], 32)
+                reused, _ = run(eng, histories[i], 256)
                 trace = log.read_bytes()[offset:].decode(errors="replace")
                 # The last verify segment can follow the last saved turn.
                 # Require the mounted position itself and its original hash.
@@ -59,7 +59,14 @@ def test(engine, model, extra):
                 assert ("from disk (kv_ssd)" in trace) == (i == 0), (i, reused)
             # Request::prepare_prompt reserves eight cells beyond the reply.
             # Fill the largest legal request, exercising the last KV extent.
-            run(eng, prompt[:context - 8 - 1], 1)
+            full = prompt[:context - 8 - 1]
+            run(eng, full, 1)
+            for i in range(running + slots):
+                run(eng, [2000 + i] + prompt[:1024], 1)
+            offset = log.stat().st_size
+            reused, _ = run(eng, full, 1)
+            trace = log.read_bytes()[offset:].decode(errors="replace")
+            assert reused == len(full) - 1 and "from disk (kv_ssd)" in trace, (reused, trace[-800:])
         finally:
             eng.stop()
         text = log.read_text(errors="replace")
@@ -76,7 +83,8 @@ def test(engine, model, extra):
             else:
                 assert key in saved and float(mass) > 0, key
                 restored.append(key)
-        assert len(set(restored)) >= 2, restored
+        assert len(set(restored)) >= 3 and int(restored[-1][0]) == len(full) - 1, restored
+        assert not re.search(r"cap_refusals=[1-9]", text)
         pools = re.findall(r"pool pos=.*?ok=(\d+).*?drift=(\d+)", text)
         assert pools and set(pools) == {("1", "0")}, set(pools)
         assert not re.search(r"KV pool.*refused|refused.*KV pool", text, re.I)

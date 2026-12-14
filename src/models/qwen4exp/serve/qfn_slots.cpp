@@ -521,7 +521,7 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
         return false;
     }
     if (!cards_idle("restoring cells", e)) return false;
-    if (resume_.remaining && !wake_prefix()) { e = "prefix refill failed"; return false; }
+    if (!resume_fence(e)) return false;
     size_t i = 0;
     for (size_t k = 0; k <= stages.size(); ++k) {
         basalt::core::SessionState& u = stage_state(k, b);
@@ -535,7 +535,9 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
             return false;
     }
     if (df_on) dflash2.restore_session(b, positions);
-    return cards_idle("restoring cells", e);
+    if (!cards_idle("restoring cells", e) || !resume_fence(e)) return false;
+    resume_ = {};
+    return true;
 }
 
 void QfnEngine::nvme_clean_clear(int b) {

@@ -187,7 +187,7 @@ bool QfnEngine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     auto used = [&](int32_t i) {
         const auto& hit = migration_.forecast.hit;
         if (!hit.empty()) return hit[i];
-        return drive.d.usage.empty() ? 0.0f : drive.d.usage[i];
+        return 0.0f;
     };
     auto better = [&](int32_t a, int32_t b) { return used(a) > used(b); };
     peer.apply_pending(true);

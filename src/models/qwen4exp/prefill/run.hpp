@@ -211,7 +211,7 @@ struct Prefill::Run::Chunk {
     // the peer takes the rows of a routed-only chunk up to its buffers' size
     PeerPrefill* const ppc = T <= owner.peer_routed_rows_max() ? m.pp.get() : nullptr;
     const bool all_resident = ppc == nullptr && check_all_resident(m, LB, LE);
-    const bool stream_all = !all_resident && m.ring > STAGE && T >= stream_all_min() && m.src != nullptr;
+    const bool stream_all = !all_resident && m.ring > STAGE && T >= owner.full_stream_rows_min() && m.src != nullptr;
     std::vector<StreamEntry> seq;
     std::vector<size_t> seq_start;
     size_t consumed = 0;

@@ -124,6 +124,7 @@ public:
     static constexpr int64_t kStreamAllMinDefault = 2048;
     static constexpr int64_t kStreamAllMinPeer = 6144;
     static void set_stream_all_min(int64_t tokens);
+    static int64_t full_stream_rows_min();
 
     /// The ring depth of the current layout.
     int ring_depth() const;

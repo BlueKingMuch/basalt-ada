@@ -288,13 +288,18 @@ struct VerifyReadTiming {
 struct PrefillCost {
     double sweep_ms = 0.0, token_ms = 0.0;
     double picked = 0.0, peer_token_ms = 0.0, copy_ms = 0.0;
+    int64_t full_rows = 0;
+    double full_transfer_ms = 0.0;
 
     double fraction(int64_t rows) const {
         if (rows <= 0) return 0.0;
         return picked > 0.0 && picked < 1.0 ? -std::expm1(rows * std::log1p(-picked)) : 1.0;
     }
     double ms(int64_t rows) const {
-        return copy_ms + std::max(sweep_ms * fraction(rows) + rows * token_ms, rows * peer_token_ms);
+        // The fixed-order path streams even unselected host experts.
+        const bool full = full_rows > 0 && rows >= full_rows;
+        return copy_ms + std::max({sweep_ms * (full ? 1.0 : fraction(rows)) + rows * token_ms,
+                                   rows * peer_token_ms, full ? full_transfer_ms : 0.0});
     }
 };
 
@@ -309,9 +314,9 @@ inline PrefillRead prefill_regime(bool delta, int64_t rows, int64_t peer_rows) {
     return delta ? PrefillRead::Cached : rows <= peer_rows ? PrefillRead::Peer : PrefillRead::Local;
 }
 
-// Least squares in (expected union, rows). One physical sweep and one
-// recurrence interval anchor the two coefficients until both are observed.
-// A single width therefore cannot turn all the traffic into compute.
+// Least squares in (expected union, rows). Anchor both coefficients
+// with one sweep's work. A single low-diversity chunk cannot distinguish
+// cheap routing from faster token compute.
 struct PrefillTiming {
     double uu = 0, ur = 0, rr = 0, ut = 0, rt = 0;
 
@@ -332,7 +337,8 @@ struct PrefillTiming {
             prior.token_ms = std::max(0.0, (rt - ur * prior.sweep_ms) / rr);
             return prior;
         }
-        const double scale = 1.0 / prior.picked;
+        const double recurrence = 1.0 / prior.picked;
+        const double scale = prior.token_ms > 0 ? std::max(recurrence, prior.sweep_ms / prior.token_ms) : recurrence;
         const double a = uu + 1.0, b = rr + scale * scale;
         const double x = ut + prior.sweep_ms, y = rt + scale * scale * prior.token_ms;
         const double det = a * b - ur * ur;

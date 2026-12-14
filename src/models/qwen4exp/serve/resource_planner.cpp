@@ -62,7 +62,13 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
                                                   4.0 * g.n_embd);
     PrefillCost prior{std::max({streamed_ms, cpu_ms, peer_ms, vram_ms}),
                       work / (std::max(1.0, prefill_sm_hz_) * 64e-3)};
-    if (!resident) prior.picked = (double) g.n_expert_used / g.n_expert;
+    if (!resident) {
+        prior.picked = (double) g.n_expert_used / g.n_expert;
+        if (!with_peer) {
+            prior.full_rows = basalt::prefill::Prefill::full_stream_rows_min();
+            prior.full_transfer_ms = transfer_ms(host_bytes, link);
+        }
+    }
     if (peer_count && prices_.lanes.size() > 1 && prices_.lanes[1].bytes_ms > 0) {
         const double result_bytes = peer_count * prior.picked * g.n_embd * sizeof(float);
         prior.peer_token_ms = result_bytes / prices_.lanes[1].bytes_ms;

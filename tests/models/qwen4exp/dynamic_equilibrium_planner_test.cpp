@@ -205,6 +205,16 @@ int main() {
     if (hybrid.fraction(0) != 0 || std::abs(hybrid.fraction(1) - hybrid.picked) > 1e-12 ||
         std::abs(hybrid.fraction(19) - (1 - std::pow(1 - hybrid.picked, 19))) > 1e-12 ||
         hybrid.ms(1024) >= 2 * hybrid.ms(512)) return 1;
+    // A repetitive local read can route fewer experts than expected.
+    // That does not make the fixed-order stream or KV work disappear.
+    PrefillCost fixed{1170, 0.25, 1.0 / 48};
+    fixed.full_rows = 5000;
+    fixed.full_transfer_ms = 3100;
+    PrefillTiming narrow;
+    narrow.observe(2600, 1230, fixed);
+    const auto low = narrow.estimate(fixed);
+    if (low.ms(fixed.full_rows) < fixed.full_transfer_ms || low.ms(fixed.full_rows - 1) >= fixed.full_transfer_ms ||
+        low.ms(10000) <= low.ms(2600) || low.token_ms <= 0.0) return 1;
     PrefillTiming timing;
     timing.observe(512, hybrid.ms(512), hybrid);
     if (timing.estimate(hybrid).sweep_ms < 819) return 1;

@@ -15,6 +15,7 @@
 #pragma once
 
 #include "basalt/core/model_file.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <atomic>
 #include <cstdint>
@@ -22,6 +23,46 @@
 #include <vector>
 
 namespace basalt::core {
+
+/// **THE SEGMENTS OF A SEGMENTED ARENA**, as arithmetic alone (no driver call), so that a test can check them
+/// without a GPU.  An arena of `total` bytes is one address range backed by physical allocations, one driver handle
+/// each; a handle is mapped and unmapped whole, so a segment is the least a shrink gives back.
+///   - `[head_end, total)`: segments of `seg` bytes (the elastic tail: one granule each; --vram-elastic with
+///     `head_end == 0`: the segment size asked for).  The last one is shorter when `seg` does not divide the range.
+///   - `[0, head_end)`, the head that normally stays mapped: from the tail's edge down one granule, then each
+///     segment twice the one above it, up to `head_cap`; the first segment takes what is left.  A shrink that has to
+///     go past the tail therefore gives back less than twice what it was asked for and one granule (the segments
+///     above any head segment add up to its size less a granule), where equal segments of `head_cap` gave a whole
+///     one for a single granule.  The head adds at most log2(head_cap / gran) + 1 handles to `head_end / head_cap`.
+/// `gran`: the driver's allocation granularity; every argument is a multiple of it.
+inline std::vector<int64_t> cache_segment_sizes(uint64_t total, uint64_t head_end, uint64_t seg, uint64_t gran,
+                                                uint64_t head_cap) {
+    std::vector<int64_t> sizes;
+    if (gran == 0 || seg == 0) return sizes;
+    head_end = std::min(head_end, total);
+    for (uint64_t left = head_end, n = gran; left > 0; n = std::min(std::max(head_cap, gran), n * 2)) {
+        const uint64_t take = std::min(n, left);
+        sizes.push_back((int64_t) take);
+        left -= take;
+    }
+    std::reverse(sizes.begin(), sizes.end());
+    for (uint64_t at = head_end; at < total;) {
+        const uint64_t take = std::min(seg, total - at);
+        sizes.push_back((int64_t) take);
+        at += take;
+    }
+    return sizes;
+}
+
+/// The leading segments that lie wholly inside the first `bytes` bytes (`off`: each segment's offset, `size`: its
+/// size).  ONE rule for both directions: `shrink(bytes)` keeps exactly these and `grow(bytes)` maps exactly these, so
+/// `mapped_bytes() <= bytes` after a shrink - it frees at least what it was asked for, across segments of any size -
+/// and a grow to the same figure maps nothing back.
+inline int64_t cache_segments_within(const std::vector<int64_t>& off, const std::vector<int64_t>& size, int64_t bytes) {
+    int64_t n = 0;
+    while (n < (int64_t) off.size() && off[(size_t) n] + size[(size_t) n] <= bytes) ++n;
+    return n;
+}
 
 /// Where one expert's VRAM lives, or -1.  `int32_t` and not a bool because the slot index is what the kernel
 /// needs, and a table that has to be re-derived from a bitmask is a table that will be re-derived differently
@@ -145,8 +186,9 @@ public:
     /// after a shrink must hold no resident expert and no loan: the CALLER evicts them first (they become CPU misses).
     void set_segment_bytes(int64_t seg_bytes) { seg_req_ = seg_bytes > 0 ? seg_bytes : 0; }
     /// **THE ELASTIC TAIL.**  With `tail_bytes` set before `open`/`open_sized` (and no segment size), the arena is
-    /// segmented too: large segments up to the last `tail_bytes`, then segments of the driver's granularity, so the
-    /// tail can be lent to the elastic KV pools one granule at a time (`shrink`/`grow`, same rules as above).
+    /// segmented too: segments of the driver's granularity over the last `tail_bytes`, so the tail can be lent to the
+    /// elastic KV pools one granule at a time (`shrink`/`grow`, same rules as above), and below them the head's
+    /// segments, which grow from one granule at the tail's edge (`cache_segment_sizes`).
     void set_elastic_tail(int64_t tail_bytes) { tail_req_ = tail_bytes > 0 ? tail_bytes : 0; }
     /// The bytes of the granule-sized tail (0 when there is none).
     int64_t elastic_bytes() const;
@@ -154,12 +196,16 @@ public:
     int64_t segment_bytes() const { return seg_; }
     /// Bytes of the arena backed by VRAM now (a whole number of segments; the arena when not segmented).
     int64_t mapped_bytes() const;
-    /// Unmaps every segment past the first `keep_bytes` (rounded UP to a segment boundary): `slots()` becomes the
-    /// slots wholly inside what stays.  Waits for the device first.  False with `err` when not segmented or a driver
-    /// call failed.
+    /// Unmaps every segment that is not wholly inside the first `keep_bytes` (rounded DOWN to a segment boundary, as
+    /// `grow` rounds): `mapped_bytes() <= keep_bytes` afterwards, and `slots()` becomes the slots wholly inside what
+    /// stays.  A caller that must keep a number of slots passes `segment_end` of their bytes.  Waits for the device
+    /// first.  False with `err` when not segmented or a driver call failed.
     bool shrink(int64_t keep_bytes, std::string& err);
     /// `slots()` after `shrink(keep_bytes)`, without shrinking.
     int64_t slots_after_shrink(int64_t keep_bytes) const;
+    /// The first segment boundary at or past `bytes` (`bytes` when not segmented): the least a shrink can keep that
+    /// still holds the first `bytes`.
+    int64_t segment_end(int64_t bytes) const;
     /// Maps segments again up to `want_bytes` (rounded DOWN to a segment, at most the arena; the last, shorter
     /// segment only when `want_bytes` covers the arena).  Stops at the first segment the driver cannot back (false,
     /// `err`: what was mapped by then stays).  The new slots are empty until the caller fills them.

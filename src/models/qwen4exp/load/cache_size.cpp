@@ -330,22 +330,39 @@ int cache_size(Context& context) {
         }
     }
     // the elastic KV: what the sessions' unbacked cells would take is the cache's tail, lent back to them on demand,
-    // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them)
+    // with the reserve and the window graphs' headroom a grow keeps free (what loads after the cache may take them).
+    // The tail's granules also cover what else takes the cache's tail while the engine serves (kv_fit, graph_room) and
+    // is not backed yet: the CLOCK pool's slots up to the context, a Tier-2 slot's GDN state on the card, each such
+    // slot's three layers of the verifier's GDN ring, and the drafter's ring sets. Each at its full size, read from
+    // the arenas themselves: the same VRAM as before, in segments that give back what is asked and no more.
     uint64_t kv_unbacked = 0;
+    uint64_t grows_later = 0;
     if (kv_floor > 0) {
+        const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         auto add = [&](const basalt::core::SessionState& s) {
             const uint64_t full = basalt::core::session_kv_bytes_for(s, s.max_cells);
             const uint64_t now = basalt::core::session_kv_mapped_bytes(s);
             if (full > now) kv_unbacked += full - now;
+            if (s.gdn_alloc <= 0 || (!s.gdn_tier2 && s.gdn_device_arena == nullptr)) return;
+            if (s.gdn_tier2 && s.gdn_device_arena != nullptr)   // (a Tier-1 slot's state is in its cells' bytes above)
+                grows_later += s.gdn_device_arena->grow_bytes(s.gdn_device_arena->max_cells());
+            grows_later += 3 * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16);
         };
         add(ss);
         if (!bslot_ss.empty())
             for (const auto& u : bslot_ss[0])
                 if (u.get() != &ss) add(*u);
+        for (int64_t j = 0; ss.qsa_states != nullptr && j < ss.qsa_alloc; ++j)
+            if (const basalt::core::KvArena* a = ss.qsa_states[ss.qsa_ord0 + j].clock_arena)
+                grows_later += a->grow_bytes(a->max_cells());
+        if (context.df_on != nullptr && *context.df_on && context.dflash2 != nullptr) {
+            const int64_t sets = std::max<int64_t>(o.batch, 1) - context.dflash2->allocated_rings();
+            if (sets > 0) grows_later += (uint64_t) sets * ((context.dflash2->ring_set_bytes() + gran - 1) / gran * gran);
+        }
         const bool windows = !bslot_ss.empty() && cli::kv_has_batch_kernels(o.kv, (int) o.kv_resident);
         xcache.set_elastic_tail(basalt::program::kv_tail_bytes(
-            (int64_t) kv_unbacked, (int64_t) o.vram_reserve_mib << 20, windows ? (int64_t) serve::kGraphHeadroom : 0,
-            (int64_t) std::max<uint64_t>(basalt::core::vmm::granularity(), 1)));
+            (int64_t) (kv_unbacked + grows_later), (int64_t) o.vram_reserve_mib << 20,
+            windows ? (int64_t) serve::kGraphHeadroom : 0, (int64_t) gran));
     }
     if (o.expert_cache > 0) {
         // keep the first `keep_bytes` of the cache (the profile's hottest experts first); false when nothing is left
@@ -430,6 +447,11 @@ int cache_size(Context& context) {
         basalt::log::info("basalt generate", "elastic KV: %lld cells backed per session, the other %.2f GiB of KV are "
                              "the expert cache's last %lld slots until a request needs them",
                      (long long) kv_floor, (double) kv_unbacked / 1073741824.0, (long long) kv_tail_slots);
+    if (xcache.valid() && xcache.elastic_bytes() > 0)
+        basalt::log::info("basalt generate", "elastic tail: the expert cache's last %.2f GiB in %lld MiB segments (%.2f GiB "
+                             "of KV, %.2f GiB for the CLOCK pool, GDN state and drafter rings that grow while serving)",
+                     (double) xcache.elastic_bytes() / 1073741824.0, (long long) (tail_gran >> 20),
+                     (double) kv_unbacked / 1073741824.0, (double) grows_later / 1073741824.0);
     if (o.expert_cache > 0) {
         basalt::log::info("basalt generate", "expert cache %lld slots, %.2f GiB of VRAM; policy is",
                      (long long) xcache.slots(), xcache.gib());

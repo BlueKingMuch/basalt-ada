@@ -2,10 +2,36 @@
 // elastic KV's ceiling.
 #include "basalt/program/image_loan.hpp"
 
+#include "basalt/core/expert_cache.hpp"
+
 #include <algorithm>
 #include <cstdio>
 
 using namespace basalt::program;
+
+namespace {
+// The segmented expert cache's bookkeeping without a GPU: the segments ExpertCache::open_segmented lays out and the
+// rule its shrink, slots_after_shrink and grow share (core/expert_cache.hpp), over uniform slots of `blob` bytes.
+struct SegCache {
+    std::vector<int64_t> size, off;
+    int64_t mapped = 0;   // segments [0, mapped) are backed
+    int64_t blob = 1;
+    SegCache(int64_t total, int64_t head_end, int64_t seg, int64_t gran, int64_t head_cap, int64_t blob_bytes)
+        : size(basalt::core::cache_segment_sizes((uint64_t) total, (uint64_t) head_end, (uint64_t) seg, (uint64_t) gran,
+                                                 (uint64_t) head_cap)), blob(blob_bytes) {
+        int64_t at = 0;
+        for (const int64_t n : size) { off.push_back(at); at += n; }
+        mapped = (int64_t) size.size();
+    }
+    int64_t end(int64_t n) const { return n > 0 ? off[(size_t) n - 1] + size[(size_t) n - 1] : 0; }
+    int64_t mapped_bytes() const { return end(mapped); }
+    int64_t within(int64_t bytes) const { return basalt::core::cache_segments_within(off, size, bytes); }
+    int64_t slots() const { return mapped_bytes() / blob; }
+    int64_t slots_after_shrink(int64_t keep) const { return end(std::min(within(keep), mapped)) / blob; }
+    void shrink(int64_t keep) { mapped = std::min(mapped, within(keep)); }
+    void grow(int64_t want) { mapped = std::max(mapped, within(want)); }
+};
+}  // namespace
 
 static int g_fail = 0;
 #define CHECK(c)                                                                         \
@@ -103,6 +129,102 @@ int main() {
         // a session that is not elastic holds its whole context
         b = {-1, 4096};
         CHECK(kv_ceiling_cells(b, m, 0, linear(b)) == 32768 + 4096);
+    }
+    // The expert cache at the size it had when a 262144-token request stopped at 155554 positions: 2 MiB granules, a
+    // 24 GiB head, the tail lent out whole (mapped == the head's end), and 4 MiB more asked for.
+    {
+        const int64_t mib = 1 << 20, gib = 1 << 30, gran = 2 * mib, head = 24 * gib, tail = 2262 * mib, blob = 2896 << 10;
+        SegCache c(head + tail, head, gran, gran, gib, blob);
+        int64_t sum = 0, head_segs = 0;
+        for (size_t i = 0; i < c.size.size(); ++i) {
+            CHECK(c.size[i] > 0 && c.size[i] % gran == 0 && c.size[i] <= gib);
+            CHECK(c.off[i] < head || c.size[i] == gran);                       // the tail: one granule a segment
+            if (c.off[i] < head) ++head_segs;
+            sum += c.size[i];
+        }
+        CHECK(sum == head + tail && c.within(head) == head_segs && c.end(head_segs) == head);
+        // from the tail's edge down: one granule, then twice the last up to 1 GiB (2 MiB .. 512 MiB, 23 of 1 GiB, and
+        // the 2 MiB left over first): nine more handles than 24 of 1 GiB
+        CHECK(c.size[(size_t) head_segs - 1] == gran && c.size[(size_t) head_segs - 2] == 2 * gran);
+        CHECK(c.size[(size_t) head_segs - 9] == 512 * mib && c.size[(size_t) head_segs - 10] == gib);
+        CHECK(c.size.front() == gran && head_segs == 24 + 9);
+        c.shrink(head);
+        CHECK(c.mapped_bytes() == head);
+        // the rule the shrink had: a segment stays when it STARTS below `keep`. At the head's 1 GiB segments that kept
+        // all of them, so the shrink freed nothing and the grow was refused with 22 GiB of experts above the floor.
+        {
+            const std::vector<int64_t> old_size = basalt::core::cache_segment_sizes(
+                (uint64_t) (head + tail), 0, (uint64_t) gib, (uint64_t) gran, (uint64_t) gib);
+            int64_t keep = 0, at = 0;
+            for (const int64_t n : old_size) {
+                if (at < head - 4 * mib) ++keep;
+                at += n;
+            }
+            CHECK(keep == 24);   // every head segment: mapped_bytes() stayed 24 GiB
+        }
+        const int64_t predicted = c.slots_after_shrink(head - 4 * mib);
+        c.shrink(head - 4 * mib);
+        CHECK(c.mapped_bytes() <= head - 4 * mib);                // it frees at least what was asked
+        CHECK(c.mapped_bytes() == head - 6 * mib);                // the one- and the two-granule segment
+        CHECK(c.slots() == predicted && predicted < head / blob);
+        // exactly at a boundary nothing more goes, and a grow to the figure a shrink was given maps nothing back
+        c.shrink(head - 6 * mib);
+        CHECK(c.mapped_bytes() == head - 6 * mib);
+        c.grow(head - 4 * mib);
+        CHECK(c.mapped_bytes() == head - 6 * mib);
+        c.grow(head);
+        CHECK(c.mapped_bytes() == head);
+        // any figure, either direction: the same segments, never more than asked to keep
+        for (int64_t keep = head - 3 * gib; keep <= head + 8 * mib; keep += 7 * mib + 4096) {
+            SegCache down(head + tail, head, gran, gran, gib, blob), up = down;
+            const int64_t want_slots = down.slots_after_shrink(keep);
+            down.shrink(keep);
+            up.shrink(0);
+            up.grow(keep);
+            CHECK(down.mapped_bytes() <= keep && down.mapped == up.mapped && down.slots() == want_slots);
+        }
+        // past the tail a shrink gives back less than twice what it is asked for and one granule
+        for (int64_t need = gran; need <= 3 * gib; need += 5 * gran) {
+            SegCache d(head + tail, head, gran, gran, gib, blob);
+            d.shrink(head);
+            d.shrink(head - need);
+            const int64_t freed = head - d.mapped_bytes();
+            CHECK(freed >= need && freed < 2 * need + gran);
+        }
+        // the ceiling's granules (kv_ceiling) are what kv_fit's shrink can take: every count up to them leaves the
+        // floor and frees its bytes, one more does not leave it
+        c.shrink(head);
+        for (const int64_t floor : {int64_t{503}, int64_t{4000}, c.slots() - 1, c.slots()}) {
+            const auto after = [&](int64_t keep) { return c.slots_after_shrink(keep); };
+            const int64_t spare = kv_cache_spare_granules(c.mapped_bytes(), gran, floor, after);
+            CHECK(spare > 0 || floor >= c.slots());
+            for (const int64_t n : {int64_t{1}, int64_t{2}, spare / 2, spare}) {
+                if (n <= 0 || n > spare) continue;
+                SegCache d = c;
+                d.shrink(c.mapped_bytes() - n * gran);
+                CHECK(d.slots() >= floor && c.mapped_bytes() - d.mapped_bytes() >= n * gran);
+            }
+            CHECK(after(c.mapped_bytes() - (spare + 1) * gran) < floor || spare == c.mapped_bytes() / gran);
+        }
+    }
+    // uniform segments (--vram-elastic): whole segments inside the figure, both ways
+    {
+        const int64_t mib = 1 << 20;
+        SegCache c(96 * mib, 0, 8 * mib, 2 * mib, 1 << 30, mib);
+        CHECK(c.size.size() == 12 && c.size.front() == 8 * mib && c.size.back() == 8 * mib);
+        CHECK(c.slots_after_shrink(30 * mib) == 24);
+        c.shrink(30 * mib);
+        CHECK(c.mapped_bytes() == 24 * mib);
+        c.grow(70 * mib);
+        CHECK(c.mapped_bytes() == 64 * mib);
+        // a segment size that does not divide the arena: the last segment is the rest, mapped only by a grow that covers it
+        SegCache r(100 * mib, 0, 8 * mib, 2 * mib, 1 << 30, mib);
+        CHECK(r.size.size() == 13 && r.size.back() == 4 * mib);
+        r.shrink(0);
+        r.grow(99 * mib);
+        CHECK(r.mapped_bytes() == 96 * mib);
+        r.grow(100 * mib);
+        CHECK(r.mapped_bytes() == 100 * mib);
     }
     if (g_fail == 0) std::printf("image_loan_test: all passed\n");
     return g_fail == 0 ? 0 : 1;

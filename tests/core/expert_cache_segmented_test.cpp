@@ -69,17 +69,20 @@ int main() {
         uint8_t* const first = c.device_slot(0);
         if (!fill(c, 0, kSlots, kBlob)) return fail("fill");
         const size_t before = free_vram();
-        // keep 30 MiB: rounded up to whole 8 MiB segments = 32 MiB = 32 slots
+        // keep 30 MiB: the whole 8 MiB segments inside them = 24 MiB = 24 slots, as a grow to 30 MiB would map
+        if (c.slots_after_shrink(30ll << 20) != 24 || c.segment_end(30ll << 20) != 32ll << 20) return fail("shrink preview");
         if (!c.shrink(30ll << 20, err)) return fail("shrink", err);
-        if (c.slots() != 32 || c.mapped_bytes() != 32ll << 20 || c.bytes() != 32ll << 20)
+        if (c.slots() != 24 || c.mapped_bytes() != 24ll << 20 || c.bytes() != 24ll << 20)
             return fail("shrunk sizes");
         if (c.full_slots() != kSlots || c.full_bytes() != kSlots * kBlob) return fail("full sizes");
         const size_t freed = free_vram() - before;
-        if (freed + (8u << 20) < (size_t) (64ll << 20)) {   // ~64 MiB back to the driver (WDDM rounds a little)
+        if (freed + (8u << 20) < (size_t) (72ll << 20)) {   // ~72 MiB back to the driver (WDDM rounds a little)
             std::fprintf(stderr, "freed %zu bytes\n", freed);
             return fail("VRAM not given back");
         }
-        if (c.device_slot(0) != first || !check(c, 32, kBlob)) return fail("slots kept after the shrink");
+        if (c.device_slot(0) != first || !check(c, 24, kBlob)) return fail("slots kept after the shrink");
+        if (!c.grow(30ll << 20, err) || c.slots() != 24) return fail("grow to the shrink's figure", err);
+        if (!c.grow(32ll << 20, err) || c.slots() != 32 || !fill(c, 24, 32, kBlob)) return fail("grow one segment", err);
         // grow to 70 MiB: whole segments only, 64 MiB = 64 slots
         if (!c.grow(70ll << 20, err) || c.slots() != 64) return fail("grow part", err);
         if (!c.grow(1ll << 40, err) || c.slots() != kSlots || c.mapped_bytes() < kSlots * kBlob)
@@ -108,6 +111,20 @@ int main() {
         if (c.slots() != c.slots_within(c.mapped_bytes()) || !check(c, c.slots(), kBlob)) return fail("tail kept");
         if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots || c.device_slot(0) != first) return fail("tail grow", err);
         if (!check(c, keep / kBlob, kBlob)) return fail("tail head after grow");
+        // the tail lent out whole, then 4 MiB more: the head's segments start at one granule at the tail's edge, so
+        // the shrink frees what is asked (at least; less than twice that and a granule) instead of nothing
+        const int64_t head = c.full_bytes() - c.elastic_bytes();
+        if (!c.shrink(head, err) || c.mapped_bytes() != head) return fail("tail lent whole", err);
+        const size_t at_head = free_vram();
+        const int64_t want = c.slots_after_shrink(head - (4ll << 20));
+        if (!c.shrink(head - (4ll << 20), err)) return fail("head shrink", err);
+        const int64_t gave = head - c.mapped_bytes();
+        if (gave < (4ll << 20) || gave >= (10ll << 20) || c.slots() != want || want >= head / kBlob)
+            return fail("head shrink sizes");
+        if (free_vram() < at_head + (size_t) (2ll << 20)) return fail("head VRAM not given back");
+        if (c.device_slot(0) != first || !check(c, c.slots(), kBlob)) return fail("head kept");
+        if (!c.grow(head - (4ll << 20), err) || c.mapped_bytes() != head - gave) return fail("grow to the head shrink's figure", err);
+        if (!c.grow(c.full_bytes(), err) || c.slots() != kSlots) return fail("head grow", err);
     }
     // the default (no segment size): one allocation, shrink refused
     basalt::core::ExpertCache d;

@@ -157,7 +157,9 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         return false;
     }
     const uint64_t total = (want + g - 1) / g * g;
-    // uniform segments (--vram-elastic), or large head segments then granule-sized ones over the elastic tail
+    // uniform segments (--vram-elastic), or granule-sized ones over the elastic tail and the head's below them
+    // (cache_segment_sizes).  A head segment is at most 1 GiB: the size of one allocation and of the largest step a
+    // shrink deep into the head takes, not a bound on the arena.
     const uint64_t seg = seg_req_ > 0 ? ((uint64_t) seg_req_ + g - 1) / g * g : g;
     const uint64_t tail = std::min<uint64_t>(total, (uint64_t) std::max<int64_t>(tail_req_, 0) / g * g);
     const uint64_t head_end = seg_req_ > 0 ? 0 : total - tail;
@@ -170,11 +172,11 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
         return false;
     }
     reserved_ = total;
-    for (uint64_t at = 0; at < total;) {
-        const uint64_t n = at < head_end ? std::min(head_seg, head_end - at) : std::min(seg, total - at);
-        segs_.push_back(0);
-        seg_off_.push_back((int64_t) at);
-        seg_size_.push_back((int64_t) n);
+    seg_size_ = cache_segment_sizes(total, head_end, seg, g, head_seg);
+    segs_.assign(seg_size_.size(), 0);
+    int64_t at = 0;
+    for (const int64_t n : seg_size_) {
+        seg_off_.push_back(at);
         at += n;
     }
     for (size_t i = 0; i < segs_.size(); ++i) {
@@ -220,11 +222,17 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
 }
 
 int64_t ExpertCache::slots_after_shrink(int64_t keep_bytes) const {
-    int64_t keep = 0;
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    const int64_t keep = cache_segments_within(seg_off_, seg_size_, keep_bytes);
     if (segs_.empty() || keep >= mapped_segs_) return slots();
     const int64_t kept = keep > 0 ? seg_off_[(size_t) keep - 1] + seg_size_[(size_t) keep - 1] : 0;
     return slots_within(kept);
+}
+
+int64_t ExpertCache::segment_end(int64_t bytes) const {
+    const int64_t n = cache_segments_within(seg_off_, seg_size_, bytes);
+    const int64_t end = n > 0 ? seg_off_[(size_t) n - 1] + seg_size_[(size_t) n - 1] : 0;
+    if (end >= bytes || n >= (int64_t) segs_.size()) return std::max(end, bytes);
+    return seg_off_[(size_t) n] + seg_size_[(size_t) n];
 }
 
 bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
@@ -232,8 +240,9 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-    int64_t keep = 0;   // the segments [0, keep) hold the first keep_bytes
-    while (keep < (int64_t) segs_.size() && seg_off_[(size_t) keep] < keep_bytes) ++keep;
+    // the segments [0, keep) lie wholly inside the first keep_bytes: the rule grow maps by, so no segment's size
+    // stands between what a caller asks to be freed and what is freed
+    const int64_t keep = cache_segments_within(seg_off_, seg_size_, keep_bytes);
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
         err = std::string("the device failed before the cache shrank: ") + cudaGetErrorString(cudaGetLastError());
@@ -257,8 +266,8 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         err = "the expert cache is not segmented (the engine needs --vram-elastic)";
         return false;
     }
-    while (mapped_segs_ < (int64_t) segs_.size() &&
-           seg_off_[(size_t) mapped_segs_] + seg_size_[(size_t) mapped_segs_] <= want_bytes) {
+    const int64_t upto = cache_segments_within(seg_off_, seg_size_, want_bytes);
+    while (mapped_segs_ < upto) {
         const size_t i = (size_t) mapped_segs_;
         segs_[i] = vmm::map(base_ + seg_off_[i], (uint64_t) seg_size_[i]);
         if (segs_[i] == 0) {

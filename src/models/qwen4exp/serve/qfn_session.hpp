@@ -2,7 +2,7 @@
 // verifier over the slot's own state, its cells and running state, its prompt reads and its drafts.
 #pragma once
 
-#include "qfn_engine.hpp"
+#include "qfn_read.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -156,6 +156,7 @@ private:
     int take_i_ = -1;   // the block drafter's drafts of this slot are still in the pass's pinned buffer (draft_end reads them)
     bool solo_now() const { return e_.solo() || e_.turns; }
     QfnEngine::MtpRule rule_{};
+    std::unique_ptr<QfnRead> prompt_read_;
     bool reading_ = false;   ///< a prompt read of this slot is open (its parts after the first, end_prompt)
     bool gpu_pen_ = false;   ///< the last batch window used GPU penalty ring for this slot
 };

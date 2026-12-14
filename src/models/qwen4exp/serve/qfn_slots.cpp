@@ -736,7 +736,9 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     basalt::core::plan::LoanGuard cleanup([&] {
         sp.should_stop = nullptr;
         read_no_split_ = false;
-        return completed || release_kept_own();
+        if (completed) return true;
+        const bool returned = return_prefill(e);
+        return release_kept_own() && returned;
     });
     finish_window(e);
     nvme_clean_invalidate_from(b, r.pos);
@@ -822,9 +824,19 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const auto read_prompt = [&] {
         const auto start = Clock::now();
         const auto chunks = sp.stats().chunks;
-        QfnRead rd(*this, &view, ids, last);
+        std::unique_ptr<QfnRead> local;
+        auto& owner = self ? self->prompt_read_ : local;
+        if (held_read_ && held_read_ != owner.get() && !return_prefill(e)) return false;
+        if (!owner || held_read_ != owner.get()) owner = std::make_unique<QfnRead>(*this, &view, ids, last);
+        auto& rd = *owner;
+        rd.view = &view;
+        rd.ids = ids;
+        rd.last = last;
         rd.delta_ = r.cached_prefix;
+        rd.span_end_ = r.pos + r.text_remaining;
+        rd.rounds_ = r.decode_rounds;
         bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        if (!held_read_) owner.reset();
         const auto count = sp.stats().chunks - chunks;
         if (ok && count > 0 && !multi_gpu) {
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();

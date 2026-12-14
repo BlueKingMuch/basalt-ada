@@ -40,6 +40,10 @@ struct Pools {
     bool operator==(const Pools&) const = default;
 };
 
+inline bool keep_loan(int64_t rounds, double tail_ms, double restore_and_lend_ms) {
+    return rounds > 0 && rounds * tail_ms < restore_and_lend_ms;
+}
+
 // One set of claims per scope. The caller settles only after copies, residency
 // publication and buffer return have succeeded. Other scopes can remain live.
 class Loans {

@@ -767,7 +767,7 @@ void QfnEngine::fill_accept_args(basalt::kernels::GpuAcceptArgs& aa, const basal
 
 // ---- the prompt
 
-// Each part returns its cache slots before the next decode window.
+// The session owns any tail retained across synchronous chunks.
 Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     e_.drain_auto_draft();
     std::string err;
@@ -788,6 +788,7 @@ void QfnSession::end_prompt() {
     reading_ = false;
     std::string err;
     if (!e_.read_finish(b_, err)) basalt::log::warn("basalt serve", "the prompt path's buffers: %s", err.c_str());
+    prompt_read_.reset();
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
     if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);

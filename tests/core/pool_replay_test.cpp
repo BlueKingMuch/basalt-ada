@@ -9,7 +9,7 @@ using namespace basalt::core::plan;
 static int failures;
 #define CHECK(test) do { if (!(test)) { std::printf("check failed on line %d\n", __LINE__); ++failures; } } while (0)
 
-enum class Failure { None, Abort, Throw, Issue, Wait, Publish };
+enum class Failure { None, Abort, Yield, Refused, Throw, Issue, Wait, Publish };
 
 static void read(Pools& pools, Failure failure, bool cancel = false) {
     struct Part { std::vector<std::pair<int, int>> lent; };
@@ -45,6 +45,15 @@ static void read(Pools& pools, Failure failure, bool cancel = false) {
         host[2] = -1;
         device = host;
         const auto during = pools;
+        // Two successive chunks with decode between them retain both
+        // original slot lists and one claim on each pool.
+        for (int chunk = 0; chunk < 2; ++chunk) {
+            CHECK(keep_loan(2, 1, 3));
+            CHECK(!keep_loan(3, 1, 3) && !keep_loan(0, 1, 3));
+            CHECK(host == device && host[0] == -1 && host[2] == -1 && pools == during);
+            CHECK(pools.valid() && pools.vram.at(19).loaned == 867 && waits == 0);
+            if (chunk && (failure == Failure::Yield || failure == Failure::Refused)) return;
+        }
         {
             Loans nested;
             LoanGuard back([&] { return nested.settle(); });
@@ -75,7 +84,7 @@ int main() {
     CHECK(!pools.pinned.add(UINT64_MAX, 0, 0));
     CHECK(!Loans{}.take(pools.pinned, 1235, 0));
     CHECK(!(Pool{UINT64_MAX, UINT64_MAX, 1, 0, UINT64_MAX}).valid());
-    for (auto f : {Failure::None, Failure::Abort, Failure::Issue, Failure::Wait, Failure::Publish, Failure::Throw, Failure::None}) {
+    for (auto f : {Failure::None, Failure::Abort, Failure::Yield, Failure::Refused, Failure::Issue, Failure::Wait, Failure::Publish, Failure::Throw, Failure::None}) {
         read(pools, f);
         if (f == Failure::Issue || f == Failure::Wait || f == Failure::Publish) read(pools, f, true);
         CHECK(pools == initial);

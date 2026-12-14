@@ -144,6 +144,7 @@ bool checkpoint_restore(const ConvCheckpoint& c, basalt::core::SessionState& ss,
 uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeometry& g);
 
 class QfnSession;
+class QfnRead;
 class QfnEngine;
 
 // Flash-Next's engine: the verifier, the expert tiers, the elastic KV, the prompt path and the drafter over the objects
@@ -185,8 +186,8 @@ private:
     // ---- who borrows, and from whose cache.  One entry per prompt path: CUDA0's (layers [0, split_at[0]), which is
     // the whole model without a split) borrowing the tail of CUDA0's cache, then one per stage borrowing the tail
     // of its own cache.  A loan is sized by the exact `Prefill::bytes_needed` for the chunk, is laid out by
-    // `Prefill::relayout`, and is refilled before any window reads - so outside the prompt the whole cache is
-    // expert cache.  A stage may only lend the rows for its own layers: `host_res` is one table whose slot values
+    // `Prefill::relayout`. Synchronous decode may run with this tail unpublished until the next chunk.
+    // The slot owns the transaction.  A stage may only lend the rows for its own layers: `host_res` is one table whose slot values
     // are indices into whichever cache owns the layer, so a loan that marked rows by slot number alone would hand
     // CUDA0 a slot belonging to another stage's cache.
     struct PfPart {
@@ -210,6 +211,8 @@ private:
         bool release_own();
     };
     std::vector<PfPart> pf_parts{};
+    QfnRead* held_read_ = nullptr;  ///< borrowed from the admitting session until the next chunk or a pool change
+    bool return_prefill(std::string& err);
     static constexpr int kRingDecoding = 64;
     int read_depth() const {
         return slots_running_ > 0 || (xcache.full_slots() > 0 && xcache.slots() == xcache.full_slots())

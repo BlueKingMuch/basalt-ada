@@ -104,7 +104,9 @@ bool QfnEngine::round_begin(int running, std::string& e) {
     }
     room_take();
     apply_pending(o.reproducible);   // --reproducible: swaps in flight take their next phase at each round, not when their copies happen to be done
-    if (batch_adapt && (xq_stage || !every_expert_vram())) {
+    // The read drained all in-flight moves before unpublishing its tail.
+    // A new move must not pick a lent expert as a promotion candidate.
+    if (!held_read_ && batch_adapt && (xq_stage || !every_expert_vram())) {
         const Clock::time_point ta = Clock::now();
         bool ok = true, acted = false;
         ++ba_win;

@@ -118,6 +118,7 @@ bool QfnEngine::kv_drain(std::string& e) {
     if (!ver.wait_commit(e)) return false;
     apply_pending(true);
     if (!xq_drain()) { e = "elastic KV: an adaptive swap failed"; return false; }
+    if (!return_prefill(e)) return false;
     for (const PfPart& p : pf_parts)
         if (!p.lent.empty()) { e = "elastic KV: a prompt's loan is still out"; return false; }
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -136,6 +137,7 @@ bool QfnEngine::cache_regrow(std::string& e) {
     basalt::core::gpu_mem_info(&free_b, &total_b);
     const int64_t room = (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom();   // (the graphs' room stays free)
     if (room <= 0) return true;
+    if (!return_prefill(e)) return false;
     std::string gerr;
     (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
     const int64_t live = xcache.slots();
@@ -274,6 +276,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
     int64_t add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
     const uint64_t host_add = basalt::core::session_kv_host_grow_bytes(s, cells);
     if (add <= 0 && host_add == 0) return true;
+    if (host_add && !return_prefill(e)) return false;
     const auto t0 = Clock::now();
     const int64_t had = basalt::core::session_kv_cells(s);
     const int64_t before = xcache.slots();

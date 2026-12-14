@@ -15,6 +15,8 @@ public:
     QfnRead(QfnEngine& rt, basalt::core::SessionState* view, const int64_t* ids, int64_t last)
         : rt_(rt), view(view), ids(ids), last(last) {}
 
+    ~QfnRead();
+
     /// Positions [a0, b0) read into the session (across the cards when the part is long enough and they are idle).
     bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
     /// The prompt is read: every lent slot gets its expert back and the memory of its own goes.
@@ -51,6 +53,8 @@ private:
     double loan_layout_ms = 0.0;
     QfnEngine::Observation return_work_;
     bool delta_ = false;
+    int64_t begin_ = 0, end_ = 0, span_end_ = 0, rounds_ = 0;
+    bool keep_tail() const;
 };
 
 }  // namespace basalt::models::qwen4exp::serve

@@ -2,6 +2,7 @@
 // reads and the facts the shared server reports.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/pinned.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
@@ -355,7 +356,7 @@ bool QfnEngine::stage_regions(size_t k, int b, std::vector<basalt::core::DeviceR
 }
 
 size_t QfnEngine::running_bytes(int b) {
-    size_t n = kHeadBytes;
+    size_t n = kHeadBytes + demand_.bytes();
     std::vector<basalt::core::DeviceRegion> r;
     std::string err;
     for (size_t k = 0; k <= stages.size(); ++k) {
@@ -384,9 +385,19 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
     // the head: the PLE hash's last two tokens, then the pictures that start before `pos` (the slot's table rows follow
     // from them)
-    s.head.assign(kHeadBytes, 0);
+    // Append the versioned profile to the opaque head. The existing
+    // checkpoint allocator, disk formats and stage splitting own its bytes.
+    s.head.assign(kHeadBytes + demand_.bytes(), 0);
     if (save) {
         std::memcpy(s.head.data(), u.ple_prev, 2 * sizeof(int32_t));
+        if (demand_.size()) {
+            auto* dst = s.head.data() + kHeadBytes;
+            demand_.save(routes_[b].profile, dst);
+            if (basalt::core::exp_flag("resource_trace", 0))
+                basalt::log::info("basalt demand", "save slot=%d pos=%lld bytes=%zu hash=%llx mass=%.3f", b,
+                                  (long long) pos, demand_.bytes(), (unsigned long long) basalt::core::fnv1a64(dst, demand_.bytes()),
+                                  routes_[b].profile.mass);
+        }
         if (!mrope_host.empty()) {
             const SlotVision& sv = vis_slot[(size_t) b];
             if (!vis_head_pack(s.head.data() + 2 * sizeof(int32_t), sv.fold, sv.imgs, pos, vis_open_cell(pos), e)) return false;
@@ -416,6 +427,17 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     finish_window(e);
     nvme_clean_invalidate_from(b, pos);
     basalt::core::SessionState& u = slot_state(b);
+    if (demand_.size()) {
+        const auto* src = head + kHeadBytes;
+        if (!demand_.load(routes_[b].profile, src, demand_.bytes())) {
+            e = "invalid routing checkpoint";
+            return false;
+        }
+        if (basalt::core::exp_flag("resource_trace", 0))
+            basalt::log::info("basalt demand", "restore slot=%d pos=%lld bytes=%zu hash=%llx mass=%.3f", b,
+                              (long long) pos, demand_.bytes(), (unsigned long long) basalt::core::fnv1a64(src, demand_.bytes()),
+                              routes_[b].profile.mass);
+    }
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
         VisFold fold;

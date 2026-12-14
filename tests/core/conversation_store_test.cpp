@@ -5,6 +5,7 @@
 // live end is a reply past it, the directory kept to its budget, and only a chat's root and last three turn-end states
 // written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/plan/migration.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
 #include "basalt/platform/direct_file.hpp"
@@ -366,8 +367,15 @@ void run_backend_suite(bool use_arena, const std::string& dir) {
     remove_dir(dir);
     std::vector<int32_t> ids(10000);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) (i * 7 + 3);
+    basalt::core::plan::SessionDemand demand;
+    demand.reset(48, 512, 10);
+    basalt::core::plan::SessionDemand::Profile profile;
+    std::vector<uint32_t> row(demand.size());
+    for (size_t i = 0; i < row.size(); i += 512) std::fill_n(row.begin() + i, 10, 1);
+    demand.observe(profile, row, 1, false);
     const SavedConversation src = [&] {   // its live end far past the last checkpoint
         SavedConversation c = image(ids, {2048, 4096, 5000});
+        demand.save(profile, c.checkpoints.back().state_a.data());
         c.checkpoints[0].source = ConversationCheckpoint::kRoot;
         return c;
     }();
@@ -398,6 +406,9 @@ void run_backend_suite(bool use_arena, const std::string& dir) {
         SavedConversation got2;
         CHECK(st.load(m, got2, err));   // from the files / arena: whole blocks and part of the next
         check_cut(got2, src, 5000, src.checkpoints[2]);
+        basalt::core::plan::SessionDemand::Profile restored;
+        CHECK(demand.load(restored, got2.live.state_a.data(), got2.live.state_a.size()));
+        CHECK(restored.mass == profile.mass && restored.p.front() > restored.p.back());
         // a cut on the first 4096-cell block's edge: its cells from earlier blocks, the pooled row past them from the next
         std::vector<int32_t> q(ids.begin(), ids.begin() + 4500);
         q.push_back(-5);
@@ -497,6 +508,9 @@ void run_backend_suite(bool use_arena, const std::string& dir) {
         SavedConversation got2;
         CHECK(st.load(m2, got2, err));
         check_cut(got2, src, 5000, src.checkpoints[2]);
+        basalt::core::plan::SessionDemand::Profile restored;
+        CHECK(demand.load(restored, got2.live.state_a.data(), got2.live.state_a.size()));
+        CHECK(restored.mass == profile.mass && restored.p.front() > restored.p.back());
     }
     {
         // a fresh store again: the conversation stored as of its checkpoint reads back from the checkpoint's state

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "basalt/core/plan/migration.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
@@ -315,7 +316,41 @@ void packed_clock_snapshot() {
     check(after == std::array<int32_t, 4>{-1, 1, -1, -1}, "restore evicts only its own CLOCK pages");
 }
 
+void demand_fork() {
+    plan::SessionDemand d;
+    d.reset(2, 64, 4);
+    plan::SessionDemand::Profile root, fork;
+    std::vector<uint32_t> row(d.size());
+    for (int l : {0, 64}) std::fill_n(row.begin() + l, 4, 1);
+    d.observe(root, row, 1, true);
+    SavedConversation s;
+    s.live.ids = {1, 2, 3, 4};
+    auto& cp = s.checkpoints.emplace_back();
+    cp.source = ConversationCheckpoint::kRoot;
+    cp.ids = {1, 2};
+    const size_t head = 2 * sizeof(int32_t);
+    cp.state_a.resize(head + d.bytes(), 7);
+    d.save(root, cp.state_a.data() + head);
+    check(cp.bytes() >= head + d.bytes(), "routing bytes missing");
+    const auto original = cp.state_a;
+    cp.stage_parts.resize(1);
+    s.checkpoints.emplace_back().ids = {1, 2, 3};
+    auto split = conversation_checkpoints_split(std::move(s.checkpoints), 1);
+    check(conversation_checkpoints_merge(std::move(split), s.checkpoints), "routing stage merge");
+    ConversationCache cache(s.bytes(), 1);
+    cache.put_slot(std::move(s), 1);
+    const auto m = cache.best(std::vector<int>{1, 2, 9}, {}, true);
+    check(cache.shares_start_only(m), "prefix fork lost the parked branch");
+    const auto& bytes = cache.entries()[m.index].checkpoints.front().state_a;
+    check(bytes == original && d.load(fork, bytes.data() + head, d.bytes()), "fork restoration");
+    std::rotate(row.begin(), row.begin() + 4, row.end());
+    d.observe(fork, row, 1, false);
+    check(bytes == original && fork.p.back() > root.p.back(), "fork wrote through the shared checkpoint");
+    check(d.load(fork, bytes.data() + head, d.bytes()) && fork.p.front() > fork.p.back(), "root mutation");
+}
+
 int main() {
+    demand_fork();
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
     elastic_backing();

@@ -1418,6 +1418,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+# a prompt's pictures read inside its text parts against each read as a part of its own, and a conversation of more
+# pictures than a running state names one by one (runs the real engine on a pack with a vision encoder:
+# -DBASALT_IMAGE_FUSION_MODEL=<pack> and optional -DBASALT_IMAGE_FUSION_ARGS=..., with python3)
+if(BASALT_IMAGE_FUSION_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME image_fusion_test
+                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/image_fusion_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_IMAGE_FUSION_MODEL} ${BASALT_IMAGE_FUSION_ARGS})
+  set_tests_properties(image_fusion_test PROPERTIES TIMEOUT 1500)
+endif()
+
 # a seeded reply continued in a new run (solo, batch slot, a pass after a thinking budget) draws what one run draws
 if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   basalt_gpu_test(NAME reply_seed_test

@@ -91,7 +91,7 @@ void head_at(const Conversation& c, int64_t pos, const std::string& name) {
     vis_table_rows(rows.data(), c.cells, fold, imgs);
     vis_table_rows(full.data(), c.cells, {}, live);
     check(same_from(rows, full, open_cell(pos)), name + ": the same (t, h, w) from the open cell on");
-    check(vis_reads_rows(imgs, pos) == vis_reads_rows(live, pos), name + ": the same choice of rows or shift");
+    check(vis_reads_rows(imgs, open_cell(pos)) == vis_reads_rows(live, open_cell(pos)), name + ": the same choice of rows or shift");
     // saved again from the mounted slot, at once and further on, it stays what a slot that never left would save
     for (const int64_t later : {pos, (int64_t) c.ids.size() - 1}) {
         std::vector<VisImg> on = imgs, all;
@@ -147,6 +147,24 @@ void heads() {
         std::string err;
         check(!vis_head_pack(head.data(), {}, imgs, imgs.back().start + 1, 2, err) && !err.empty(),
               "a picture a later read still looks up is not folded");
+    }
+    // a slot mounted where a picture reaches into the open block reads rows of its own: the shifted identity has
+    // other positions in that block's first cell
+    {
+        const std::vector<VisImg> imgs = {{10, 12, 4, 3}};   // cells 10 .. 21
+        const int64_t cells = 64;
+        std::vector<int32_t> rows((size_t) cells * 3), shifted((size_t) cells * 3);
+        vis_table_rows(rows.data(), cells, {}, imgs);
+        for (int64_t c = 0; c < cells; ++c)
+            shifted[(size_t) c * 3] = shifted[(size_t) c * 3 + 1] = shifted[(size_t) c * 3 + 2] = (int32_t) (c + vis_shift({}, imgs));
+        bool right = true;
+        for (const int64_t pos : {22, 23, 24, 25, 30}) {
+            const int64_t open = open_cell(pos);
+            const bool same = same_from(rows, shifted, open);
+            right = right && vis_reads_rows(imgs, open) == !same;
+        }
+        check(right && vis_reads_rows(imgs, open_cell(23)) && !vis_reads_rows(imgs, open_cell(24)),
+              "a picture in the open block takes the table's rows, one below it the shift");
     }
     // an empty head names nothing
     {

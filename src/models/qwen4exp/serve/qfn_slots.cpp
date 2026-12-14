@@ -420,8 +420,9 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
         VisFold fold;
         std::vector<VisImg> imgs;
         vis_head_unpack(head + 2 * sizeof(int32_t), fold, imgs);
-        // a picture's rows past `pos` are still to be read: the rows of the table; else the shift
-        const bool rows = vis_reads_rows(imgs, pos);
+        // a picture's rows past `pos` are still to be read, or the indexer's open block starts in one: the rows of the
+        // table; else the shift
+        const bool rows = vis_reads_rows(imgs, vis_open_cell(pos));
         if (!vis_set(b, fold, std::move(imgs), rows, e)) return false;
     }
     // the indexer's spare pooled row is a copy of the partial block's dead keys, on every stage

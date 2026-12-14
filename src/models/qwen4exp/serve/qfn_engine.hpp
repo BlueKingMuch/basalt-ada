@@ -712,25 +712,21 @@ private:
     double measured_link_ms_ = 0.0;
     double cpu_miss_ms_ = 0.0;
     double pcie_miss_ms_ = 0.0;
-    /// What the windows of one plan measured, the device-planned tail's first and the host-planned ones' second: the
-    /// experts a window misses, the pool's time for one with no staged copy beside it, and the device's own work
-    /// between a layer's ring and its join that an inline staged fetch waits behind.
+    /// A window of more rows than the device-planned tail holds plans its experts on the host and fetches the staged
+    /// ones on its own stream, behind the device's own groups: the pool and that fetch end a layer together, or one
+    /// of them waits.
+    bool past_tail(int rows) const { return ver.dm_rows() > 0 && rows > ver.dm_rows(); }
+    /// What the windows measured, those the tail holds first (all of them where there is no tail) and those past its
+    /// rows second: the experts a window misses, and for the windows past the tail the pool's time for an expert
+    /// with no staged copy beside it and the device's own work between a layer's ring and its join.
     struct StagedPlan {
         double misses = 0.0;
         WindowRate cpu_free;
         double chain_ms = 0.0;
     };
     StagedPlan staged_plan_[2];
-    WindowRate staged_link_;   ///< the link's time per staged expert
-    StagedLoss staged_loss_;   ///< what a staged expert's copy still costs the pool
-    /// The joint rate of the pool's reads and the staged copies in experts a ms, zero before windows showed it: the
-    /// pool's own rate and the part of the link's rate the pool does not lose.
-    double host_joint_rate(const StagedPlan& plan) const {
-        const double cpu = plan.cpu_free.per_unit(), bus = staged_link_.per_unit();
-        return staged_loss_.measured() && cpu > 0.0 && bus > 0.0 ? 1.0 / cpu + (1.0 - staged_loss_.share()) / bus : 0.0;
-    }
-    /// A window of more rows than the device-planned tail holds plans its experts on the host.
-    bool host_planned(int rows) const { return ver.dm_rows() == 0 || rows > ver.dm_rows(); }
+    WindowRate staged_link_;   ///< the link's time per staged expert of a window past the tail
+    StagedLoss staged_loss_;   ///< what a staged expert's copy still costs that window's pool
     std::vector<WindowEvidence> window_evidence_;   ///< by the slots of a round wider than the device-planned tail
     bool split_rounds_ = false;    ///< such a round runs as device-planned windows
     bool evidence_wide_ = false;   ///< the round planned last was one of them

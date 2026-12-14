@@ -61,10 +61,9 @@ struct Budget {
     std::vector<double> free;
     std::vector<int> limit;
     std::map<size_t, double> shared;
-    const Migration::Window& window;
     const std::vector<Migration::Lane>& lanes;
 
-    explicit Budget(const Migration::Window& w) : window(w), lanes(w.lanes) {
+    explicit Budget(const Migration::Window& w) : lanes(w.lanes) {
         for (const auto& lane : lanes) {
             const double bytes = lane.bytes_ms * (lane.cycle_ms > 0 ? lane.cycle_ms : w.cover_ms);
             free.push_back(bytes - lane.occupied_bytes);
@@ -89,19 +88,6 @@ struct Budget {
                 n = std::min(n, shared.at(lanes[to].root) / bytes / (lanes[from].exclusive ? 3 : 2));
         }
         return std::max(0.0, n);
-    }
-
-    // A lane copies at its link rate. The host memory carries that beside
-    // the serving path only up to the rate its pool leaves free, so the
-    // shadow free of interference is the smaller of the link's and the
-    // memory's. The share of a lane's bytes past it displaces pool reads,
-    // for the part of the time the pool works.
-    double displaced(int i) const {
-        double over = 1;
-        if (window.host_bytes_ms > 0 && lanes[i].bytes_ms > 0)
-            over = std::clamp((window.host_busy_bytes_ms + lanes[i].bytes_ms - window.host_bytes_ms) / lanes[i].bytes_ms,
-                              0.0, 1.0);
-        return std::clamp(window.host_duty, 0.0, 1.0) * over;
     }
 
     void spend(int i, size_t bytes) {
@@ -139,8 +125,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             if (price <= 0 || budget.room(from, to, sizes_[c]) < 1) return;
             const auto cost = [&](int i) {
                 const auto& lane = w.lanes[i];
-                return lane.launch_ms +
-                       (lane.interference_ms_per_byte + budget.displaced(i) * lane.host_ms_per_byte) * sizes_[c];
+                return lane.launch_ms + lane.interference_ms_per_byte * sizes_[c];
             };
             const double fee = cost(to) + (from == host ? 0 : cost(from));
             const double gain = price * w.useful_windows;

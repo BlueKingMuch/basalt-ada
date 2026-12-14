@@ -284,6 +284,71 @@ void noise() {
     }
 }
 
+void resident_noise() {
+    constexpr int layers = 48, experts = 512, k = 10, arrivals = 24;
+    SessionDemand demand;
+    demand.reset(layers, experts, k);
+    SessionDemand::Profile slot;
+    Migration planner;
+    planner.reset(std::vector<size_t>(layers, 1000), experts);
+    Migration::Window window{1, 24, 0.06, {{0, 200000, 0, 0, 0.005}}};
+    std::vector<int> owners(demand.size(), Migration::host);
+    std::vector<uint32_t> row(demand.size());
+    for (int l = 0; l < layers; ++l)
+        std::fill_n(owners.begin() + l * experts, experts / 2, 0);
+
+    // Keep the resident head out of the noise model. Test the same
+    // realization with and without a genuine shift at the top of RAM.
+    std::minstd_rand rng(77);
+    auto& q = planner.forecast;
+    for (int t = 0; t < 200; ++t) {
+        for (auto& hit : row) hit = rng() % experts < k;
+        demand.observe(slot, row, 1, false);
+        demand.predict({{&slot, 1}}, q);
+        auto set = [&](int i, float p) {
+            q.hit[i] = p;
+            q.variance[i] = (float) (p * (1 - p) / (slot.mass + 1));
+        };
+        for (int l = 0; l < layers; ++l)
+            for (int e = 0; e < k; ++e) set(l * experts + e, 0.95f);
+        check(planner.select(window, owners).empty(), "resident head licensed noise swaps");
+        for (int l = 0; l < arrivals; ++l) set(l * experts + experts / 2, 0.85f);
+        const auto moves = planner.select(window, owners);
+        check(moves.size() == arrivals, "stationary noise followed real arrivals");
+        for (auto m : moves)
+            check(q.hit[m.in] == 0.85f && q.hit[m.out] < 0.95f && m.to == 0, "wrong admission");
+    }
+    std::puts("resident head 480, room 200 x 200: 0 false moves, 24/24 real arrivals");
+}
+
+void opportunity() {
+    Fixture f(128);
+    auto& q = f.planner.forecast;
+    q.hit.assign(128, 0.005f);
+    q.variance.assign(128, 0);
+    q.hit[64] = 0.85f;
+    q.hit[65] = 0.014f;  // above the global mean but below its own layer mean
+    f.planner.evicted(65);
+    f.window.lanes[0].limit = 0;
+    f.window.lanes[1].limit = 1;
+    auto moves = f.planner.select(f.window, f.owners);
+    check(moves.size() == 1 && moves.front().in == 64, "cold eviction jumped the peer queue");
+
+    f.window.lanes[0].limit = 1;
+    f.window.lanes[1].limit = 0;
+    f.planner.parked.assign(128, 0);
+    q.hit[0] = 0;
+    f.planner.parked[0] = 1;
+    moves = f.planner.select(f.window, f.owners);
+    check(moves.size() == 1 && moves.front().out != 0, "warm slot evicted before an unused slot");
+    std::fill_n(f.planner.parked.begin(), 32, 1);
+    moves = f.planner.select(f.window, f.owners);
+    check(moves.size() == 1 && moves.front().out == 0, "protection froze the full cache");
+    q.hit[64] = 0.04f;
+    check(f.planner.select(f.window, f.owners).empty(), "refill exposure missing from the gain");
+    std::puts("layer mean, parked opportunity and active override passed");
+}
+
 void prefixes() {
     // Each improvement alone falls short of its penalty. Together they
     // cover the risk, with the highest physical slots breaking nonzero ties.
@@ -291,8 +356,12 @@ void prefixes() {
     f.window.lanes.resize(1);
     auto& q = f.planner.forecast;
     q.hit.assign(128, 0.1f);
-    q.variance.assign(128, 0.01f);
-    std::fill_n(q.hit.begin() + 64, 8, 0.3f);
+    // Only the two groups in contention are uncertain. The rest of
+    // the background is well measured, including at the last pair.
+    q.variance.assign(128, 0);
+    std::fill_n(q.variance.begin() + 64, 8, 0.01f);
+    std::fill_n(q.variance.begin() + 24, 8, 0.01f);
+    std::fill_n(q.hit.begin() + 64, 8, 0.4f);
     std::fill_n(q.hit.begin() + 16, 8, 1.0f);
     std::vector<int32_t> slots(128);
     std::iota(slots.begin(), slots.end(), 0);
@@ -395,7 +464,10 @@ void budgets() {
 }  // namespace
 
 int main() {
-    try { spans(); prediction(); zipf(); periodic(); noise(); shift(); prefixes(); victims(); reuse(); budgets(); }
+    try {
+        spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
+        shift(); prefixes(); opportunity(); victims(); reuse(); budgets();
+    }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

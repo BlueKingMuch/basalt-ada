@@ -202,6 +202,7 @@ bool SessionDemand::load(Profile& slot, const uint8_t* src, size_t len) const {
 
 void Migration::reset(const std::vector<size_t>& layer_bytes, size_t experts) {
     *this = {};
+    experts_ = experts;
     for (size_t bytes : layer_bytes) {
         const auto it = std::find(sizes_.begin(), sizes_.end(), bytes);
         classes_.insert(classes_.end(), experts, it - sizes_.begin());
@@ -252,10 +253,25 @@ struct Budget {
     }
 };
 
+struct Background {
+    double count = 0, sum = 0, squares = 0, noise = 0;
+
+    void update(double p, double variance, int sign = 1) {
+        count += sign;
+        sum += sign * p;
+        squares += sign * p * p;
+        noise += sign * variance;
+    }
+
+    bool dispersed() const {
+        return count > 1 && count * squares - sum * sum > (count - 1) * noise;
+    }
+};
+
 struct Route {
     size_t format;
     int from, to;
-    double gain, fee;   // ms per unit probability and ms per exchange
+    double gain, fee, exposure;   // ms per hit, ms per exchange, fraction at risk until refill
     bool victim;
     double value() const { return gain - fee; }
 };
@@ -267,21 +283,19 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     if (location.empty() || location.size() != classes_.size() || forecast.hit.size() != location.size() ||
         forecast.variance.size() != location.size() || w.cover_ms <= 0 || w.useful_windows <= 0) return moves;
     bool evicted = false;
-    double total = 0, squares = 0, noise = 0;
-    for (size_t i = 0; i < location.size(); ++i) {
-        const double p = forecast.hit[i];
-        total += p;
-        squares += p * p;
-        noise += forecast.variance[i];
-        if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
-        if (location[i] >= 0) evicted_[i] = false;
-        evicted |= evicted_[i];
+    Background population;
+    std::vector<double> mean(location.size() / experts_);
+    for (size_t layer = 0; layer < mean.size(); ++layer) {
+        const size_t start = layer * experts_;
+        for (size_t i = start; i < start + experts_; ++i) {
+            population.update(forecast.hit[i], forecast.variance[i]);
+            mean[layer] += forecast.hit[i];
+            if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
+            if (location[i] >= 0) evicted_[i] = false;
+            evicted |= evicted_[i];
+        }
+        mean[layer] /= experts_;
     }
-    // Ranking and scoring the same observations sorts even pure noise
-    // into an apparent gain. Require positive between-expert variance
-    // after subtracting the mean sampling variance before ranking.
-    const double experts = (double) location.size();
-    if (experts * squares - total * total <= (experts - 1) * noise) return moves;
     Budget budget(w);
     std::vector<Route> routes;
     for (size_t c = 0; c < sizes_.size(); ++c) {
@@ -295,10 +309,11 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             const double fee = cost(to) + (from == host ? 0 : cost(from));
             const double gain = price * w.useful_windows;
             if (gain <= fee) return;
-            // Displaced primary experts have first claim at the same
-            // peer price, subject to the same evidence and budget.
-            if (to && evicted) routes.push_back({c, from, to, gain, fee, true});
-            routes.push_back({c, from, to, gain, fee, false});
+            // A displaced expert cannot return until eviction and refill
+            // have both published. Charge at most the remaining lifetime.
+            const double exposure = (std::min(2.0, w.useful_windows) * price + fee) / gain;
+            if (to && evicted) routes.push_back({c, from, to, gain, fee, exposure, true});
+            routes.push_back({c, from, to, gain, fee, exposure, false});
         };
         for (int i = 0; i < (int) w.lanes.size(); ++i) {
             add(host, i, w.host_per_hit_ms - w.lanes[i].tail_per_hit_ms);
@@ -312,8 +327,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         return a.value() / sizes_[a.format] > b.value() / sizes_[b.format];
     });
     std::vector<uint8_t> taken(location.size());
-    struct Entry { float probability, protection; size_t id; };
+    struct Entry { double probability; size_t id; };
     std::vector<Entry> hot, cold;
+    std::vector<std::pair<double, size_t>> bounds;
     hot.reserve(location.size());
     cold.reserve(location.size());
     for (const auto& path : routes) {
@@ -322,19 +338,27 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         if (room < 1) continue;
         hot.clear();
         cold.clear();
-        float lowest = 1;
+        double lowest = 1;
         for (size_t i = 0; i < location.size(); ++i) {
             if (location[i] != path.to || taken[i] || classes_[i] != path.format) continue;
-            const float p = forecast.hit[i];
-            lowest = std::min(lowest, p);
-            cold.push_back({p, parked.empty() ? 0 : parked[i], i});
+            const double p = forecast.hit[i], protection = parked.empty() ? 0 : parked[i];
+            const double hold = p + (1 - p) * protection * path.exposure;
+            cold.push_back({hold, i});
+            lowest = std::min(lowest, hold);
         }
         if (cold.empty()) continue;
+        Background background;
+        size_t sources = 0;
         for (size_t i = 0; i < location.size(); ++i) {
             if (location[i] != path.from || taken[i] || classes_[i] != path.format) continue;
-            if (path.to && path.victim != evicted_[i]) continue;
-            const float p = forecast.hit[i];
-            if (p > lowest) hot.push_back({p, 0, i});
+            ++sources;
+            const double p = forecast.hit[i];
+            // Only above-average working-set victims get first claim.
+            if (path.to && path.victim != (evicted_[i] && p > mean[i / experts_])) continue;
+            // Keep the unranked tail in the noise estimate. Truncating
+            // it at the lowest resident biases the background itself.
+            background.update(p, forecast.variance[i]);
+            if (p > lowest) hot.push_back({p, i});
         }
         const size_t n = (size_t) std::min(room, (double) std::min(hot.size(), cold.size()));
         if (!n) continue;
@@ -347,28 +371,61 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         const bool primary = !path.to && primary_slots.size() == location.size();
         std::partial_sort(cold.begin(), cold.begin() + n, cold.end(), [&](auto a, auto b) {
             if (a.probability != b.probability) return a.probability < b.probability;
-            if (a.protection != b.protection) return a.protection < b.protection;
+            if (!parked.empty() && parked[a.id] != parked[b.id]) return parked[a.id] < parked[b.id];
             if (primary) return primary_slots[a.id] > primary_slots[b.id];
             return a.id < b.id;
         });
 
-        // The profitable exchanges form a prefix. Sum their variances
-        // before charging the simultaneous uncertainty of that prefix.
-        const double penalty = 2 * std::log1p((double) hot.size() * routes.size());
+        const auto profit = [&](size_t j) {
+            return (hot[j].probability - cold[j].probability) * path.gain - path.fee;
+        };
+        if (profit(0) <= 0) continue;
+
+        // Only the first n ranks can move. The whole unselected suffix
+        // still contributes noise. Exclude residents already clearly hotter
+        // than the incoming candidate. Only bounds crossed by this prefix
+        // need sorting, and each crosses the decreasing threshold once.
+        bounds.clear();
+        for (size_t j = 0; j < cold.size(); ++j) {
+            const size_t i = cold[j].id;
+            const double v = forecast.variance[i];
+            const double lower = cold[j].probability - std::sqrt(v);
+            if (lower > hot.front().probability) continue;
+            background.update(cold[j].probability, v);
+            if (lower > hot[n - 1].probability) bounds.emplace_back(lower, j);
+        }
+        std::sort(bounds.begin(), bounds.end());
+
+        // Charge both full pools, even on the priority path. Once the
+        // matched background is noise, each further pair must pay its
+        // own uncertainty without borrowing evidence from earlier ranks.
+        const double from = 2 * std::log1p((double) sources * routes.size());
+        const double to = 2 * std::log1p((double) cold.size() * routes.size());
         double sum = 0, variance = 0, best = 0;
         size_t count = 0;
+        bool pool = population.dispersed();
         for (size_t j = 0; j < n; ++j) {
-            const double gain = (hot[j].probability - cold[j].probability) * path.gain - path.fee;
+            const double gain = profit(j);
             if (gain <= 0) break;
+            while (!bounds.empty() && bounds.back().first > hot[j].probability) {
+                const size_t k = bounds.back().second;
+                if (k >= j) background.update(cold[k].probability, forecast.variance[cold[k].id], -1);
+                bounds.pop_back();
+            }
+            const double in = from * forecast.variance[hot[j].id];
+            const double out = to * forecast.variance[cold[j].id];
+            pool = pool && background.dispersed();
+            if (!pool && gain <= path.gain * (std::sqrt(in) + std::sqrt(out))) break;
+            background.update(hot[j].probability, forecast.variance[hot[j].id], -1);
+            background.update(cold[j].probability, forecast.variance[cold[j].id], -1);
             sum += gain;
-            variance += forecast.variance[hot[j].id] + forecast.variance[cold[j].id];
-            const double net = sum - path.gain * std::sqrt(penalty * variance);
+            variance += in + out;
+            const double net = sum - path.gain * std::sqrt(variance);
             if (net > best) { count = j + 1; best = net; }
         }
         for (size_t j = 0; j < count; ++j) {
             const size_t in = hot[j].id, out = cold[j].id;
-            const double net = (hot[j].probability - cold[j].probability) * path.gain - path.fee;
-            moves.push_back({in, out, path.from, path.to, net});
+            moves.push_back({in, out, path.from, path.to, profit(j)});
             taken[in] = taken[out] = 1;
             budget.spend(path.to, bytes);
             if (path.from != host) budget.spend(path.from, bytes);

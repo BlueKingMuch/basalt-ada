@@ -82,6 +82,7 @@ struct Migration {
                              const std::vector<int32_t>& primary_slots = {});
 
 private:
+    size_t experts_ = 0;
     std::vector<uint8_t> evicted_;
     std::vector<size_t> classes_, sizes_;
     uint64_t confirmed_victims_ = 0;

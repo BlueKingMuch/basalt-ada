@@ -24,17 +24,15 @@ using basalt::model::Status;
 
 // ---- the table's rows
 
-bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e) {
+bool QfnEngine::vis_set(int b, const VisFold& fold, std::vector<VisImg> imgs, bool rows, std::string& e) {
     SlotVision& sv = vis_slot[(size_t) b];
     const int64_t cells = mrope_cells();
     const int ranges = (int) ((int64_t) mrope_host.size() / 3 / cells);
     if (!rows || imgs.empty()) {   // the identity rows, shifted past the pictures; the range it leaves is the next read's
-        int64_t shift = 0;
-        for (const VisImg& im : imgs)
-            if (im.grid()) shift += std::max(im.nx, im.ny) - im.n;
+        sv.off = (int32_t) vis_shift(fold, imgs);
+        sv.fold = fold;
         sv.imgs = std::move(imgs);
         sv.range = 0;
-        sv.off = (int32_t) shift;
         ver.set_slot_rope_offset(b, sv.off);
         if (mtp_on) mtp.set_rope_offset(b, sv.off);
         return true;
@@ -51,24 +49,7 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         }
         range = r;
     }
-    // the rows: the identity shifted by the pictures before a cell, and a picture's own (t, h, w) = (p, p + y, p + x)
-    int32_t* t = mrope_host.data() + (size_t) range * (size_t) cells * 3;
-    int64_t delta = 0, c = 0;
-    const auto text_to = [&](int64_t end) {
-        for (; c < end && c < cells; ++c) t[c * 3] = t[c * 3 + 1] = t[c * 3 + 2] = (int32_t) (c + delta);
-    };
-    for (const VisImg& im : imgs) {
-        text_to(im.start);
-        const int64_t p = im.start + delta;
-        const bool grid = im.grid();
-        for (int64_t j = 0; j < im.n && c < cells; ++j, ++c) {
-            t[c * 3] = (int32_t) (grid ? p : p + j);
-            t[c * 3 + 1] = (int32_t) (grid ? p + j / im.nx : p + j);
-            t[c * 3 + 2] = (int32_t) (grid ? p + j % im.nx : p + j);
-        }
-        if (grid) delta += std::max(im.nx, im.ny) - im.n;
-    }
-    text_to(cells);
+    vis_table_rows(mrope_host.data() + (size_t) range * (size_t) cells * 3, cells, fold, imgs);
     const size_t off = (size_t) range * (size_t) cells * 3, bytes = (size_t) cells * 3 * sizeof(int32_t);
     ba_join();
     if (cudaDeviceSynchronize() != cudaSuccess) { e = std::string("image positions: ") + cudaGetErrorString(cudaGetLastError()); return false; }
@@ -82,6 +63,7 @@ bool QfnEngine::vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string&
         ok = ok && basalt::core::device_copy(st->mrope + off, mrope_host.data() + off, bytes, cudaMemcpyHostToDevice) == cudaSuccess;
     }
     if (!ok) { e = "the image position upload failed"; return false; }
+    sv.fold = fold;
     sv.imgs = std::move(imgs);
     sv.range = range;
     sv.off = (int32_t) (range * cells);
@@ -116,15 +98,6 @@ void QfnEngine::vis_unselect() {
     }
 }
 
-// the pictures a running state at `pos` names: those that start before it
-std::vector<QfnEngine::VisImg> QfnEngine::vis_head_imgs(int b, int64_t pos) const {
-    std::vector<VisImg> out;
-    if (mrope_host.empty()) return out;
-    for (const VisImg& im : vis_slot[(size_t) b].imgs)
-        if (im.start < pos && out.size() < (size_t) kVisMaxImages) out.push_back(im);
-    return out;
-}
-
 // ---- the picture rows through the prompt path
 
 Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
@@ -134,14 +107,18 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     std::string e;
     if (pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
     nvme_clean_invalidate_from(b, pos);
+    VisFold fold = vis_slot[(size_t) b].fold;
+    if (fold.pictures > 0 && pos < fold.end) {
+        if (pos != 0)
+            return {Status::Error, "qwen4exp: a picture at " + std::to_string(pos) + " starts below pictures the slot holds only the sum of"};
+        fold = {};
+    }
     std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
     imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
     const std::vector<VisImg> previous_imgs = imgs;
     const bool previous_rows = vis_slot[(size_t) b].range != 0;
-    if ((int) imgs.size() >= kVisMaxImages)
-        return {Status::Refused, "the conversation holds " + std::to_string(kVisMaxImages) + " pictures already"};
     imgs.push_back({(int32_t) pos, n_rows, grid.nx, grid.ny});
-    if (!vis_set(b, std::move(imgs), true, e)) return {Status::Refused, e};
+    if (!vis_set(b, fold, std::move(imgs), true, e)) return {Status::Refused, e};
     // the rows by position, for the prompt path; the tokens are pads (the path takes the rows in their place)
     row_ptr.assign((size_t) (pos + n_rows), nullptr);
     for (int j = 0; j < n_rows; ++j) row_ptr[(size_t) (pos + j)] = rows + (size_t) j * (size_t) g.n_embd;
@@ -159,7 +136,7 @@ Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t 
     sp.embd_rows = nullptr;
     if (bad != 0) {
         std::string restore_error;
-        if (!vis_set(b, previous_imgs, previous_rows, restore_error))
+        if (!vis_set(b, fold, previous_imgs, previous_rows, restore_error))
             e += "; restoring image state failed: " + restore_error;
         return {Status::Error, e};
     }

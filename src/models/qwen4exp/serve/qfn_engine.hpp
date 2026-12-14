@@ -10,6 +10,7 @@
 #include "../../../program/cli/tokens.hpp"
 #include "loans.hpp"
 #include "loan_moves.hpp"
+#include "slot_vision.hpp"
 #include "basalt/models/qwen4exp/options.hpp"
 #include "basalt/program/community_row.hpp"
 #include "basalt/models/qwen4exp/kernels/cvec.hpp"
@@ -337,18 +338,14 @@ private:
     bool mrope_identity{};
     std::vector<const float*> row_ptr{};   ///< the prompt path's rows of a picture, by position
 
-    // ---- the vision path: pictures' rows, and each slot's rows of the image position table
-    struct VisImg {   ///< a picture's rows [start, start + n) and their grid
-        int32_t start = 0, n = 0, nx = 0, ny = 0;
-        bool grid() const { return nx > 0 && ny > 0 && (int64_t) nx * ny == n; }
-    };
+    // ---- the vision path: pictures' rows, and each slot's rows of the image position table (slot_vision.hpp)
     struct SlotVision {
         int range = 0;                 ///< the table's rows this slot's rotary positions read (0: the identity rows)
         int32_t off = 0;               ///< its rotary offset: range * cells with a range, else its pictures' shift
-        std::vector<VisImg> imgs;      ///< the pictures in its conversation, by position
+        VisFold fold;                  ///< the pictures a restored running state named by their sum only
+        std::vector<VisImg> imgs;      ///< the pictures in its conversation after those, by position
     };
-    static constexpr int kVisMaxImages = 256;   ///< pictures a slot's running state names
-    static constexpr size_t kHeadBytes = 3 * sizeof(int32_t) + (size_t) kVisMaxImages * sizeof(VisImg);
+    static constexpr size_t kHeadBytes = 2 * sizeof(int32_t) + kVisHeadBytes;   ///< the PLE hash's last two tokens, the pictures
     std::vector<SlotVision> vis_slot{};
     bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     bool release_kept_own();
@@ -357,12 +354,15 @@ private:
     int64_t mrope_cells() const { return o.max_context + 64; }
     /// slot b's rotary offset into the image position table (SlotVision::off; 0: the identity rows)
     int32_t vis_rope_offset(int b) const { return mrope_host.empty() ? 0 : vis_slot[(size_t) b].off; }
-    /// The slot's pictures as given. `rows`: a read of picture rows is ahead, so the slot takes a range of the table; else
-    /// it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell past them).
-    bool vis_set(int b, std::vector<VisImg> imgs, bool rows, std::string& e);
+    /// The slot's pictures as given. `rows`: a read that looks up picture cells is ahead, so the slot takes a range of the
+    /// table; else it gives its range back and reads the identity rows shifted by its pictures (the rows of every text cell
+    /// past them).
+    bool vis_set(int b, const VisFold& fold, std::vector<VisImg> imgs, bool rows, std::string& e);
+    /// The first cell a read or window from `pos` on may still look up: the indexer rotates a block of cells at its
+    /// first cell once its last one is written.
+    int64_t vis_open_cell(int64_t pos) const { return pos - pos % basalt::kernels::qsa_real_shapes().idx_block; }
     void vis_select(int b);            ///< the prompt path reads the table rows of slot b (the current device and every stage's)
     void vis_unselect();
-    std::vector<VisImg> vis_head_imgs(int b, int64_t pos) const;
     bool vis_attach(int64_t tokens, std::string& e);
     void vis_detach();
     bool vis_encode(const std::vector<float>& patches, basalt::vision::Size sz, std::vector<float>& rows, std::string& e);

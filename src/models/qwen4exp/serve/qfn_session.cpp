@@ -795,7 +795,10 @@ void QfnSession::end_prompt() {
     prompt_read_.reset();
     // the prompt's pictures are read: the slot's text cells rotate by the shifted identity rows, and its range of the
     // image position table is the next picture read's
-    if (!e_.mrope_host.empty()) (void) e_.vis_set(b_, e_.vis_slot[(size_t) b_].imgs, false, err);
+    if (!e_.mrope_host.empty()) {
+        const QfnEngine::SlotVision& sv = e_.vis_slot[(size_t) b_];
+        (void) e_.vis_set(b_, VisFold{sv.fold}, std::vector<VisImg>(sv.imgs), false, err);
+    }
     // a request decoded alone starts its adaptation from the experts its own prompt routed to
     if (e_.batch_adapt) {
         if (e_.prompt_hist_.empty()) e_.sp.route_hist_take(e_.prompt_hist_, e_.prompt_hist_tokens_);

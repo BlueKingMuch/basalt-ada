@@ -134,7 +134,7 @@ bool QfnEngine::zero_slot(int b, std::string& e) {
     nvme_clean_clear(b);
     // the windows' deferred commit lands before the slot is zeroed: a bound slot's, or the main session's without slot sessions
     if ((solo_b_ == b || solo()) && !ver.wait_commit(e)) return false;
-    if (!mrope_host.empty() && !vis_set(b, {}, false, e)) return false;
+    if (!mrope_host.empty() && !vis_set(b, {}, {}, false, e)) return false;
     if (df_on) {
         dflash2.zero_session(b);
         if (b > 0 && dflash2.has_rings(b) && !dflash2.detach_rings(b, e)) return false;
@@ -216,7 +216,7 @@ void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     if (positions <= 0) nvme_clean_clear(b);
     else nvme_clean_invalidate_from(b, positions);
     std::string e;
-    if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
+    if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, {}, false, e);
     if (positions <= 0 && df_on) {
         dflash2.zero_session(b);
         if (b > 0 && dflash2.has_rings(b)) {
@@ -381,15 +381,15 @@ bool QfnEngine::slot_running_state(int b, int64_t pos, bool save, basalt::core::
     finish_window(e);
     basalt::core::SessionState& u = slot_state(b);
     if (save && (!commit_settle(e) || !ver.wait_commit(e) || !cards_idle("running state", e))) return false;   // every stream is idle
-    // the head: the PLE hash's last two tokens, the pictures' count and their rows and grids (the slot's table rows follow
+    // the head: the PLE hash's last two tokens, then the pictures that start before `pos` (the slot's table rows follow
     // from them)
     s.head.assign(kHeadBytes, 0);
     if (save) {
         std::memcpy(s.head.data(), u.ple_prev, 2 * sizeof(int32_t));
-        const std::vector<VisImg> imgs = vis_head_imgs(b, pos);
-        const int32_t n = (int32_t) imgs.size();
-        std::memcpy(s.head.data() + 2 * sizeof(int32_t), &n, sizeof n);
-        if (n > 0) std::memcpy(s.head.data() + 3 * sizeof(int32_t), imgs.data(), (size_t) n * sizeof(VisImg));
+        if (!mrope_host.empty()) {
+            const SlotVision& sv = vis_slot[(size_t) b];
+            if (!vis_head_pack(s.head.data() + 2 * sizeof(int32_t), sv.fold, sv.imgs, pos, vis_open_cell(pos), e)) return false;
+        }
     }
     if (!stage_regions(0, b, s.regions, e)) return false;
     s.stream = nullptr;
@@ -417,13 +417,12 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
     basalt::core::SessionState& u = slot_state(b);
     std::memcpy(u.ple_prev, head, 2 * sizeof(int32_t));
     if (!mrope_host.empty()) {   // the slot's pictures as the checkpoint held them
-        int32_t n = 0;
-        std::memcpy(&n, head + 2 * sizeof(int32_t), sizeof n);
-        std::vector<VisImg> imgs((size_t) std::clamp<int32_t>(n, 0, kVisMaxImages));
-        if (!imgs.empty()) std::memcpy(imgs.data(), head + 3 * sizeof(int32_t), imgs.size() * sizeof(VisImg));
+        VisFold fold;
+        std::vector<VisImg> imgs;
+        vis_head_unpack(head + 2 * sizeof(int32_t), fold, imgs);
         // a picture's rows past `pos` are still to be read: the rows of the table; else the shift
-        const bool rows = std::any_of(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start + im.n > pos; });
-        if (!vis_set(b, std::move(imgs), rows, e)) return false;
+        const bool rows = vis_reads_rows(imgs, pos);
+        if (!vis_set(b, fold, std::move(imgs), rows, e)) return false;
     }
     // the indexer's spare pooled row is a copy of the partial block's dead keys, on every stage
     const size_t row = (size_t) pos / (size_t) basalt::kernels::qsa_real_shapes().idx_block;
@@ -755,10 +754,19 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
     if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
-        std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
+        const SlotVision& sv = vis_slot[(size_t) b];
+        VisFold fold = sv.fold;
+        std::vector<VisImg> imgs = sv.imgs;
         const size_t had = imgs.size();
+        if (fold.pictures > 0 && r.pos < fold.end) {
+            if (r.pos != 0) {
+                e = "qwen4exp: a read from " + std::to_string(r.pos) + " starts below pictures the slot holds only the sum of";
+                return 1;
+            }
+            fold = {};
+        }
         imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
-        if (imgs.size() != had && !vis_set(b, std::move(imgs), vis_slot[(size_t) b].range != 0, e)) return 1;
+        if ((imgs.size() != had || fold.pictures != sv.fold.pictures) && !vis_set(b, fold, std::move(imgs), sv.range != 0, e)) return 1;
     }
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence

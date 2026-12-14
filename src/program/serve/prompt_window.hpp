@@ -92,4 +92,13 @@ inline PromptGridSlice plan_prompt_grid(int64_t at, int64_t text_end, bool gridd
     return s;
 }
 
+/// A slice of a read that holds blocks of rows read whole (pictures) never ends inside one: `end`, or the end of the
+/// block it falls in.  `blocks` are ordered by `at`, those from `first` on lie at or past the slice's start.
+template <class Blocks>
+int64_t whole_blocks_end(int64_t end, const Blocks& blocks, size_t first) {
+    for (size_t i = first; i < blocks.size() && blocks[i].at < end; ++i)
+        if (end < blocks[i].at + blocks[i].n_rows) return blocks[i].at + blocks[i].n_rows;
+    return end;
+}
+
 }  // namespace basalt::program::serve

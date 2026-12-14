@@ -122,6 +122,35 @@ void prompt_windows() {
         check(bs.grid == 4096 && bs.end == 4096 && bs.beside && !bs.between && bs.next_n == 0,
               "beside-capable model stays on window_rows with beside=true");
     }
+    {
+        // A part that holds pictures keeps each whole: a slice's end moves out of a picture to its last row.
+        using basalt::program::serve::whole_blocks_end;
+        struct Block { int64_t at; int n_rows; };
+        const std::vector<Block> blocks = {{100, 520}, {700, 520}, {1220, 4}, {5000, 520}};
+        check(whole_blocks_end(100, blocks, 0) == 100 && whole_blocks_end(620, blocks, 0) == 620 &&
+              whole_blocks_end(660, blocks, 0) == 660 && whole_blocks_end(1224, blocks, 0) == 1224,
+              "a slice that ends at a picture's edge or in text keeps its end");
+        check(whole_blocks_end(101, blocks, 0) == 620 && whole_blocks_end(619, blocks, 0) == 620 &&
+              whole_blocks_end(1219, blocks, 0) == 1220 && whole_blocks_end(1221, blocks, 0) == 1224,
+              "a slice that ends inside a picture ends after it");
+        check(whole_blocks_end(1024, blocks, 1) == 1220 && whole_blocks_end(5001, blocks, 3) == 5520 &&
+              whole_blocks_end(4096, blocks, 3) == 4096 && whole_blocks_end(4096, blocks, 4) == 4096,
+              "only the pictures still ahead of the read count");
+        // every slice of a gridded read over them, at any grid, starts and ends outside the pictures
+        bool whole = true;
+        for (const int grid : {1, 7, 256, 519, 520, 521, 1024, 2559}) {
+            size_t next = 0;
+            for (int64_t at = 0; at < 6000;) {
+                const PromptGridSlice s = plan_prompt_grid(at, 6000, true, true, grid, 0, kInf, false);
+                const int64_t end = whole_blocks_end(s.end, blocks, next);
+                for (const Block& b : blocks) whole = whole && !(b.at < end && end < b.at + b.n_rows);
+                whole = whole && end > at && end <= 6000;
+                at = end;
+                while (next < blocks.size() && blocks[next].at < at) ++next;
+            }
+        }
+        check(whole, "no slice of a gridded read cuts a picture");
+    }
 }
 
 void prompt_yield() {

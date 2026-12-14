@@ -1791,7 +1791,8 @@ Flow SessionRequest::prepare_image() {
 }
 
 // Positions at..to: text through the model's prompt path, or a short part before the last token as decode windows,
-// pictures as rows, then the checkpoint of a turn or root part.
+// pictures as rows (inside the text's parts where the model reads both together, else each as a part of its own),
+// then the checkpoint of a turn or root part.
 Flow SessionRequest::read_to(int64_t to) {
     // A shorter admitted request can still owe its first windows. Give it a bounded turn before the parked read.
     if (at == read_from && resumed_partial && rt_.session().prefill_yieldable()) {
@@ -1856,8 +1857,10 @@ Flow SessionRequest::read_to(int64_t to) {
         ~PendingRead() { if (owner) owner->end_prompt(); }
     } pending;
     bool after_image = false;
+    const bool mixed = rt_.session().prefill_mixed_embeddings();
+    std::vector<basalt::model::EmbeddingSpan> spans;
     while (at < to) {
-        const bool image = next_block_ < blocks_.size() && blocks_[next_block_].at == at;
+        const bool image = !mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
         if (image) {
@@ -1865,7 +1868,7 @@ Flow SessionRequest::read_to(int64_t to) {
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
         } else {
-            const int64_t text_end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
+            const int64_t text_end = !mixed && next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             // a batch admission of a model that reads beside the windows reads one chunk of the canonical grid at a time (it
             // ends at the next multiple of the chunk), also with no slot decoding: a shorter request that arrives meanwhile
             // may still have it give way (BYIELD)
@@ -1887,8 +1890,14 @@ Flow SessionRequest::read_to(int64_t to) {
                 at, text_end, gridded, running, plan.rows, rt_.session().prefill_alone_rows(),
                 rt_.session().prefill_beside_rows(), rt_.session().prefill_window_absolute());
             const int grid = gs.grid;
-            const int64_t end = gs.end;
+            // a part with pictures holds each of them whole: a slice that would end inside one ends after it
+            const int64_t end = mixed ? whole_blocks_end(gs.end, blocks_, next_block_) : gs.end;
             basalt::model::PrefillRequest pr;
+            spans.clear();
+            for (size_t i = next_block_; mixed && i < blocks_.size() && blocks_[i].at < end; ++i)
+                spans.push_back({blocks_[i].at, blocks_[i].n_rows, blocks_[i].rows.data(), blocks_[i].grid});
+            pr.embeddings = spans.empty() ? nullptr : spans.data();
+            pr.n_embeddings = (int) spans.size();
             pr.tokens = ids32.data() + at;
             pr.n_tokens = (int) (end - at);
             pr.pos = at;
@@ -1899,9 +1908,9 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.cached_prefix = delta && end == text_end;
             if (gs.between && end < text_end) pr.decode_rounds = plan.rounds;
             pr.more = end < n - 1;
-            if (gs.next_n > 0) {
+            if (gs.next_n > 0 && end < text_end) {
                 pr.next_tokens = ids32.data() + end;
-                pr.next_n = gs.next_n;
+                pr.next_n = (int) (std::min<int64_t>(text_end, end + grid) - end);
             }
             const int64_t base = at;
             pr.progress = [this, base](int k) {
@@ -1921,7 +1930,9 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.chunk_rows = (int) resumed_chunk;
             if (can_yield) {
                 give_way.requested = [&](int read, int chunk_rows) {
-                    return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) && yield_requested();
+                    // (a part gives way between its pictures, never inside one)
+                    return end - base - read > std::max<int64_t>(chunk_rows, kWindowReadMax) &&
+                           whole_blocks_end(base + read, blocks_, next_block_) == base + read && yield_requested();
                 };
                 pr.yield = &give_way;
             }
@@ -1945,6 +1956,7 @@ Flow SessionRequest::read_to(int64_t to) {
             if (beside && r.ok()) progress_line("PP", end);
             if (!runtime_.halted()) {
                 at = end;
+                while (next_block_ < blocks_.size() && blocks_[next_block_].at < at) ++next_block_;   // the part's pictures are read
                 resumed_chunk = 0;
                 // a shorter request waits (BYIELD): the read gives way at this chunk's end, its part kept in its slot
                 if (r.ok() && grid > 0 && at < text_end && yield_admission()) {

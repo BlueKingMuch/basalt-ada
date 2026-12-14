@@ -135,11 +135,29 @@ void QfnEngine::prepare_prefill_rates() {
     prefill_vram_gbps_ = rates.mem_bytes / 1e9;
 }
 
-int64_t QfnEngine::prefill_clock_floor() const {
-    if (!o.kv_resident_auto || o.reproducible || ss.qsa_states == nullptr || ss.qsa_alloc == 0) return 0;
+// The slots every captured resolve counts on. Above them the pool holds copies of pages the pinned host arena holds
+// too: a window that selects one the pool gave up reads it from there again.
+int64_t QfnEngine::clock_min_cells() const {
+    if (ss.qsa_states == nullptr || ss.qsa_alloc == 0) return 0;
     const auto& main = ss.qsa_states[ss.qsa_primary()];
-    if (main.clock_arena == nullptr || main.clock_min_slots <= 0) return 0;
-    return std::clamp<int64_t>(qsa_working_pages_, main.clock_min_slots, main.clock_arena->cells());
+    return main.clock_arena != nullptr && main.clock_min_slots > 0 ? main.clock_min_slots : 0;
+}
+
+// What the pool keeps against an optional taker (a prompt read's own buffers, the surplus a KV grow takes first): the
+// pages the round in flight reads through its slots' next windows. Counted from the slots as they are now, not kept
+// from the last plan: a slot whose conversation left the card since then asks for none.
+int64_t QfnEngine::prefill_clock_floor() {
+    const int64_t least = clock_min_cells();
+    if (!o.kv_resident_auto || o.reproducible || least == 0) return 0;
+    const int64_t page = (int64_t) basalt::kernels::qsa_real_shapes().page_size;
+    int64_t pages = 0;
+    for (const int b : planned_slots_) {
+        const int64_t backed = basalt::core::session_kv_cells(slot_state(b));
+        if (backed <= 0) continue;
+        const int64_t end = (size_t) b < qsa_window_end_.size() ? qsa_window_end_[(size_t) b] : backed;
+        pages += (std::max<int64_t>(0, end) + page - 1) / page;
+    }
+    return std::clamp<int64_t>(pages, least, ss.qsa_states[ss.qsa_primary()].clock_arena->cells());
 }
 
 uint64_t QfnEngine::prefill_clock_bytes(int64_t cells) const {
@@ -153,8 +171,21 @@ uint64_t QfnEngine::prefill_clock_bytes(int64_t cells) const {
 }
 
 bool QfnEngine::reclaim_prefill_clock(uint64_t bytes, std::string& err) {
-    int64_t lo = prefill_clock_floor();
-    if (bytes == 0 || lo == 0 || prefill_clock_bytes(lo) < bytes) return true;
+    return reclaim_clock_to(prefill_clock_floor(), bytes, err);
+}
+
+bool QfnEngine::clock_gives(int64_t short_bytes, std::string& err) {
+    err.clear();
+    const int64_t least = clock_min_cells();
+    const uint64_t spare = least > 0 ? prefill_clock_bytes(least) : 0;
+    if (short_bytes <= 0 || spare == 0) return false;
+    if (!reclaim_clock_to(least, std::min<uint64_t>(spare, (uint64_t) short_bytes), err, "required")) return false;
+    return prefill_clock_bytes(least) < spare;
+}
+
+bool QfnEngine::reclaim_clock_to(int64_t floor_cells, uint64_t bytes, std::string& err, const char* what) {
+    int64_t lo = floor_cells;
+    if (bytes == 0 || lo <= 0 || prefill_clock_bytes(lo) < bytes) return true;
     const auto live = ss.qsa_states[ss.qsa_primary()].clock_arena->cells();
     int64_t hi = live;
     while (lo < hi) {
@@ -169,7 +200,7 @@ bool QfnEngine::reclaim_prefill_clock(uint64_t bytes, std::string& err) {
     clock_trial_from_ = 0;
     clock_warming_ = false;
     regrow_due_ = true;
-    basalt::log::info("basalt resource", "prefill CLOCK %lld -> %lld slots, reclaimed %llu bytes",
+    basalt::log::info("basalt resource", "%s CLOCK %lld -> %lld slots, reclaimed %llu bytes", what,
                       (long long) live, (long long) lo, (unsigned long long) reclaimed);
     return true;
 }
@@ -365,7 +396,7 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
     if (add > 0) {
         const double cost = trial ? expert_tail_ms(add, true) : 0.0;
         if (trial && cost >= qsa_ms) return true;
-        if (!graph_room(add, err, "QSA CLOCK pool")) {
+        if (!graph_room(add, err, "QSA CLOCK pool", nullptr, true)) {
             if (!kv_short) return false;
             err.clear();
             return true;
@@ -415,7 +446,7 @@ bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::st
     const double copy = r.pos == 0 ? 0.0 : transfer_ms(add, gdn_h2d_gbps_ > 0 ? gdn_h2d_gbps_ : decode_link_gbps());
     if (add > (uint64_t) room_above_reserve() && !gdn_promotion_pays(0, price, windows, 1, copy, saved)) return true;
     if (!commit_settle(err) || !ver.wait_commit(err)) return false;
-    if (!graph_room(add, err, "GDN admission", &s)) {
+    if (!graph_room(add, err, "GDN admission", &s, true)) {
         if (!kv_short) return false;
         kv_short = false;
         err.clear();
@@ -594,7 +625,7 @@ bool QfnEngine::plan_decode_round(std::vector<int>& slots, const std::vector<int
                 device_bytes <= (uint64_t) room_above_reserve()) continue;
         }
         if (!s.gdn_tier2 && !kv_drain(err)) return false;
-        if (s.gdn_tier2 && !graph_room(device_bytes, err, "GDN Tier-1 promotion", &s)) {
+        if (s.gdn_tier2 && !graph_room(device_bytes, err, "GDN Tier-1 promotion", &s, true)) {
             if (!kv_short) return false;
             err.clear();
             continue;

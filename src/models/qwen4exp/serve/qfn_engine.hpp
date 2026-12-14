@@ -499,8 +499,10 @@ private:
     void warm_solo_graphs();
     /// `self`: the slot whose own allocation this is; beside slots that keep every expert resident it is refused (kv_short)
     /// instead of shrinking the cache
+    /// `optional`: a trade the planner may decline (a promotion, a drafter's rings, the CLOCK pool's own growth). What a
+    /// window cannot run without (the default) also takes the CLOCK pool's pages above its minimum before it is refused.
     bool graph_room(uint64_t bytes, std::string& e, const char* what = "batch window graphs",
-                    const basalt::core::SessionState* self = nullptr);
+                    const basalt::core::SessionState* self = nullptr, bool optional = false);
     /// Slots running together keep every expert resident (several slots on the zero-doorbell windows, every expert in
     /// VRAM): then the slots other than `self` that hold cells, else 0
     int resident_peers(const basalt::core::SessionState& self);
@@ -693,8 +695,14 @@ private:
     double verify_read_ms(bool tier2) const;
     void observe_verify_read(bool tier2, int rows, double ms);
     bool reclaim_prefill_clock(uint64_t bytes, std::string& err);
+    /// Shrinks the CLOCK pool to give back at least `bytes`, never below `floor_cells`; nothing when it cannot give them all.
+    bool reclaim_clock_to(int64_t floor_cells, uint64_t bytes, std::string& err, const char* what = "prefill");
+    /// What a required allocation that is `short_bytes` short takes from the CLOCK pool above its minimum (kv_fit and
+    /// graph_room, before they refuse). False with `err` empty: the pool had nothing to give.
+    bool clock_gives(int64_t short_bytes, std::string& err);
     uint64_t prefill_clock_bytes(int64_t cells) const;
-    int64_t prefill_clock_floor() const;
+    int64_t prefill_clock_floor();
+    int64_t clock_min_cells() const;   ///< the CLOCK pool's smallest size in slots; 0 without a pool that resizes
     void prepare_prefill_rates();
     double prefill_sm_hz_ = 0.0;
     double prefill_vram_gbps_ = 0.0;

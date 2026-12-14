@@ -90,6 +90,7 @@ public:
     basalt::model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override;
     void images_done() override;
     basalt::model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) override;
+    bool prefill_mixed_embeddings() const override;
 
     // the engine's facts
     basalt::model::Result probe_env(basalt::program::ProbeEnv& env) override;

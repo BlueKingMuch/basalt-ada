@@ -100,46 +100,27 @@ void QfnEngine::vis_unselect() {
 
 // ---- the picture rows through the prompt path
 
+// one picture's rows as a read of their own: the prompt path takes the rows in place of the pads' embeddings
 Result QfnEngine::slot_embeddings(int b, const float* rows, int n_rows, int64_t pos, basalt::model::ImageGrid grid) {
     if (mrope_host.empty()) return {Status::NotImplemented, "qwen4exp: started without --vision"};
     if (n_rows <= 0) return {};
     if (pos < 0 || pos + n_rows > o.max_context) return {Status::Error, "qwen4exp: the picture passes the context"};
     std::string e;
     if (pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
-    nvme_clean_invalidate_from(b, pos);
-    VisFold fold = vis_slot[(size_t) b].fold;
-    if (fold.pictures > 0 && pos < fold.end) {
-        if (pos != 0)
-            return {Status::Error, "qwen4exp: a picture at " + std::to_string(pos) + " starts below pictures the slot holds only the sum of"};
-        fold = {};
-    }
-    std::vector<VisImg> imgs = vis_slot[(size_t) b].imgs;
-    imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= pos; }), imgs.end());
-    const std::vector<VisImg> previous_imgs = imgs;
-    const bool previous_rows = vis_slot[(size_t) b].range != 0;
-    imgs.push_back({(int32_t) pos, n_rows, grid.nx, grid.ny});
-    if (!vis_set(b, fold, std::move(imgs), true, e)) return {Status::Refused, e};
-    // the rows by position, for the prompt path; the tokens are pads (the path takes the rows in their place)
-    row_ptr.assign((size_t) (pos + n_rows), nullptr);
-    for (int j = 0; j < n_rows; ++j) row_ptr[(size_t) (pos + j)] = rows + (size_t) j * (size_t) g.n_embd;
+    // (slot_read takes the prompt from its first token through the token after the part)
     std::vector<int32_t> pads((size_t) (pos + n_rows + 1), (int32_t) o.image_pad_id);
+    const basalt::model::EmbeddingSpan span{pos, n_rows, rows, grid};
     basalt::model::PrefillRequest r;
     r.tokens = pads.data() + pos;
     r.n_tokens = n_rows;
     r.pos = pos;
     r.total_tokens = n_rows;
     r.more = true;
-    sp.embd_rows = row_ptr.data();
-    embedding_read_ = true;
+    r.embeddings = &span;
+    r.n_embeddings = 1;
     const int64_t bad = slot_read(b, r, e);
-    embedding_read_ = false;
-    sp.embd_rows = nullptr;
-    if (bad != 0) {
-        std::string restore_error;
-        if (!vis_set(b, fold, previous_imgs, previous_rows, restore_error))
-            e += "; restoring image state failed: " + restore_error;
-        return {Status::Error, e};
-    }
+    if (bad == kReadRefused) return {Status::Refused, e};
+    if (bad != 0) return {Status::Error, e};
     return {};
 }
 

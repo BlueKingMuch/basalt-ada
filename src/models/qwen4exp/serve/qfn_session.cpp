@@ -783,8 +783,14 @@ Result QfnSession::prefill_chunk(const basalt::model::PrefillRequest& r) {
     reading_ = true;
     const int64_t stopped = e_.slot_read(b_, r, err, this);
     if (stopped == 0) return {};
+    if (stopped == QfnEngine::kReadRefused) return {Status::Refused, err};
     if (r.stop && r.stop()) return {};   // the engine ends a cancelled read
     return {Status::Error, err};
+}
+
+bool QfnSession::prefill_mixed_embeddings() const {
+    static const bool blocks = basalt::core::exp_flag("image_blocks", 0) != 0;   // each picture a read of its own, to check against
+    return !e_.mrope_host.empty() && !blocks;
 }
 
 void QfnSession::end_prompt() {

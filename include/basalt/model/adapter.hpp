@@ -162,6 +162,20 @@ struct PrefillSchedule {
     int64_t rounds = 0;   ///< complete batch rounds to run before the next synchronous chunk
 };
 
+/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
+struct ImageGrid {
+    int nx = 0, ny = 0;
+};
+
+/// A picture's or video group's rows inside a prompt part: `n_rows` embedding rows of the model's width (host), read
+/// at positions pos.. in place of the embeddings of the tokens there.
+struct EmbeddingSpan {
+    int64_t pos = 0;
+    int n_rows = 0;
+    const float* rows = nullptr;
+    ImageGrid grid{};
+};
+
 struct PrefillRequest {
     const int32_t* tokens = nullptr;
     int n_tokens = 0;
@@ -186,11 +200,9 @@ struct PrefillRequest {
     bool others = false;                 ///< other sessions are decoding: their windows go on after this read
     const int32_t* next_tokens = nullptr;///< optional: tokens of the next grid chunk right after tokens[0..n_tokens) for prefetch
     int next_n = 0;                      ///< count of tokens at next_tokens (0: none)
-};
-
-/// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
-struct ImageGrid {
-    int nx = 0, ny = 0;
+    /// The pictures whose rows lie in this part, each whole and in order, only when prefill_mixed_embeddings() is true.
+    const EmbeddingSpan* embeddings = nullptr;
+    int n_embeddings = 0;
 };
 
 /// Model-owned per-conversation state (recurrent state, KV, windows).
@@ -505,6 +517,9 @@ public:
         (void) rows; (void) n_rows; (void) pos; (void) grid;
         return {Status::NotImplemented, "this model takes no images"};
     }
+    /// True: prefill_chunk reads a part that holds pictures (PrefillRequest::embeddings), text and picture rows in the
+    /// same chunks.  False: each picture is a prefill_embeddings call between the text parts.
+    virtual bool prefill_mixed_embeddings() const { return false; }
 };
 
 /// A model and its sessions.  Its start runs in three steps (ModelAdapter::start): the model's plan, the one pass that

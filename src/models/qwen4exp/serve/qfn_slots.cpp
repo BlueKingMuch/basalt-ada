@@ -729,15 +729,30 @@ void QfnEngine::slot_set_history(int b, const int32_t* tokens, int64_t n) {
 // ---- the prompt
 
 // Positions [r.pos, r.pos + r.n_tokens) of the slot's prompt.  `r.tokens - r.pos` is the prompt from its first token (the
-// engine reads parts of one vector).  0: read; else an error in `e` (or a stop the caller found).
+// engine reads parts of one vector); r.embeddings are the pictures in the part, whose rows the prompt path takes in place
+// of their pads' embeddings.  0: read; kReadRefused: no room for the part's pictures, in `e`, and the slot holds what it
+// held; else an error in `e` (or a stop the caller found).
 int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self) {
     bool completed = false;
+    // the slot's pictures before the part's own, to return to when the part is not read
+    struct Pictures {
+        bool taken = false, rows = false;
+        VisFold fold;
+        std::vector<VisImg> imgs;
+    } before;
     basalt::core::plan::LoanGuard cleanup([&] {
         sp.should_stop = nullptr;
+        sp.embd_rows = nullptr;
         read_no_split_ = false;
         if (completed) return true;
         const bool returned = return_prefill(e);
-        return release_kept_own() && returned;
+        const bool released = release_kept_own();
+        if (std::exchange(before.taken, false)) {
+            std::string restore_error;
+            if (!vis_set(b, before.fold, before.imgs, before.rows, restore_error))
+                e += "; restoring image state failed: " + restore_error;
+        }
+        return released && returned;
     });
     finish_window(e);
     nvme_clean_invalidate_from(b, r.pos);
@@ -753,7 +768,10 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     const int64_t last = r.pos + r.total_tokens;   // the prompt's last token: its first window feeds it
     apply_pending(true);
     if (!xq_drain()) { e = "an adaptive refill failed"; return 1; }
-    if (!mrope_host.empty()) {   // a read from an earlier position drops the pictures at or past it
+    if (r.n_embeddings > 0 && mrope_host.empty()) { e = "qwen4exp: started without --vision"; return kReadFailed; }
+    if (!mrope_host.empty()) {
+        // a read from an earlier position drops the pictures at or past it, then the part's own join the slot's: one
+        // set of table rows for all of them
         const SlotVision& sv = vis_slot[(size_t) b];
         VisFold fold = sv.fold;
         std::vector<VisImg> imgs = sv.imgs;
@@ -761,12 +779,37 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         if (fold.pictures > 0 && r.pos < fold.end) {
             if (r.pos != 0) {
                 e = "qwen4exp: a read from " + std::to_string(r.pos) + " starts below pictures the slot holds only the sum of";
-                return 1;
+                return kReadFailed;
             }
             fold = {};
         }
-        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos && !(embedding_read_ && im.start == r.pos); }), imgs.end());
-        if ((imgs.size() != had || fold.pictures != sv.fold.pictures) && !vis_set(b, fold, std::move(imgs), sv.range != 0, e)) return 1;
+        imgs.erase(std::remove_if(imgs.begin(), imgs.end(), [&](const VisImg& im) { return im.start >= r.pos; }), imgs.end());
+        const bool dropped = imgs.size() != had || fold.pictures != sv.fold.pictures;
+        const bool rows = sv.range != 0;
+        if (r.n_embeddings > 0) before = {true, rows, fold, imgs};
+        int64_t from = r.pos;
+        for (int i = 0; i < r.n_embeddings; ++i) {
+            const basalt::model::EmbeddingSpan& s = r.embeddings[i];
+            if (s.rows == nullptr || s.n_rows <= 0 || s.pos < from || s.pos + s.n_rows > r.pos + r.n_tokens) {
+                before.taken = false;
+                e = "qwen4exp: a picture's rows lie outside the part or out of order";
+                return kReadFailed;
+            }
+            imgs.push_back({(int32_t) s.pos, s.n_rows, s.grid.nx, s.grid.ny});
+            from = s.pos + s.n_rows;
+        }
+        if ((r.n_embeddings > 0 || dropped) && !vis_set(b, fold, std::move(imgs), r.n_embeddings > 0 || rows, e)) {
+            const bool refused = std::exchange(before.taken, false);   // the slot's pictures are as they were
+            return refused ? kReadRefused : kReadFailed;
+        }
+        if (r.n_embeddings > 0) {   // the rows by position, for the prompt path
+            row_ptr.assign((size_t) (r.pos + r.n_tokens), nullptr);
+            for (int i = 0; i < r.n_embeddings; ++i) {
+                const basalt::model::EmbeddingSpan& s = r.embeddings[i];
+                for (int j = 0; j < s.n_rows; ++j) row_ptr[(size_t) (s.pos + j)] = s.rows + (size_t) j * (size_t) g.n_embd;
+            }
+            sp.embd_rows = row_ptr.data();
+        }
     }
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
@@ -780,6 +823,9 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }
     read_ids_.resize((size_t) last + 1);
     for (size_t i = 0; i < read_ids_.size(); ++i) read_ids_[i] = ids32[i];
+    // a picture's cells count as picture pads whatever their token, for the PLE hash and the drafters
+    for (int i = 0; i < r.n_embeddings; ++i)
+        for (int j = 0; j < r.embeddings[i].n_rows; ++j) read_ids_[(size_t) (r.embeddings[i].pos + j)] = o.image_pad_id;
     const int64_t* ids = read_ids_.data();
     if (mtp_on) {
         mtp.set_ple_session(&view);
@@ -864,7 +910,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         if (select) vis_select(b); else vis_unselect();
     }, read_window, read_prompt);
     completed = ok;
-    return ok ? 0 : 1;
+    return ok ? 0 : kReadFailed;
 }
 
 bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {

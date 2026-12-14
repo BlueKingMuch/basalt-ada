@@ -71,16 +71,21 @@ bool Prefill::Run::Chunk::inputs() {
                                                   (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, m.cs);
         }
     }
-    for (int64_t t = 0; first_stage && !batched && t < T; ++t) {
+    for (int64_t t = 0; first_stage && !batched && t < T;) {
         const float* row = owner.embd_rows ? owner.embd_rows[p0 + t] : nullptr;
-        if (row) {
-            if (copy(m.emb + t * N, row, (size_t) N * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
-                err = "prefill: the image embedding upload failed";
-                return false;
-            }
-        } else if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, m.cs, err)) {
+        if (row == nullptr) {
+            if (!core::embed_row(*m.wt, g, tokens[c0 + t], m.emb + t * N, m.cs, err)) return false;
+            ++t;
+            continue;
+        }
+        // a picture's rows lie one after another on the host: each such run is one copy
+        int64_t run = 1;
+        while (t + run < T && owner.embd_rows[p0 + t + run] == row + run * N) ++run;
+        if (copy(m.emb + t * N, row, (size_t) (run * N) * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "prefill: the image embedding upload failed";
             return false;
         }
+        t += run;
     }
     if (first_stage) gr_broadcast(m.emb, m.Rb, T, m.cs);
     else r_narrow(m.Rb, T * D, m.cs);   // the rows handed on, or left by the run before (FP32): BF16 inside the chunk

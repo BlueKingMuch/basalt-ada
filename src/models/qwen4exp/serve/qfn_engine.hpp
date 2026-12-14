@@ -347,7 +347,6 @@ private:
     };
     static constexpr size_t kHeadBytes = 2 * sizeof(int32_t) + kVisHeadBytes;   ///< the PLE hash's last two tokens, the pictures
     std::vector<SlotVision> vis_slot{};
-    bool embedding_read_ = false;      ///< the read in hand is a picture's rows (its picture is already in the slot's list)
     bool release_kept_own();
     bool keep_own_ = false;            ///< another admission's read follows at once: a read keeps its own buffers for it (round_begin gives them back)
     bool read_no_split_ = false;       ///< the read in hand needs the main card alone (pictures, a slot's own table rows)
@@ -671,6 +670,7 @@ private:
     void slot_set_history(int b, const int32_t* tokens, int64_t n);
     /// `self`: the slot's session (a short part is read through its windows: solo when the slot runs alone, else a one-segment batch window); null: the prompt path only
     int64_t slot_read(int b, const basalt::model::PrefillRequest& r, std::string& e, QfnSession* self = nullptr);
+    static constexpr int64_t kReadFailed = 1, kReadRefused = 2;   ///< slot_read's results other than 0
     bool read_finish(int b, std::string& e);
     bool read_windows_ok(int64_t a, int64_t b) const;
     bool read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e);

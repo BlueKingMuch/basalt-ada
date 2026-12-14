@@ -271,7 +271,7 @@ struct WindowEvidence {
 // A partial verify window still reads the dense weights once. Scale
 // only the remaining per-row work when its width has not been measured.
 struct VerifyReadTiming {
-    double fixed_ms = 0.0;
+    double fixed_ms = 0.0, full_decode_ms = 0.0;
     std::vector<double> ms;
 
     void observe(int n, double elapsed) {
@@ -286,6 +286,12 @@ struct VerifyReadTiming {
         if (width <= 0 || ms.empty()) return 0.0;
         if (width <= widest() && ms[width] > 0.0) return ms[width];
         return fixed_ms + std::max(0.0, ms.back() - fixed_ms) * width / widest();
+    }
+
+    // A cold header can include one-time setup. Prefer a measured
+    // full-width pass over extrapolating that setup to every row.
+    double full_window(int segment) const {
+        return widest() < segment && full_decode_ms > 0.0 ? full_decode_ms : window(segment);
     }
 
     double read_ms(int64_t rows, int segment, double full) const {

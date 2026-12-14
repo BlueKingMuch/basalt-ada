@@ -96,8 +96,8 @@ void QfnEngine::observe_prefill_read(const Observation& sample, bool delta) {
 double QfnEngine::verify_read_ms(bool tier2) const {
     const int segment = tier2 ? 1 : S;
     const auto& timing = verify_read_timing_[tier2];
-    if (timing.widest() && (timing.widest() == segment || !every_expert_vram()))
-        return timing.window(segment);
+    const double measured = timing.full_window(segment);
+    if (measured > 0.0 && (timing.widest() == segment || !every_expert_vram())) return measured;
     // step_ms excludes exposed ring traffic. A serialized host read pays it on each row.
     const double gdn = tier2 ? transfer_ms(g.n_gdn_layers() * basalt::core::gdn_rec_bytes(g, ss.gdn_bf16),
                                            o.reproducible ? main_link_gbps : decode_link_gbps()) : 0.0;
@@ -230,6 +230,10 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
     const double exposed = gdn_exposed_ms(ring_ms, 0.0, slack);
     if (slots > 0 && slots < (int) decode_step_ms_.size() && ms > exposed)
         observe(decode_step_ms_[(size_t) slots], (ms - exposed) * slots / rows);
+    // Only the same single-slot device pass can stand in for a full
+    // verify read. A host ring incurs a transfer on every row.
+    if (!verify_read_ && !o.reproducible && !tier2 && slots == 1 && rows == S && !every_expert_vram())
+        observe(verify_read_timing_[false].full_decode_ms, ms);
     ++measured_windows_;
     if (cpu_misses > 0 && cpu_ms > 0.0) observe(cpu_miss_ms_, cpu_ms / cpu_misses);
     if (bus_misses > 0 && measured_link_ms_ > 0.0)

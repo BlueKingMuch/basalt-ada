@@ -193,6 +193,13 @@ int main() {
     device_read.observe(9, 50);
     if (device_read.read_ms(13, 9, 50) != 79 || device_read.window(4) != 29 ||
         device_read.window(3) != 20) return 1;
+    VerifyReadTiming warm;
+    warm.observe(4, 72.0);
+    warm.full_decode_ms = 38.0;
+    if (warm.full_window(8) != 38.0 || warm.read_ms(4, 8, warm.full_window(8)) != 72.0 ||
+        !verify_read_pays(48, 8, warm.full_window(8), {350, 0}, warm)) return 1;
+    warm.observe(8, 52.0);
+    if (warm.full_window(8) != 52.0 || warm.read_ms(12, 8, warm.full_window(8)) != 124.0) return 1;
     PrefillCost cached{970, 0.24, 10.0 / 512, 220};
     cached.copy_ms = 64;
     for (int rows : {4, 38, 40, 128, 150, 180, 198})

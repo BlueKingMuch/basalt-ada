@@ -188,6 +188,7 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
 }
 
 void QfnEngine::route_end(const int* slots, const int* lens, int n) {
+    if (conversations_) conversations_->advance_epoch(route_slots_.size());
     if (verify_read_) drive.d.usage = prior_usage_;
     for (int i = 0; i < n; ++i) {
         auto& r = routes_[slots[i]];

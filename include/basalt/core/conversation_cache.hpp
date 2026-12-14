@@ -358,6 +358,7 @@ struct SavedConversation {
     // Value-eviction bookkeeping (the RAM tier only): how many requests took it since it first parked, and the
     // monotonic nanoseconds it parked and was last taken (0: never stamped)
     uint64_t hits = 0, parked_at = 0, last_hit = 0;
+    uint64_t parked_epoch = 0;  // routed rows at admission, RAM-only replay metadata
     // with a layer split, the later stages' own images, one per stage, in stage order
     std::vector<SavedConversation> stage_images;
 
@@ -418,6 +419,8 @@ public:
     size_t size() const { return entries_.size(); }
     const std::deque<SavedConversation>& entries() const { return entries_; }
     /// the idle slots' conversations among them (put_slot) and their bytes
+    void advance_epoch(uint64_t rows) { epoch_ += rows; }
+    uint64_t epoch() const { return epoch_; }
     size_t slot_size() const { return slot_count_; }
     size_t slot_bytes() const { return slot_bytes_; }
     size_t evictions() const { return evictions_; }
@@ -524,6 +527,7 @@ public:
             return;
         }
         image.from_slot = true;
+        image.parked_epoch = epoch_;
         image.parked_at = image.last_hit = conversation_monotonic_ns();
         entries_.push_back(std::move(image));
         bytes_ += n;
@@ -616,6 +620,7 @@ public:
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
+        image.parked_epoch = epoch_;
         image.parked_at = image.last_hit = conversation_monotonic_ns();   // a re-park after take() keeps `hits`
         entries_.push_back(std::move(image));
         bytes_ += n;
@@ -666,6 +671,7 @@ private:
         const double mib = (double) e.bytes() / (1024.0 * 1024.0);
         return mib > 0 ? weight * (double) e.live.ids.size() / mib : 0;
     }
+    uint64_t epoch_ = 0;
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
     bool value_eviction_ = false;

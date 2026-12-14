@@ -183,6 +183,7 @@ bool QfnEngine::cache_regrow(std::string& e) {
 bool QfnEngine::peer_take(const std::vector<int32_t>& off, std::string& e) {
     if (off.empty() || !peer.valid() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
     const auto t0 = Clock::now();
+    protect_parked();
     auto used = [&](int32_t i) {
         const auto& hit = migration_.forecast.hit;
         if (!hit.empty()) return hit[i];
@@ -207,7 +208,12 @@ bool QfnEngine::peer_take(const std::vector<int32_t>& off, std::string& e) {
         if (n == 0) continue;
         std::sort(a.begin(), a.end(), [&](int32_t x, int32_t y) { return better(x, y) || (!better(y, x) && x < y); });
         std::partial_sort(b.begin(), b.begin() + (ptrdiff_t) n, b.end(),
-                          [&](int32_t x, int32_t y) { return better(y, x) || (!better(x, y) && x > y); });
+                          [&](int32_t x, int32_t y) {
+                              if (used(x) != used(y)) return better(y, x);
+                              const auto& park = migration_.parked;
+                              if (!park.empty() && park[x] != park[y]) return park[x] < park[y];
+                              return x > y;
+                          });
         for (size_t k = 0; k < n && better(a[k], b[k]); ++k) due.push_back({pres[(size_t) b[k]], b[k], a[k]});
     }
     if (due.empty()) return true;

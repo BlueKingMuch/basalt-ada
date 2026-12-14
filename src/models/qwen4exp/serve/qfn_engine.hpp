@@ -426,6 +426,8 @@ private:
     std::vector<float> lh_buf{};
     using Demand = basalt::core::plan::SessionDemand;
     Demand demand_;
+    basalt::core::ConversationCache* conversations_ = nullptr;
+    void protect_parked();
     struct SlotRoutes {
         Demand::Profile profile;
         std::vector<uint32_t> prompt, window;

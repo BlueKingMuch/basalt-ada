@@ -338,7 +338,10 @@ void demand_fork() {
     auto split = conversation_checkpoints_split(std::move(s.checkpoints), 1);
     check(conversation_checkpoints_merge(std::move(split), s.checkpoints), "routing stage merge");
     ConversationCache cache(s.bytes(), 1);
+    cache.advance_epoch(123);
     cache.put_slot(std::move(s), 1);
+    cache.advance_epoch(4);
+    check(cache.epoch() - cache.entries().front().parked_epoch == 4, "parked replay age");
     const auto m = cache.best(std::vector<int>{1, 2, 9}, {}, true);
     check(cache.shares_start_only(m), "prefix fork lost the parked branch");
     const auto& bytes = cache.entries()[m.index].checkpoints.front().state_a;

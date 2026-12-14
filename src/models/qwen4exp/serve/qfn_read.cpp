@@ -769,6 +769,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
                                                (1 - share) * (counts[i] - tail[i]) / (rows - recent)));
         }
         rt_.demand_.observe(routes.profile, counts, rows, true, weighted);
+        if (rt_.conversations_) rt_.conversations_->advance_epoch(rows);
     }
     // Physical chunks can straddle the peer boundary. Learn before adding
     // layout and refill traffic to the first and last trace records.

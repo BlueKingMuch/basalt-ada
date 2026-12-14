@@ -206,6 +206,34 @@ void QfnEngine::apply_pending(bool wait) {
     }
 }
 
+void QfnEngine::protect_parked() {
+    auto& score = migration_.parked;
+    score.clear();
+    if (!conversations_ || !conversations_->size() || !demand_.size() || prices_.lanes.empty()) return;
+    const auto link = prices_.lanes.front().bytes_ms;
+    if (link <= 0 || !xcache.mapped_bytes()) return;
+    const double refill = xcache.mapped_bytes() / link;
+    // In replay, one logical tick is the service time of a routed row
+    // using the device's memory bandwidth. Waiting on the user costs zero.
+    const auto now = o.reproducible ? 0 : basalt::core::conversation_monotonic_ns();
+    double row_ms = 0;
+    if (o.reproducible && memory_rates_[0] > 0) {
+        const auto& layout = basalt::kernels::cpu::expert_layout();
+        for (int l = 0; l < g.n_layers; ++l) row_ms += layout.blob_bytes(l) * g.n_expert_used / memory_rates_[0];
+    }
+    score.resize(demand_.size());
+    for (const auto& entry : conversations_->entries()) {
+        const auto& bytes = entry.live.state_a;
+        if (bytes.size() < kHeadBytes + demand_.bytes()) continue;
+        Demand::Profile parked;
+        if (!demand_.load(parked, bytes.data() + kHeadBytes, bytes.size() - kHeadBytes) || !parked.mass) continue;
+        const double idle = o.reproducible ? (conversations_->epoch() - entry.parked_epoch) * row_ms
+                                           : (now - entry.parked_at) / 1e6;
+        const float weight = (float) (refill / (idle + refill));
+        for (size_t i = 0; i < score.size(); ++i) score[i] += weight * parked.p[i];
+    }
+}
+
 bool QfnEngine::xq_round() {
     // All candidates in this round see the same mappings. A peer refill
     // owns both endpoints until it publishes, including the evict phase.
@@ -233,6 +261,7 @@ bool QfnEngine::xq_round() {
             }
         }
     }
+    protect_parked();
     const auto moves = migration_.select(prices_, owners, host_res);
     if (moves.empty()) return true;
     const auto& lay = basalt::kernels::cpu::expert_layout();

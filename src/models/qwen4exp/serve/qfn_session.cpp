@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_session.cpp - a slot as a session of the shared engine: its windows on the verifier, its kept
 // rows committed at once, its drafts from the drafter's store of the slot, its cells, state and prompt reads.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/kernels/logprobs.hpp"
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
@@ -18,6 +19,19 @@ basalt::model::PrefillSchedule QfnSession::prefill_schedule(int64_t pos, int64_t
 
 using basalt::model::Result;
 using basalt::model::Status;
+
+Result QfnSession::prepare() {
+    // The last deferred checkpoint and graph buffers have now been paid
+    // for. Only the primary owns the shared pool, even with many owners.
+    if (b_ != 0 || !e_.o.kv_resident_auto || !e_.every_expert_vram() || !e_.clock_min_cells()) return {};
+    std::string err;
+    const auto& st = e_.ss.qsa_states[e_.ss.qsa_primary()];
+    if (!e_.plan_clock(st.n_slots, 0, true, err)) return {Status::Error, err};
+    basalt::log::info("basalt serve", "KV streaming: %lld of %lld cells per QSA layer in VRAM at READY (shared CLOCK)",
+                      (long long) st.clock_arena->cells() * basalt::kernels::qsa_real_shapes().page_size,
+                      (long long) e_.o.max_context);
+    return {};
+}
 
 namespace {
 // stable insertion sort for the few slots a window holds

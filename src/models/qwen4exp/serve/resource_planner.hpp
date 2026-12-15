@@ -326,6 +326,27 @@ struct PrefillCost {
     }
 };
 
+// Value both sides in ms per decode window. A chunk pays its own
+// dense pass and routed union. A mandatory allocation only needs to
+// preserve the smallest viable loan.
+inline double loan_loss_ms(const PrefillCost& cost, int64_t before, int64_t after, double rows_per_window) {
+    if (after >= before || before <= 0 || rows_per_window <= 0) return 0;
+    if (after <= 0) return INFINITY;
+    return rows_per_window * std::max(0.0, cost.ms(after) / after - cost.ms(before) / before);
+}
+
+template <class Price>
+int32_t clock_paid_target(int32_t live, int32_t want, double saved_ms, Price&& price) {
+    // At a segment boundary the whole segment leaves. Try the largest
+    // affordable prefix even if the last page would lose a full sweep.
+    while (live < want) {
+        const int32_t mid = live + (want - live + 1) / 2;
+        if (price(mid) < saved_ms) live = mid;
+        else want = mid - 1;
+    }
+    return live;
+}
+
 inline bool verify_read_pays(int64_t rows, int segment, double full, const PrefillCost& prefill,
                              const VerifyReadTiming& timing = {}) {
     const double verify = timing.read_ms(rows, segment, full);

@@ -326,7 +326,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         }
         if (freed_own) room = read_room();
     }
-    if (shrink && reclaim_rings(add - room - headroom)) room = read_room();
+    if (shrink && reclaim_rings(add - room)) room = read_room();
     // the CLOCK pool's slots beyond the pages the round in flight reads serve no window: they go before any expert
     if (shrink && add > room) {
         const auto floor = prefill_clock_floor();
@@ -337,6 +337,22 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         }
     }
     if (!shrink && add > room) { e.clear(); return false; }
+    // Spare growth beyond the requested window can wait. A real request
+    // gets the CLOCK copies first if losing experts would narrow its loan.
+    if (add > room && xcache.segmented()) {
+        const auto would_narrow = [&] {
+            const int64_t keep = std::max<int64_t>(0, (int64_t) xcache.mapped_bytes() - (add - room));
+            return loan_price_ms(xcache.slots(), xcache.slots_after_shrink(keep)) > 0;
+        };
+        if ((every_expert_vram() || would_narrow()) && min_cells > 0 && min_cells < cells) {
+            cells = min_cells;
+            add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
+        }
+        if (add > room && (every_expert_vram() || would_narrow())) {
+            if (clock_gives(add - room, e)) room = read_room();
+            else if (!e.empty()) return false;
+        }
+    }
     // Slots running together keep every expert resident: the zero-doorbell windows hold a batch's whole draft rows, and one
     // expert out of VRAM puts them back on the host-planned windows (kVerifyHostMaxT rows, no drafts at width). A grow past
     // the free room waits instead (the pool preempts the newest slots, as for any refused fit); a lone slot's cells still
@@ -375,7 +391,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
         room = read_room();
         return 1;
     };
-    for (int shrink_pass = 0;; ++shrink_pass) {
+    for (;;) {
         add = (int64_t) basalt::core::session_kv_grow_bytes(s, cells);
         if (add <= 0) {
             if (basalt::core::session_kv_host_grow_bytes(s, cells) > 0) {
@@ -410,7 +426,7 @@ bool QfnEngine::kv_fit(basalt::core::SessionState& s, int64_t cells, std::string
             driver_oom = true;
             room = std::min<int64_t>(room, 0);
         }
-        if (!shrink || !xcache.segmented() || shrink_pass >= 16) {
+        if (!shrink || !xcache.segmented()) {
             if (const int gave = from_clock(add - room); gave != 0) {
                 if (gave < 0) return false;
                 continue;
@@ -633,6 +649,18 @@ bool QfnEngine::df_rings_optional(int b, int64_t pos, std::string& e, bool* fres
     } else {
         const uint64_t gran = std::max<uint64_t>(basalt::core::vmm::granularity(), 1);
         const uint64_t charge = (dflash2.ring_set_bytes() + gran - 1) / gran * gran;
+        const int64_t room = room_above_reserve();
+        if (charge > (uint64_t) room && xcache.segmented()) {
+            const auto keep = std::max<int64_t>(0, (int64_t) xcache.mapped_bytes() - ((int64_t) charge - room));
+            const double loss = loan_price_ms(xcache.slots(), xcache.slots_after_shrink(keep));
+            if (loss > 0) {
+                if ((size_t) running >= draft_evidence_.size()) return true;
+                const auto& ev = draft_evidence_[running];
+                if (!ev.draft.sampled() || !ev.plain.sampled() ||
+                    !draft_pays(ev.draft.mean * ev.draft.round_ms, ev.draft.round_ms,
+                                expert_tail_ms(charge + pool_headroom(), true), ev.plain.mean)) return true;
+            }
+        }
         if (!graph_room(charge, re, "a slot's drafter rings", &slot_state(b), true)) {
             if (kv_short) { kv_short = false; return true; }   // no VRAM headroom without evicting experts: run W=1 ringless
             e = re;

@@ -246,14 +246,16 @@ std::string QfnEngine::info_words() {
                   "gdn_tier2_slots=%d gdn_ring_mib=%.1f df2_rings_active=%d qsa_subslices=%d ",
                   o.kv.c_str(),
                   (long long) (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1
-                                   ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
+                                   ? (ss.qsa_states[ss.qsa_primary()].clock_arena
+                                          ? ss.qsa_states[ss.qsa_primary()].clock_arena->cells()
+                                          : ss.qsa_states[ss.qsa_primary()].n_slots) * basalt::kernels::qsa_real_shapes().page_size : 0),
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
                   o.spec, o.mtp_max_t,
                   o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                   pool.workers(), o.pcie_frac,
-                  (long long) o.conversation_cache_mib, o.conversation_cache_slots,
+                  (long long) o.conversation_cache_mib, o.conversation_slots_auto ? 0 : o.conversation_cache_slots,
                   (long long) o.conversation_cache_min_free_mib, o.conversation_cache_min_tokens, (long long) o.tail_role_token,
                   o.vram_elastic && xcache.segmented() ? 1 : 0,
                   // the experts held in RAM: the pinned copy, or the arena of all of them; none when the file's pages are read

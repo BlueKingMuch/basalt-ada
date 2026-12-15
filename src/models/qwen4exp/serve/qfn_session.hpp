@@ -20,7 +20,7 @@ public:
     bool prefill_window_absolute() const override { return !e_.online_prefill(); }
     int prefill_alone_rows() const override { return 0; }
     int prefill_beside_rows() const override { return std::numeric_limits<int>::max(); }
-    basalt::model::Result prepare() override { return {}; }
+    basalt::model::Result prepare() override;
     int batch_rows() const override;
     int round_rows(int slots) const override;
     int window_rows_class(int rows) const override;

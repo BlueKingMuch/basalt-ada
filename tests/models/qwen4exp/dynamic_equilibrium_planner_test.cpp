@@ -13,7 +13,7 @@
 using namespace basalt::models::qwen4exp::serve;
 using namespace basalt::core;
 
-int main() {
+int main(int argc, char** argv) {
     // All times are milliseconds per window or per miss. Fixed bus load moves the intersection toward the CPU.
     for (double other_ms : {0.0, 10.0, 30.0}) {
         const double f = equilibrium_pcie_fraction(20, 2.0, 3.0, other_ms);
@@ -299,6 +299,24 @@ int main() {
     quantum_rotate(1, waiting, running);
     if (running != active || !waiting.empty()) return 1;
 
+    // A cold sweep gets more expensive per token when a segment
+    // loss halves the loan. The decode-only tail is deliberately free.
+    {
+        PrefillCost basis{100, 0.1, 1.0 / 16.0, 1};
+        PrefillTiming fit;
+        for (const int rows : {16, 256, 512, 1024}) fit.observe(rows, basis.ms(rows), basis);
+        const auto cost = fit.estimate(basis);
+        const auto price = [&](int32_t cells) {
+            return loan_loss_ms(cost, 1024, cells <= 64 ? 1024 : 512, 32);
+        };
+        if (price(64) != 0 || price(65) < 3 || clock_paid_target(16, 96, 1, price) != 64 ||
+            clock_paid_target(16, 96, 4, price) != 96 || loan_loss_ms(cost, 512, 1024, 32) != 0) return 1;
+        // A mandatory minimum can displace all optional pages. On
+        // a resident model use the largest prefix above the reserve.
+        if (clock_free_target(16, 96, 80, [](int n) { return n - 16; }) != 96) return 1;
+        std::printf("loan cliff: %.3f ms/window, paid CLOCK 64/96, resident 96/96\n", price(65));
+    }
+    if (argc == 2 && std::string(argv[1]) == "--cpu") return 0;
     if (!vmm::supported() || !kv_host_arena_supported()) return 77;
     const auto baseline = kv_host_pinned_bytes();
     const uint64_t layer_bytes = 128 * 128 * 48 * sizeof(float);

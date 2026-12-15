@@ -199,6 +199,7 @@ int QfnEngine::serve() {
         demand_.reset(g.n_layers, g.n_expert, g.n_expert_used, o.expert_profile.empty()
                       ? std::vector<std::pair<int32_t, int32_t>>{} : profile);
     }
+    prefill_work_rows_ = 0;
     warm_batch_graphs();
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();

@@ -83,6 +83,7 @@ PrefillCost QfnEngine::read_cost(int64_t rows, bool delta) const {
 
 void QfnEngine::observe_prefill_read(const Observation& sample, bool delta) {
     if (o.reproducible) return;
+    if (!delta) prefill_work_rows_ += sample.rows;
     const auto read = prefill_regime(delta, sample.rows, sp.peer_routed_rows_max());
     const bool resident = every_expert_vram();
     PrefillCost basis;
@@ -289,6 +290,27 @@ double QfnEngine::step_ms(int slots) const {
            (decode_step_ms_[(size_t) hi] - decode_step_ms_[(size_t) lo]) * (slots - lo) / (hi - lo);
 }
 
+double QfnEngine::loan_price_ms(int64_t larger, int64_t smaller) {
+    if (smaller >= larger || chunk_full <= 0 || pf_parts.size() != 1 || pf_parts[0].first < 0 ||
+        o.reproducible || every_expert_vram()) return 0;
+    // Use the very same layout, decode floor and lending fraction as relend().
+    // At the peer boundary a larger local chunk is a different regime.
+    const int64_t edge = sp.peer_routed_rows_max();
+    const int64_t reference = edge > 0 ? std::min(edge, chunk_full) : chunk_full;
+    int64_t after = 0, before = 0;
+    loan_plan(smaller, after);
+    if (after >= reference) return 0;
+    loan_plan(larger, before);
+    before = std::min(reference, before);
+    if (after >= before) return 0;
+    prepare_prefill_rates();
+    // Before observing a cold read, amortize one sweep over the
+    // current cohort. Use the actual cold-row/window mix thereafter.
+    const double rows = prefill_work_rows_ > 0 ? prefill_work_rows_ / std::max<double>(1, bt_windows)
+                                               : before / std::max(1.0, migration_remaining_);
+    return loan_loss_ms(read_cost(before, false), before, after, rows);
+}
+
 double QfnEngine::expert_tail_ms(uint64_t bytes, bool more) {
     if (!xcache.segmented() || bytes == 0) return 0.0;
     size_t free_b = 0, total_b = 0;
@@ -303,15 +325,16 @@ double QfnEngine::expert_tail_ms(uint64_t bytes, bool more) {
     const int64_t first = xcache.slots_after_shrink(mapped > drop ? (mapped - drop) / gran * gran : 0);
     if (more && (first < cache_floor_slots() || ver.zero_doorbell())) return INFINITY;
     double hits = 0.0;
-    for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
-        if (host_res[j] >= first) hits += decode_usage_[j];
-    if (!more) {
-        hits = 0.0;
+    if (more) {
+        for (size_t j = 0; j < host_res.size() && j < decode_usage_.size(); ++j)
+            if (host_res[j] >= first) hits += decode_usage_[j];
+        return hits * miss_ms_ + loan_price_ms(xcache.slots(), first);
+    } else {
         const int64_t last = xcache.slots_within(std::min<uint64_t>(mapped + bytes, xcache.full_bytes()));
         for (const auto& [j, slot] : vram_evicted)
             if (slot < last && (size_t) j < decode_usage_.size()) hits += decode_usage_[(size_t) j];
+        return hits * miss_ms_ + loan_price_ms(last, xcache.slots());
     }
-    return hits * miss_ms_;
 }
 
 // A verify window's physics: the dense weights once, each slot's GDN state read by the window and read and written by its
@@ -385,7 +408,14 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
         }
         clock_trial_from_ = 0;
     } else if (live < want && clock_retry_) {
-        target = clock_free_target(live, want, room_above_reserve(), growth);
+        int64_t room = room_above_reserve();
+        if (every_expert_vram() && !pf_parts.empty() && o.prefill_chunk > 0) {
+            // Reserve the next cold prompt's private buffers beside the
+            // already loaded graphs. A held buffer is already paid for.
+            const auto need = basalt::prefill::Prefill::plan(g, ss, o.prefill_chunk, o.prefill_chunk, 0, read_depth()).single().bytes;
+            room -= std::max<int64_t>(0, (int64_t) need - (int64_t) pf_parts[0].own_bytes);
+        }
+        target = clock_free_target(live, want, std::max<int64_t>(0, room), growth);
         if (target == live && !changed && qsa_ms > 0.0 && !every_expert_vram()) {
             // With a competing tail, try only the measured missed pages.
             auto shape = basalt::kernels::qsa_real_shapes();
@@ -393,14 +423,16 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
             shape.head_dim = g.head_dim;
             const auto bytes = basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(main));
             const auto missing = (int64_t) (qsa_ms * decode_link_gbps() * bytes_per_gbps_ms / (bytes * ss.qsa_alloc));
-            target = (int32_t) std::min<int64_t>(want, live + std::max<int64_t>(1, missing));
+            const auto probe = (int32_t) std::min<int64_t>(want, live + std::max<int64_t>(1, missing));
+            const auto price = [&](int32_t cells) { return expert_tail_ms(growth(cells) + pool_headroom(), true); };
+            target = price(probe) < qsa_ms ? probe : clock_paid_target(live, probe, qsa_ms, price);
             trial = true;
         }
     }
     if (target == live) return true;
     const uint64_t add = growth(target);
     if (add > 0) {
-        const double cost = trial ? expert_tail_ms(add, true) : 0.0;
+        const double cost = trial ? expert_tail_ms(add + pool_headroom(), true) : 0.0;
         if (trial && cost >= qsa_ms) return true;
         if (!graph_room(add, err, "QSA CLOCK pool", nullptr, true)) {
             if (!kv_short) return false;

@@ -36,6 +36,7 @@ class PeerPolicy:
         self.drained = False
         self.exceptions = set()
         self.aliases = {}
+        self.controlled = False
 
     def _identify(self, peers):
         # Resolve ordinals only against the current engine. Remember physical identities across reloads.
@@ -60,6 +61,7 @@ class PeerPolicy:
             peers = answer["peers"]
             ids = self._identify(peers)
             if action != "status":
+                self.controlled = True
                 drain = action == "drain"
                 if target == "*":
                     changed = self.drained != drain or bool(self.exceptions)
@@ -78,14 +80,13 @@ class PeerPolicy:
 
     def before_start(self, engine):
         with self.lock:
-            if hasattr(engine, "peers"):
-                engine.peer_start_drained = self.drained or bool(self.exceptions)
-                return engine.peer_start_drained
-            return False
+            engine.peer_start_drained = self.drained or bool(self.exceptions)
+            return engine.peer_start_drained
 
-    def restore(self, engine, *, reconcile=False):
+    def restore(self, engine, *, reconcile=False, wake=False):
         with self.lock:
-            if not hasattr(engine, "peers") or not (reconcile or self.drained or self.exceptions):
+            # When the last lease ended during sleep, a suspended peer still needs an attach.
+            if not hasattr(engine, "peers") or not (reconcile or self.drained or self.exceptions or (wake and self.controlled)):
                 return
             try:
                 peers = engine.peers()["peers"]

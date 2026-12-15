@@ -181,6 +181,18 @@ Unless `relaxed-drafting` is on, output is exactly plain decoding's.
 
 ## Conversation cache
 
+Set `--kv-cache-tiers` on the engine or `"kv-cache-tiers"` in the engine or model configuration to select where a conversation can stay between turns. Omitting it preserves the independent settings below.
+
+| Tiers | Retention between turns |
+|---|---|
+| `1` | No host checkpoints, parked RAM images or disk cache. Active slots can still use the model's streamed KV backing. |
+| `2` | RAM above the larger of `ram-reserve-mib` and `conversation-cache-min-free-mib`. |
+| `3` | The same RAM policy plus a preallocated SSD arena for demoted conversations. |
+
+The selection overrides sizes and paths for disabled tiers, including the legacy file cache. Tiers 2 and 3 default to value eviction. Use `conversation-cache-eviction lru` to evict by age. Explicit prompt, checkpoint, RAM and slot budgets must be positive. Without a slot setting, the RAM budget and live free space govern how many parked conversations fit. A dropped prefix is read again on the next turn.
+
+For tier 3, `kv-ssd-path` defaults to a `kv-ssd` folder next to the model. A new arena uses at most half the available space above the allocation reserve and at most one day's write budget when enabled. `kv-ssd-gb` requests an exact size in GiB or opens an existing arena with `0`. If creation fails, serving continues without SSD parking. `kv-ssd-max-gb-day` limits writes over 24 hours in decimal GB. `0` disables the write budget.
+
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `prompt-cache` | engine | integer | 6 | Conversation checkpoints a conversation keeps, about 118 MB of RAM each on Flash-Next. `0` reads every prompt from the start. |

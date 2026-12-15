@@ -287,8 +287,7 @@ double QfnEngine::prefill_copy_ms(int64_t rows, int64_t end) {
         return 0.0;
     }
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
-    const auto clock = prefill_clock_floor();
-    if (own_buffers_fit(free + p.own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0), floor, need)) return 0.0;
+    if (own_buffers_fit(free + p.own_bytes + prefill_clock_bytes(prefill_clock_floor()), floor, need)) return 0.0;
     auto first = p.cache->slots() - serve_loans::cache_slots_for(*p.cache, layout.bytes);
     if (first < p.first) first = p.cache->slots() - serve_loans::cache_slots_for(*p.cache, need);
     first = std::max<int64_t>(first, p.first);
@@ -346,8 +345,7 @@ basalt::model::PrefillSchedule QfnEngine::prefill_read_cap(int64_t rows, int64_t
     if (p) {
         const basalt::core::OnDevice on(p->dev);
         if (!o.reproducible && basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) (void) cudaGetLastError();
-        const auto clock = prefill_clock_floor();
-        free_room = free + p->own_bytes + (clock > 0 ? prefill_clock_bytes(clock) : 0);
+        free_room = free + p->own_bytes + prefill_clock_bytes(prefill_clock_floor());
         int64_t first = p->first;
         if (src.complement_ready()) first = std::max(first, xcache.full_slots() - src.resident_lent_slots());
         if (first < p->cache->slots()) loan_room = part_bytes(*p, (int32_t) first);
@@ -441,7 +439,11 @@ uint64_t QfnEngine::read_room_wanted(int slot, int64_t tokens, bool window_eligi
     // the held region goes back before a bigger one is taken (lend), so its bytes count as free
     const uint64_t free_now = (uint64_t) free_b + (p.own != nullptr ? p.own_bytes : 0);
     const uint64_t floor = ((uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20) + (128ull << 20);
-    if (own_buffers_fit(free_now, floor, need)) return 0;
+    // On a resident model lend can take back unused CLOCK pages even
+    // on an idle card. Count them before copying whole conversations.
+    const auto spare = every_expert_vram() && p.lent.empty() ? prefill_clock_bytes(prefill_clock_floor()) : 0;
+    const auto shortfall = parking_shortfall(floor + need, free_now, spare);
+    if (!shortfall) return 0;
     if (loan_cost_bytes != nullptr && src.complement_ready()) {
         const int64_t ram_lent_avail =
             std::max<int64_t>(0, src.resident_lent_slots() - (xcache.full_slots() - xcache.slots()));
@@ -451,7 +453,7 @@ uint64_t QfnEngine::read_room_wanted(int slot, int64_t tokens, bool window_eligi
             *loan_cost_bytes = need <= umax / n_chunks ? need * n_chunks : umax;
         }
     }
-    return floor + need - std::min<uint64_t>(free_now, floor + need);
+    return shortfall;
 }
 
 // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
@@ -527,7 +529,8 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
             const uint64_t reserve = (uint64_t) std::max<int64_t>(0, rt_.o.vram_reserve_mib) << 20;
             // the headroom the slots' cells and any other allocation need while the read runs
             const uint64_t own_floor = reserve + (128ull << 20);
-            if (rt_.read_others_ && rt_.online_prefill() && mem_read && p.lent.empty() && p.own_bytes < need &&
+            const bool reclaim = rt_.every_expert_vram() || (rt_.read_others_ && rt_.online_prefill());
+            if (reclaim && mem_read && p.lent.empty() && p.own_bytes < need &&
                 !own_buffers_fit(free_b + p.own_bytes, own_floor, need)) {
                 const uint64_t shortfall = own_floor + need - (free_b + p.own_bytes);
                 if (!rt_.reclaim_prefill_clock(shortfall, e)) return false;

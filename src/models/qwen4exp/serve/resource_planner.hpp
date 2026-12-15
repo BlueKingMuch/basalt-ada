@@ -326,6 +326,11 @@ struct PrefillCost {
     }
 };
 
+inline uint64_t parking_shortfall(uint64_t want, uint64_t room, uint64_t spare_clock) {
+    const uint64_t shortfall = want - std::min(want, room);
+    return shortfall - std::min(shortfall, spare_clock);
+}
+
 // Value both sides in ms per decode window. A chunk pays its own
 // dense pass and routed union. A mandatory allocation only needs to
 // preserve the smallest viable loan.

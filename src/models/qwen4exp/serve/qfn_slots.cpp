@@ -313,8 +313,9 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
                                       : 0;
     const int64_t want = add + missing_cache;
     if (want <= 0) return 0;
-    const int64_t room = room_above_reserve();
-    return want > room ? (uint64_t) (want - room) : 0;
+    // kv_fit can reclaim down to the mandatory minimum for active KV.
+    const auto spare = every_expert_vram() ? prefill_clock_bytes(clock_min_cells()) : 0;
+    return parking_shortfall(want, room_above_reserve(), spare);
 }
 
 int64_t QfnEngine::room_above_reserve() const {

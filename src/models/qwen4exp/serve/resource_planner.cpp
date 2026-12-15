@@ -164,6 +164,7 @@ int64_t QfnEngine::prefill_clock_floor() {
 }
 
 uint64_t QfnEngine::prefill_clock_bytes(int64_t cells) const {
+    if (cells <= 0) return 0;  // no elastic pool or reclaim disabled
     uint64_t bytes = 0;
     for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
         const auto& arena = *ss.qsa_states[ss.qsa_ord0 + j].clock_arena;

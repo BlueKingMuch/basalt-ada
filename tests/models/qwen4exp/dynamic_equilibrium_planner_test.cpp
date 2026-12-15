@@ -314,6 +314,10 @@ int main(int argc, char** argv) {
         // A mandatory minimum can displace all optional pages. On
         // a resident model use the largest prefix above the reserve.
         if (clock_free_target(16, 96, 80, [](int n) { return n - 16; }) != 96) return 1;
+        // A full resident CLOCK is elastic. Only park idle sessions for
+        // the residual deficit after all unneeded pages have been returned.
+        if (parking_shortfall(96, 16, 80) || parking_shortfall(96, 16, 79) != 1 ||
+            parking_shortfall(96, 16, 0) != 80 || parking_shortfall(96, 100, 80)) return 1;
         std::printf("loan cliff: %.3f ms/window, paid CLOCK 64/96, resident 96/96\n", price(65));
     }
     if (argc == 2 && std::string(argv[1]) == "--cpu") return 0;

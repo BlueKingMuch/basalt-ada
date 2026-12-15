@@ -466,7 +466,9 @@ void QfnEngine::measure_link() {
         if (fg[l] <= 0 || st[2 * l] == 0 || st[2 * l + 1] <= st[2 * l]) continue;
         const uint64_t payload = (uint64_t) fg[l] * lay.blob_bytes((int64_t) l);
         const double ms = (st[2 * l + 1] - st[2 * l]) * 1e-6;
-        window_.host.record(payload, ms, ver.staged_tail_ms(l, st[2 * l + 1], ms));
+        const double exposed = ver.staged_tail_ms(l, st[2 * l + 1], ms);
+        window_.host.record(payload, ms, exposed);
+        window_.layer(l).staged(payload, ms, exposed);
         bytes += (double) payload;
         ns += (double) (st[2 * l + 1] - st[2 * l]);
     }

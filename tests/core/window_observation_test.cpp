@@ -70,5 +70,58 @@ int main() {
     CHECK(w.peers.size() == 1 && w.peer(7).covered.bytes == 123 && w.peer(7).exposed.bytes == 321);
     w.begin(Phase::Decode, 1, 1);
     CHECK(w.phase == Phase::Decode && w.peers.empty() && !w.tokens && !w.host.exposed.bytes);
+
+    // Layer 2: the CPU ends 3 ms after the device's share, the peer 1 ms
+    // after it. Layer 0 is covered. Layer 5 only waits for a staged copy.
+    CHECK(w.layers.empty());
+    auto& exposed = w.layer(2);
+    exposed.cover_ms = 2;
+    exposed.wait_ms = 4;
+    exposed.cpu(5, 3);
+    exposed.peer(7, 3, 1);
+    w.layer(0).cover_ms = 6;
+    w.layer(0).cpu(4, -2);
+    w.layer(0).peer(7, 2, 5);
+    w.layer(5).staged(300, 3, 2);
+    w.layer(5).staged(100, 1, 4);
+    CHECK(w.layers.size() == 6 && !w.layers[1].cover_ms && w.layers[1].peers.empty());
+    auto last = w.layers[2].join();
+    CHECK(last.last == -1 && last.first_ms == 3 && last.second_ms == 1 && last.marginal_ms() == 2);
+    CHECK(w.layers[2].cpu_ms == 5 && w.layers[2].cpu_tail_ms == 3 && w.layers[2].peers.front().service_ms == 3);
+    last = w.layers[0].join();
+    CHECK(last.first_ms == 2 && last.last == 7 && !w.layers[0].cpu_tail_ms && w.layers[0].peers.front().tail_ms == 2);
+    CHECK(w.layers[5].staged_ms == 4 && w.layers[5].staged_exposed_ms == 3 && !w.layers[5].join().first_ms);
+    CHECK(w.layers[5].staged_bytes == 400 && !w.layers[2].staged_bytes);
+    w.layer(2).peer(9, 9, 6);
+    last = w.layers[2].join();
+    CHECK(last.last == 9 && last.marginal_ms() == 3 && w.layers[2].peers.size() == 2);
+
+    // A later stage owns other layers. A second chunk repeats a layer.
+    Observation part;
+    part.begin(Phase::Prefill, 1, 64);
+    part.layer(7).cover_ms = 1;
+    part.layer(7).wait_ms = 2;
+    part.layer(7).cpu(3, 2);
+    part.layer(7).peer(9, 4, 3);
+    part.layer(2).cover_ms = 1;
+    part.layer(2).cpu(2, 1);
+    part.layer(2).peer(7, 1, 1);
+    part.layer(2).staged(50, 2, 1);
+    w.merge_work(part);
+    CHECK(w.layers.size() == 8 && w.layers[7].cpu_tail_ms == 2 && w.layers[7].join().last == 9);
+    CHECK(w.layers[7].join().marginal_ms() == 1 && w.layers[7].wait_ms == 2);
+    CHECK(w.layers[2].cover_ms == 3 && w.layers[2].cpu_ms == 7 && w.layers[2].cpu_tail_ms == 4);
+    CHECK(w.layers[2].staged_ms == 2 && w.layers[2].staged_exposed_ms == 1 && w.layers[2].peers.size() == 2);
+    CHECK(w.layers[2].staged_bytes == 50 && w.layers[5].staged_bytes == 400);
+    last = w.layers[2].join();
+    CHECK(last.last == 9 && last.first_ms == 6 && last.second_ms == 4);
+    CHECK(w.layers[2].peers.front().device == 7 && w.layers[2].peers.front().tail_ms == 2);
+    CHECK(w.layers[0].cover_ms == 6 && w.layers[5].staged_ms == 4);
+
+    w.begin(Phase::Decode, 2, 2);
+    CHECK(w.layers.size() == 8);
+    for (const auto& l : w.layers)
+        CHECK(!l.cover_ms && !l.wait_ms && !l.cpu_ms && !l.cpu_tail_ms && !l.staged_ms && !l.staged_exposed_ms &&
+              !l.staged_bytes && l.peers.empty() && !l.join().first_ms);
     return failures != 0;
 }

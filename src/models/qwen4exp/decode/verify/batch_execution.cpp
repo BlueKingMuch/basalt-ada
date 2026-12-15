@@ -49,6 +49,9 @@ void Verifier::batch_work(plan::Observation& out) const {
         const double cover = span(t.published, t.join), wait = span(t.join, t.received);
         const double send = span(t.send, t.published);
         out.join_ms += cover;
+        auto& layer = out.layer((size_t) lb_ + i);
+        layer.cover_ms += cover;
+        layer.wait_ms += wait;
         const auto tail = [&](double service) { return std::clamp(service - cover, 0.0, wait); };
         const double cpu = std::max(0.0, pool.work - pool.peer_wait);
         double blocked = tail(pool.work);
@@ -59,6 +62,7 @@ void Verifier::batch_work(plan::Observation& out) const {
             const auto& ring = dm_->h_ring[i];
             if (ring.n_cpu) {
                 out.cpu(cpu, tail(cpu));
+                layer.cpu(cpu, tail(cpu));
                 join.add(-1, tail(cpu));
             }
             else blocked = 0;
@@ -77,6 +81,7 @@ void Verifier::batch_work(plan::Observation& out) const {
                 // rows. Service includes their projection and the final fence.
                 const double service = span(p[0], p[4]);
                 link.record(r.n_peer * row, span(p[1], p[4]), tail(service) - tail(read));
+                layer.peer(dev, service, tail(service));
                 join.add(dev, tail(service));
                 blocked = std::max(blocked, tail(service));
             };
@@ -88,9 +93,13 @@ void Verifier::batch_work(plan::Observation& out) const {
         } else {
             if (pool.host_rows) {
                 out.cpu(cpu, tail(cpu));
+                layer.cpu(cpu, tail(cpu));
                 join.add(-1, tail(cpu));
             }
-            if (peer_ && pool.peer_bytes) join.add(peer_->device(), tail(pool.peer_ms));
+            if (peer_ && pool.peer_bytes) {
+                layer.peer(peer_->device(), pool.peer_ms, tail(pool.peer_ms));
+                join.add(peer_->device(), tail(pool.peer_ms));
+            }
             if (peer_) out.peer(peer_->device()).record(pool.peer_bytes, pool.peer_ms,
                                                         std::min(pool.peer_wait, blocked));
         }

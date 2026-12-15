@@ -74,6 +74,55 @@ struct Observation {
     Link host;
     struct Peer { int device; Link link; };
     std::vector<Peer> peers;
+    // One expert layer of the window. A producer's tail is the part of
+    // its service that the device's own share of the layer did not cover.
+    // A staged copy holds up the device itself and adds to any tail.
+    struct Layer {
+        struct Producer { int device; double service_ms, tail_ms; };
+        double cover_ms = 0, wait_ms = 0, cpu_ms = 0, cpu_tail_ms = 0;
+        double staged_ms = 0, staged_exposed_ms = 0;
+        uint64_t staged_bytes = 0;
+        std::vector<Producer> peers;
+
+        void reset() {
+            cover_ms = wait_ms = cpu_ms = cpu_tail_ms = staged_ms = staged_exposed_ms = 0;
+            staged_bytes = 0;
+            peers.clear();
+        }
+        void cpu(double service, double tail) {
+            cpu_ms += service;
+            cpu_tail_ms += std::clamp(tail, 0.0, service);
+        }
+        void peer(int device, double service, double tail) {
+            tail = std::clamp(tail, 0.0, service);
+            for (auto& p : peers)
+                if (p.device == device) { p.service_ms += service; p.tail_ms += tail; return; }
+            peers.push_back({device, service, tail});
+        }
+        void staged(uint64_t bytes, double ms, double exposed) {
+            staged_bytes += bytes;
+            staged_ms += ms;
+            staged_exposed_ms += std::clamp(exposed, 0.0, ms);
+        }
+        ProducerJoin join() const {
+            ProducerJoin result;
+            result.add(-1, cpu_tail_ms);
+            for (const auto& p : peers) result.add(p.device, p.tail_ms);
+            return result;
+        }
+        void merge(const Layer& other) {
+            cover_ms += other.cover_ms;
+            wait_ms += other.wait_ms;
+            cpu_ms += other.cpu_ms;
+            cpu_tail_ms += other.cpu_tail_ms;
+            staged_ms += other.staged_ms;
+            staged_exposed_ms += other.staged_exposed_ms;
+            staged_bytes += other.staged_bytes;
+            for (const auto& p : other.peers) peer(p.device, p.service_ms, p.tail_ms);
+        }
+    };
+    // Indexed by model layer. A layer without measured work stays zero.
+    std::vector<Layer> layers;
 
     void begin(Phase kind, int active, int64_t input) {
         phase = kind;
@@ -83,6 +132,11 @@ struct Observation {
         wall_ms = gpu_ms = gpu_core_ms = cpu_ms = cpu_tail_ms = join_ms = 0;
         host = {};
         peers.clear();
+        for (auto& l : layers) l.reset();
+    }
+    Layer& layer(size_t index) {
+        if (index >= layers.size()) layers.resize(index + 1);
+        return layers[index];
     }
     Link& peer(int device) {
         for (auto& p : peers) if (p.device == device) return p.link;
@@ -105,6 +159,8 @@ struct Observation {
         cpu(other.cpu_ms, other.cpu_tail_ms);
         host.merge(other.host);
         for (const auto& p : other.peers) peer(p.device).merge(p.link);
+        // Stages own disjoint layer ranges. Repeated chunks add up.
+        for (size_t i = 0; i < other.layers.size(); ++i) layer(i).merge(other.layers[i]);
     }
 };
 

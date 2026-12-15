@@ -137,6 +137,7 @@ void SessionDemand::predict_window(const Active* hot, size_t count, bool correla
     out.sampling.assign(size(), 0);
     out.common.assign(correlated ? size() : 0, 0);
     auto& common = out.common;
+    const double scale = 1 / votes_;
     for (size_t j = 0; j < count; ++j) {
         const auto& [slot, rows] = hot[j];
         if (rows <= 0) continue;
@@ -147,12 +148,18 @@ void SessionDemand::predict_window(const Active* hot, size_t count, bool correla
         // total variance is p(1-p) * ((1-v)/(mass+1) + v). Propagate
         // the shared loading before squaring it. Only the dispersion
         // test conditions on the inherited mean as fixed.
-        const double v = shared * shared / (recurrence_ + 1);
-        const float inv = (float) ((1 - v) / (mass + 1) + (common.empty() ? v : 0));
+        // Only answers sharpen the population. Under maximal coupling
+        // min(p, pop) of the hit mass can share that precision. Excess
+        // mass, including a common header, keeps its original uncertainty.
+        const double base = shared * shared / (votes_ + 1);
+        const double extra = shared * shared / (recurrence_ + 1) - base;
         const float noise = (float) ((1 - mass * shared / (mass + 1)) / (mass + 1));
         for (size_t i = 0; i < size(); ++i) {
             const float p = observed ? slot->p[i] : (float) (population_[i] / votes_);
             const float miss = std::max(0.0f, 1 - p);
+            const double pop = population_[i] * scale;
+            const double v = base + (p > pop ? (p - pop) / p * extra : 0);
+            const float inv = (float) ((1 - v) / (mass + 1) + (common.empty() ? v : 0));
             const float slope = power(miss, rows - 1);
             const float survive = miss * slope;
             const float d = (1 - out.hit[i]) * rows * slope;

@@ -774,6 +774,38 @@ void prior_uncertainty() {
                 uncertainty(cold), brief, uncertainty(warm), common);
 }
 
+void inherited_precision() {
+    SessionDemand demand;
+    demand.reset(1, 16, 1);
+    const double r = demand.recurrence();
+    SessionDemand::Forecast cold, trained, prompt;
+    std::vector<SessionDemand::Active> cohort(16, {nullptr, 1});
+    demand.predict(cohort, cold);
+    // Each answer votes once. Preserve the same mean so the only
+    // change in the common posterior is the precision of that mean.
+    std::vector<uint32_t> row(16, 1);
+    for (size_t i = 0; i < row.size(); ++i) {
+        SessionDemand::Profile answer;
+        demand.observe(answer, row, row.size(), false);
+    }
+    demand.predict(cohort, trained);
+    const double ratio = (r + 1) / (r + row.size() + 1);
+    check(trained.hit == cold.hit && std::abs(trained.common[0] / cold.common[0] - ratio) < 1e-6,
+          "the population's precision ignored real answers");
+
+    SessionDemand::Profile slot;
+    std::fill(row.begin(), row.end(), 0);
+    row.front() = 1;
+    demand.observe(slot, row, 1, true);
+    for (auto& active : cohort) active.profile = &slot;
+    demand.predict(cohort, prompt);
+    const double p = slot.p[0], gradient = cohort.size() * std::pow(1 - p, cohort.size() - 1);
+    const double pop = 1 / r;
+    const double expected = (pop / (r + row.size() + 1) + (p - pop) / (r + 1)) * (1 - p);
+    check(std::abs(prompt.common[0] - gradient * gradient * expected) < 1e-6,
+          "a repeated header borrowed precision from unrelated answers");
+}
+
 void split_round() {
     SessionDemand d;
     d.reset(1, 16, 1);
@@ -1107,7 +1139,7 @@ int main() {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets(); refill_price();
         attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
-        evidence_blocks(); prior_uncertainty(); split_round(); short_turns();
+        evidence_blocks(); prior_uncertainty(); inherited_precision(); split_round(); short_turns();
     }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;

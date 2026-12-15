@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the serving admission limit, RAM eviction and SSD resume on an offloaded pack."""
 from pathlib import Path
+import os
 import re
 import sys
 import tempfile
@@ -16,6 +17,7 @@ def run(eng, prompt, output):
         fields = line.split()
         if not fields:
             continue
+        assert fields[0] != "BWAIT" and (fields[0] != "BDONE" or fields[3] in ("length", "stop")), fields
         if fields[0] == "REUSED":
             reused = int(fields[1])
         elif fields[0] == "BT":
@@ -59,12 +61,12 @@ def concurrent_growth(eng, prompt, full):
             admitting, waiting = False, True
         elif f[0] == "BDONE":
             waiting = False
-            assert int(f[2]) > 0, f
+            assert int(f[2]) > 0 and f[3] in ("length", "stop"), f
             live.remove(int(f[1]))
             done.add(int(f[1]))
     trace = Path(eng.log.name).read_bytes()[offset:].decode(errors="replace")
     assert done == set(jobs)
-    assert re.search(r"interleaved=1|sample phase=decode slots=2|KV pool: a request .* waits|swapped out", trace)
+    assert re.search(r"interleaved=1|sample phase=decode slots=2|KV pool: a request .* waits|preempted at", trace)
     print(f"concurrent prompts={len(other)},{len(full)} finished={sorted(done)}", flush=True)
 
 
@@ -130,5 +132,124 @@ def test(engine, model, extra):
         print(f"histories={len(histories)} restores={restored} pools={len(pools)} context={context}")
 
 
+def preemption(engine):
+    # On a single 64-cell pool, force both orders of admission and
+    # a collision only after both slots have begun decoding.
+    eng = Engine([engine], Path.cwd() / "kv_preemption.log")
+    try:
+        for i in range(16):
+            first, second = [(23, 44), (44, 23), (25, 26)][i % 3]
+            jobs = {0: ([i + 1] * first, 10), 1: ([i + 2] * second, 10)}
+            def command(b):
+                ids, n = jobs[b]
+                return f"BGEN {b} {n} {','.join(map(str, ids))}"
+            eng.send(command(0) + "\n" + command(1))
+            replies = {0: [], 1: []}
+            done, active, wait = set(), set(), []
+            while len(done) < 2:
+                f = eng.read().split()
+                if not f or f[0] not in ("BADM", "BWAIT", "BT", "BDONE"):
+                    continue
+                b = int(f[1])
+                if f[0] == "BADM":
+                    assert f[2] != "0", f
+                    active.add(b)
+                elif f[0] == "BWAIT":
+                    assert active and b not in active
+                    wait.append(b)
+                elif f[0] == "BT":
+                    replies[b].extend(map(int, f[2:]))
+                else:
+                    assert f[3] == "length" and int(f[2]) == jobs[b][1], f
+                    done.add(b)
+                    active.remove(b)
+                    if wait:
+                        eng.send(command(wait.pop()))
+            for b, (ids, n) in jobs.items():
+                expected = []
+                for _ in range(n):
+                    expected.append(sum(ids + expected) % 127 + 1)
+                assert replies[b] == expected, (i, b, replies[b], expected)
+    finally:
+        eng.stop()
+    assert eng.p.returncode == 0
+    trace = Path(eng.log.name).read_text(errors="replace")
+    assert "replay on return" in trace and "its cells in RAM" in trace and "waits for slot" in trace
+    assert trace.count("preempted at") == trace.count("resumes at")
+    print("32 complete replies with RAM swap, token replay and BWAIT")
+
+
+def pressure(engine, model, tiers, extra):
+    context = 8192
+    base = fixture(default_fixtures(model), "prose")
+    prompt = (base * (context // len(base) + 1))[:context]
+    # The runner can reserve a share of the actual card for this test
+    # without changing the full-context test's load configuration.
+    reserve = os.environ.get("BASALT_TEST_VRAM_RESERVE_MIB")
+    if reserve:
+        if "--vram-reserve-mib" in extra:
+            extra[extra.index("--vram-reserve-mib") + 1] = reserve
+        else:
+            extra.extend(["--vram-reserve-mib", reserve])
+    with tempfile.TemporaryDirectory(dir=Path.cwd(), prefix="kv-pressure-") as tmp:
+        log = Path.cwd() / f"kv_pressure_{tiers}.log"
+        cmd = [engine, "--model", model, "--serve", "--max-running", "2",
+               "--max-context", str(context), "--kv-cache-tiers", str(tiers),
+               "--conversation-cache-mib", "512", "--conversation-cache-min-tokens", "0",
+               "--kv-ssd-path", tmp, "--kv-ssd-gb", "1", "--kv-ssd-extent-cells", "256",
+               "--kv-ssd-max-gb-day", "2", "--exp", "resource_trace=1", "--stall-seconds", "900", *extra]
+        print(cmd, flush=True)
+        eng = Engine(cmd, log)
+        histories = []
+        try:
+            for i in range(32):
+                ids = [1000 + i] + prompt[:1024]
+                reused, reply = run(eng, ids, 16)
+                assert reused == 0
+                histories.append(ids + reply + base[:16])
+                if i == 6 and tiers == 3:
+                    # An uncached branch still on disk, before exhausting the write budget.
+                    offset = log.stat().st_size
+                    reused, _ = run(eng, histories[2], 16)
+                    assert reused and "from disk (kv_ssd)" in log.read_bytes()[offset:].decode(errors="replace")
+            # A recently parked turn, then branches older than the combined tiers.
+            for i in (-2, 0, -1, 1):
+                reused, _ = run(eng, histories[i], 16)
+                if i == -2:
+                    assert (reused > 0) == (tiers > 1), (tiers, i, reused)
+                if i == 0 or tiers == 1:
+                    assert reused == 0, (tiers, i, reused)
+            concurrent_growth(eng, prompt, prompt[:context - 9])
+        finally:
+            eng.stop()
+        assert eng.p.returncode == 0, eng.p.returncode
+        text = log.read_text(errors="replace")
+        assert f"KV tiers {tiers}: RAM " in text
+        assert bool(list(Path(tmp).glob("*.bka"))) == (tiers == 3)
+        assert not re.search(r"KV pool.*(?:refused|no room)|refused.*KV pool", text, re.I)
+        # cap_refusals counts SSD writes. The protocol checks above
+        # require a normal end for every request, even after this gate.
+        if tiers == 3:
+            assert "daily write budget reached" in text and re.search(r"cap_refusals=[1-9]", text)
+        pools = re.findall(r"pool pos=.*?ok=(\d+).*?drift=(-?\d+)", text)
+        assert pools and set(pools) == {("1", "0")}, set(pools)
+        saved, restored = set(), []
+        for op, pos, size, digest, mass in re.findall(
+                r"(save|restore) slot=\d+ pos=(\d+) bytes=(\d+) hash=(\w+) mass=([\d.]+)", text):
+            key = pos, size, digest, mass
+            if op == "save":
+                saved.add(key)
+            else:
+                assert key in saved and size == "49168" and float(mass) > 0, key
+                restored.append(key)
+        assert bool(restored) == (tiers > 1), restored
+        print(f"tiers={tiers} histories={len(histories)} restores={restored} pools={len(pools)} context={context}")
+
+
 if __name__ == "__main__":
-    test(sys.argv[1], sys.argv[2], sys.argv[3:])
+    if sys.argv[2:] == ["--preemption"]:
+        preemption(sys.argv[1])
+    elif sys.argv[3:4] == ["--tiers"]:
+        pressure(sys.argv[1], sys.argv[2], int(sys.argv[4]), sys.argv[5:])
+    else:
+        test(sys.argv[1], sys.argv[2], sys.argv[3:])

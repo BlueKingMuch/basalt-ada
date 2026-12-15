@@ -482,8 +482,7 @@ void Runtime::end_slot(int b, const char* fin) {
     }
     const bool was_swapped = sl.swapped;
     sl.swapped = false;
-    sl.swap.clear();
-    sl.swap_state.clear();
+    sl.free_swap();
     sl.active = false;
     sl.gap_armed = false;   // the slot's next request starts its gaps afresh (its first window is never judged)
     sl.cached = !was_swapped && o.prompt_cache > 0;

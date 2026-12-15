@@ -423,12 +423,18 @@ public:
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
         double work0 = 0, off0 = 0, emit0 = 0;   // gap_work_ms / gap_offload_ms / gap_emit_ms at the slot's previous emit
-        // preempted: the KV pool ran short, so the slot's cells and running state went to RAM (`swap`, its `p` cells;
+        // Under pressure a text slot can keep just its committed tokens.
+        // Otherwise the slot's cells and running state went to RAM (`swap`, its `p` cells;
         // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
         // backs it again.
         bool swapped = false;
         std::vector<basalt::core::ConversationKv> swap;
         std::vector<uint8_t> swap_state;
+        bool replayable() const { return imgs.empty() && (int64_t) ids.size() == p; }
+        void free_swap() {
+            std::vector<basalt::core::ConversationKv>().swap(swap);
+            std::vector<uint8_t>().swap(swap_state);
+        }
     };
     std::vector<BSlot> bs{};
     int last_round_rows = 0;   ///< the rows the last batch round ran (a prompt read beside takes the step budget's rest)

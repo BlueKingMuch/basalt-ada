@@ -1425,6 +1425,16 @@ if(BASALT_BATCH_IDENTITY_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(conversation_restore_test PROPERTIES TIMEOUT 600)
 endif()
 
+if(BUILD_TESTING AND Python3_Interpreter_FOUND AND NOT WIN32)
+  add_executable(kv_preemption_fixture tests/program/kv_preemption_fixture.cpp)
+  target_include_directories(kv_preemption_fixture PRIVATE src ${_gpu_include_directories})
+  target_link_libraries(kv_preemption_fixture PRIVATE models serve_shared)
+  basalt_cpu_test(NAME kv_preemption_test COMMAND ${Python3_EXECUTABLE}
+                  ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_growth_test.py
+                  $<TARGET_FILE:kv_preemption_fixture> --preemption)
+  set_tests_properties(kv_preemption_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 30)
+endif()
+
 # Full-context growth with a real offloaded pack, its own temporary disk arena
 # and more parked conversations than the first two tiers can retain.
 if(BASALT_CONVERSATION_GROWTH_MODEL AND Python3_Interpreter_FOUND)
@@ -1432,6 +1442,12 @@ if(BASALT_CONVERSATION_GROWTH_MODEL AND Python3_Interpreter_FOUND)
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_growth_test.py
                           $<TARGET_FILE:basalt> ${BASALT_CONVERSATION_GROWTH_MODEL} ${BASALT_CONVERSATION_GROWTH_ARGS})
   set_tests_properties(conversation_growth_test PROPERTIES TIMEOUT 3600)
+  foreach(tier RANGE 1 3)
+    basalt_gpu_test(NAME kv_pressure_tier_${tier}
+                    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/conversation_growth_test.py
+                            $<TARGET_FILE:basalt> ${BASALT_CONVERSATION_GROWTH_MODEL} --tiers ${tier} ${BASALT_CONVERSATION_GROWTH_ARGS})
+    set_tests_properties(kv_pressure_tier_${tier} PROPERTIES TIMEOUT 900)
+  endforeach()
 endif()
 
 # a prompt's pictures read inside its text parts against each read as a part of its own, and a conversation of more

@@ -202,6 +202,11 @@ A drain waits for a decode window or prompt chunk to finish, releases the peer a
 context alive. Check `state` and `vram_free_mib` before starting the other application. An exclusive tier
 needs enough spare host storage to save all its weights. If it cannot drain, the server answers `409`.
 
+The current prompt chunk and the return of its borrowed memory can take seconds on a long prompt.
+A numeric `--prefill` lets an installation that needs short handoffs trade prompt throughput for more
+frequent boundaries. Measure the chunk and refill times on that host. Automatic sizing can read much
+larger chunks to avoid transferring the same experts repeatedly.
+
 An attach sizes the expert cache from current free memory. An omitted or null `reserve_mib` uses the startup
 reserve, with a minimum of 128 MiB. The state goes from `drained` through `filling` to `active` as the
 background copies land. Track `resident_experts`, `pending_experts` and `expert_slots` in the response.

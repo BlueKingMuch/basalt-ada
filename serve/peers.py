@@ -79,6 +79,8 @@ class PeerPolicy:
             return {"model": service.model if service else None, "loaded": bool(loaded), **answer}
 
     def before_start(self, engine):
+        if not hasattr(engine, "peers"):
+            return False
         with self.lock:
             engine.peer_start_drained = self.drained or bool(self.exceptions)
             return engine.peer_start_drained

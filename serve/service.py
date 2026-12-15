@@ -279,6 +279,8 @@ class Service:
             names.append(path.replace("\\", "/").rsplit("/", 1)[-1])
         return names
 
+    peer_policy: PeerPolicy | None = None  # assigned on registration, shared by the router's services
+
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "basalt",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False, grammar: bool = GRAMMAR_DEFAULT, grammar_engine: bool = True,
@@ -352,7 +354,6 @@ class Service:
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
         self.before_load = None
-        self.peer_policy = PeerPolicy()
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
@@ -619,10 +620,11 @@ class Service:
             print(f"[server] warning: {note}, restarting it{', log ' + log if log else ''}", flush=True)
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
-            withheld = hasattr(self.engine, "peers") and self.peer_policy.before_start(self.engine)
+            policy = self.peer_policy
+            withheld = policy is not None and policy.before_start(self.engine)
             self.engine.restart(tries=tries) if tries else self.engine.restart()
-            if hasattr(self.engine, "peers"):
-                self.peer_policy.restore(self.engine, reconcile=withheld)
+            if policy is not None:
+                policy.restore(self.engine, reconcile=withheld)
         except EngineStartError as e:                   # a line, not a traceback
             print(f"[server] error: {e}", flush=True)
             if e.log:
@@ -875,7 +877,8 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
             return
-        self.peer_policy.restore(self.engine, wake=True)
+        if self.peer_policy is not None:
+            self.peer_policy.restore(self.engine, wake=True)
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept

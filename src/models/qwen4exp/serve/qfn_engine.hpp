@@ -512,6 +512,12 @@ private:
         double windows = 0, squares = 0, pool_ms = 0, pool_bytes = 0, pool_late = 0;
     } ledger_;
     void reset_migration();
+    void rebuild_lanes();
+    std::map<int, int64_t> peer_reserves_;
+    basalt::core::PeerExperts& tier(size_t index) const { return index ? *xpeers[index - 1] : peer; }
+    std::vector<int32_t> peer_ranking();
+    bool switch_peer(size_t index, bool attach, int64_t reserve, std::string& err);
+    bool refill_peer(size_t index, bool wait, std::string& err);
     void observe_migration(const basalt::core::plan::Traffic& exposed_stage);
     void observe_layers();
     std::string migration_note() const;

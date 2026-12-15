@@ -143,7 +143,16 @@ bool QfnEngine::cache_regrow(std::string& e) {
     std::string gerr;
     (void) xcache.grow(xcache.mapped_bytes() + room, gerr);   // what it could not map stays with the driver
     const int64_t live = xcache.slots();
+    std::vector<uint8_t> reserved;
+    for (size_t d = 0; d < o.peer_devices.size(); ++d) {
+        const auto& p = tier(d);
+        if (!p.seeding()) continue;
+        reserved.resize(host_res.size());
+        for (auto i : p.incoming()) reserved[i] = 1;
+        for (auto [i, slot] : p.unissued()) reserved[i] = 1;
+    }
     auto usable = [&](int64_t j) {
+        if (!reserved.empty() && reserved[j]) return false;
         const int64_t l = j / g.n_expert, ex = j % g.n_expert;
         return host_res[(size_t) j] < 0 && (!src.complement_ready() || src.has_resident(l, ex)) &&
                !(peer.valid() && peer.has(l, ex));
@@ -181,7 +190,7 @@ bool QfnEngine::cache_regrow(std::string& e) {
 
 // A KV eviction can displace a peer expert only for greater live demand.
 bool QfnEngine::peer_take(const std::vector<int32_t>& off, std::string& e) {
-    if (off.empty() || !peer.valid() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
+    if (off.empty() || !peer.valid() || peer.seeding() || peer.exclusive() || peer.asleep() || !xpeers.empty()) return true;
     const auto t0 = Clock::now();
     protect_parked();
     auto used = [&](int32_t i) {

@@ -44,6 +44,10 @@ public:
     // A round can dispatch separate windows. Price the average dispatch,
     // with the given number of slots per window (zero for a single one).
     void predict(const std::vector<Active>& hot, Forecast& out, size_t width = 0) const;
+    // A cold lane competes for eligible host weights with a live cohort and returning prefixes.
+    std::vector<int32_t> peer_order(const std::vector<Active>& hot, const std::vector<float>& parked,
+                                    const std::vector<uint8_t>& eligible,
+                                    const std::vector<std::pair<int32_t, int32_t>>& evicted) const;
     size_t bytes() const;
     void save(const Profile& slot, uint8_t* dst) const;
     bool load(Profile& slot, const uint8_t* src, size_t bytes) const;

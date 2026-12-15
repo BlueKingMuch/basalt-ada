@@ -207,6 +207,29 @@ constexpr size_t demand_header = sizeof(uint32_t) + sizeof(double) + sizeof(floa
 constexpr double units = UINT16_MAX;
 }  // namespace
 
+std::vector<int32_t> SessionDemand::peer_order(const std::vector<Active>& hot, const std::vector<float>& parked,
+                                                 const std::vector<uint8_t>& eligible,
+                                                 const std::vector<std::pair<int32_t, int32_t>>& evicted) const {
+    // Include one population row even when every live slot has a profile.
+    auto rows = hot;
+    rows.push_back({nullptr, 1});
+    Forecast f;
+    predict(rows, f);
+    std::vector<int32_t> order;
+    for (size_t i = 0; i < size(); ++i) {
+        if (!eligible[i]) continue;
+        order.push_back((int32_t) i);
+        if (i < parked.size()) f.hit[i] += (1 - f.hit[i]) * parked[i];
+    }
+    // A displaced primary weight also competes for its former share of the next row.
+    for (const auto& entry : evicted) {
+        const auto i = (size_t) entry.first;
+        if (i < size()) f.hit[i] += (1 - f.hit[i]) * (float) (population_[i] / votes_);
+    }
+    std::stable_sort(order.begin(), order.end(), [&](int32_t a, int32_t b) { return f.hit[a] > f.hit[b]; });
+    return order;
+}
+
 size_t SessionDemand::bytes() const { return size() ? demand_header + size() * sizeof(uint16_t) : 0; }
 
 void SessionDemand::save(const Profile& slot, uint8_t* dst) const {

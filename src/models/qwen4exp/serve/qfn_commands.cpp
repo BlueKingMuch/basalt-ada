@@ -12,6 +12,149 @@
 
 namespace basalt::models::qwen4exp::serve {
 
+std::vector<QfnSession::PeerState> QfnSession::peer_state() const {
+    std::vector<PeerState> out;
+    for (size_t i = 0; i < e_.o.peer_devices.size(); ++i) {
+        const int dev = e_.o.peer_devices[i];
+        const auto& p = e_.tier(i);
+        const auto stats = p.slot_stats();
+        const auto it = e_.peer_reserves_.find(dev);
+        const auto reserve = it == e_.peer_reserves_.end() ? e_.o.peer_reserve_mib : it->second;
+        out.push_back({dev, reserve, stats.allocated, stats.mapped, stats.allocated - stats.mapped,
+                       (uint64_t) p.cache().mapped_bytes(), p.valid(), p.seeding() || (!i && e_.ver.head_pending())});
+    }
+    return out;
+}
+
+std::vector<int32_t> QfnEngine::peer_ranking() {
+    std::vector<uint8_t> available(host_res.size());
+    for (size_t i = 0; i < host_res.size(); ++i)
+        available[i] = host_res[i] < 0 && (!src.complement_ready() || src.has_resident(i / g.n_expert, i % g.n_expert));
+    for (size_t d = 0; d < o.peer_devices.size(); ++d) {
+        const auto& p = tier(d);
+        if (!p.valid()) continue;
+        for (size_t i = 0; i < available.size(); ++i)
+            if (p.residency()[i] >= 0) available[i] = 0;
+        for (auto i : p.incoming()) available[i] = 0;
+        for (auto [i, slot] : p.unissued()) available[i] = 0;
+    }
+    if (!demand_.size()) {
+        Demand prior;
+        prior.reset(g.n_layers, g.n_expert, g.n_expert_used);
+        return prior.peer_order({}, {}, available, vram_evicted);
+    }
+    std::vector<Demand::Active> hot;
+    for (int b : planned_slots_) {
+        if ((size_t) b >= routes_.size()) continue;
+        flush_slot_routes(b);
+        hot.push_back({&routes_[b].profile, expected_rows(routes_[b].last_rem_tokens)});
+    }
+    protect_parked();
+    return demand_.peer_order(hot, migration_.parked, available, vram_evicted);
+}
+
+bool QfnEngine::refill_peer(size_t index, bool wait, std::string& e) {
+    auto& p = tier(index);
+    if (!p.valid() || p.asleep()) return true;
+    const auto& links = o.peer_link_gbps;
+    const double rate = index < links.size() ? links[index] * 1e6 : 0;
+    // Spend one typical window of link traffic. Long co-batches amortize it
+    // over their slots. The latency target bounds a drain's outstanding DMA.
+    const double ms = window_.wall_ms > 0 ? std::min(40.0, window_.wall_ms) : 40.0;
+    const uint64_t bytes = std::max<uint64_t>(1, (uint64_t) (rate * ms));
+    do {
+        if (!index && ver.head_pending()) {
+            if (!ver.refill_head(bytes, wait, e)) return false;
+        } else if (p.seeding()) {
+            if (!p.seed_step(bytes, e)) return false;
+            if (wait) p.apply_pending(true);
+        } else break;
+    } while (wait);
+    return true;
+}
+
+bool QfnEngine::switch_peer(size_t index, bool attach, int64_t reserve, std::string& e) {
+    const int dev = o.peer_devices[index];
+    auto& p = tier(index);
+    if (attach == p.valid()) return true;
+    ba_join();
+    if (!commit_settle(e) || !ver.wait_commit(e) || !return_prefill(e)) return false;
+    if (!xq_drain()) { e = "peer: pending primary exchange failed"; return false; }
+    for (size_t i = 0; i < o.peer_devices.size(); ++i)
+        if (tier(i).valid()) tier(i).apply_pending(true);
+    peer_landing = false;
+    std::fill(xlanding.begin(), xlanding.end(), 0);
+    const auto release = [&]() {
+        if (!ver.detach_peer(dev, e)) return false;
+        if (!index) {
+            sp.set_ring_peer(nullptr);
+            sp.set_peer(nullptr, e);
+            split_peer_rows = 0;
+            drive.d.peer = nullptr;
+            peer_due.clear();
+            peer_due_lent_n = peer_due_off = 0;
+        }
+        p.close();
+        const basalt::core::OnDevice on(dev);
+        cudaMemPool_t pool;
+        if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess) cudaMemPoolTrimTo(pool, 0);
+        (void) cudaGetLastError();
+        return true;
+    };
+    if (!attach) {
+        if (!p.evacuate(e) || !release()) return false;
+    } else {
+        const int64_t keep = std::max<int64_t>(128, reserve < 0 ? o.peer_reserve_mib : reserve);
+        if ((uint64_t) keep > (UINT64_MAX >> 20)) { e = "peer reserve exceeds address space"; return false; }
+        const auto order = peer_ranking();
+        if (!p.prepare(dev, *srcp, g.n_layers, g.n_expert, g.n_embd, g.n_ff, e)) return false;
+        if (!index && peer_excl) p.set_exclusive(&src);
+        // Allocate real scratch, prompt transport, head and verifier tables first.
+        // Size the VMM arena from the remaining live budget including driver rounding.
+        if (!ver.attach_peer(&p, e) || (!index && !sp.set_peer(&p, e)) ||
+            !p.seed(order, (uint64_t) keep << 20, e) || (o.reproducible && !refill_peer(index, true, e))) {
+            release();
+            return false;
+        }
+        if (!index) {
+            if (p.exclusive()) sp.set_ring_peer(&p);
+            split_peer_rows = sp.peer_routed_rows_max();
+            drive.d.peer = &p;
+        }
+        peer_reserves_[dev] = keep;
+    }
+    rebuild_lanes();
+    basalt::log::info("basalt peer", "CUDA%d %s slots=%lld pending=%zu", dev, attach ? "attached" : "drained",
+                      (long long) p.cache().slots(), p.seeding());
+    return true;
+}
+
+basalt::model::Result QfnSession::change_peer(int dev, bool attach, int64_t reserve) {
+    for (size_t i = 0; i < e_.o.peer_devices.size(); ++i) {
+        if (e_.o.peer_devices[i] != dev) continue;
+        std::string error;
+        if (!e_.switch_peer(i, attach, reserve, error)) return {basalt::model::Status::Refused, error};
+        return {};
+    }
+    return {basalt::model::Status::Refused, "unknown peer"};
+}
+
+bool QfnSession::refill_peers() {
+    bool more = false;
+    for (size_t i = 0; i < e_.o.peer_devices.size(); ++i) {
+        auto& p = e_.tier(i);
+        if (!p.valid() || (!p.seeding() && (i || !e_.ver.head_pending()))) continue;
+        std::string error;
+        if (!e_.refill_peer(i, false, error)) {
+            basalt::log::warn("basalt peer", "CUDA%d refill failed: %s", p.device(), error.c_str());
+            if (!e_.switch_peer(i, false, -1, error)) basalt::log::error("basalt peer", "%s", error.c_str());
+            continue;
+        }
+        more |= p.seeding() || (!i && e_.ver.head_pending());
+    }
+    return more;
+}
+
 int64_t QfnEngine::gpu_slots() const {
     int64_t n = xcache.slots();
     for (const auto& st : stages) n += st->cache.slots();

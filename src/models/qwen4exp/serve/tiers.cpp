@@ -82,6 +82,15 @@ void QfnEngine::reset_migration() {
     ledger_ = {};
     learned_windows_ = planned_windows_ = 0;
     migration_peers_.clear();
+    rebuild_lanes();
+}
+
+void QfnEngine::rebuild_lanes() {
+    if (!adapt_fast || drive.d.usage.empty() || all_experts_resident) return;
+    auto previous = std::move(migration_peers_);
+    auto lanes = std::move(prices_.lanes);
+    migration_peers_.clear();
+    prices_.lanes.clear();
     int primary = 0;
     cudaGetDevice(&primary);
     std::vector<int> devices{primary};
@@ -99,6 +108,36 @@ void QfnEngine::reset_migration() {
     };
     add(peer, 0);
     for (size_t i = 0; i < xpeers.size(); ++i) add(*xpeers[i], i + 1);
+    // Keep host, primary and surviving producers' evidence in their new columns.
+    // The final column of the bandwidth ledger belongs to the primary.
+    if (!lanes.empty()) {
+        const size_t width = devices.size();
+        std::vector<size_t> from{0};
+        for (auto* p : migration_peers_) {
+            auto it = std::find(previous.begin(), previous.end(), p);
+            from.push_back(it == previous.end() ? lanes.size() + 1 : (size_t) (it - previous.begin()) + 1);
+        }
+        for (size_t i = 0; i < width; ++i) {
+            if (from[i] < lanes.size()) prices_.lanes[i] = lanes[from[i]];
+            prices_.lanes[i].root = 0;
+        }
+        from.push_back(lanes.size());
+        const auto remap = [&](auto& data, size_t extra) {
+            if (data.empty()) return;
+            const size_t stride = lanes.size() + extra, rows = data.size() / stride;
+            auto old = std::move(data);
+            data.assign(rows * (width + extra), {});
+            for (size_t row = 0; row < rows; ++row)
+                for (size_t i = 0; i < width + extra; ++i)
+                    if (from[i] < stride) data[row * (width + extra) + i] = old[row * stride + from[i]];
+        };
+        remap(prices_.layers, 0);
+        remap(ledger_.sums, 0);
+        remap(ledger_.bytes, 0);
+        remap(ledger_.routed, 1);
+        remap(ledger_.rate_bytes, 1);
+        remap(ledger_.rate_ms, 1);
+    }
     root_groups(devices, prices_.lanes);
     memory_rates_.clear();
     for (size_t i = 0; i < devices.size(); ++i) {
@@ -509,7 +548,7 @@ bool QfnEngine::xq_round(int64_t remaining) {
         auto& p = *migration_peers_[i];
         auto& lane = prices_.lanes[i + 1];
         double bytes, ms;
-        const bool busy = p.has_pending();
+        const bool busy = p.swapping();
         if (!o.reproducible) {
             if (p.copy_time(bytes, ms)) {
                 sample_rate(lane.bytes_ms, bytes / ms);
@@ -520,7 +559,9 @@ bool QfnEngine::xq_round(int64_t remaining) {
         const auto& res = p.residency();
         for (size_t j = 0; j < res.size(); ++j)
             if (res[j] >= 0 && owners[j] == Migration::host) owners[j] = busy ? Migration::busy : (int) i + 1;
-        if (busy) {
+        // Seeding reserves only the incoming indices. Already published slots can migrate.
+        for (const auto& entry : p.unissued()) owners[entry.first] = Migration::busy;
+        if (p.has_pending()) {
             for (size_t j : p.incoming()) {
                 owners[j] = Migration::busy;
                 lane.occupied_bytes += basalt::kernels::cpu::expert_layout().blob_bytes(j / g.n_expert);

@@ -1106,6 +1106,36 @@ void shrinkage() {
     for (size_t i = 0; i < same.size(); ++i) check(same[i].share == hinges[i].share, "shrunk without evidence");
 }
 
+void seed_order() {
+    constexpr int experts = 512;
+    SessionDemand demand;
+    demand.reset(1, experts, 1);
+    std::vector<SessionDemand::Profile> sessions(16);
+    std::vector<SessionDemand::Active> hot;
+    for (auto& s : sessions) hot.push_back({&s, 1});
+    std::vector<uint8_t> host(experts, 1);
+    std::vector<float> parked(experts);
+    parked.back() = 0.9f;
+    host[0] = host[256] = 0;
+    for (int shift : {0, 256, 0}) {
+        for (auto& s : sessions) {
+            s.mass = 100;
+            s.p.assign(experts, 0);
+            for (int i = 0; i < 128; ++i) s.p[shift + i] = 1.0f / (i + 1);
+            const auto sum = std::accumulate(s.p.begin(), s.p.end(), 0.0);
+            for (auto& p : s.p) p /= sum;
+        }
+        const auto order = demand.peer_order(hot, parked, host, {{500, 7}});
+        check(order.size() == experts - 2 && order[0] == experts - 1 && order[1] == shift + 1,
+              "seed ignored parked or active demand");
+        check(std::find(order.begin(), order.end(), 500) < std::find(order.begin(), order.end(), 499),
+              "displaced peer candidate lost priority");
+        check(std::none_of(order.begin(), order.end(), [&](int i) { return !host[i]; }), "seed overlaps a resident");
+        check(order == demand.peer_order(hot, parked, host, {{500, 7}}), "seed order depends on timing");
+    }
+    std::puts("peer seed: 16 ranked sessions, two topic shifts and parked/evicted priorities passed");
+}
+
 void uniform_hinges() {
     // Every layer waits for every producer all the time. The hinges then
     // state one price for all hits. They must reject the same noise and
@@ -1136,7 +1166,7 @@ void uniform_hinges() {
 
 int main() {
     try {
-        spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
+        seed_order(); spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets(); refill_price();
         attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
         evidence_blocks(); prior_uncertainty(); inherited_precision(); split_round(); short_turns();

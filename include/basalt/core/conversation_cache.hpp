@@ -562,6 +562,11 @@ public:
     size_t evict_until_fits(Fits fits, Drain drain) {
         size_t n = 0;
         while (!fits()) {
+            if (retained_bytes()) {
+                reuse_ = {};
+                reuse_owner_ = nullptr;
+                continue;
+            }
             if (!evict_oldest(false) && !evict_oldest(true)) break;
             ++n;
             if (spill_) drain();

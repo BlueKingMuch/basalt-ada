@@ -45,7 +45,7 @@ void Runtime::shed_if_low() {
         const size_t freed = conversations->clear();
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+            if (!o.kv_cache_tiers && disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
                 disk.put(std::move(sc), kDiskQueueCap))
                 ++to_disk;
         if (freed > 0)

@@ -1097,6 +1097,9 @@ if(BUILD_TESTING)
   add_executable(conversation_store_test tests/core/conversation_store_test.cpp)
   target_link_libraries(conversation_store_test PRIVATE model_qwen4exp_engine)
   basalt_cpu_test(NAME conversation_store_test COMMAND conversation_store_test)
+  foreach(tier RANGE 1 3)
+    basalt_cpu_test(NAME kv_overcommit_tier_${tier} COMMAND conversation_store_test ${tier})
+  endforeach()
   set_tests_properties(conversation_store_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
   # The transfer-failure paths are reached by GNU ld's --wrap, which symbolizes the runtime calls. The Windows
   # linker has no equivalent, so that one program is not built here; the same source builds the ordinary snapshot

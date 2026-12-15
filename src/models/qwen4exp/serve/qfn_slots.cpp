@@ -3,6 +3,7 @@
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/pinned.hpp"
+#include "basalt/platform/memory.hpp"
 #include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/models/qwen4exp/decode/kv_host_arena.hpp"
@@ -194,7 +195,7 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
     if (need <= basalt::core::session_kv_cells(u)) return {};
     const bool fresh = !u.kv_extra.empty() && basalt::core::session_kv_cells(u) == 0;   // a slot's state backed from nothing
     std::string ke;
-    const int64_t cells = slot_cells(u, positions);
+    int64_t cells = slot_cells(u, positions);
     if (fresh && u.gdn_device_arena && !u.gdn_device_home && drive.d.live_pcie_fraction >= 0.0) {
         const auto& arena = *u.gdn_device_arena;
         const uint64_t state = arena.bytes_for(arena.max_cells());
@@ -204,6 +205,17 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
                           (u.gdn_tier2 || expert_tail_ms(want + pool_headroom(), true) > 0.0);
         double copy_ms = 0;
         if (!basalt::core::slot_gdn_migrate(u, host, adapt_stream, copy_ms, ke)) return {Status::Error, ke};
+    }
+    // The host part of streamed KV grows in pinned extents. Prefer the
+    // requested window over speculative growth before asking for a park.
+    if (const auto bytes = basalt::core::session_kv_host_grow_bytes(u, cells)) {
+        bool known = false;
+        const auto room = basalt::platform::ram_budget(&known);
+        if (known && bytes > room) {
+            cells = need;
+            const auto required = basalt::core::session_kv_host_grow_bytes(u, need);
+            if (required > room) return {Status::Refused, "host KV needs RAM above the reserve", required};
+        }
     }
     if (kv_fit(u, cells, ke, true, need)) {
         if (fresh) basalt::core::slot_state_remap(u);

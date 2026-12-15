@@ -85,6 +85,7 @@ enum class Status { Ok, NotImplemented, Error, Refused };
 struct Result {
     Status status = Status::Ok;
     std::string message;
+    uint64_t host_bytes = 0;   ///< additional resident RAM a refused KV grow needs above the reserve
     bool ok() const { return status == Status::Ok; }
 };
 

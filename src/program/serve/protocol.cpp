@@ -124,14 +124,15 @@ bool Runtime::capture_admit_shedding(uint64_t need, uint64_t floor) {
     size_t handed = 0;
     const size_t shed = conversations->evict_until_fits(
         [&] {
+            basalt::core::CheckpointBytes::allocator_type::release_pooled();
             basalt::platform::release_free_heap();
             return capture_admit(need, floor);
         },
         [&] {
-            // spilling keeps an evicted park in RAM until the disk tier takes it, and only the RAM guard drains that
-            // queue otherwise: this gate hands the parks over itself, or the shed frees nothing
+            // A queued snapshot still owns all its memory. At the physical
+            // floor we have to drop it now. Budget evictions can still spill.
             for (auto& sc : conversations->take_spilled())
-                if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
+                if (!o.kv_cache_tiers && disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.cvec) &&
                     disk.put(std::move(sc), kDiskQueueCap))
                     ++handed;
         });

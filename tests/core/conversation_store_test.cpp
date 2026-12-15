@@ -1729,7 +1729,7 @@ void test_arena_direct_zerocopy(const std::string& base_dir) {
     remove_dir(dir);
 }
 
-// Twenty-four sessions through three tiers that together hold fewer.
+// Thirty-two sessions through one to three tiers that together hold fewer.
 //   Tier 1, the card: four slots whose K/V extents take the expert cache's tail by the rule its segments are kept
 //     and mapped by (core/expert_cache.hpp), through the head's fine segments, down to the cache's floor. At the
 //     floor the slot idle longest leaves the card.
@@ -1737,16 +1737,15 @@ void test_arena_direct_zerocopy(const std::string& base_dir) {
 //   Tier 3, SSD: a ConversationStore over a preallocated arena of a few conversations, write-once extents
 //     (strict), which drops its least recently used records when it is full.
 // Every session grows over four turns to the full context, an extent at a time, while the others rotate through the
-// slots: a first turn of all 24, then the later turns in groups that take turns among five sessions (back before the
-// RAM gives them up) or among twelve (back from the arena); the first sessions return after the arena dropped them.
+// slots. The return groups exercise short, medium and long reuse distances.
 // No growth step and no park is refused. A session comes back bit for bit from the RAM while that holds it and
 // from the arena after the RAM gave it up; one the arena dropped is unknown to every tier, is read again from its
 // first token and goes down through the tiers like any other.
-void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& base_dir) {
+void test_multisession_growth(const std::string& base_dir, int tiers) {
     const std::string dir = base_dir + "-3tier";
     remove_dir(dir);
     const auto started = std::chrono::steady_clock::now();
-    constexpr int kSessions = 24, kVramSlots = 4, kTurns = 4;
+    constexpr int kSessions = 32, kVramSlots = 4, kTurns = 4;
     constexpr uint32_t kE = 256;                                       // cells of one K/V extent, on the card and the SSD
     constexpr size_t kLens[kTurns] = {320, 576, 832, 1024};            // each turn's end; the last is the context
     constexpr size_t kCtx = 1024, kRootLen = 64;
@@ -1763,7 +1762,16 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
         ConversationCheckpoint c;
         c.source = source;
         c.ids.assign(ids.begin(), ids.begin() + (std::ptrdiff_t) len);
-        fill(c.state_a, (24u << 10) + 123);
+        basalt::core::plan::SessionDemand demand;
+        demand.reset(48, 512, 10);
+        basalt::core::plan::SessionDemand::Profile profile;
+        std::vector<uint32_t> row(demand.size());
+        for (size_t i = 0; i < row.size(); i += 512)
+            std::fill_n(row.begin() + i + (ids.front() + len) % (512 - 10), 10, 1);
+        demand.observe(profile, row, 1, false);
+        CHECK(demand.bytes() == 49168);
+        c.state_a.resize(demand.bytes());
+        demand.save(profile, c.state_a.data());
         fill(c.state_b, 1024);
         fill(c.state_c, 12 * 3 * 64);
         fill(c.state_d, 12 * 64);
@@ -1847,12 +1855,13 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
     ConversationStore st;
     st.set_row_cells(4);
     std::string err;
-    CHECK(open_store(st, true, dir, kId, 0, kArenaBytes, kUnitBytes, err, kE, /*strict=*/true));
+    if (tiers == 3) CHECK(open_store(st, true, dir, kId, 0, kArenaBytes, kUnitBytes, err, kE, /*strict=*/true));
     const size_t full_bytes = image_of(0, kTurns - 1).bytes();
     constexpr size_t kRamSlots = 3, kRamKeep = 1;
-    ConversationCache ram(full_bytes * 5 / 2, kRamSlots, /*value_eviction=*/true);
-    ram.set_spill(true);
-    CHECK(ram.enabled());
+    const size_t budget = tiers > 1 ? full_bytes * 5 / 2 : 0;
+    ConversationCache ram(budget, kRamSlots, /*value_eviction=*/true, /*shared_budget=*/true);
+    ram.set_spill(tiers == 3);
+    CHECK(ram.enabled() == (tiers > 1));
     int parks = 0, spills = 0, from_ram = 0, from_ssd = 0, restarts = 0, growth_steps = 0, refused = 0;
     uint64_t peak_ssd = 0;
     size_t peak_ram = 0;
@@ -1910,7 +1919,8 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
         const size_t len = kLens[done[(size_t) s]];
         ++parks;
         ram.put_slot(image_of(s, done[(size_t) s]), kRamKeep);
-        if (ram.best(prompt_of(s, len), {}, true).tokens != (int64_t) len) ++refused;
+        CHECK(ram.best(prompt_of(s, len), {}, true).tokens == (tiers > 1 ? (int64_t) len : 0));
+        CHECK(ram.bytes() <= budget);
         peak_ram = std::max(peak_ram, ram.size());
         drain();
         CHECK(ram.size() <= kRamSlots);
@@ -1979,9 +1989,9 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
                     CHECK(turn_of(have) >= 0 && same_image(got, image_of(s, turn_of(have))));
                     ++from_ssd;
                 }
-                // not where it parked: only the arena's eviction loses a conversation, and then no tier knows it
+                // When the last enabled tier evicts it the whole prefix is read again.
                 if (have != parked[(size_t) s]) {
-                    CHECK(have == 0 && st.arena_stats().evicted_records > 0);
+                    CHECK(have == 0 && (tiers < 3 || st.arena_stats().evicted_records > 0));
                     ++restarts;
                 }
             }
@@ -2011,7 +2021,7 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
 
     for (int s = 0; s < kSessions; ++s) activate(s, 0);
     // the later turns, each group taking turns among its own sessions: [first, last]
-    constexpr int kGroups[3][2] = {{19, 23}, {7, 18}, {0, 6}};
+    constexpr int kGroups[3][2] = {{27, 31}, {7, 26}, {0, 6}};
     for (const auto& grp : kGroups)
         for (int t = 1; t < kTurns; ++t)
             for (int s = grp[0]; s <= grp[1]; ++s) activate(s, t);
@@ -2024,11 +2034,12 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
     CHECK(refused == 0);
     CHECK(growth_steps >= kSessions * (int) (kCtx / kE) && parks >= kSessions * kTurns);
     CHECK(cache_shrinks > 0 && head_shrinks > 0 && floor_parks > 0);         // tier 1 went through the head to its floor
-    CHECK(ram.evictions() > 0 && spills > 0 && peak_ram == kRamSlots);        // tier 2 filled and gave to tier 3
+    CHECK(tiers > 1 ? (ram.evictions() > 0 && peak_ram == kRamSlots) : peak_ram == 0);
     KvSsdArenaStats ast = st.arena_stats();
-    CHECK(ast.evicted_records > 0 && ast.corrupt_drops == 0 && ast.lineage_mismatch == 0);
-    CHECK(peak_ssd > 0 && (uint64_t) kSessions > kVramSlots + kRamSlots + peak_ssd);   // more sessions than the tiers ever held
-    CHECK(from_ram > 0 && from_ssd > 0 && restarts > 0);
+    CHECK((ast.evicted_records > 0) == (tiers == 3) && ast.corrupt_drops == 0 && ast.lineage_mismatch == 0);
+    CHECK((peak_ssd > 0) == (tiers == 3) && (spills > 0) == (tiers == 3));
+    CHECK((uint64_t) kSessions > kVramSlots + kRamSlots + peak_ssd);
+    CHECK((from_ram > 0) == (tiers > 1) && (from_ssd > 0) == (tiers == 3) && restarts > 0);
 
     // ---- where each session is now, and the three ways back
     int in_ram = -1, on_ssd = -1, gone = -1;
@@ -2043,7 +2054,7 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
         if (r == 0 && d > 0 && on_ssd < 0) on_ssd = s;
         if (r == 0 && d == 0 && gone < 0) gone = s;
     }
-    CHECK(in_ram >= 0 && on_ssd >= 0 && gone >= 0);
+    CHECK((in_ram >= 0) == (tiers > 1) && (on_ssd >= 0) == (tiers == 3) && gone >= 0);
     if (in_ram >= 0) {   // still in RAM: taken from there
         const ConversationCache::Match m = ram.best(prompt_of(in_ram, kCtx), {}, true);
         CHECK(m.live && m.tokens == (int64_t) kCtx);
@@ -2068,36 +2079,45 @@ void test_unbounded_multisession_growth_and_3tier_eviction(const std::string& ba
                 CHECK(slots[i].extents == (int64_t) (kCtx / kE));
                 park(i);
             }
-        CHECK(ram.best(p, {}, true).tokens == (int64_t) kCtx);
+        CHECK(ram.best(p, {}, true).tokens == (tiers > 1 ? (int64_t) kCtx : 0));
         ram.clear();   // the RAM gives everything up
         drain();
         CHECK(ram.size() == 0 && refused == 0);
         full_on_ssd = st.arena_stats().conversation_count;   // every conversation the arena holds is a whole context now
-        CHECK(full_on_ssd >= 5 && full_on_ssd <= 8);
-        const ConversationStore::Match m = st.best(p.data(), p.size(), {}, true);
-        SavedConversation got;
-        CHECK(m.tokens == (int64_t) kCtx && st.load(m, got, err));
-        CHECK(same_image(got, image_of(gone, kTurns - 1)));
+        if (tiers == 3) {
+            CHECK(full_on_ssd > 0 && full_on_ssd <= peak_ssd);
+            const ConversationStore::Match m = st.best(p.data(), p.size(), {}, true);
+            SavedConversation got;
+            CHECK(m.tokens == (int64_t) kCtx && st.load(m, got, err));
+            CHECK(same_image(got, image_of(gone, kTurns - 1)));
+        } else CHECK(full_on_ssd == 0);
     }
     ast = st.arena_stats();
     CHECK(ast.corrupt_drops == 0 && ast.lineage_mismatch == 0);
-    std::printf("3 tiers: %d sessions, %d growth steps and %d parks, none refused; %d back from RAM, %d from the SSD, %d read "
+    invariant();
+    std::printf("%d tiers: %d sessions, %d growth steps and %d parks, none refused; %d back from RAM, %d from the SSD, %d read "
                 "again; the arena held at most %llu conversations (%llu of the full context) and dropped %llu records "
-                "(%.0f ms)\n", kSessions, growth_steps, parks, from_ram, from_ssd, restarts, (unsigned long long) peak_ssd,
+                "(%.0f ms)\n", tiers, kSessions, growth_steps, parks, from_ram, from_ssd, restarts, (unsigned long long) peak_ssd,
                 (unsigned long long) full_on_ssd, (unsigned long long) ast.evicted_records,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count());
     remove_dir(dir);
 }
 
-int main() {
+int main(int argc, char** argv) {
     const std::string dir = basalt::platform::temp_dir() + "/basalt-store-test-" +
                             std::to_string((long long) basalt::platform::process_id());
+    if (argc == 2) {
+        const int tiers = std::atoi(argv[1]);
+        if (tiers < 1 || tiers > 3) return 2;
+        test_multisession_growth(dir, tiers);
+        return failures ? 1 : 0;
+    }
     run_backend_suite(false, dir + "-files");
     run_backend_suite(true, dir + "-arena");
     test_arena_ten_turn_append_tbw(dir);
     test_arena_edge_cases(dir);
     test_arena_direct_zerocopy(dir);
-    test_unbounded_multisession_growth_and_3tier_eviction(dir);
+    test_multisession_growth(dir, 3);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);
         return 1;

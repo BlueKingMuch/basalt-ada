@@ -14,7 +14,7 @@ public:
     struct Profile {
         std::vector<float> p;
         double mass = 0;
-        float prior = 0;
+        float prior = 0;    // retained population and prompt mass shared across slots
     };
     // A checkpoint part may span several text and picture reads.
     struct Prompt {
@@ -27,6 +27,9 @@ public:
     struct Active { const Profile* profile; int rows; };
     struct Forecast {
         std::vector<float> hit, variance;
+        // Sampling dispersion conditional on the prefix, and the part
+        // of total posterior variance common to active slots.
+        std::vector<float> sampling, common;
     };
 
     void reset(size_t layers, size_t experts, size_t k,
@@ -34,9 +37,10 @@ public:
     size_t size() const { return population_.size(); }
     double recurrence() const { return recurrence_; }
     // A long prompt supplies the exponentially weighted suffix separately.
-    // The population always sees all actual routes, in token units.
+    // cohort is the number of decode rows in the round per row of this
+    // slot. The population learns from answers, as inherited evidence runs out.
     void observe(Profile& slot, const std::vector<uint32_t>& counts, int64_t rows, bool prompt,
-                 int64_t rem_tokens = 0, const std::vector<float>& suffix = {});
+                 int64_t rem_tokens = 0, const std::vector<float>& suffix = {}, double cohort = 1);
     void predict(const std::vector<Active>& hot, Forecast& out) const;
     size_t bytes() const;
     void save(const Profile& slot, uint8_t* dst) const;
@@ -44,7 +48,7 @@ public:
 
 private:
     size_t experts_ = 0, k_ = 0;
-    double recurrence_ = 0, rows_ = 0;
+    double recurrence_ = 0, votes_ = 0;
     std::vector<double> population_;
 };
 

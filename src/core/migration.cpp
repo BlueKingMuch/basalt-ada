@@ -14,7 +14,7 @@ void SessionDemand::reset(size_t layers, size_t experts, size_t k,
     if (!k || k > experts) return;
     experts_ = experts;
     k_ = k;
-    rows_ = recurrence_ = (double) experts / k;
+    votes_ = recurrence_ = (double) experts / k;
     population_.assign(layers * experts, 1);
     if (order.empty()) return;
     // The file carries ranks, not frequencies. Give one recurrence of
@@ -35,14 +35,15 @@ void SessionDemand::reset(size_t layers, size_t experts, size_t k,
 }
 
 void SessionDemand::observe(Profile& slot, const std::vector<uint32_t>& counts, int64_t rows,
-                            bool prompt, int64_t rem_tokens, const std::vector<float>& suffix) {
+                            bool prompt, int64_t rem_tokens, const std::vector<float>& suffix, double cohort) {
     if (rows <= 0 || counts.size() != size() || !size()) return;
     if (slot.p.empty()) {
         slot.p.resize(size());
-        for (size_t i = 0; i < size(); ++i) slot.p[i] = (float) (population_[i] / rows_);
+        for (size_t i = 0; i < size(); ++i) slot.p[i] = (float) (population_[i] / votes_);
         slot.mass = recurrence_;
         slot.prior = (float) recurrence_;
     }
+    const double shared = std::min(1.0, slot.prior / slot.mass);
     double old = slot.mass, prior = 0, add = (double) rows;
     if (prompt) {
         // Limit inherited inertia even on a continuation of a long turn.
@@ -64,22 +65,27 @@ void SessionDemand::observe(Profile& slot, const std::vector<uint32_t>& counts, 
         const double mean = predicted ? routed * squared / predicted : 0;
         const double margin = std::sqrt(2 * std::log1p(old) * rows * variance);
         old *= mean ? std::clamp((got + margin) / mean, 0.0, 1.0) : 0;
-        // Beyond the geometric horizon the update is a row-weighted
-        // moving average. Only refill missing evidence after a shift.
+        // Divide a single inherited recurrence among the rows of the
+        // cohort. Real observations still belong to their own session.
+        const double interval = recurrence_ / std::max(1.0, cohort);
+        if (slot.prior > (float) interval) old = std::min(old, interval / shared);
         const double horizon = std::sqrt(recurrence_ * std::max(recurrence_, (double) rem_tokens));
         old = std::min(old, std::max(0.0, horizon - add));
-        prior = std::max(0.0, recurrence_ - (old + add));
+        prior = std::max(0.0, interval - (old + add));
     }
-    slot.prior = (float) (slot.prior * (old / slot.mass) + prior);
+    slot.prior = (float) (shared * old + prior + (prompt ? add : 0));
     slot.mass = old + prior + add;
+    // A turn votes as its inherited fraction gives way to actual decode
+    // rows. Without replenishment these differences telescope to one.
+    const double vote = prompt ? 0 : shared * add / slot.mass;
     const float a = (float) (old / slot.mass), b = (float) (prior / (slot.mass * recurrence_));
     const float c = (float) (add / (rows * slot.mass));
     for (size_t i = 0; i < size(); ++i) {
         const float hits = suffix.empty() ? (float) counts[i] : suffix[i];
         slot.p[i] = a * slot.p[i] + b + c * hits;
-        population_[i] += counts[i];
+        population_[i] += (vote / rows) * counts[i];
     }
-    rows_ += rows;
+    votes_ += vote;
 }
 
 void SessionDemand::Prompt::add(const std::vector<uint32_t>& all, const std::vector<uint32_t>& last,
@@ -128,24 +134,36 @@ void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out) const
     // and never divides by a vanishing survival probability.
     out.hit.assign(size(), 0);
     out.variance.assign(size(), 0);
+    out.sampling.assign(size(), 0);
+    out.common.assign(hot.size() > 1 ? size() : 0, 0);
+    auto& common = out.common;
     for (const auto& [slot, rows] : hot) {
         if (rows <= 0) continue;
-        const bool observed = slot && !slot->p.empty();
-        // The fixed population pseudo-counts contribute to the mean but
-        // have no sampling variance conditional on the prior. One new row
-        // is the predictive unit, including at the end of a prompt.
+        const bool observed = slot && !slot->p.empty() && slot->mass > 0;
         const double mass = observed ? slot->mass : recurrence_;
-        const double fixed = observed ? slot->prior : recurrence_;
-        const float inv = (float) ((1 - fixed / (mass + 1)) / (mass + 1));
+        const double shared = observed ? std::min(1.0, slot->prior / mass) : 1;
+        // For a beta posterior whose mean has variance v * p(1-p),
+        // total variance is p(1-p) * ((1-v)/(mass+1) + v). Propagate
+        // the shared loading before squaring it. Only the dispersion
+        // test conditions on the inherited mean as fixed.
+        const double v = shared * shared / (recurrence_ + 1);
+        const float inv = (float) ((1 - v) / (mass + 1) + (common.empty() ? v : 0));
+        const float noise = (float) ((1 - mass * shared / (mass + 1)) / (mass + 1));
         for (size_t i = 0; i < size(); ++i) {
-            const float p = observed ? slot->p[i] : (float) (population_[i] / rows_);
+            const float p = observed ? slot->p[i] : (float) (population_[i] / votes_);
             const float miss = std::max(0.0f, 1 - p);
             const float slope = power(miss, rows - 1);
             const float survive = miss * slope;
             const float d = (1 - out.hit[i]) * rows * slope;
             out.variance[i] = survive * survive * out.variance[i] + d * d * p * miss * inv;
+            out.sampling[i] = survive * survive * out.sampling[i] + d * d * p * miss * noise;
+            if (!common.empty()) common[i] = survive * common[i] + d * std::sqrt(p * miss * (float) v);
             out.hit[i] += (1 - out.hit[i]) * (1 - survive);
         }
+    }
+    for (size_t i = 0; i < common.size(); ++i) {
+        common[i] *= common[i];
+        out.variance[i] += common[i];
     }
 }
 
@@ -168,11 +186,11 @@ void SessionDemand::save(const Profile& slot, uint8_t* dst) const {
     for (size_t l = 0; l < size(); l += experts_) {
         double sum = 0;
         for (size_t i = l; i < l + experts_; ++i)
-            sum += slot.p.empty() ? population_[i] / rows_ : slot.p[i];
+            sum += slot.p.empty() ? population_[i] / votes_ : slot.p[i];
         const double scale = units * k_ / sum;
         double carry = 0;
         for (size_t i = l; i < l + experts_; ++i) {
-            carry += scale * (slot.p.empty() ? population_[i] / rows_ : slot.p[i]);
+            carry += scale * (slot.p.empty() ? population_[i] / votes_ : slot.p[i]);
             const auto v = (uint16_t) std::clamp(std::round(carry), 0.0, units);
             std::memcpy(dst + i * sizeof(v), &v, sizeof(v));
             carry -= v;
@@ -428,12 +446,15 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     const size_t stride = w.lanes.size();
     const bool layered = !settled_.empty() && settled_.size() == location.size() / experts_ * stride;
     bool evicted = false;
+    if ((!forecast.sampling.empty() && forecast.sampling.size() != location.size()) ||
+        (!forecast.common.empty() && forecast.common.size() != location.size())) return moves;
+    const auto& noise = forecast.sampling.empty() ? forecast.variance : forecast.sampling;
     Background population;
     std::vector<double> mean(location.size() / experts_);
     for (size_t layer = 0; layer < mean.size(); ++layer) {
         const size_t start = layer * experts_;
         for (size_t i = start; i < start + experts_; ++i) {
-            population.update(forecast.hit[i], forecast.variance[i]);
+            population.update(forecast.hit[i], noise[i]);
             mean[layer] += forecast.hit[i];
             if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
             if (location[i] >= 0) evicted_[i] = false;
@@ -528,7 +549,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             if (path.to && path.victim != (evicted_[i] && p > mean[i / experts_])) continue;
             // Keep the unranked tail in the noise estimate. Truncating
             // it at the lowest resident biases the background itself.
-            background.update(p, forecast.variance[i]);
+            background.update(p, noise[i]);
             // At one price a source must beat a resident. A layer's hinge
             // can gain from any source, but only while that layer waits.
             if (layered ? settled_[i / experts_ * stride + source].exposed_ms > 0 : p > lowest) hot.push_back({p, i});
@@ -679,14 +700,20 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             const double p = forecast.hit[cold[k].id];
             const double lower = p - std::sqrt(v);
             if (lower > top) continue;
-            background.update(p, v);
+            background.update(p, noise[cold[k].id]);
             if (lower > reach) bounds.emplace_back(lower, k);
         }
         std::sort(bounds.begin(), bounds.end());
 
         // A hinge already states its gains and margins in time.
         const double unit = layered ? 1 : path.gain;
-        double sum = 0, variance = 0;
+        double sum = 0, variance = 0, inherited = 0;
+        // An error shared by the cohort can also move a whole ranked
+        // block together. Only the conditional part diversifies.
+        const auto shared = [&](size_t id, double risk) {
+            const double v = forecast.variance[id];
+            return !forecast.common.empty() && v > 0 ? risk * std::min(1.0, forecast.common[id] / v) : 0.0;
+        };
         size_t count = 0;
         bool pool = population.dispersed();
         reach = top;
@@ -697,30 +724,32 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             reach = std::min(reach, in.probability);
             while (!bounds.empty() && bounds.back().first > reach) {
                 const size_t k = bounds.back().second;
-                if (rank[k] >= j) background.update(forecast.hit[cold[k].id], forecast.variance[cold[k].id], -1);
+                if (rank[k] >= j) background.update(forecast.hit[cold[k].id], noise[cold[k].id], -1);
                 bounds.pop_back();
             }
             pool = pool && background.dispersed();
             // Ranking selects positive errors. Sharing the search penalty
             // requires positive excess signal power in each pair even
             // before correcting for the number of choices.
-            const double noise = pair.in_variance / from + pair.out_variance / to;
-            if (pair.gain * pair.gain <= unit * unit * noise) break;
+            const double risk = pair.in_variance / from + pair.out_variance / to;
+            if (pair.gain * pair.gain <= unit * unit * risk) break;
             if (!pool) {
                 const double margin = std::sqrt(pair.in_variance) + std::sqrt(pair.out_variance);
                 if (j != count || pair.gain <= unit * margin) break;
             }
-            background.update(in.probability, forecast.variance[in.id], -1);
+            background.update(in.probability, noise[in.id], -1);
             const double p = forecast.hit[out.id], v = forecast.variance[out.id];
-            if (p - std::sqrt(v) <= reach) background.update(p, v, -1);
+            if (p - std::sqrt(v) <= reach) background.update(p, noise[out.id], -1);
 
             // Close the shortest self-supporting block. A later rank
             // cannot share either its surplus or its variance.
             sum += pair.gain;
-            variance += pair.in_variance + pair.out_variance;
-            if (sum > unit * std::sqrt(variance)) {
+            const double a = shared(in.id, pair.in_variance), b = shared(out.id, pair.out_variance);
+            variance += (pair.in_variance - a) + (pair.out_variance - b);
+            inherited += std::sqrt(a + b);
+            if (sum > unit * std::sqrt(variance + inherited * inherited)) {
                 count = j + 1;
-                sum = variance = 0;
+                sum = variance = inherited = 0;
             }
         }
         for (size_t j = 0; j < count; ++j) {

@@ -603,6 +603,174 @@ void evidence_blocks() {
     check(h.planner.select(h.window, h.owners).size() == 7, "a new block could not stand on its own");
 }
 
+// Distinct Zipf draws without replacement. A common header has a
+// different head from the answer. Each topic permutes ranks around
+// the same general working set. Count each host expert once per window.
+struct ShortTurns {
+    static constexpr int layers = 48, width = 512, k = 10, primary = 200, peer = 54;
+    static constexpr size_t blob = 2764816;
+    SessionDemand demand;
+    Migration planner;
+    Migration::Window window{25, 0, 0.08, {{0, 12e6, 0, 0, 0.005, 0.08 / blob}, {1, 1.6e6, 0, 0.01, 0.004, 0.04 / blob}}};
+    std::vector<int> owners;
+    std::vector<float> recent;
+    std::vector<double> cdf;
+    std::minstd_rand rng{77};
+    int swaps = 0, peer_swaps = 0, header = 0;
+    std::vector<int> misses = std::vector<int>(layers);
+
+    ShortTurns() {
+        std::vector<std::pair<int32_t, int32_t>> order;
+        for (int l = 0; l < layers; ++l) {
+            for (int e = 0; e < width; ++e) {
+                order.emplace_back(l, e);
+                owners.push_back(e < primary ? 0 : e < primary + peer ? 1 : Migration::host);
+                recent.push_back(std::pow(e + 1, -0.85));
+            }
+            window.layers.push_back({0.1, 1, 0.9, 0, 1, 1});
+            window.layers.push_back({0.1, 0.1, 0, 0.1, 0, 0});
+        }
+        demand.reset(layers, width, k, order);
+        planner.reset(std::vector<size_t>(layers, blob), width);
+        window.host_ms_per_byte = 0.08 / blob;
+        window.lanes[1].service_ms_per_byte = 0.01 / blob;
+        double sum = 0;
+        for (int i = 1; i <= width - k; ++i) cdf.push_back(sum += std::pow(i, -0.85));
+        for (double& p : cdf) p *= k / sum;
+    }
+
+    void draw(std::vector<uint32_t>& counts, int topic, std::vector<uint8_t>* used = nullptr) {
+        for (int l = 0; l < layers; ++l) {
+            const double start = (double) (rng() - rng.min()) / ((double) rng.max() - rng.min() + 1);
+            for (int j = 0; j < k; ++j) {
+                int e = (int) (std::upper_bound(cdf.begin(), cdf.end(), start + j) - cdf.begin());
+                if (topic < 0) e = width - 1 - e;
+                else {
+                    const int start_rank = primary + peer + topic * k;
+                    if (e >= k && e < 2 * k) e += start_rank - k;
+                    else if (e >= start_rank && e < start_rank + k) e -= start_rank - k;
+                }
+                const int id = l * width + e;
+                ++counts[id];
+                if (used && !(*used)[id]) {
+                    (*used)[id] = 1;
+                    misses[l] += owners[id] == Migration::host;
+                }
+            }
+        }
+    }
+
+    void run(int slots, int rounds, int rows, int topic) {
+        std::vector<SessionDemand::Profile> profiles(slots);
+        std::vector<SessionDemand::Active> active;
+        std::vector<uint32_t> common(demand.size());
+        for (int i = 0; i < 6; ++i) draw(common, -1);
+        for (int b = 0; b < slots; ++b) {
+            auto prompt = common;
+            for (int i = 6; i < 40; ++i) draw(prompt, topic + b);
+            demand.observe(profiles[b], prompt, 40, true);
+            active.push_back({&profiles[b], rows});
+        }
+        std::vector<std::vector<uint32_t>> counts(slots, std::vector<uint32_t>(demand.size()));
+        std::vector<uint8_t> used(demand.size());
+        for (int t = 0; t < rounds; ++t) {
+            std::fill(used.begin(), used.end(), 0);
+            for (int b = 0; b < slots; ++b)
+                for (int j = 0; j < rows; ++j) draw(counts[b], topic + b, &used);
+            const double rate = -std::expm1(-window.cover_ms * window.lanes[0].bytes_ms / (layers * primary * blob));
+            for (size_t i = 0; i < recent.size(); ++i) recent[i] += rate * ((used[i] != 0) - recent[i]);
+            const int left = rounds - t - 1;
+            if ((t + 1) % 4) continue;
+            for (int b = 0; b < slots; ++b) {
+                demand.observe(profiles[b], counts[b], rows * 4, false, left, {}, slots);
+                std::fill(counts[b].begin(), counts[b].end(), 0);
+            }
+            if (left <= 2) continue;
+            const double interval = demand.recurrence() / (slots * rows);
+            window.useful_windows = std::min(left - 2.0, -1 / std::expm1(-1 / std::sqrt(interval * left)));
+            demand.predict(active, planner.forecast);
+            planner.finish_parked(0, 0, 1, recent);
+            for (auto m : planner.select(window, owners)) {
+                std::swap(owners[m.in], owners[m.out]);
+                if (!m.to && m.from == Migration::host) planner.evicted(m.out);
+                swaps += !m.to;
+                peer_swaps += m.to != 0;
+                header += m.in % width >= width - k;
+            }
+        }
+    }
+};
+
+void prior_uncertainty() {
+    ShortTurns f;
+    auto& d = f.demand;
+    SessionDemand::Forecast cold, all, warm;
+    d.predict({{nullptr, 1}}, cold);
+    d.predict(std::vector<SessionDemand::Active>(16, {nullptr, 1}), all);
+    const double r = d.recurrence(), p = cold.hit[0];
+    const double slope = 16 * std::pow(1 - p, 15);
+    const double common = slope * slope * p * (1 - p) / (r + 1);
+    check(std::abs(all.common[0] - common) < 1e-6 && all.variance[0] >= common,
+          "replicated prior counted as independent evidence");
+
+    SessionDemand::Profile slot;
+    std::vector<uint32_t> row(d.size());
+    f.draw(row, -1);
+    d.observe(slot, row, 1, true);
+    d.predict({{nullptr, 1}}, warm);
+    check(warm.hit == cold.hit, "a prompt contaminated the next answer prior");
+    d.predict({{&slot, 1}}, warm);
+    const auto uncertainty = [](const SessionDemand::Forecast& q) {
+        return q.variance[0] / (q.hit[0] * (1 - q.hit[0]));
+    };
+    const double brief = uncertainty(warm);
+    std::fill(row.begin(), row.end(), f.k);
+    d.observe(slot, row, f.width, false);
+    d.predict({{&slot, 1}}, warm);
+    check(uncertainty(cold) > uncertainty(warm) && brief > uncertainty(warm), "inverted prior uncertainty");
+    check(std::abs(uncertainty(warm) - 1.0 / (f.width + 1)) < 1e-6, "wrong conditional posterior");
+    d.predict({{nullptr, 1}}, all);
+    check(std::abs(all.hit[0] - (r * p + (double) f.k / f.width) / (r + 1)) < 1e-6,
+          "a long answer cast more than one vote");
+
+    SessionDemand::Profile fresh;
+    for (int t = 0; t < 10; ++t) {
+        std::fill(row.begin(), row.end(), 0);
+        f.draw(row, 0);
+        d.observe(fresh, row, 1, false, 64 - t, {}, 16);
+    }
+    check(fresh.prior / fresh.mass <= r / (r + 160) + 1e-6, "cohort retained a prior per slot");
+    std::printf("normalized uncertainty cold %.6f brief %.6f warm %.6f, common %.6f\n",
+                uncertainty(cold), brief, uncertainty(warm), common);
+}
+
+void short_turns() {
+    ShortTurns mixed;
+    mixed.run(16, 64, 1, 0);
+    const int missed = std::accumulate(mixed.misses.begin(), mixed.misses.end(), 0);
+    std::printf("cohort 16: misses %d (%.6f per layer-row), primary %d peer %d header %d\n",
+                missed, (double) missed / (16 * 64 * mixed.layers), mixed.swaps, mixed.peer_swaps, mixed.header);
+    std::printf("per layer:");
+    for (auto x : mixed.misses) std::printf(" %d", x);
+    std::puts("");
+    // Frozen count from the same deterministic stream on the old
+    // planner. Require a gap larger than the scatter across layers.
+    constexpr int reference = 110978;
+    double scatter = 0;
+    for (int x : mixed.misses) scatter += std::pow(x - (double) missed / mixed.layers, 2);
+    check(missed + std::sqrt(2 * std::log(mixed.layers) * scatter) < reference, "short-turn host misses");
+    check(!mixed.header && mixed.swaps > 0, "common header displaced decode experts or adaptation froze");
+    ShortTurns topics;
+    for (int topic : {0, 10, 0}) {
+        const int before = topics.swaps;
+        std::fill(topics.misses.begin(), topics.misses.end(), 0);
+        for (int group = 0; group < 6; ++group) topics.run(4, 40, 2, topic);
+        std::printf("cohort 4 topic %d: misses %d, primary %d\n", topic,
+                    std::accumulate(topics.misses.begin(), topics.misses.end(), 0), topics.swaps - before);
+        check(2 * (topics.swaps - before) < topics.layers * topics.primary, "topic rewrote half the cache");
+    }
+}
+
 void attribution() {
     // Each layer routes one expert per row. A leads in layer 0 with 150
     // of 200 rows, B follows in layer 1 with 50. The windows waited 50 ms
@@ -885,7 +1053,8 @@ int main() {
     try {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets();
-        attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges(); evidence_blocks();
+        attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
+        evidence_blocks(); prior_uncertainty(); short_turns();
     }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;

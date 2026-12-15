@@ -97,6 +97,8 @@ struct KvSsdArenaOptions {
     bool     create = false;           ///< create and zero-fill if missing (existing file is never resized/overwritten)
     bool     strict = false;           ///< test mode: std::abort() on any write attempt for an already-present extent
     bool     probe_on_open = false;    ///< optionally run sequential read bandwidth probe at open
+    bool auto_size = false;           ///< size a missing arena from available volume space
+    std::function<uint64_t(const std::string&)> space_fn;  ///< injectable available bytes
     std::function<int64_t()> clock_fn; ///< injectable Unix-seconds clock (empty = std::chrono::system_clock)
 };
 

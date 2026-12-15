@@ -163,6 +163,18 @@ bool touch_file(const std::string& path);
 /// The present on the clock `list_files` gives write times on, in seconds.
 int64_t file_time_now();
 
+/// Serialize the free-space check and physical allocation across model processes, even in different folders.
+class DiskAllocationLock {
+public:
+    DiskAllocationLock();
+    ~DiskAllocationLock();
+    DiskAllocationLock(const DiskAllocationLock&) = delete;
+    DiskAllocationLock& operator=(const DiskAllocationLock&) = delete;
+    explicit operator bool() const { return handle_ != -1; }
+private:
+    intptr_t handle_ = -1;
+};
+
 /// Bytes this process may still write on the volume that holds `path`; 0 when the OS does not say.
 uint64_t disk_free_bytes(const std::string& path);
 

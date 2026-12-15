@@ -66,6 +66,7 @@ public:
         int      io_qd = 0;
         bool     strict = false;                                          ///< test mode (--exp kv_ssd_strict=1)
         bool     probe_on_open = false;
+        bool auto_size = false;
         std::function<int64_t()> clock_fn;                                ///< injectable Unix-seconds clock for tests
     };
 

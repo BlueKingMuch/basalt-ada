@@ -870,7 +870,8 @@ bool ConversationStore::open_arena(const ArenaConfig& cfg, uint64_t identity, st
     opts.io_burst_bytes = cfg.io_burst_bytes;
     opts.writer_cap_bytes = cfg.writer_cap_bytes;
     opts.io_qd = cfg.io_qd;
-    opts.create = cfg.arena_bytes > 0;
+    opts.auto_size = cfg.auto_size;
+    opts.create = cfg.arena_bytes > 0 || cfg.auto_size;
     opts.strict = cfg.strict;
     opts.probe_on_open = cfg.probe_on_open;
     opts.clock_fn = cfg.clock_fn;

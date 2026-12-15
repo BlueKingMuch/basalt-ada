@@ -720,7 +720,6 @@ struct KvSsdArena::Impl {
 
     // Index & stats (mutated exclusively by writer thread during open operation; read under index_mu)
     mutable std::mutex index_mu;
-    std::condition_variable pin_cv;
     std::unordered_map<uint64_t, ExtentEntry> extents;
     std::unordered_map<uint64_t, RecordEntry> records;
     std::vector<uint8_t>  unit_owner;
@@ -1794,7 +1793,7 @@ struct KvSsdArena::Impl {
                 uint64_t best_lru = std::numeric_limits<uint64_t>::max();
                 bool found_rec = false;
                 for (const auto& [k, r] : records) {
-                    if (r.kind != KvSsdRecordKind::Conversation) continue;
+                    if (r.kind != KvSsdRecordKind::Conversation || r.refcount > 0) continue;
                     if (protect_records.count(k) != 0) continue;
                     if (has_pinned_unit_locked(r.units)) continue;
                     if (!found_rec || r.lru_clock < best_lru) {
@@ -1882,21 +1881,16 @@ struct KvSsdArena::Impl {
         out.clear();
         if (count == 0) return true;
         out.reserve(count);
-        std::unique_lock<std::mutex> lk(index_mu);
-        for (;;) {
-            out.clear();
-            for (uint32_t step = 0; step < n_units && out.size() < count; ++step) {
-                const uint32_t u = (alloc_cursor + step) % n_units;
-                if (unit_owner[u] == kOwnerFree && unit_pin[u] == 0) out.push_back(u);
-            }
-            if (out.size() == count) {
-                alloc_cursor = (out.back() + 1) % n_units;
-                return true;
-            }
-            if (free_units < count) return false;
-            // Free units exist but are momentarily pinned by a reader; wait for pin release.
-            pin_cv.wait(lk);
+        std::lock_guard<std::mutex> lk(index_mu);
+        for (uint32_t step = 0; step < n_units && out.size() < count; ++step) {
+            const uint32_t u = (alloc_cursor + step) % n_units;
+            if (unit_owner[u] == kOwnerFree && unit_pin[u] == 0) out.push_back(u);
         }
+        // A reader may still pin a unit released by a replaced record. Skip
+        // this optional park instead of blocking the writer behind the reader.
+        if (out.size() != count) return false;
+        alloc_cursor = (out.back() + 1) % n_units;
+        return true;
     }
 
     // ---- Execute a batch job on the dedicated writer thread
@@ -2711,7 +2705,6 @@ struct KvSsdArena::Impl {
                     if (u < impl->unit_pin.size() && impl->unit_pin[u] > 0) --impl->unit_pin[u];
                 }
             }
-            impl->pin_cv.notify_all();
             units.clear();
         }
     };
@@ -2806,7 +2799,7 @@ KvSsdOpenStatus KvSsdArena::open(const std::string& path, const KvSsdArenaOption
             err = "kv_ssd: arena file does not exist: " + path;
             return KvSsdOpenStatus::NotFound;
         }
-        if (opts.arena_bytes == 0 || (opts.arena_bytes % kPage) != 0) {
+        if ((!opts.auto_size && opts.arena_bytes == 0) || (opts.arena_bytes % kPage) != 0) {
             err = "kv_ssd: arena_bytes must be a positive multiple of 4096 when creating";
             return KvSsdOpenStatus::InvalidArgs;
         }
@@ -2867,8 +2860,33 @@ KvSsdOpenStatus KvSsdArena::open(const std::string& path, const KvSsdArenaOption
     impl_->bucket.configure(opts.io_rate_bytes_per_s, opts.io_burst_bytes);
 
     if (!existed) {
-        // Compute layout for new arena.
-        const uint64_t arena_b = opts.arena_bytes;
+        // Only creation grows a fully allocated arena. Available blocks already exclude every
+        // existing arena. Serialize creators through the last write, including across directories.
+        const platform::DiskAllocationLock lock;
+        if (!lock) {
+            err = "kv_ssd: cannot coordinate disk allocation";
+            return fail_open(KvSsdOpenStatus::IoError, true);
+        }
+        const auto dir = parent_dir(path).empty() ? std::string(".") : parent_dir(path);
+        const uint64_t reserve = kInitQd * kInitChunkBytes +
+            std::max({opts.unit_bytes, opts.writer_cap_bytes, opts.journal_bytes, kKvSsdDefaultJournalBytes});
+        auto headroom = [&] {
+            const uint64_t free = opts.space_fn ? opts.space_fn(dir) : platform::disk_free_bytes(dir);
+            return free > reserve ? free - reserve : 0;
+        };
+        // Leave space for a replacement of the same size. No need to initialize more
+        // than a full rolling write budget up front. Explicit sizes remain exact.
+        const uint64_t room = headroom();
+        uint64_t arena_b = opts.arena_bytes;
+        if (opts.auto_size && arena_b == 0) {
+            arena_b = room / 2;
+            if (opts.max_bytes_per_day) arena_b = std::min(arena_b, opts.max_bytes_per_day);
+            arena_b = align_down(arena_b, kPage);
+        }
+        if (arena_b == 0 || arena_b > room) {
+            err = "kv_ssd: insufficient disk space above the allocation reserve";
+            return fail_open(KvSsdOpenStatus::IoError, true);
+        }
         const uint64_t unit_b = opts.unit_bytes;
         uint64_t jrn_b = opts.journal_bytes;
         if (jrn_b == 0) {
@@ -2933,6 +2951,15 @@ KvSsdOpenStatus KvSsdArena::open(const std::string& path, const KvSsdArenaOption
                 return impl_->inflight.size();
             }();
             if (rem >= (size_t) kInitQd) impl_->wait_io_batch(wb, (size_t) (kInitQd - 1));
+            // Recheck each group against unrelated writers, including submitted bytes
+            // that may not appear in the filesystem statistics yet.
+            if (c % kInitQd == 0 && headroom() < arena_b - off + rem * chunk_sz) {
+                impl_->wait_io_batch(wb, 0);
+                if (headroom() < arena_b - off) {
+                    err = "kv_ssd: disk headroom exhausted during allocation";
+                    return fail_open(KvSsdOpenStatus::IoError, true);
+                }
+            }
             IoVec iov{zeros.data(), (size_t) len};
             if (!impl_->submit_one_io(wb, c, true, &iov, 1, off, err)) {
                 impl_->wait_io_batch(wb, 0);
@@ -3165,7 +3192,7 @@ KvSsdPutStatus KvSsdArena::put_extent(const KvSsdExtentPut& ext, std::string& er
     batch.extents.push_back(ext);
     KvSsdBatchResult r = commit_batch(batch);
     err = std::move(r.error);
-    return r.extent_statuses.empty() ? r.status : r.extent_statuses[0];
+    return !kv_ssd_put_ok(r.status) || r.extent_statuses.empty() ? r.status : r.extent_statuses[0];
 }
 
 KvSsdPutStatus KvSsdArena::put_record(const KvSsdRecordPut& rec, std::string& err) {
@@ -3177,7 +3204,7 @@ KvSsdPutStatus KvSsdArena::put_record(const KvSsdRecordPut& rec, std::string& er
     batch.records.push_back(rec);
     KvSsdBatchResult r = commit_batch(batch);
     err = std::move(r.error);
-    return r.record_statuses.empty() ? r.status : r.record_statuses[0];
+    return !kv_ssd_put_ok(r.status) || r.record_statuses.empty() ? r.status : r.record_statuses[0];
 }
 
 KvSsdBatchResult KvSsdArena::commit_batch(const KvSsdBatch& batch) {

@@ -23,6 +23,7 @@
 #else
 #include <fcntl.h>    // O_RDONLY, posix_fadvise
 #include <sys/stat.h>  // ::stat
+#include <sys/file.h>
 #include <unistd.h>   // ::open, ::close, ::pread, ::access, ::chdir, ::readlink, fileno
 #endif
 
@@ -504,6 +505,32 @@ bool touch_file(const std::string& path) {
 int64_t file_time_now() {
     return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
                std::filesystem::file_time_type::clock::now().time_since_epoch()).count();
+}
+
+DiskAllocationLock::DiskAllocationLock() {
+#if defined(_WIN32)
+    HANDLE h = CreateMutexW(nullptr, FALSE, L"Global\\BasaltDiskAllocation");
+    if (!h) return;
+    const DWORD result = WaitForSingleObject(h, INFINITE);
+    if (result == WAIT_OBJECT_0 || result == WAIT_ABANDONED) handle_ = (intptr_t) h;
+    else CloseHandle(h);
+#else
+    const auto path = temp_dir() + "/basalt-allocation-" + std::to_string(::getuid()) + ".lock";
+    const int fd = ::open(path.c_str(), O_CREAT | O_RDONLY | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    if (::flock(fd, LOCK_EX) == 0) handle_ = fd;
+    else ::close(fd);
+#endif
+}
+
+DiskAllocationLock::~DiskAllocationLock() {
+    if (handle_ == -1) return;
+#if defined(_WIN32)
+    ReleaseMutex((HANDLE) handle_);
+    CloseHandle((HANDLE) handle_);
+#else
+    ::close((int) handle_);
+#endif
 }
 
 uint64_t disk_free_bytes(const std::string& path) {

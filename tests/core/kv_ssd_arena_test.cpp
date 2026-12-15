@@ -183,6 +183,38 @@ void test_hashes_and_paths() {
 
 // ------------------------------------------------------------------------------------------------ 1. Create + FIEMAP + Reopen
 
+void test_volume_headroom() {
+    ScopedFile a(unique_path("first")), b(unique_path("second")), c(unique_path("short"));
+    KvSsdArena first, second, short_disk;
+    auto opts = fast_create_opts(0, 64 << 10);
+    opts.auto_size = true;
+    opts.max_bytes_per_day = 4 << 20;
+    uint64_t room = 128ull << 20;
+    opts.space_fn = [&](const std::string&) { return room; };
+    std::string err;
+    REQUIRE(first.open(a.path, opts, err) == KvSsdOpenStatus::Ok);
+    CHECK(first.arena_bytes() == opts.max_bytes_per_day);
+    room -= first.arena_bytes();
+    opts.max_bytes_per_day = 0;
+    REQUIRE(second.open(b.path, opts, err) == KvSsdOpenStatus::Ok);
+    CHECK(second.arena_bytes() > 0 && second.arena_bytes() < room / 2);
+    room -= second.arena_bytes();
+    opts.auto_size = false;
+    opts.arena_bytes = room;
+    CHECK(short_disk.open(c.path, opts, err) == KvSsdOpenStatus::IoError);
+    uint64_t size = 0;
+    CHECK(!basalt::platform::file_size(c.path, size));
+    int probes = 0;
+    opts.space_fn = [&](const std::string&) -> uint64_t { return ++probes <= 2 ? 1ull << 30 : 0; };
+    CHECK(short_disk.open(c.path, opts, err) == KvSsdOpenStatus::IoError);
+    CHECK(!basalt::platform::file_size(c.path, size));
+    first.close();
+    opts.arena_bytes = 0;
+    opts.auto_size = true;
+    REQUIRE(first.open(a.path, opts, err) == KvSsdOpenStatus::Ok);
+    CHECK(first.arena_bytes() == (4ull << 20));
+}
+
 void test_create_prealloc_fiemap_reopen() {
     ScopedFile f(unique_path("create"));
     constexpr uint64_t kArena = 8ull << 20;
@@ -1267,6 +1299,7 @@ void test_token_bucket_rate_limit() {
 int main() {
     try {
         test_hashes_and_paths();
+        test_volume_headroom();
         test_create_prealloc_fiemap_reopen();
         test_write_once_and_strict_death();
         test_crash_replay();

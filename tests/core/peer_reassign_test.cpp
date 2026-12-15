@@ -106,6 +106,21 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
     if (exclusive) {
         check(src.has_resident(0, 1) && !src.has_resident(1, 0), "cross-layer RAM ownership");
         check(src.blob(0, 1)[0] == 2, "wrong layer in exclusive eviction");
+        std::vector<uint64_t> held;
+        while (src.spares_free() > 1) {
+            uint64_t off;
+            check(src.spare_take(0, off) != nullptr, "reserve one home");
+            held.push_back(off);
+        }
+        const auto free = src.spares_free();
+        err.clear();
+        check(!peer.evacuate(err) && !err.empty() && free == src.spares_free(), "failed drain leaked a home");
+        verify(experts, 3);
+        for (auto off : held) src.spare_return(0, off);
+        check(peer.evacuate(err), err);
+        peer.close();
+        check(src.has_resident(1, 0) && src.has_resident(0, 3) && src.blob(1, 0)[0] == experts + 1 &&
+              src.blob(0, 3)[0] == 4, "exclusive drain lost a weight");
     } else {
         std::vector<std::pair<int32_t, int32_t>> lent;
         check(peer.lend(0, lent, err), err);
@@ -116,6 +131,18 @@ void run(const FixtureFile& file, size_t bytes, bool exclusive) {
         check(peer.slot_stats().loaned == 2, "loan remains until refill lands");
         check(peer.give_back_wait(lent, err), err);
         verify(experts, 3);
+        peer.close();
+        check(!peer.valid() && !peer.has(1, 0) && !peer.cache().slots(), "drain left peer mappings");
+        check(peer.prepare(1, src, layers, experts, dim, dim, err), err);
+        check(peer.seed({3, experts}, 0, err), err);
+        check(peer.seed_step(bytes, err), err);
+        check(!peer.has(0, 3) && peer.slot_stats().unaccounted == 0, "published before event");
+        peer.apply_pending(true);
+        check(peer.has(0, 3) && peer.seeding() == 1, "wrong seed order");
+        check(peer.seed_step(bytes, err), err);
+        peer.apply_pending(true);
+        verify(experts, 3);
+        check(!peer.seeding(), "unfinished refill");
     }
 }
 }

@@ -53,6 +53,15 @@ public:
     /// `fill` sizes the slots for exactly `pick` and queues those experts' copies in `reads`.
     bool prepare(int device, ExpertSource& src, int64_t n_layers, int64_t n_expert, int64_t n_embd, int64_t n_ff, std::string& err);
     bool fill(const std::vector<std::pair<int32_t, int32_t>>& pick, LoadPlan& reads, std::string& err);
+    /// Allocate the ranked prefix that fits after all other users have opened their buffers.
+    bool seed(const std::vector<int32_t>& order, uint64_t reserve, std::string& err);
+    /// Publish completed copies and queue at most one slice. Zero budget only polls.
+    bool seed_step(uint64_t bytes, std::string& err);
+    size_t seeding() const { return seed_.size() + landing_; }
+    bool swapping() const { return pending_.size() > landing_ || !evicting_.empty(); }
+    const std::vector<std::pair<int32_t, int32_t>>& unissued() const { return seed_; }
+    /// Reserve every missing RAM home before copying any exclusive expert.
+    bool evacuate(std::string& err);
     /// Once the queued copies have landed: the first slot read back and compared with its expert's bytes.
     bool verify_fill(std::string& err);
     /// A tier whose owner keeps the experts' places and fills the slots itself: no expert source, no adaptation.
@@ -232,6 +241,8 @@ private:
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
+    std::vector<std::pair<int32_t, int32_t>> seed_;  // unissued (index, slot), best last
+    size_t landing_ = 0;  // initial fills among pending_
     size_t loaned_ = 0;
     RefillSkips refill_skips_;
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land

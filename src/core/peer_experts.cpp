@@ -3,6 +3,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/core/window_clock.hpp"
+#include "basalt/core/vmm.hpp"
 
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
@@ -119,6 +120,10 @@ void PeerExperts::close() {
     loaded_.clear();
     evicting_.clear();
     pending_.clear();
+    seed_.clear();
+    asleep_.clear();
+    landing_ = resident_ = 0;
+    std::fill(res_.begin(), res_.end(), kNotResident);
     loaned_ = 0;
     refill_skips_ = {};
     device_ = -1;
@@ -346,6 +351,91 @@ bool PeerExperts::fill(const std::vector<std::pair<int32_t, int32_t>>& pick, Loa
     first_ = pick.front();
     resident_ = (int64_t) pick.size();
     return true;
+}
+
+bool PeerExperts::seed(const std::vector<int32_t>& order, uint64_t reserve, std::string& err) {
+    On on(device_);
+    const uint64_t free = room(), granule = vmm::granularity();
+    uint64_t budget = granule && free > reserve ? (free - reserve) / granule * granule : 0;
+    budget -= std::min(budget, ExpertCache::kReadPast);
+    std::vector<int64_t> sizes;
+    for (int32_t i : order) {
+        const uint64_t bytes = slot_bytes(i / n_expert_);
+        if (bytes > budget) continue;
+        budget -= bytes;
+        seed_.emplace_back(i, (int32_t) sizes.size());
+        sizes.push_back((int64_t) bytes);
+    }
+    if (sizes.empty()) { err = "peer experts: no free slot above reserve or no eligible host expert"; return false; }
+    std::reverse(seed_.begin(), seed_.end());
+    cache_.set_segment_bytes(512ll << 20);
+    return open_slots(sizes, err);
+}
+
+bool PeerExperts::seed_step(uint64_t bytes, std::string& err) {
+    apply_pending(false);
+    if (!bytes || landing_ || seed_.empty() || asleep() || loaned_) return true;
+    On on(device_);
+    const auto& layout = basalt::kernels::cpu::expert_layout();
+    while (!seed_.empty()) {
+        const auto [i, slot] = seed_.back();
+        const int64_t l = i / n_expert_;
+        const uint64_t n = layout.blob_bytes(l);
+        if (landing_ && n > bytes) break;
+        const auto* src = src_->blob(l, i % n_expert_);
+        if (!src || !ck(cudaMemcpyAsync(cache_.device_slot(slot), src, n, cudaMemcpyHostToDevice, refill_),
+                        "seed", err)) {
+            if (!src) err = "peer experts: missing host copy during refill";
+            cudaStreamSynchronize(refill_);
+            return false;
+        }
+        pending_.push_back(seed_.back());
+        seed_.pop_back();
+        ++landing_;
+        bytes -= std::min(bytes, n);
+    }
+    return ck(cudaEventRecord(refill_ev_, refill_), "seed event", err);
+}
+
+bool PeerExperts::evacuate(std::string& err) {
+    apply_pending(true);
+    if (!fsrc_) return true;
+    struct Home { int64_t l, e; int32_t slot; uint64_t off; uint8_t* dst; };
+    std::vector<Home> homes;
+    auto rollback = [&] {
+        for (const auto& h : homes) fsrc_->spare_return(h.l, h.off);
+        return false;
+    };
+    for (size_t i = 0; i < res_.size(); ++i) {
+        if (res_[i] < 0) continue;
+        const int64_t l = i / n_expert_, e = i % n_expert_;
+        if (fsrc_->has_resident(l, e)) continue;
+        uint64_t off;
+        uint8_t* dst = fsrc_->spare_take(l, off);
+        if (!dst) {
+            err = "peer experts: insufficient host RAM homes to drain the exclusive tier";
+            return rollback();
+        }
+        homes.push_back({l, e, res_[i], off, dst});
+    }
+    On on(device_);
+    for (const auto& h : homes) {
+        const auto n = basalt::kernels::cpu::expert_layout().blob_bytes(h.l);
+        if (!ck(cudaMemcpyAsync(h.dst, cache_.device_slot(h.slot), n, cudaMemcpyDeviceToHost, refill_),
+                "exclusive drain", err)) {
+            cudaStreamSynchronize(refill_);
+            return rollback();
+        }
+    }
+    if (!ck(cudaStreamSynchronize(refill_), "exclusive drain", err)) return rollback();
+    bool complete = true;
+    for (const auto& h : homes) {
+        if (fsrc_->spare_land(h.l, h.e, h.off)) continue;
+        fsrc_->spare_return(h.l, h.off);
+        if (!fsrc_->has_resident(h.l, h.e)) complete = false;
+    }
+    if (!complete) err = "peer experts: could not publish exclusive weights in host RAM";
+    return complete;
 }
 
 bool PeerExperts::verify_fill(std::string& err) {
@@ -732,9 +822,10 @@ PeerExperts::SlotStats PeerExperts::slot_stats() const {
     const size_t mapped = (size_t) std::count(owned.begin(), owned.end(), true);
     for (const auto& p : pending_) claim(p.second);
     for (const Evict& x : evicting_) claim(x.slot);
+    for (const auto& p : seed_) claim(p.second);
     // Borrowing clears each slot's mapping and requires an empty transfer queue.
     const int64_t unaccounted = std::count(owned.begin(), owned.end(), false) - (int64_t) loaned_;
-    return {allocated, mapped, pending_.size() + evicting_.size(), loaned_, unaccounted, refill_skips_};
+    return {allocated, mapped, seed_.size() + pending_.size() + evicting_.size(), loaned_, unaccounted, refill_skips_};
 }
 
 bool PeerExperts::reassign(int64_t layer, int32_t in, int64_t lout, int32_t out, const uint8_t* blob, std::string& err) {
@@ -959,6 +1050,8 @@ void PeerExperts::apply_pending(bool wait) {
         res_[(size_t) i] = slot;
         if (fsrc_ != nullptr) fsrc_->spare_release((int64_t) i / n_expert_, (int64_t) i % n_expert_);   // peer-only now
     }
+    resident_ += (int64_t) landing_;
+    landing_ = 0;
     pending_.clear();
 }
 

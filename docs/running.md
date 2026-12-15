@@ -131,7 +131,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 - A Flash-Next peer card's `hardware.gpus[].peer_slots` reports allocated, mapped, in-flight and loaned expert slots at the
   last request boundary. An eviction can still be mapped, and a refill can own a slot before its mapping is published.
   `unaccounted` subtracts the union of mapped and transferring slots and the loaned slots from the allocation. The cumulative
-  `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset with the engine.
+  `skipped_refills` counts cover refusals during primary-to-peer reassignment and reset when the tier closes.
 - **Prometheus:** `GET /metrics` returns Prometheus text exposition format (`text/plain; version=0.0.4`) when `Accept` asks for `text/plain` or `application/openmetrics-text`, or with `?format=prometheus` (JSON otherwise, so the stats page is unchanged). Every metric is named `basalt_*` (requests, tokens, latency histograms, draft acceptance overall and per position, expert lookups by tier, conversation cache, engine state, GPU/VRAM parts and RAM parts); a dashboard made for another engine's names can use Prometheus relabeling.
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
@@ -181,6 +181,31 @@ wait for it, so steady traffic cannot hold it off. A later POST replaces a queue
 `400`. While the model sleeps, the reserve is kept and applied at the wake (`200 {"status": "asleep"}`), as when it is not loaded.
 `GET /v1/status` shows `vram.pending` (the queued reserve, or `null`), `vram.applied` and `vram.error` (the engine refused
 the queued one).
+
+## Releasing a peer GPU during generation
+
+Flash-Next with `--gpu-mode peer` can give a peer to another application while requests keep streaming.
+`GET /v1/peers` or `POST /v1/peers` with `{"action":"status"}` reports the model, whether it is loaded and
+the configured peers. An unloaded model or a model on one card returns an empty list.
+
+```bash
+curl http://127.0.0.1:8080/v1/peers
+curl -H 'Content-Type: application/json' -d '{"action":"drain","device":1}' http://127.0.0.1:8080/v1/peers
+curl -H 'Content-Type: application/json' -d '{"action":"attach","device":1,"reserve_mib":600}' http://127.0.0.1:8080/v1/peers
+```
+
+Use the reported `uuid` or `pci_bus_id` to identify a physical card across different GPU orders.
+`device` is the index inside the engine. Omit the selector to act on all peers. A repeated action answers
+`200` with `changed` false. The router remembers which peers to keep drained across model changes and sleep.
+
+A drain waits for a decode window or prompt chunk to finish, releases the peer allocations and leaves the CUDA
+context alive. Check `state` and `vram_free_mib` before starting the other application. An exclusive tier
+needs enough spare host storage to save all its weights. If it cannot drain, the server answers `409`.
+
+An attach sizes the expert cache from current free memory. An omitted or null `reserve_mib` uses the startup
+reserve, with a minimum of 128 MiB. The state goes from `drained` through `filling` to `active` as the
+background copies land. Track `resident_experts`, `pending_experts` and `expert_slots` in the response.
+Under `--reproducible` an attach waits for the full placement before decoding resumes.
 
 ## Flight recorder: `POST /v1/trace`
 

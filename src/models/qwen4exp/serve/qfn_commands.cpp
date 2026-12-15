@@ -19,7 +19,7 @@ std::vector<QfnSession::PeerState> QfnSession::peer_state() const {
         const auto& p = e_.tier(i);
         const auto stats = p.slot_stats();
         const auto it = e_.peer_reserves_.find(dev);
-        const auto reserve = it == e_.peer_reserves_.end() ? e_.o.peer_reserve_mib : it->second;
+        const auto reserve = it == e_.peer_reserves_.end() ? std::max(128, e_.o.peer_reserve_mib) : it->second;
         out.push_back({dev, reserve, stats.allocated, stats.mapped, stats.allocated - stats.mapped,
                        (uint64_t) p.cache().mapped_bytes(), p.valid(), p.seeding() || (!i && e_.ver.head_pending())});
     }
@@ -80,6 +80,7 @@ bool QfnEngine::switch_peer(size_t index, bool attach, int64_t reserve, std::str
     const int dev = o.peer_devices[index];
     auto& p = tier(index);
     if (attach == p.valid()) return true;
+    const auto start = Clock::now();
     ba_join();
     if (!commit_settle(e) || !ver.wait_commit(e) || !return_prefill(e)) return false;
     if (!xq_drain()) { e = "peer: pending primary exchange failed"; return false; }
@@ -116,8 +117,14 @@ bool QfnEngine::switch_peer(size_t index, bool attach, int64_t reserve, std::str
         // Allocate real scratch, prompt transport, head and verifier tables first.
         // Size the VMM arena from the remaining live budget including driver rounding.
         if (!ver.attach_peer(&p, e) || (!index && !sp.set_peer(&p, e)) ||
-            !p.seed(order, (uint64_t) keep << 20, e) || (o.reproducible && !refill_peer(index, true, e))) {
+            !p.seed(order, (uint64_t) keep << 20, e)) {
             release();
+            return false;
+        }
+        // Under reproducible placement an interrupted copy may already
+        // have returned host slots. Recover their contents before closing.
+        if (o.reproducible && !refill_peer(index, true, e)) {
+            if (p.evacuate(e)) release();
             return false;
         }
         if (!index) {
@@ -128,8 +135,10 @@ bool QfnEngine::switch_peer(size_t index, bool attach, int64_t reserve, std::str
         peer_reserves_[dev] = keep;
     }
     rebuild_lanes();
-    basalt::log::info("basalt peer", "CUDA%d %s slots=%lld pending=%zu", dev, attach ? "attached" : "drained",
-                      (long long) p.cache().slots(), p.seeding());
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    basalt::log::info("basalt peer", "CUDA%d %s slots=%lld pending=%zu ms=%.2f first_peer_entries=%lld", dev,
+                      attach ? "attached" : "drained", (long long) p.cache().slots(), p.seeding(), ms,
+                      (long long) drive.d.peer_entries);
     return true;
 }
 

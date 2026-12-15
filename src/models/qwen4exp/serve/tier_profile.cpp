@@ -35,6 +35,10 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             "no layer split)";
         return false;
     }
+    if (peer.seeding()) {
+        e = "PROBE adapt: the peer is still filling";
+        return false;
+    }
     if (!xpeers.empty() || (peer.valid() && peer.exclusive())) {
         e = "PROBE adapt: not with more than one peer card or an exclusive peer tier";
         return false;
@@ -208,7 +212,8 @@ bool QfnEngine::probe_adapt(const std::string& cmd, std::string& e) {
             if (pres[i] >= 0 && pres[i] < (int32_t) pholder.size()) pholder[(size_t) pres[i]] = (int32_t) i;
         std::vector<std::pair<int32_t, int32_t>> pwant, pw;
         for (const auto& sw : want_peer)
-            if (host_res[(size_t) sw.second] < 0) pwant.push_back(sw);
+            if (sw.first >= peer.cache().slots()) continue;   // smaller arena after a live attach
+            else if (host_res[(size_t) sw.second] < 0) pwant.push_back(sw);
             else ++kept;   // the main card holds it
         pair_up(pwant, pres, pholder, pw, fits_in(peer.cache()));
         if (!peer.place(pw, peer_moved, e)) { e = "PROBE adapt: " + e; return false; }

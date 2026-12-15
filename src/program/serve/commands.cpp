@@ -167,6 +167,7 @@ struct Identity {
         if (cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
             cudaDeviceGetPCIBusId(pci, sizeof pci, dev) != cudaSuccess) return;
         bus = pci;
+        for (auto& ch : bus) if (ch >= 'A' && ch <= 'F') ch += 'a' - 'A';
         name = p.name;
         uuid = "GPU-";
         for (size_t i = 0; i < sizeof p.uuid.bytes; ++i) {

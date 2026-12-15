@@ -2,6 +2,7 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
 #include "basalt/platform/dynlib.hpp"
+#include <iomanip>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -62,6 +63,13 @@ double elapsed(Clock::time_point start) {
 void sample_rate(double& estimate, double value) {
     if (value > 0) estimate = estimate > 0 ? (estimate + value) / 2 : value;
 }
+
+// --exp layer_hinges=0 keeps the layer accounts for the trace but prices
+// every hit alike, as before them.
+bool layer_hinges() {
+    static const bool on = basalt::core::exp_flag("layer_hinges", 1) != 0;
+    return on;
+}
 }  // namespace
 
 void QfnEngine::reset_migration() {
@@ -71,6 +79,7 @@ void QfnEngine::reset_migration() {
     migration_.reset(bytes, g.n_expert);
     recent_hit_.assign(drive.d.usage.size(), 0);
     prices_ = {};
+    ledger_ = {};
     learned_windows_ = planned_windows_ = 0;
     migration_peers_.clear();
     int primary = 0;
@@ -115,18 +124,24 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
     const auto& layout = basalt::kernels::cpu::expert_layout();
     double bytes = 0, host_bytes = 0;
     size_t host = 0;
+    // Routed bytes by layer and tier: the host, each peer, the primary.
+    const size_t tiers = hits.size() + 2;
+    auto& routed = ledger_.routed;
+    routed.assign((size_t) g.n_layers * tiers, 0);
     for (size_t i = 0; i < usage.size(); ++i) {
         if (usage[i] <= prior_usage_[i]) continue;
         const double blob = layout.blob_bytes(i / g.n_expert);
+        double* layer = routed.data() + i / g.n_expert * tiers;
         bytes += blob;
-        if (host_res[i] >= 0) continue;
+        if (host_res[i] >= 0) { layer[tiers - 1] += blob; continue; }
         size_t j = 0;
         for (; j < hits.size(); ++j)
-            if (migration_peers_[j]->residency()[i] >= 0) { ++hits[j]; break; }
-        if (j == hits.size()) { ++host; host_bytes += blob; }
+            if (migration_peers_[j]->residency()[i] >= 0) { ++hits[j]; layer[j + 1] += blob; break; }
+        if (j == hits.size()) { ++host; host_bytes += blob; layer[0] += blob; }
     }
     auto& w = prices_;
     auto& main = w.lanes.front();
+    observe_layers();
     // In replay mode use only topology and routed work. Wall clocks,
     // copy completion times and capture order must not affect placement.
     if (o.reproducible) {
@@ -144,8 +159,14 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
         w.host_per_hit_ms = host ? (cpu + exposed_stage.ms) / host : 0;
         // An exchange also consumes host memory bandwidth. Price its
         // overlap with the measured CPU duty cycle at the exposed rate.
-        const double ram = host_bytes && obs.wall_ms > 0
-            ? cpu / host_bytes * std::min(1.0, obs.cpu_ms / obs.wall_ms) : 0;
+        // Under layer hinges a byte that delays the pool costs the pool's
+        // whole time for it wherever a layer waits for the pool, as an
+        // admitted byte saves it. A layer that waits for a staged copy
+        // does not end later for a slower pool.
+        const bool hinged = layer_hinges() && !w.layers.empty() && ledger_.pool_bytes > 0;
+        const double late = hinged ? ledger_.pool_ms / ledger_.pool_bytes * (ledger_.pool_late / ledger_.pool_bytes)
+                                   : host_bytes ? cpu / host_bytes : 0;
+        const double ram = obs.wall_ms > 0 ? late * std::min(1.0, obs.cpu_ms / obs.wall_ms) : 0;
         main.interference_ms_per_byte = ram * (src.complement_ready() ? 2 : 1);
         // A window past the device-planned tail's rows fetches its staged
         // experts on its own stream. A refill shares the link with that
@@ -188,6 +209,132 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
     }
 }
 
+// A layer ends max(0, service - cover) late. Its mean over windows hides
+// that hinge: a layer that never waits gains nothing from another expert,
+// and one with cover to spare can lose experts for free only up to that
+// spare. Keep, per layer and producer, the mean overhang that only this
+// producer could remove and the mean growth it could absorb, smoothed
+// over the routing recurrence like the demand they are priced against.
+void QfnEngine::observe_layers() {
+    auto& w = prices_;
+    auto& book = ledger_;
+    const size_t stride = w.lanes.size(), tiers = stride + 1, layers = (size_t) g.n_layers;
+    const auto& seen = window_.layers;
+    // A graph that rang no layer timed nothing. Replay never reads clocks.
+    if (!o.reproducible && std::none_of(seen.begin(), seen.end(), [](const auto& l) { return l.cover_ms > 0; })) return;
+    if (book.sums.size() != layers * stride) {
+        book.sums.assign(layers * stride, {});
+        book.bytes.assign(layers * stride, 0);
+        book.rate_ms.assign(tiers, 0);
+        book.rate_bytes.assign(tiers, 0);
+        book.windows = book.squares = 0;
+        w.layers.assign(layers * stride, {});
+    }
+    const double keep = fast_decay;
+    book.windows = book.windows * keep + 1;
+    book.squares = book.squares * keep * keep + 1;
+    // A hit's own cost comes from the whole window, where every tier has
+    // enough routes to measure it. The pool and a staged copy serve the
+    // host's experts side by side. Unmeasured tiers start from topology.
+    for (size_t d = 0; d < tiers; ++d) {
+        book.rate_ms[d] *= keep;
+        book.rate_bytes[d] *= keep;
+        for (size_t l = 0; l < layers; ++l) book.rate_bytes[d] += book.routed[l * tiers + d];
+    }
+    for (size_t l = 0; !o.reproducible && l < seen.size() && l < layers; ++l) {
+        const auto& m = seen[l];
+        book.rate_ms[0] += std::max(m.cpu_ms, m.staged_ms);
+        book.rate_ms[stride] += std::max(0.0, m.cover_ms - m.staged_exposed_ms);
+        for (const auto& p : m.peers)
+            for (size_t j = 0; j < migration_peers_.size(); ++j)
+                if (migration_peers_[j]->device() == p.device) book.rate_ms[j + 1] += p.service_ms;
+    }
+    const auto rate = [&](size_t d, double bytes_ms) {
+        if (!o.reproducible && book.rate_bytes[d] > 0 && book.rate_ms[d] > 0) return book.rate_ms[d] / book.rate_bytes[d];
+        return bytes_ms > 0 ? 1 / bytes_ms : 0;
+    };
+    w.host_ms_per_byte = rate(0, w.lanes[0].bytes_ms);
+    for (size_t d = 1; d < stride; ++d) w.lanes[d].service_ms_per_byte = rate(d, memory_rates_[d]);
+    w.lanes[0].service_ms_per_byte = rate(stride, memory_rates_[0]);
+
+    std::vector<double> service(stride), tail(stride);
+    book.pool_ms *= keep;
+    book.pool_bytes *= keep;
+    book.pool_late *= keep;
+    for (size_t l = 0; l < layers; ++l) {
+        const double* bytes = book.routed.data() + l * tiers;
+        double cover = 0, staged = 0, staged_exposed = 0;
+        std::fill(service.begin(), service.end(), 0.0);
+        std::fill(tail.begin(), tail.end(), 0.0);
+        if (o.reproducible) {
+            // The primary reads its own share from VRAM while the host's
+            // crosses the link and each peer reads its own memory.
+            cover = memory_rates_[0] > 0 ? bytes[stride] / memory_rates_[0] : 0;
+            service[0] = w.lanes[0].bytes_ms > 0 ? bytes[0] / w.lanes[0].bytes_ms : 0;
+            for (size_t d = 1; d < stride; ++d) service[d] = memory_rates_[d] > 0 ? bytes[d] / memory_rates_[d] : 0;
+            for (size_t d = 0; d < stride; ++d) tail[d] = std::max(0.0, service[d] - cover);
+        } else if (l < seen.size()) {
+            const auto& m = seen[l];
+            cover = m.cover_ms;
+            staged = m.staged_ms;
+            staged_exposed = m.staged_exposed_ms;
+            service[0] = m.cpu_ms;
+            tail[0] = m.cpu_tail_ms;
+            for (const auto& p : m.peers)
+                for (size_t j = 0; j < migration_peers_.size(); ++j)
+                    if (migration_peers_[j]->device() == p.device) { service[j + 1] = p.service_ms; tail[j + 1] = p.tail_ms; }
+        }
+        // Producers run side by side. Only the last one holds the layer,
+        // and only for its lead over the next. A staged copy holds the
+        // device itself and adds to whatever the host's rows cost.
+        size_t last = 0;
+        double first = 0, second = 0;
+        for (size_t d = 0; d < stride; ++d) {
+            if (tail[d] > first) { second = first; first = tail[d]; last = d; }
+            else second = std::max(second, tail[d]);
+        }
+        if (!o.reproducible && l < seen.size()) {
+            const double pool = std::max(0.0, bytes[0] - (double) seen[l].staged_bytes);
+            book.pool_ms += seen[l].cpu_ms;
+            book.pool_bytes += pool;
+            if (!last && first > second) book.pool_late += pool;
+        }
+        for (size_t d = 0; d < stride; ++d) {
+            const double others = d == last ? second : first;
+            // Moving experts cannot remove more than their routed work
+            // took. A wait beyond that is a queue ahead of the layer,
+            // such as a refill on the same stream, not this layer's load.
+            const double explained = bytes[d] * (d ? w.lanes[d].service_ms_per_byte : w.host_ms_per_byte);
+            const double exposed = std::min(explained, (d == last ? first - second : 0) + (d ? 0 : staged_exposed));
+            const double slack = exposed > 0 ? 0 : std::max(0.0, cover + others - service[d]);
+            auto& sum = book.sums[l * stride + d];
+            double& routed = book.bytes[l * stride + d];
+            sum.cover_ms = sum.cover_ms * keep + cover;
+            sum.service_ms = sum.service_ms * keep + (d ? service[d] : std::max(service[d], staged));
+            sum.exposed_ms = sum.exposed_ms * keep + exposed;
+            sum.slack_ms = sum.slack_ms * keep + slack;
+            sum.share = sum.share * keep + (exposed > 0 ? bytes[d] : 0);
+            sum.waited = sum.waited * keep + (exposed > 0);
+            routed = routed * keep + bytes[d];
+            auto& hinge = w.layers[l * stride + d];
+            hinge = {sum.cover_ms / book.windows, sum.service_ms / book.windows,
+                     sum.exposed_ms / book.windows, sum.slack_ms / book.windows,
+                     routed > 0 ? sum.share / routed : 0, sum.waited / book.windows};
+            // A change of routing shows in the last window before the
+            // means follow. Where that window waited longer than the mean,
+            // price the layer from it, with its own lead and no slack.
+            if (exposed > hinge.exposed_ms) {
+                hinge.exposed_ms = exposed;
+                hinge.slack_ms = 0;
+                hinge.waited = 1;
+            }
+        }
+    }
+    // Decayed means weigh recent windows more. Their evidence is that of
+    // (sum of weights)^2 / (sum of squared weights) equal windows.
+    Migration::regularize(w.layers, stride, book.windows * book.windows / book.squares);
+}
+
 std::string QfnEngine::migration_note() const {
     std::ostringstream s;
     s << "migration primary=" << ba_swaps << " ms=" << ba_ms
@@ -198,6 +345,44 @@ std::string QfnEngine::migration_note() const {
         if (i) s << " peer" << i << "=" << migration_peers_[i - 1]->swaps() << " tail_ms=" << lane.tail_per_hit_ms;
         s << " GBps=" << lane.bytes_ms / 1e6 << " launch_ms=" << lane.launch_ms;
     }
+    const size_t stride = prices_.lanes.size();
+    if (!prices_.layers.empty() && stride) {
+        size_t waiting = 0;
+        double exposed = 0, slack = 0;
+        for (size_t i = 0; i < prices_.layers.size(); i += stride) {
+            waiting += prices_.layers[i].exposed_ms > 0;
+            exposed += prices_.layers[i].exposed_ms;
+            slack += prices_.layers[i].slack_ms;
+        }
+        s << " host_layers=" << waiting << "/" << prices_.layers.size() / stride << " exposed_ms=" << exposed
+          << " slack_ms=" << slack << " host_us_per_MiB=" << prices_.host_ms_per_byte * 1048576e3
+          << " cover_us_per_MiB=" << prices_.lanes.front().service_ms_per_byte * 1048576e3;
+    }
+    return s.str();
+}
+
+// Where the primary's slots are, next to what each layer waits for.
+std::string QfnEngine::layer_note() const {
+    std::ostringstream s;
+    const size_t stride = prices_.lanes.size(), layers = stride ? prices_.layers.size() / stride : 0;
+    if (!layers || host_res.size() != layers * (size_t) g.n_expert) return {};
+    const auto list = [&](const char* name, auto value) {
+        s << " " << name << "=";
+        for (size_t l = 0; l < layers; ++l) s << (l ? "," : "") << value(l);
+    };
+    s << "layers" << std::fixed << std::setprecision(0);
+    list("primary", [&](size_t l) {
+        return std::count_if(host_res.begin() + l * g.n_expert, host_res.begin() + (l + 1) * g.n_expert,
+                             [](int32_t slot) { return slot >= 0; });
+    });
+    for (size_t d = 0; d < stride; ++d) {
+        const std::string tier = d ? "peer" + std::to_string(d) : "host";
+        list((tier + "_exposed_us").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].exposed_ms * 1e3; });
+        list((tier + "_slack_us").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].slack_ms * 1e3; });
+        list((tier + "_share_pct").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].share * 1e2; });
+        list((tier + "_waited_pct").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].waited * 1e2; });
+    }
+    list("cover_us", [&](size_t l) { return prices_.layers[l * stride].cover_ms * 1e3; });
     return s.str();
 }
 
@@ -335,12 +520,30 @@ bool QfnEngine::xq_round(int64_t remaining) {
     }
     protect_parked(remaining);
     Migration::Window restore;
+    const bool copy = wake || !layer_hinges();
+    if (copy) restore = prices_;
+    if (!layer_hinges()) restore.layers.clear();
     if (wake) {
-        restore = prices_;
         restore.useful_windows = remaining / expected_kept();
         migration_.price_wake(restore, owners, memory_rates_.front(), src.complement_ready());
     }
-    const auto moves = migration_.select(wake ? restore : prices_, owners, host_res);
+    const auto moves = migration_.select(copy ? restore : prices_, owners, host_res);
+    // Until the next windows have measured the new placement, the same
+    // overhang and slack must not be sold again. Continue from what the
+    // selection left. A wakeup priced its own forecast and keeps none.
+    if (!wake && !moves.empty() && migration_.settled().size() == ledger_.sums.size()) {
+        // The means take only what the moves changed. The last window's
+        // own overhang stays a price and never becomes a measurement.
+        const auto& left = migration_.settled();
+        for (size_t i = 0; i < ledger_.sums.size(); ++i) {
+            auto& sum = ledger_.sums[i];
+            const auto& was = prices_.layers[i];
+            sum.service_ms = std::max(0.0, sum.service_ms + (left[i].service_ms - was.service_ms) * ledger_.windows);
+            sum.exposed_ms = std::max(0.0, sum.exposed_ms + (left[i].exposed_ms - was.exposed_ms) * ledger_.windows);
+            sum.slack_ms = std::max(0.0, sum.slack_ms + (left[i].slack_ms - was.slack_ms) * ledger_.windows);
+        }
+        prices_.layers = left;
+    }
     const auto& lay = basalt::kernels::cpu::expert_layout();
     using Exchange = basalt::core::PeerExperts::Exchange;
     std::vector<std::vector<Exchange>> peer_moves(migration_peers_.size());

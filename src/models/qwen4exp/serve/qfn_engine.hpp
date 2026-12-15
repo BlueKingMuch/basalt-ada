@@ -500,9 +500,22 @@ private:
     std::vector<double> memory_rates_;
     double migration_remaining_ = 0, refill_charge_ms_ = 0;
     int64_t learned_windows_ = 0, planned_windows_ = 0;
+    // Decayed sums behind prices_.layers, per layer and producer. A sum's
+    // share field holds the producer's bytes in windows that waited for
+    // it. The rates end with the primary's own cover. The pool's own time
+    // and bytes exclude staged copies, and pool_late counts its bytes in
+    // layers that waited for the pool itself. windows and squares sum
+    // the decay weights and their squares.
+    struct LayerLedger {
+        std::vector<Migration::Hinge> sums;
+        std::vector<double> bytes, routed, rate_ms, rate_bytes;
+        double windows = 0, squares = 0, pool_ms = 0, pool_bytes = 0, pool_late = 0;
+    } ledger_;
     void reset_migration();
     void observe_migration(const basalt::core::plan::Traffic& exposed_stage);
+    void observe_layers();
     std::string migration_note() const;
+    std::string layer_note() const;
     void apply_pending(bool wait);
     bool xq_round(int64_t remaining = 0);
     bool xq_advance();

@@ -67,6 +67,10 @@ bool QfnEngine::round_begin(int running, std::string& e) {
             bt_ds = n1;
         }
         if (batch_adapt) basalt::log::info("basalt batch", "%s", migration_note().c_str());
+        if (batch_adapt && basalt::core::exp_flag("resource_trace", 0)) {
+            const std::string note = layer_note();
+            if (!note.empty()) basalt::log::info("basalt batch", "%s", note.c_str());
+        }
         const std::string pr = ver.profile_report();   // --profile: the window's GPU stages
         if (!pr.empty()) basalt::log::raw("basalt batch GPU stages (ms/window):%s\n", pr.c_str());
         basalt::log::info("basalt batch", "per window: %.2f slots, %.2f tokens kept, %.2f drafts offered, %.2f accepted",

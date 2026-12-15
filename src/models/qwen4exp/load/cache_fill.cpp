@@ -63,7 +63,7 @@ int cache_fill(Context& context) {
     };
     auto peer_expert_room = [&]() -> uint64_t {
         uint64_t room = 0;
-        if (o.peer_device < 1) return 0;
+        if (o.peer_device < 1 || o.peer_drained) return 0;
         int cur = 0, count = 0;
         if (cudaGetDevice(&cur) != cudaSuccess || cudaGetDeviceCount(&count) != cudaSuccess) {
             (void) cudaGetLastError();

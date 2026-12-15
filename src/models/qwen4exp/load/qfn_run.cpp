@@ -183,7 +183,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     }
     // the prompt-time layer split over the expert tier cards (PromptStage), every card a stage; with slots a read splits
     // only while no slot decodes
-    bool split_want = o.serve && o.peer_device >= 1;
+    bool split_want = o.serve && o.peer_device >= 1 && !o.peer_drained;
     // a stage reads its layers with the prompt kernels of the main card: a -DPEER_ARCHS build has an older card's kernels only for
     // the expert tier, so such a peer holds experts and no prompt layers
     for (const int d : o.peer_devices) {
@@ -409,7 +409,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
     for (size_t t = 0; !dense_pack && o.serve && t < o.peer_devices.size(); ++t) {
         const basalt::core::OnDevice on(o.peer_devices[t]);
         std::string how;
-        o.peer_link_gbps[t] = link_gbps(o.reproducible, &how);
+        o.peer_link_gbps[t] = link_gbps(o.reproducible || o.peer_drained, &how);
         if (o.peer_link_gbps[t] > 0.0)
             basalt::log::info("basalt generate", "PCIe probe: peer CUDA%d %.1f GB/s host->device (%s)", o.peer_devices[t],
                               o.peer_link_gbps[t], how.c_str());

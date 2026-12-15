@@ -165,9 +165,9 @@ int QfnEngine::init_verify() {
     }
     ver.set_main_priority(o.batch > 0);   // beside a prompt read the slots' windows must win the SMs
     ver.set_elastic_experts((kv_floor > 0 && stages.empty()) || xcache.segmented());
-    if (peer.valid()) ver.set_peer(&peer);   // the window drives the peer tier itself
+    if (!o.peer_devices.empty()) ver.set_peer(&peer);   // the window drives the peer tier itself
     for (const auto& xpe : xpeers)
-        if (xpe->valid()) ver.add_peer(xpe.get());
+        ver.add_peer(xpe.get());
     ver.set_cpu_warm(drive.d.pool, drive.d.src);
     ver.set_link_gbps(main_link_gbps);
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_max_t, err) ||

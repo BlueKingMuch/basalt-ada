@@ -261,8 +261,11 @@ bool Verifier::attach_peer(PeerExperts* peer, std::string& err) {
         gs_init();
         if (gs_nk0_) drop_split_graphs(true);
     }
-    for (auto& x : d->xp)
-        if (x.peer == peer && !x.ps && !open_lane(x, *d, *g_, peer->device(), err)) return false;
+    for (auto& x : d->xp) {
+        if (x.peer != peer || x.ps) continue;
+        x.dev = peer->device();
+        if (!open_lane(x, *d, *g_, x.dev, err)) return false;
+    }
     return true;
 }
 
@@ -356,7 +359,9 @@ bool Verifier::dm_init(std::string& err) {
     std::vector<float> rs_h;
     std::vector<uint8_t> rq4_h;
     std::vector<float> rs4_h;
-    const bool peer_on = peer_ != nullptr && peer_->valid();
+    // Build the primary tables even for a start under external ownership.
+    // The first attach must work with graphs captured before any peer existed.
+    const bool peer_on = peer_ != nullptr;
     const bool codes_ok = (cpu_warm || peer_on) &&
                           router_codes(*wt_, g, peer_on ? &rq_h : nullptr, peer_on ? &rs_h : nullptr,
                                        cpu_warm ? &rq4_h : nullptr, cpu_warm ? &rs4_h : nullptr);
@@ -370,7 +375,7 @@ bool Verifier::dm_init(std::string& err) {
         d->tag = true;
         for (size_t i = 0; i < d->rows_words; ++i) ((volatile uint32_t*) d->h_rows)[i] = dec_moe_tag_word();
         for (PeerExperts* xpe : xpeers_) {
-            if (!xpe || !xpe->valid()) continue;
+            if (!xpe) continue;
             if ((int) d->xp.size() == kDmMaxX) {
                 basalt::log::warn("basalt verify", "the device plan serves %d further peers; the others' experts run on the CPU",
                                   kDmMaxX);
@@ -389,12 +394,16 @@ bool Verifier::dm_init(std::string& err) {
             x.shadow.assign((size_t) LE, INT32_MIN);
         }
         d->shadow1.assign((size_t) LE, INT32_MIN);
-        if (!open_lane(*d, *d, *g_, peer_->device(), err)) return false;
-        d->pdev = peer_->device();
-        for (auto& x : d->xp)
-            if (!open_lane(x, *d, *g_, x.dev, err)) return false;
-        hs_init();
-        gs_init();
+        if (peer_->valid()) {
+            if (!open_lane(*d, *d, *g_, peer_->device(), err)) return false;
+            d->pdev = peer_->device();
+            for (auto& x : d->xp)
+                if (x.peer->valid() && !open_lane(x, *d, *g_, x.dev, err)) return false;
+            hs_init();
+            gs_init();
+        } else {
+            peer_ = nullptr;
+        }
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
@@ -415,7 +424,7 @@ bool Verifier::dm_init(std::string& err) {
     // is never staged; the addresses are read again before a batch window when the source's places moved (a swap).
     // The count staged for m misses balances the pool's time for the rest against the copy's, both reading host
     // memory at once, priced per layer for mixed-size packs and the measured host-to-device PCIe rate.
-    bool stage = !float_rows && d->pdev < 0 && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
+    bool stage = !float_rows && !d->first && d->xp.empty() && lb_ == 0 && le_ == g.n_layers && hand_in_ == nullptr &&
                  warm_src_ != nullptr && staging_ != nullptr && (int64_t) lay.fmt.size() == g.n_layers && lay.max_blob > 0;
     for (int64_t l = 0; stage && l < g.n_layers; ++l)
         stage = warm_src_->pcie_layer(l) && lay.fmt[(size_t) l].bytes > 0 && lay.fmt[(size_t) l].bytes % 16 == 0;

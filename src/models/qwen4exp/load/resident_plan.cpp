@@ -109,6 +109,12 @@ int resident_plan(Context& context) {
     // --peer-exclusive it is done before the RAM complement, which then leaves the peers' experts out, so they are read
     // from the file here and held only on the peers.
     auto open_peer = [&]() -> int {
+        if (o.peer_drained) {
+            for (size_t i = 1; i < o.peer_devices.size(); ++i)
+                context.xpeers->push_back(std::make_unique<basalt::core::PeerExperts>());
+            basalt::log::info("basalt generate", "peer tiers start drained");
+            return 0;
+        }
         // the GDN mixer split loads the first peer's key heads after its tier is filled, beside its prompt buffers
         int d0 = 0;
         cudaGetDevice(&d0);
@@ -298,7 +304,7 @@ int resident_plan(Context& context) {
     auto& pool = *pool_store;
     std::vector<std::pair<int32_t, int32_t>> peer_only;   // experts only the peer holds (--peer-exclusive)
     uint64_t peer_only_bytes = 0;
-    if (o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
+    if (!o.peer_drained && o.resident_cpu_experts && o.peer_exclusive && o.peer_device >= 1) {
         if (const int rc = open_peer()) return rc;
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)

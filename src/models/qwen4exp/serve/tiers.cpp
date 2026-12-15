@@ -818,7 +818,7 @@ int QfnEngine::init_tiers() {
     fast_decay = o.adapt_decay;
     reset_migration();
 
-    peer_excl = o.peer_exclusive && peer.valid() && src.complement_ready();
+    peer_excl = o.peer_exclusive && !o.peer_devices.empty() && src.complement_ready();
     // The KV loan region still uses a single pool only for homogeneous slots.
     xq_across = xpeers.empty() && !peer_excl;
     for (int64_t l = 1; xq_across && l < g.n_layers; ++l)

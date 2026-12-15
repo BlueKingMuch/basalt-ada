@@ -218,6 +218,30 @@ void Migration::reset(const std::vector<size_t>& layer_bytes, size_t experts) {
     evicted_.resize(classes_.size());
 }
 
+void Migration::regularize(std::vector<Hinge>& layers, size_t producers, double windows) {
+    if (!producers || windows <= 0) return;
+    for (size_t d = 0; d < producers; ++d) {
+        // A layer in which this producer served nothing has no share.
+        double count = 0, mean = 0, spread = 0;
+        for (size_t i = d; i < layers.size(); i += producers) {
+            if (layers[i].service_ms <= 0) continue;
+            ++count;
+            mean += layers[i].share;
+        }
+        if (count < 2) continue;
+        mean /= count;
+        for (size_t i = d; i < layers.size(); i += producers)
+            if (layers[i].service_ms > 0) spread += (layers[i].share - mean) * (layers[i].share - mean);
+        spread /= count - 1;
+        // Method of moments: a share from n windows scatters by
+        // mean (1 - mean) / n around the common value on its own.
+        const double noise = mean * (1 - mean) / windows;
+        const double real = spread > noise ? 1 - noise / spread : 0;
+        for (size_t i = d; i < layers.size(); i += producers)
+            if (layers[i].service_ms > 0) layers[i].share = mean + real * (layers[i].share - mean);
+    }
+}
+
 void Migration::finish_parked(double total, double peak, int rows, const std::vector<float>& recent) {
     if (total <= 0) {
         parked = recent;
@@ -238,15 +262,30 @@ void Migration::price_wake(Window& w, const std::vector<int>& location, double m
     // working set needs more host traffic than fits under its own work.
     auto& main = w.lanes.front();
     if (main.bytes_ms > 0) {
+        const size_t stride = w.lanes.size(), layers = location.size() / experts_;
+        const bool layered = w.layers.size() == layers * stride;
         double core_bytes = 0, host_bytes = 0, misses = 0;
-        for (size_t i = 0; i < location.size(); ++i) {
-            const double p = forecast.hit[i], bytes = p * sizes_[classes_[i]];
-            core_bytes += bytes;
-            if (location[i] == host) {
-                host_bytes += bytes;
-                misses += p;
+        for (size_t l = 0; l < layers; ++l) {
+            double core = 0, missed = 0;
+            for (size_t i = l * experts_; i < (l + 1) * experts_; ++i) {
+                const double p = forecast.hit[i], bytes = p * sizes_[classes_[i]];
+                core_bytes += bytes;
+                core += bytes;
+                if (location[i] == host) {
+                    host_bytes += bytes;
+                    misses += p;
+                    missed += bytes;
+                }
             }
+            if (!layered) continue;
+            // The same forecast per layer. Its misses wait on the link
+            // wherever they exceed that layer's own cover.
+            auto& hinge = w.layers[l * stride];
+            const double cover = std::max(hinge.cover_ms, memory_bytes_ms > 0 ? core / memory_bytes_ms : 0);
+            const double service = missed / main.bytes_ms;
+            if (service - cover > hinge.exposed_ms) hinge = {cover, service, service - cover, 0, 1, 1};
         }
+        if (layered) w.host_ms_per_byte = std::max(w.host_ms_per_byte, 1 / main.bytes_ms);
         const double cover = std::max(w.cover_ms, memory_bytes_ms > 0 ? core_bytes / memory_bytes_ms : 0);
         const double uncovered = std::max(0.0, host_bytes / main.bytes_ms - cover);
         if (misses > 0) w.host_per_hit_ms = std::max(w.host_per_hit_ms, uncovered / misses);
@@ -327,15 +366,67 @@ struct Route {
     int from, to;
     double gain, fee, exposure;   // ms per hit, ms per exchange, fraction at risk until refill
     bool victim;
+    double rise, fall;            // ms one hit adds to the source's producer, and to a peer target's
     double value() const { return gain - fee; }
 };
+
+// Relief shortens only the windows that waited for this producer, and
+// never by more than they waited. A load costs in those windows at once.
+// In the others it first uses up their slack.
+using Hinge = Migration::Hinge;
+double burden(const Hinge& h, double ms) { return h.share * ms + std::max(0.0, (1 - h.share) * ms - h.slack_ms); }
+
+// Exposed time saved per window when hit probability p joins the target
+// tier at layer a and q leaves it at layer b. Within one layer only the
+// difference moves, so a hotter expert relieves the layer it stays in.
+// A hit saves its own service at most, and no more than the layer was
+// late in the windows that waited: lead holds that mean per account.
+double exchange(std::vector<Hinge>& hinges, const std::vector<double>& lead, size_t stride, const Route& r, size_t a,
+                double p, size_t b, double q, bool commit = false) {
+    struct { size_t index; double ms, hit_ms; } changes[4];
+    int n = 0;
+    const auto add = [&](size_t index, double ms, double hit_ms) {
+        for (int i = 0; i < n; ++i)
+            if (changes[i].index == index) { changes[i].ms += ms; return; }
+        changes[n++] = {index, ms, hit_ms};
+    };
+    const size_t source = r.from == Migration::host ? 0 : (size_t) r.from;
+    if (p) add(a * stride + source, -p * r.rise, r.rise);
+    if (q) add(b * stride + source, q * r.rise, r.rise);
+    if (r.to && p) add(a * stride + r.to, p * r.fall, r.fall);
+    if (r.to && q) add(b * stride + r.to, -q * r.fall, r.fall);
+    double saved = 0;
+    for (int i = 0; i < n; ++i) {
+        auto& hinge = hinges[changes[i].index];
+        const double ms = changes[i].ms;
+        if (ms < 0) {
+            const double part = std::min(1.0, lead[changes[i].index] / changes[i].hit_ms);
+            const double relief = std::min(hinge.share * -ms * part, hinge.exposed_ms);
+            saved += relief;
+            if (!commit) continue;
+            hinge.exposed_ms -= relief;
+            hinge.slack_ms += -ms - relief;
+        } else {
+            const double cost = burden(hinge, ms);
+            saved -= cost;
+            if (!commit) continue;
+            hinge.slack_ms = std::max(0.0, hinge.slack_ms - (ms - cost));
+            hinge.exposed_ms += cost;
+        }
+        hinge.service_ms = std::max(0.0, hinge.service_ms + ms);
+    }
+    return saved;
+}
 }  // namespace
 
 std::vector<Migration::Move> Migration::select(const Window& w, const std::vector<int>& location,
                                                const std::vector<int32_t>& primary_slots) {
     std::vector<Move> moves;
+    settled_ = w.layers;
     if (location.empty() || location.size() != classes_.size() || forecast.hit.size() != location.size() ||
         forecast.variance.size() != location.size() || w.cover_ms <= 0 || w.useful_windows <= 0) return moves;
+    const size_t stride = w.lanes.size();
+    const bool layered = !settled_.empty() && settled_.size() == location.size() / experts_ * stride;
     bool evicted = false;
     Background population;
     std::vector<double> mean(location.size() / experts_);
@@ -350,11 +441,16 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         }
         mean[layer] /= experts_;
     }
+    // Mean lead of each producer in the windows that waited for it.
+    std::vector<double> lead(layered ? settled_.size() : 0, INFINITY);
+    for (size_t i = 0; i < lead.size(); ++i)
+        if (settled_[i].waited > 0) lead[i] = settled_[i].exposed_ms / settled_[i].waited;
     Budget budget(w);
     std::vector<Route> routes;
     for (size_t c = 0; c < sizes_.size(); ++c) {
         if (!sizes_[c]) continue;
-        const auto add = [&](int from, int to, double price) {
+        const auto add = [&](int from, int to, double rise, double fall) {
+            const double price = rise - fall;
             if (price <= 0 || budget.room(from, to, sizes_[c]) < 1) return;
             const auto cost = [&](int i) {
                 const auto& lane = w.lanes[i];
@@ -366,12 +462,19 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             // A displaced expert cannot return until eviction and refill
             // have both published. Charge at most the remaining lifetime.
             const double exposure = (std::min(2.0, w.useful_windows) * price + fee) / gain;
-            if (to && evicted) routes.push_back({c, from, to, gain, fee, exposure, true});
-            routes.push_back({c, from, to, gain, fee, exposure, false});
+            if (to && evicted) routes.push_back({c, from, to, gain, fee, exposure, true, rise, fall});
+            routes.push_back({c, from, to, gain, fee, exposure, false, rise, fall});
         };
+        // With layers a hit costs its tier's service for these bytes, and
+        // the primary's own cover grows by each expert it takes over.
+        const double bytes = (double) sizes_[c];
+        const double missed = layered ? w.host_ms_per_byte * bytes : w.host_per_hit_ms;
+        const double own = layered ? w.lanes.front().service_ms_per_byte * bytes : 0;
         for (int i = 0; i < (int) w.lanes.size(); ++i) {
-            add(host, i, w.host_per_hit_ms - w.lanes[i].tail_per_hit_ms);
-            if (i) add(i, 0, w.lanes[i].tail_per_hit_ms);
+            const double served = layered ? w.lanes[i].service_ms_per_byte * bytes : w.lanes[i].tail_per_hit_ms;
+            if (!i) { add(host, 0, missed + own, layered ? 0 : served); continue; }
+            add(host, i, missed, served);
+            add(i, 0, served + own, 0);
         }
     }
     if (routes.empty()) return moves;
@@ -382,8 +485,21 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     });
     std::vector<uint8_t> taken(location.size());
     struct Entry { double probability; size_t id; };
+    struct Pair { size_t in, out; double gain, in_variance, out_variance; };
     std::vector<Entry> hot, cold;
+    std::vector<Pair> pairs;
     std::vector<std::pair<double, size_t>> bounds;
+    // A pool's runs: one in all, or one per layer under hinges. Each is
+    // ordered up to sorted and consumed up to next.
+    struct Runs {
+        std::vector<size_t> next, sorted, end, of_layer;
+        size_t step = 0;
+    } warm, cool;
+    std::vector<size_t> rank;
+    std::vector<Hinge> trial;
+    std::vector<double> value, cost;
+    std::vector<uint8_t> stale_value, stale_cost;
+    const size_t layers = location.size() / experts_;
     hot.reserve(location.size());
     cold.reserve(location.size());
     for (const auto& path : routes) {
@@ -403,6 +519,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         if (cold.empty()) continue;
         Background background;
         size_t sources = 0;
+        const size_t source = path.from == host ? 0 : (size_t) path.from;
         for (size_t i = 0; i < location.size(); ++i) {
             if (location[i] != path.from || taken[i] || classes_[i] != path.format) continue;
             ++sources;
@@ -412,77 +529,192 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             // Keep the unranked tail in the noise estimate. Truncating
             // it at the lowest resident biases the background itself.
             background.update(p, forecast.variance[i]);
-            if (p > lowest) hot.push_back({p, i});
+            // At one price a source must beat a resident. A layer's hinge
+            // can gain from any source, but only while that layer waits.
+            if (layered ? settled_[i / experts_ * stride + source].exposed_ms > 0 : p > lowest) hot.push_back({p, i});
         }
         const size_t n = (size_t) std::min(room, (double) std::min(hot.size(), cold.size()));
         if (!n) continue;
-        std::partial_sort(hot.begin(), hot.begin() + n, hot.end(), [](auto a, auto b) {
+        const auto hotter = [](const Entry& a, const Entry& b) {
             if (a.probability != b.probability) return a.probability > b.probability;
             return a.id < b.id;
-        });
+        };
         // Identical unseen probabilities should not empty entire layers
         // in index order. Follow physical slot order only for exact ties.
         const bool primary = !path.to && primary_slots.size() == location.size();
-        std::partial_sort(cold.begin(), cold.begin() + n, cold.end(), [&](auto a, auto b) {
+        const auto colder = [&](const Entry& a, const Entry& b) {
             if (a.probability != b.probability) return a.probability < b.probability;
             if (!parked.empty() && parked[a.id] != parked[b.id]) return parked[a.id] < parked[b.id];
             if (primary) return primary_slots[a.id] > primary_slots[b.id];
             return a.id < b.id;
-        });
-
-        const auto profit = [&](size_t j) {
-            return (hot[j].probability - cold[j].probability) * path.gain - path.fee;
         };
-        if (profit(0) <= 0) continue;
-
-        // Only the first n ranks can move. The whole unselected suffix
-        // still contributes noise. Exclude residents already clearly hotter
-        // than the incoming candidate. Only bounds crossed by this prefix
-        // need sorting, and each crosses the decreasing threshold once.
-        bounds.clear();
-        for (size_t j = 0; j < cold.size(); ++j) {
-            const size_t i = cold[j].id;
-            const double v = forecast.variance[i];
-            const double lower = cold[j].probability - std::sqrt(v);
-            if (lower > hot.front().probability) continue;
-            background.update(cold[j].probability, v);
-            if (lower > hot[n - 1].probability) bounds.emplace_back(lower, j);
-        }
-        std::sort(bounds.begin(), bounds.end());
+        // One price ranks the whole pool. Hinges rank each layer by
+        // itself, since only the layer decides what its next expert is
+        // worth. A run orders an even share of the budget at first and
+        // the next such share only when a layer really gives that many.
+        const auto order = [&](std::vector<Entry>& pool, auto before, size_t from, size_t count, size_t last) {
+            const size_t stop = std::min(from + count, last);
+            std::partial_sort(pool.begin() + from, pool.begin() + stop, pool.begin() + last, before);
+            return stop;
+        };
+        const auto runs = [&](std::vector<Entry>& pool, auto before, Runs& r) {
+            r.next.clear();
+            r.end.clear();
+            r.of_layer.assign(layered ? layers : 0, SIZE_MAX);
+            for (size_t first = 0, last; first < pool.size(); first = last) {
+                last = pool.size();
+                if (layered) {
+                    for (last = first; last < pool.size() && pool[last].id / experts_ == pool[first].id / experts_;) ++last;
+                    r.of_layer[pool[first].id / experts_] = r.next.size();
+                }
+                r.next.push_back(first);
+                r.end.push_back(last);
+            }
+            r.step = (n + r.next.size() - 1) / r.next.size();
+            r.sorted.resize(r.next.size());
+            for (size_t i = 0; i < r.next.size(); ++i) r.sorted[i] = order(pool, before, r.next[i], r.step, r.end[i]);
+        };
+        const auto take = [&](std::vector<Entry>& pool, auto before, Runs& r, size_t i) {
+            const size_t taken = r.next[i]++;
+            if (r.next[i] == r.sorted[i] && r.sorted[i] < r.end[i]) r.sorted[i] = order(pool, before, r.next[i], r.step, r.end[i]);
+            return taken;
+        };
+        runs(hot, hotter, warm);
+        runs(cold, colder, cool);
+        // Each run starts with its hottest candidate.
+        double top = 0;
+        for (size_t first : warm.next) top = std::max(top, hot[first].probability);
 
         // Charge both full pools, even on the priority path. Once the
         // matched background is noise, each further pair must pay its
         // own uncertainty without borrowing evidence from earlier ranks.
         const double from = 2 * std::log1p((double) sources * routes.size());
         const double to = 2 * std::log1p((double) cold.size() * routes.size());
+
+        // Pair the most valuable admission with the cheapest eviction
+        // while each layer's remaining overhang and slack still pay for
+        // it. Hinges also turn each probability margin into the time it
+        // would cost if the forecast were off by that much. A layer's
+        // next candidate changes its worth only when that layer's
+        // accounts do.
+        // An evicted expert's active demand goes through its layer's
+        // hinge. Its protection is charged beside it: a prefix that
+        // returns brings its own load, not this window's slack.
+        const double per_window = path.gain / w.useful_windows;
+        const auto premium = [&](const Entry& e) { return (e.probability - forecast.hit[e.id]) * per_window; };
+        pairs.clear();
+        if (layered) {
+            trial = settled_;
+            value.assign(warm.next.size(), 0);
+            cost.assign(cool.next.size(), 0);
+            stale_value.assign(warm.next.size(), 1);
+            stale_cost.assign(cool.next.size(), 1);
+        }
+        for (size_t j = 0; j < n; ++j) {
+            size_t a = 0, b = 0;
+            if (layered) {
+                a = b = SIZE_MAX;
+                for (size_t r = 0; r < warm.next.size(); ++r) {
+                    if (warm.next[r] == warm.end[r]) continue;
+                    const Entry& e = hot[warm.next[r]];
+                    if (stale_value[r]) value[r] = exchange(trial, lead, stride, path, e.id / experts_, e.probability, 0, 0);
+                    stale_value[r] = 0;
+                    if (a == SIZE_MAX || value[r] > value[a] || (value[r] == value[a] && hotter(e, hot[warm.next[a]]))) a = r;
+                }
+                for (size_t r = 0; r < cool.next.size(); ++r) {
+                    if (cool.next[r] == cool.end[r]) continue;
+                    const Entry& e = cold[cool.next[r]];
+                    if (stale_cost[r])
+                        cost[r] = premium(e) - exchange(trial, lead, stride, path, 0, 0, e.id / experts_, forecast.hit[e.id]);
+                    stale_cost[r] = 0;
+                    if (b == SIZE_MAX || cost[r] < cost[b] || (cost[r] == cost[b] && colder(e, cold[cool.next[b]]))) b = r;
+                }
+                if (a == SIZE_MAX || b == SIZE_MAX) break;
+            }
+            const Entry& in = hot[warm.next[a]];
+            const Entry& out = cold[cool.next[b]];
+            double gain = (in.probability - out.probability) * path.gain - path.fee;
+            double in_variance = from * forecast.variance[in.id], out_variance = to * forecast.variance[out.id];
+            if (layered) {
+                const size_t la = in.id / experts_, lb = out.id / experts_;
+                const double leaving = forecast.hit[out.id];
+                const double saved = exchange(trial, lead, stride, path, la, in.probability, lb, leaving);
+                gain = (saved - premium(out)) * w.useful_windows - path.fee;
+                if (gain <= 0) break;
+                const double less = std::max(0.0, in.probability - std::sqrt(in_variance));
+                const double more = leaving + std::sqrt(out_variance);
+                in_variance = (saved - exchange(trial, lead, stride, path, la, less, lb, leaving)) * w.useful_windows;
+                out_variance = (saved - exchange(trial, lead, stride, path, la, in.probability, lb, more)) * w.useful_windows;
+                in_variance *= in_variance;
+                out_variance *= out_variance;
+                exchange(trial, lead, stride, path, la, in.probability, lb, leaving, true);
+                for (size_t layer : {la, lb}) {
+                    if (warm.of_layer[layer] != SIZE_MAX) stale_value[warm.of_layer[layer]] = 1;
+                    if (cool.of_layer[layer] != SIZE_MAX) stale_cost[cool.of_layer[layer]] = 1;
+                }
+            }
+            if (gain <= 0) break;
+            const size_t admitted = take(hot, hotter, warm, a);
+            pairs.push_back({admitted, take(cold, colder, cool, b), gain, in_variance, out_variance});
+        }
+        if (pairs.empty()) continue;
+
+        // Only the paired ranks can move. The whole unselected suffix
+        // still contributes noise. Exclude residents already clearly hotter
+        // than the incoming candidate. Only bounds crossed by this prefix
+        // need sorting, and each crosses the decreasing threshold once.
+        double reach = 1;
+        rank.assign(cold.size(), SIZE_MAX);
+        for (size_t j = 0; j < pairs.size(); ++j) {
+            rank[pairs[j].out] = j;
+            reach = std::min(reach, hot[pairs[j].in].probability);
+        }
+        bounds.clear();
+        for (size_t k = 0; k < cold.size(); ++k) {
+            const double v = forecast.variance[cold[k].id];
+            const double lower = cold[k].probability - std::sqrt(v);
+            if (lower > top) continue;
+            background.update(cold[k].probability, v);
+            if (lower > reach) bounds.emplace_back(lower, k);
+        }
+        std::sort(bounds.begin(), bounds.end());
+
+        // A hinge already states its gains and margins in time.
+        const double unit = layered ? 1 : path.gain;
         double sum = 0, variance = 0, best = 0;
         size_t count = 0;
         bool pool = population.dispersed();
-        for (size_t j = 0; j < n; ++j) {
-            const double gain = profit(j);
-            if (gain <= 0) break;
-            while (!bounds.empty() && bounds.back().first > hot[j].probability) {
+        reach = top;
+        for (size_t j = 0; j < pairs.size(); ++j) {
+            const Pair& pair = pairs[j];
+            const Entry& in = hot[pair.in];
+            const Entry& out = cold[pair.out];
+            reach = std::min(reach, in.probability);
+            while (!bounds.empty() && bounds.back().first > reach) {
                 const size_t k = bounds.back().second;
-                if (k >= j) background.update(cold[k].probability, forecast.variance[cold[k].id], -1);
+                if (rank[k] >= j) background.update(cold[k].probability, forecast.variance[cold[k].id], -1);
                 bounds.pop_back();
             }
-            const double in = from * forecast.variance[hot[j].id];
-            const double out = to * forecast.variance[cold[j].id];
             pool = pool && background.dispersed();
-            if (!pool && gain <= path.gain * (std::sqrt(in) + std::sqrt(out))) break;
-            background.update(hot[j].probability, forecast.variance[hot[j].id], -1);
-            background.update(cold[j].probability, forecast.variance[cold[j].id], -1);
-            sum += gain;
-            variance += in + out;
-            const double net = sum - path.gain * std::sqrt(variance);
+            if (!pool && pair.gain <= unit * (std::sqrt(pair.in_variance) + std::sqrt(pair.out_variance))) break;
+            background.update(in.probability, forecast.variance[in.id], -1);
+            background.update(out.probability, forecast.variance[out.id], -1);
+            sum += pair.gain;
+            variance += pair.in_variance + pair.out_variance;
+            const double net = sum - unit * std::sqrt(variance);
             if (net > best) { count = j + 1; best = net; }
         }
         for (size_t j = 0; j < count; ++j) {
-            const size_t in = hot[j].id, out = cold[j].id;
-            moves.push_back({in, out, path.from, path.to, profit(j)});
-            taken[in] = taken[out] = 1;
+            const Entry& in = hot[pairs[j].in];
+            const Entry& out = cold[pairs[j].out];
+            moves.push_back({in.id, out.id, path.from, path.to, pairs[j].gain});
+            taken[in.id] = taken[out.id] = 1;
             budget.spend(path.to, bytes);
             if (path.from != host) budget.spend(path.from, bytes);
+            // The next route and the next decision see what is left.
+            if (layered)
+                exchange(settled_, lead, stride, path, in.id / experts_, in.probability, out.id / experts_,
+                         forecast.hit[out.id], true);
         }
     }
     return moves;

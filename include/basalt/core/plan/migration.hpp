@@ -62,10 +62,27 @@ struct Migration {
         // A separate peer link can refill throughout the primary's
         // eviction, refill and publication, up to the next decision.
         double cycle_ms = 0;
+        // With layers: the time one routed byte adds to this card's part
+        // of a layer, the primary's own cover or a peer's service.
+        double service_ms_per_byte = 0;
+    };
+    // One producer at one layer, averaged over recent windows. The layer
+    // ends max(0, service - cover) late. exposed_ms is the mean of what
+    // only this producer could remove, slack_ms the mean growth it could
+    // absorb, share the part of its work done in windows that waited for
+    // it, waited the part of the windows that did. Zero means unknown.
+    struct Hinge {
+        double cover_ms = 0, service_ms = 0, exposed_ms = 0, slack_ms = 0, share = 0, waited = 0;
     };
     struct Window {
         double cover_ms = 0, useful_windows = 0, host_per_hit_ms = 0;
         std::vector<Lane> lanes;
+        // Optional, layers[layer * lanes.size() + producer]. Producer 0
+        // is the host, producer i the peer of lane i. With it a hit costs
+        // its tier's service per byte and each layer pays only up to its
+        // own hinge. Without it the per-hit prices above apply everywhere.
+        std::vector<Hinge> layers;
+        double host_ms_per_byte = 0;
     };
     struct Move {
         size_t in, out;
@@ -74,6 +91,10 @@ struct Migration {
     };
 
     void reset(const std::vector<size_t>& layer_bytes, size_t experts);
+    // Each layer's share rests on far fewer routes than the model's. Keep
+    // only the part of the spread between layers that the given number of
+    // independent windows cannot explain, and pull the rest to their mean.
+    static void regularize(std::vector<Hinge>& layers, size_t producers, double windows);
     SessionDemand::Forecast forecast;
     std::vector<float> parked;
     // Convert the sum of age-weighted row profiles in parked to window risk.
@@ -83,11 +104,14 @@ struct Migration {
     uint64_t confirmed_victims() const { return confirmed_victims_; }
     std::vector<Move> select(const Window& window, const std::vector<int>& location,
                              const std::vector<int32_t>& primary_slots = {});
+    // The layer hinges that remain once the selected moves have landed.
+    const std::vector<Hinge>& settled() const { return settled_; }
 
 private:
     size_t experts_ = 0;
     std::vector<uint8_t> evicted_;
     std::vector<size_t> classes_, sizes_;
+    std::vector<Hinge> settled_;
     uint64_t confirmed_victims_ = 0;
 };
 

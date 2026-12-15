@@ -382,6 +382,24 @@ void restore() {
     read.cover_ms = 2;
     planner.price_wake(read, owners, 0, false);
     check(read.host_per_hit_ms == 0.5 / 0.75, "forecast discounted the measured tail");
+
+    // The same forecast by layer. Layer 0 misses nothing. In layer 1
+    // 1500 host bytes take 1.5 ms under a measured cover of 1 ms.
+    Migration::Window layered{0.25, 10, 0, {{0, 1000, 100}, {1, 500}}};
+    layered.layers = {{0.5, 0.2, 0, 0.3, 0}, {}, {1, 0.9, 0.1, 0, 0.4}, {0, 0.3, 0, 0.7, 0}};
+    layered.host_ms_per_byte = 0.0004;
+    planner.price_wake(layered, owners, 4000, false);
+    const auto& kept = layered.layers[0];
+    const auto& woken = layered.layers[2];
+    check(kept.exposed_ms == 0 && kept.slack_ms == 0.3 && kept.share == 0 && kept.cover_ms == 0.5,
+          "a covered layer was charged for another layer's misses");
+    check(woken.cover_ms == 1 && woken.service_ms == 1.5 && woken.exposed_ms == 0.5 && woken.slack_ms == 0 &&
+          woken.share == 1 && woken.waited == 1, "the restored layer did not expose its misses");
+    check(layered.layers[3].slack_ms == 0.7 && layered.host_ms_per_byte == 0.001 &&
+          layered.host_per_hit_ms == 0.5 / 0.75, "wrong peer hinge, link price or whole-window price");
+    layered.layers[2] = {2, 0.9, 0.1, 0, 0.4};
+    planner.price_wake(layered, owners, 4000, false);
+    check(layered.layers[2].exposed_ms == 0.1 && layered.layers[2].share == 0.4, "forecast hid a measured overhang");
     std::puts("parked normalization, recent hits and prefix prices passed");
 }
 
@@ -497,12 +515,321 @@ void budgets() {
     std::fill(f.owners.begin(), f.owners.end(), 0);
     check(count() == 0, "fully resident");
 }
+
+// One card, 1000-byte experts, a host hit of 1 ms. Tests fill each
+// layer's host hinge. The primary's own cover per hit is optional.
+struct Layered {
+    Migration planner;
+    Migration::Window window{1, 24, 0.25, {{0, 64000, 0, 0, 0.005}}};
+    std::vector<int> owners;
+    int experts;
+
+    Layered(int layers, int width) : owners((size_t) layers * width, 0), experts(width) {
+        planner.reset(std::vector<size_t>(layers, 1000), width);
+        planner.forecast.hit.assign(owners.size(), 0);
+        planner.forecast.variance.assign(owners.size(), 0);
+        window.layers.resize(layers);
+        window.host_ms_per_byte = 0.001;
+    }
+    void demand(int layer, int first, int count, float p, int owner) {
+        for (int i = layer * experts + first; i < layer * experts + first + count; ++i) {
+            planner.forecast.hit[i] = p;
+            owners[i] = owner;
+        }
+    }
+    std::vector<Migration::Move> step() {
+        auto moves = planner.select(window, owners);
+        for (auto m : moves) {
+            check(m.net_ms > 0 && owners[m.in] == m.from && owners[m.out] == m.to, "conflicting layer moves");
+            std::swap(owners[m.in], owners[m.out]);
+        }
+        return moves;
+    }
+};
+
+void attribution() {
+    // Each layer routes one expert per row. A leads in layer 0 with 150
+    // of 200 rows, B follows in layer 1 with 50. The windows waited 50 ms
+    // in total for the host, and only one of the two layers was exposed.
+    constexpr int width = 16, a = 0, b = width;
+    SessionDemand demand;
+    demand.reset(2, width, 1);
+    SessionDemand::Profile profile;
+    std::vector<uint32_t> counts(2 * width);
+    counts[a] = 150;
+    counts[a + 1] = 50;
+    counts[b] = 50;
+    counts[b + 1] = 150;
+    demand.observe(profile, counts, 200, false);
+    for (int exposed : {1, 0, -1}) {
+        Layered f(2, width);
+        demand.predict({{&profile, 1}}, f.planner.forecast);
+        const auto& q = f.planner.forecast;
+        check(q.hit[a] == 0.75f && q.hit[b] == 0.25f && q.variance[b] > 0, "wrong routing evidence");
+        f.owners[a] = f.owners[b] = Migration::host;
+        if (exposed < 0) f.window.layers.clear();
+        else {
+            // A is 0.75 ms of host work per window, B 0.25 ms. The exposed
+            // layer waits whenever its expert is routed, 0.25 ms a window
+            // on average. The other has 0.75 ms of cover left.
+            const double work[2] = {0.75, 0.25};
+            f.window.layers[exposed] = {work[exposed] - 0.25, work[exposed], 0.25, 0, 1, work[exposed]};
+            f.window.layers[1 - exposed] = {work[1 - exposed] + 0.75, work[1 - exposed], 0, 0.75, 0};
+        }
+        for (int limit : {1, 2}) {
+            f.window.lanes[0].limit = limit;
+            const auto moves = f.planner.select(f.window, f.owners);
+            if (exposed < 0) {
+                check(moves.size() == (size_t) limit && moves.front().in == (size_t) a,
+                      "one price for all layers no longer ranks by demand");
+                continue;
+            }
+            // The exposed layer waited 0.25 ms per window. No expert can
+            // save more than that, and the covered one saves nothing.
+            const size_t expected = exposed ? b : a;
+            check(moves.size() == 1 && moves.front().in == expected, "a covered expert outranked the bottleneck");
+            check(!q.hit[moves.front().out], "an active slot paid for the admission");
+            check(std::abs(moves.front().net_ms - (0.25 * 24 - 0.005)) < 1e-9, "sold more than the layer's overhang");
+            const auto& left = f.planner.settled();
+            check(left[exposed].exposed_ms < 1e-12 && left[1 - exposed].slack_ms == 0.75 &&
+                  !left[1 - exposed].exposed_ms, "the layer account was not settled");
+        }
+    }
+    std::puts("stall attribution: covered leader skipped, exposed layer chosen in both assignments");
+}
+
+void cliff() {
+    // Layer 0 is covered with 2 ms to spare. Each of its residents is
+    // routed in 90 % of the windows and would add 0.9 ms on the host.
+    // Layer 1 waits 10 ms and has ten host candidates at 50 %.
+    Layered f(2, 16);
+    f.demand(0, 0, 16, 0.9f, 0);
+    f.demand(1, 0, 6, 1, 0);
+    f.demand(1, 6, 10, 0.5f, Migration::host);
+    f.window.layers = {{3, 1, 0, 2, 0}, {0.5, 10.5, 10, 0, 1}};
+    auto moves = f.step();
+    check(moves.size() == 2, "a covered layer was not drained up to its slack");
+    for (auto m : moves) check(m.in / 16 == 1 && m.out / 16 == 0, "wrong direction");
+    auto left = f.planner.settled();
+    check(std::abs(left[0].slack_ms - 0.2) < 1e-6 && !left[0].exposed_ms && std::abs(left[1].exposed_ms - 9) < 1e-6,
+          "slack or overhang account");
+    // The next decisions see what the first one left, however often
+    // they are asked. A full price would be 0.9 ms out for 0.5 ms in.
+    f.window.layers = left;
+    for (int i = 0; i < 100; ++i) check(f.step().empty(), "a covered layer was drained past its slack");
+
+    // Unused slots leave first and take no slack with them.
+    Layered spare(2, 16);
+    spare.demand(0, 0, 13, 0.9f, 0);
+    spare.demand(1, 0, 6, 1, 0);
+    spare.demand(1, 6, 10, 0.5f, Migration::host);
+    spare.window.layers = f.window.layers = {{3, 1, 0, 2, 0}, {0.5, 10.5, 10, 0, 1}};
+    moves = spare.step();
+    check(moves.size() == 5, "cold slots and slack together");
+    for (int i = 0; i < 3; ++i) check(moves[i].out >= 13 && moves[i].out < 16, "an active slot left before a cold one");
+    check(std::abs(spare.planner.settled()[0].slack_ms - 0.2) < 1e-6, "cold slots consumed slack");
+
+    // At the edge itself nothing is left to sell on either side: no
+    // overhang to remove, and every eviction would be fully exposed.
+    // Sampled routing must not find a profitable exchange there.
+    Fixture edge(64);
+    edge.window.lanes.resize(1);
+    edge.window.host_ms_per_byte = 0.001;
+    std::fill(edge.owners.begin(), edge.owners.end(), Migration::host);
+    std::fill_n(edge.owners.begin(), 12, 0);
+    std::fill_n(edge.owners.begin() + 32, 12, 0);
+    std::minstd_rand rng(77);
+    for (int t = 0; t < 200; ++t) {
+        std::fill(edge.routes.begin(), edge.routes.end(), 0);
+        // Residents recur. Host experts of layer 0 are hotter than some
+        // residents of layer 1, and layer 1 has its own candidates.
+        for (int i = 0; i < 12; ++i) edge.routes[i] = rng() % 10 < 9;
+        for (int i = 12; i < 20; ++i) edge.routes[i] = rng() % 10 < 8;
+        for (int i = 32; i < 44; ++i) edge.routes[i] = rng() % 10 < 7;
+        for (int i = 44; i < 52; ++i) edge.routes[i] = rng() % 2;
+        // Eight host experts at 80 % are 6.4 ms of host work, all of it
+        // under the first layer's own cover and none to spare.
+        edge.window.layers = {{6.4, 6.4, 0, 0, 0}, {0.5, 4.5, 4, 0, 1}};
+        if (t < 100) { edge.sample(); continue; }
+        check(!edge.step(), "ping-pong at the cover edge");
+    }
+    // The same evidence does move once the first layer really waits.
+    edge.window.layers = {{2.4, 6.4, 4, 0, 1}, {0.5, 4.5, 4, 0, 1}};
+    check(edge.step() > 0, "an exposed layer stayed frozen");
+
+    // A hotter expert of the same layer relieves it by the difference.
+    Layered same(1, 16);
+    same.demand(0, 0, 15, 0.3f, 0);
+    same.demand(0, 15, 1, 0.8f, Migration::host);
+    same.window.layers = {{0.5, 2.5, 2, 0, 1}};
+    moves = same.step();
+    check(moves.size() == 1 && std::abs(moves.front().net_ms - (0.5 * 24 - 0.005)) < 1e-6, "exchange within a layer");
+    std::puts("cover edge: drained to the slack only, 100 further decisions and 100 sampled rounds without a move");
+}
+
+void lead() {
+    // The layer waits 0.2 ms for the host in every window, and a host
+    // hit takes 1 ms. Whichever expert leaves the host, the window ends
+    // at most 0.2 ms earlier, and only when that expert was routed.
+    Layered f(2, 16);
+    f.demand(0, 0, 1, 0.5f, Migration::host);
+    f.demand(0, 1, 1, 0.4f, Migration::host);
+    f.demand(0, 2, 1, 0.3f, Migration::host);
+    f.window.layers = {{1, 1.2, 0.2, 0, 1, 1}, {2, 0, 0, 2, 0}};
+    const auto moves = f.step();
+    check(moves.size() == 3 && moves[0].in == 0 && moves[1].in == 1 && moves[2].in == 2, "wrong order under a short lead");
+    check(std::abs(moves[0].net_ms - (0.5 * 0.2 * 24 - 0.005)) < 1e-6 && std::abs(moves[1].net_ms - (0.4 * 0.2 * 24 - 0.005)) < 1e-6,
+          "a hit was paid more than the layer's lead");
+    check(std::abs(moves[2].net_ms - (0.02 * 24 - 0.005)) < 1e-6 && f.planner.settled()[0].exposed_ms < 1e-9,
+          "the lead was sold twice");
+
+    // Layer 0 has cover to spare, but all its slots belong to a parked
+    // prefix. Their protection is owed whatever this window's slack is.
+    Layered parked(2, 16);
+    parked.demand(1, 0, 15, 1, 0);
+    parked.demand(1, 15, 1, 0.5f, Migration::host);
+    parked.window.layers = {{6, 1, 0, 5, 0}, {1, 6, 5, 0, 1}};
+    parked.planner.parked.assign(32, 0);
+    std::fill_n(parked.planner.parked.begin(), 16, 1.0f);
+    auto move = parked.planner.select(parked.window, parked.owners);
+    // Two windows at 1 ms per hit until a refill, plus the fee of the
+    // exchange that brings the expert back.
+    check(move.size() == 1 && move[0].out < 16 && std::abs(move[0].net_ms - (0.5 * 24 - 2.005 - 0.005)) < 1e-6,
+          "slack waived the protection of a parked prefix");
+    parked.planner.parked[5] = 0;
+    move = parked.planner.select(parked.window, parked.owners);
+    check(move.size() == 1 && move[0].out == 5 && std::abs(move[0].net_ms - (0.5 * 24 - 0.005)) < 1e-6,
+          "a protected slot left before an unused one");
+    std::puts("lead and protection: a hit saves at most the layer's lead, slack does not waive a parked prefix");
+}
+
+void equilibrium() {
+    // Closed loop on a fluid model. Middle layers route a few experts
+    // almost always and hide 2 ms of host work under their own cover.
+    // Edge layers spread the same routes over many experts and have no
+    // cover to spare. Hinges follow from the placement after each round.
+    constexpr int layers = 4, width = 32;
+    constexpr double base[layers] = {0.2, 2, 2, 0.2}, hit_ms = 1, own_ms = 0.05;
+    double stall[2] = {};
+    for (int hinges : {0, 1}) {
+        Layered f(layers, width);
+        std::fill(f.owners.begin(), f.owners.end(), Migration::host);
+        for (int l : {1, 2}) {
+            f.demand(l, 0, 4, 0.9f, 0);
+            f.demand(l, 4, 28, 0.0125f, Migration::host);
+        }
+        for (int l : {0, 3}) {
+            f.demand(l, 0, 8, 0.25f, 0);
+            f.demand(l, 8, 8, 0.25f, Migration::host);
+        }
+        f.window.lanes[0].service_ms_per_byte = own_ms / 1000;
+        std::vector<int> moved(f.owners.size());
+        const auto& q = f.planner.forecast.hit;
+        int total = 0, last = 0;
+        for (int round = 0; round < 120; ++round) {
+            double waited = 0, misses = 0;
+            f.window.layers.assign(layers, {});
+            for (int l = 0; l < layers; ++l) {
+                double cover = base[l], service = 0;
+                for (int i = l * width; i < (l + 1) * width; ++i)
+                    (f.owners[i] ? service : cover) += q[i] * (f.owners[i] ? hit_ms : own_ms);
+                f.window.layers[l] = {cover, service, std::max(0.0, service - cover), std::max(0.0, cover - service),
+                                      service > cover ? 1.0 : 0.0};
+                waited += std::max(0.0, service - cover);
+                misses += service / hit_ms;
+            }
+            if (round) check(waited <= stall[hinges] + 1e-12, "an exchange lengthened the windows");
+            stall[hinges] = waited;
+            f.window.host_per_hit_ms = waited / misses;
+            if (!hinges) f.window.layers.clear();
+            const auto moves = f.step();
+            for (auto m : moves) check(!moved[m.in]++ && !moved[m.out]++, "an expert moved twice");
+            total += (int) moves.size();
+            if (!moves.empty()) last = round + 1;
+        }
+        std::printf("fluid layers %s: %d moves, last in round %d, waiting %.4f ms per window\n",
+                    hinges ? "by hinge" : "at one price", total, last, stall[hinges]);
+        check(last <= 40, "no equilibrium within 80 rounds of the end");
+        // Each middle layer gives up two of its four leaders: the first
+        // fits under the cover, the second costs 0.06 ms and saves 0.2625.
+        if (hinges) check(total == 4 && std::abs(stall[1] - (3.4 - 4 * 0.2625 + 2 * 0.06)) < 1e-6, "wrong fluid optimum");
+    }
+    check(stall[1] < stall[0], "hinges did not shorten the windows");
+}
+
+void shrinkage() {
+    // 48 layers of one host and one peer, each share measured over 32
+    // windows. The host is exposed in 90 % of them in every layer. The
+    // peer is covered in the first half of the layers and exposed in the
+    // rest. Only the peer's difference is more than sampling can explain.
+    constexpr int layers = 48, windows = 32;
+    std::minstd_rand rng(77);
+    std::vector<Migration::Hinge> hinges(2 * layers);
+    double before = 0, after = 0;
+    for (int l = 0; l < layers; ++l) {
+        int host = 0, peer = 0;
+        for (int t = 0; t < windows; ++t) {
+            host += rng() % 10 < 9;
+            peer += (int) (rng() % 20) < (l < layers / 2 ? 2 : 19);
+        }
+        hinges[2 * l] = {1, 1, 1, 0, (double) host / windows};
+        hinges[2 * l + 1] = {1, 1, 1, 0, (double) peer / windows};
+        before = std::max(before, std::abs(hinges[2 * l].share - 0.9));
+    }
+    hinges[2 * 7].service_ms = 0;   // the host served nothing in this layer
+    hinges[2 * 7].share = 0;
+    auto shrunk = hinges;
+    Migration::regularize(shrunk, 2, windows);
+    double mean = 0;
+    for (int l = 0; l < layers; ++l) if (l != 7) mean += hinges[2 * l].share / (layers - 1);
+    for (int l = 0; l < layers; ++l) {
+        if (l != 7) after = std::max(after, std::abs(shrunk[2 * l].share - mean));
+        const double peer = shrunk[2 * l + 1].share;
+        check(l < layers / 2 ? peer < 0.3 : peer > 0.8, "a real difference between layers was averaged away");
+        check(std::abs(peer - hinges[2 * l + 1].share) < 0.05, "a real difference between layers was shrunk");
+    }
+    check(!shrunk[2 * 7].share && std::abs(mean - 0.9) < 0.02, "an idle layer joined the mean");
+    std::printf("layer shares over %d windows: host spread %.3f -> %.3f around %.3f, peer contrast kept\n",
+                windows, before, after, mean);
+    check(after < before / 3, "sampling noise survived as a price difference between layers");
+    auto same = hinges;
+    Migration::regularize(same, 2, 0);
+    for (size_t i = 0; i < same.size(); ++i) check(same[i].share == hinges[i].share, "shrunk without evidence");
+}
+
+void uniform_hinges() {
+    // Every layer waits for every producer all the time. The hinges then
+    // state one price for all hits. They must reject the same noise and
+    // follow the same shift as the per-hit prices, on both cards.
+    Fixture f(4096), flat(4096);
+    for (auto* x : {&f, &flat}) x->window.lanes[0].bytes_ms = 50000;
+    f.window.host_ms_per_byte = 0.06 / 1000;
+    f.window.lanes[1].service_ms_per_byte = 0.01 / 1000;
+    const Migration::Hinge waiting{0, 1e6, 1e6, 0, 1};
+    std::minstd_rand rng(77);
+    for (int i = 0; i < 410; ++i) {
+        if (i < 400) for (auto& v : f.routes) v = rng() % 16 == 0;
+        else {
+            std::fill(f.routes.begin(), f.routes.end(), 0);
+            std::fill_n(f.routes.begin() + 2500, 256, 1);
+        }
+        flat.routes = f.routes;
+        f.window.layers.assign(4, waiting);
+        const int moves = f.step();
+        check(moves == flat.step() && f.owners == flat.owners, "equally exposed layers left the common price");
+        check(i >= 400 || !moves, "stationary noise moved experts between equally exposed layers");
+    }
+    check(f.primary > 0 && f.peer > 0, "exposed layers ignored a real shift");
+    std::printf("equally exposed layers 4096 x 400: 0 moves, then %d primary and %d peer admissions as at one price\n",
+                f.primary, f.peer);
+}
 }  // namespace
 
 int main() {
     try {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets();
+        attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
     }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;

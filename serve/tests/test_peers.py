@@ -77,6 +77,7 @@ class PeerRoute(unittest.TestCase):
         self.service.swap_out()
         self.assertEqual(self.call()["peers"], [])
         self.service.load()
+        self.assertTrue(self.engine.peer_start_drained)
         self.assertEqual(self.last, ("drain", UUID, None))
         self.engine.asleep = True
         self.engine.restore_s = 0
@@ -93,6 +94,20 @@ class PeerRoute(unittest.TestCase):
         self.service.swap_out()
         self.service.load()
         self.assertEqual(self.state, "active")
+
+    def test_owner_releases_while_the_process_starts(self):
+        self.service.swap_out()
+        self.call({"action": "drain", "uuid": UUID})
+
+        def start(**kw):
+            self.assertTrue(self.engine.peer_start_drained)
+            self.call({"action": "attach", "uuid": UUID})
+            self.restart()
+            self.state = "drained"
+
+        self.engine.restart = start
+        self.service.load()
+        self.assertEqual(self.state, "filling")
 
     def test_validation_never_widens_to_all(self):
         for bad in ({"device": False}, {"device": -1}, {"device": 1, "uuid": UUID}, {"uuid": UUID + "\nSTOP"},

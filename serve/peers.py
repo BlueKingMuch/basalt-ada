@@ -76,9 +76,16 @@ class PeerPolicy:
                     answer["changed"] = changed
             return {"model": service.model if service else None, "loaded": bool(loaded), **answer}
 
-    def restore(self, engine, *, wake=False):
+    def before_start(self, engine):
         with self.lock:
-            if not hasattr(engine, "peers") or not (wake or self.drained or self.exceptions):
+            if hasattr(engine, "peers"):
+                engine.peer_start_drained = self.drained or bool(self.exceptions)
+                return engine.peer_start_drained
+            return False
+
+    def restore(self, engine, *, reconcile=False):
+        with self.lock:
+            if not hasattr(engine, "peers") or not (reconcile or self.drained or self.exceptions):
                 return
             try:
                 peers = engine.peers()["peers"]

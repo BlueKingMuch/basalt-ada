@@ -363,7 +363,9 @@ class ProcessEngine:
         stamped = log and self.log
         self.max_context = 0                            # before the new process is visible: never its predecessor's
         try:
-            proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+            # A lease belongs to this launch only. Keep the saved restart arguments unmodified.
+            start = ["--peer-drained"] if getattr(self, "peer_start_drained", False) else []
+            proc = lifeline.popen([engine_bin, "--serve", *start, *args], cwd=cwd, stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink or stamped else self.log,
                                   text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
             with self.slot_cv:

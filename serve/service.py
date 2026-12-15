@@ -619,8 +619,9 @@ class Service:
             print(f"[server] warning: {note}, restarting it{', log ' + log if log else ''}", flush=True)
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
+            withheld = self.peer_policy.before_start(self.engine)
             self.engine.restart(tries=tries) if tries else self.engine.restart()
-            self.peer_policy.restore(self.engine)
+            self.peer_policy.restore(self.engine, reconcile=withheld)
         except EngineStartError as e:                   # a line, not a traceback
             print(f"[server] error: {e}", flush=True)
             if e.log:
@@ -873,7 +874,7 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
             return
-        self.peer_policy.restore(self.engine, wake=True)
+        self.peer_policy.restore(self.engine, reconcile=True)
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept

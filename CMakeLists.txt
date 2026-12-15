@@ -1450,6 +1450,14 @@ if(BASALT_CONVERSATION_GROWTH_MODEL AND Python3_Interpreter_FOUND)
   endforeach()
 endif()
 
+# A real peer model, its server arguments and optional GPU identity and memory checks.
+if(BASALT_PEER_LIVE_MODEL AND Python3_Interpreter_FOUND)
+  basalt_gpu_test(NAME peer_live_drain_reattach_test
+                  COMMAND ${Python3_EXECUTABLE} -B -u ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/peer_live_drain_reattach_test.py
+                          $<TARGET_FILE:basalt> ${BASALT_PEER_LIVE_MODEL} ${BASALT_PEER_LIVE_ARGS})
+  set_tests_properties(peer_live_drain_reattach_test PROPERTIES TIMEOUT 1800)
+endif()
+
 # a prompt's pictures read inside its text parts against each read as a part of its own, and a conversation of more
 # pictures than a running state names one by one (runs the real engine on a pack with a vision encoder:
 # -DBASALT_IMAGE_FUSION_MODEL=<pack> and optional -DBASALT_IMAGE_FUSION_ARGS=..., with python3)

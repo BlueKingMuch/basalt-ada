@@ -158,10 +158,11 @@ void free_lane(Lane& lane, int dev) {
     release(lane.parr);
     release(lane.rq);
     release(lane.rs);
+    lane.warm_left = 0;
 }
 
 template<class Lane>
-bool open_lane(Lane& lane, DecMoe& d, const ModelGeometry& g, int dev, std::string& err) {
+bool open_lane(Lane& lane, DecMoe& d, const ModelGeometry& g, int dev, std::string& err, bool defer = false) {
     using namespace basalt::kernels;
     const OnDevice on(dev);
     const auto& lay = cpu::expert_layout();
@@ -187,11 +188,44 @@ bool open_lane(Lane& lane, DecMoe& d, const ModelGeometry& g, int dev, std::stri
         free_lane(lane, dev);
         return false;
     }
-    if (d.router.empty() || !warm_router(d.router, d.scales, &lane.rq, &lane.rs))
+    if (d.router.empty() || !warm_router(d.router, d.scales, &lane.rq, &lane.rs, defer))
         basalt::log::warn("basalt verify", "the peer's L2 warm-up is off");
+    else if (defer) lane.warm_left = d.router.size() + d.scales.size() * sizeof(float);
     return true;
 }
 }  // namespace
+
+// Upload the immutable predictor after acknowledging attach. Launches on
+// this same stream can use the predictor as soon as the last copy is queued.
+bool Verifier::refill_router(PeerExperts& peer, uint64_t bytes, bool wait, bool& busy, std::string& err) {
+    busy = false;
+    if (!dm_) return true;
+    const auto upload = [&](auto& lane) {
+        if (!lane.warm_left) return true;
+        const OnDevice on(peer.device());
+        busy = true;
+        auto status = wait ? cudaStreamSynchronize(lane.ps) : cudaStreamQuery(lane.ps);
+        if (!wait && status == cudaErrorNotReady) return true;
+        const auto scales = dm_->scales.size() * sizeof(float);
+        const bool q = lane.warm_left > scales;
+        const size_t left = q ? lane.warm_left - scales : lane.warm_left;
+        const size_t offset = (q ? dm_->router.size() : scales) - left;
+        const size_t n = std::min<size_t>(left, bytes);
+        auto* dst = q ? lane.rq : reinterpret_cast<int8_t*>(lane.rs);
+        auto* src = q ? dm_->router.data() : reinterpret_cast<int8_t*>(dm_->scales.data());
+        if (status == cudaSuccess)
+            status = cudaMemcpyAsync(dst + offset, src + offset, n, cudaMemcpyHostToDevice, lane.ps);
+        if (status != cudaSuccess) {
+            err = std::string("verify: uploading peer router: ") + cudaGetErrorString(status);
+            return false;
+        }
+        lane.warm_left -= n;
+        return true;
+    };
+    if (&peer == dm_->first) return upload(*dm_);
+    for (auto& x : dm_->xp) if (&peer == x.peer) return upload(x);
+    return true;
+}
 
 void Verifier::drop_split_graphs(bool batch) {
     const auto discard = [](auto& e) {
@@ -254,7 +288,7 @@ bool Verifier::attach_peer(PeerExperts* peer, std::string& err) {
         return true;
     }
     if (peer == d->first && d->pdev < 0) {
-        if (!wait_commit(err) || !open_lane(*d, *d, *g_, peer->device(), err)) return false;
+        if (!wait_commit(err) || !open_lane(*d, *d, *g_, peer->device(), err, true)) return false;
         peer_ = peer;
         d->pdev = peer->device();
         hs_init(true);
@@ -264,7 +298,7 @@ bool Verifier::attach_peer(PeerExperts* peer, std::string& err) {
     for (auto& x : d->xp) {
         if (x.peer != peer || x.ps) continue;
         x.dev = peer->device();
-        if (!open_lane(x, *d, *g_, x.dev, err)) return false;
+        if (!open_lane(x, *d, *g_, x.dev, err, true)) return false;
     }
     return true;
 }

@@ -63,6 +63,9 @@ bool QfnEngine::refill_peer(size_t index, bool wait, std::string& e) {
     const double ms = window_.wall_ms > 0 ? std::min(40.0, window_.wall_ms) : 40.0;
     const uint64_t bytes = std::max<uint64_t>(1, (uint64_t) (rate * ms));
     do {
+        bool uploading;
+        if (!ver.refill_router(p, bytes, wait, uploading, e)) return false;
+        if (uploading) continue;
         if (!index && ver.head_pending()) {
             if (!ver.refill_head(bytes, wait, e)) return false;
         } else if (p.seeding()) {
@@ -143,7 +146,7 @@ bool QfnSession::refill_peers() {
     bool more = false;
     for (size_t i = 0; i < e_.o.peer_devices.size(); ++i) {
         auto& p = e_.tier(i);
-        if (!p.valid() || (!p.seeding() && (i || !e_.ver.head_pending()))) continue;
+        if (!p.valid() || p.asleep() || (!p.seeding() && (i || !e_.ver.head_pending()))) continue;
         std::string error;
         if (!e_.refill_peer(i, false, error)) {
             basalt::log::warn("basalt peer", "CUDA%d refill failed: %s", p.device(), error.c_str());
@@ -220,6 +223,12 @@ bool QfnEngine::sleep_cache(bool down, int64_t& slots_now, std::string& verr) {
     // checkpoint would map the copy into every context again on restore); WAKE registers it again while
     // all caches refill from the ranges already back.  A tier or a registration that cannot come back
     // fails WAKE: the server then starts the engine again.
+    // A tier with no published slot cannot be represented by sleep's
+    // saved residency. Settle this idle ownership transfer before unpinning.
+    if (down) {
+        for (size_t i = 0; i < o.peer_devices.size(); ++i)
+            if (tier(i).seeding() && !refill_peer(i, true, verr)) return false;
+    }
     std::string reply, uerr;
     const auto tp = Clock::now();
     const bool repin = !down && src.complement_unpinned();

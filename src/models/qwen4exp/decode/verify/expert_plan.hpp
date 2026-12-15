@@ -62,6 +62,7 @@ struct DecMoe {
     int pblocks = 0;
     int8_t* rq = nullptr;   ///< the warm-up's predictor: every layer's router in int8, one scale per 32 values (rs)
     float* rs = nullptr;
+    size_t warm_left = 0;
     bool pq2 = false;   // a layer's gate/up is Q2_0: the peer kernel's Q2_0 build
     bool peer_live = false;                  ///< a peer window was launched and not yet waited for
     /// a further peer card: its own residency, ring, doorbell and done word ([0], [16], [32] of h_w as the first's)
@@ -80,6 +81,7 @@ struct DecMoe {
         int pblocks = 0;
         int8_t* rq = nullptr;
         float* rs = nullptr;
+        size_t warm_left = 0;
         basalt::kernels::DmRing* h_ring = nullptr; basalt::kernels::DmRing* m_ring = nullptr;
         uint32_t* h_w = nullptr; uint32_t* m_w = nullptr;
         bool live = false;

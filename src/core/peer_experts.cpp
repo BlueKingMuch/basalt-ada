@@ -369,7 +369,11 @@ bool PeerExperts::seed(const std::vector<int32_t>& order, uint64_t reserve, std:
     if (sizes.empty()) { err = "peer experts: no free slot above reserve or no eligible host expert"; return false; }
     std::reverse(seed_.begin(), seed_.end());
     cache_.set_segment_bytes(512ll << 20);
-    return open_slots(sizes, err);
+    // Only the refill stream can touch an unpublished slot. Order it
+    // behind the legacy stream's zeroing without blocking the host.
+    return cache_.open_sized(sizes, n_layers_, n_expert_, err) &&
+           ck(cudaEventRecord(refill_ev_), "clear slots", err) &&
+           ck(cudaStreamWaitEvent(refill_, refill_ev_), "order first fill", err);
 }
 
 bool PeerExperts::seed_step(uint64_t bytes, std::string& err) {

@@ -133,6 +133,7 @@ public:
     bool attach_peer(PeerExperts* peer, std::string& err);
     bool head_pending() const { return hs_pending_ > 0; }
     bool refill_head(uint64_t bytes, bool wait, std::string& err);
+    bool refill_router(PeerExperts& peer, uint64_t bytes, bool wait, bool& busy, std::string& err);
     /// A further peer card's expert tier, served like the first by a persistent kernel of its own (its own ring,
     /// doorbell and done word); only with the device-planned MoE tail.  Before init, after set_peer.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }

@@ -49,7 +49,10 @@ struct DecMoe {
     size_t rows_words = 0;
     bool tag_dirty = false; ///< a released window may have left written rows behind
     size_t x_stride = 0, xq_stride = 0;      ///< per ring, floats / bytes
-    // the peer card
+    // Retain the immutable host predictor and the graph's lane identity across a detach.
+    PeerExperts* first = nullptr;
+    std::vector<int8_t> router;
+    std::vector<float> scales;
     int pdev = -1;
     cudaStream_t ps = nullptr;
     unsigned long long* ptab = nullptr;      ///< [n_layers * n_expert] blob address or 0

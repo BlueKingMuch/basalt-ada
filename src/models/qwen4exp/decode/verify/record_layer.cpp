@@ -424,7 +424,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     if (dm && (v_.route_prior_ > 0.0f || v_.route_tail_skip_ > 0) && n * (int) K <= kDmCap) {   // opt-in routing changes
         ResidentTabs held;
         held.add(v_.dm_->res0 + l * g.n_expert);
-        if (v_.dm_->pdev >= 0) held.add(v_.dm_->res1 + l * g.n_expert);
+        if (v_.dm_->first) held.add(v_.dm_->res1 + l * g.n_expert);
         for (const DecMoe::XPeer& x : v_.dm_->xp) held.add(x.res + l * g.n_expert);
         PdlScope pt(false);
         try {
@@ -442,7 +442,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.ids = v_.ids_; ra.x = xm; ra.n_tok = n; ra.k = (int) K; ra.n_embd = (int) N;
         ra.n_expert = (int) g.n_expert; ra.layer = (int) l;
         ra.res0 = v_.dm_->res0 + l * g.n_expert;
-        ra.res1 = v_.dm_->pdev >= 0 ? v_.dm_->res1 + l * g.n_expert : nullptr;
+        ra.res1 = v_.dm_->first ? v_.dm_->res1 + l * g.n_expert : nullptr;
         ra.cache_base = v_.hits_.cache_base; ra.slot_off = v_.dm_->slot_off; ra.blob = (long long) v_.hits_.blob;
         ra.plan = v_.dm_->plan; ra.xq = v_.nat_xq_;
         const int64_t r = l - v_.lb_;
@@ -460,7 +460,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         ra.stats = v_.dm_->wstat;
         if (times && !ra.stats) ra.stats = &times->published;
         ra.peer_cap = 0;
-        ra.rows = v_.dm_->rq != nullptr || v_.dm_->warm != nullptr;
+        ra.rows = !v_.dm_->router.empty() || v_.dm_->warm != nullptr;
         if (v_.dm_->stage_src != nullptr && (v_.batch_rec_ || n >= 2)) {   // speculative solo & batch windows with enough misses
             ra.stage_src = v_.dm_->stage_src + l * g.n_expert;
             ra.stage_k = v_.dm_->stage_k + l * (kDmCap + 1);

@@ -72,7 +72,7 @@ int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int
            (int64_t) max_t * r1 * 4;
 }
 
-void Verifier::hs_init() {
+void Verifier::hs_init(bool defer) {
     // (an int8 head stays whole: its rows are read on CUDA0 only)
     if (head_ == nullptr || head_->weights() == nullptr || head_->vproxy() != nullptr || dm_ == nullptr || dm_->pdev < 0)
         return;
@@ -89,7 +89,8 @@ void Verifier::hs_init() {
                  cudaMalloc((void**) &hs_y_, (size_t) T2 * r1 * 4) == cudaSuccess &&
                  cudaMalloc(&hs_scr_, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess &&
                  cudaMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
-            ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
+            if (defer) ok = ok && cudaStreamCreateWithFlags(&hs_s_, cudaStreamNonBlocking) == cudaSuccess;
+            else ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
                                       (size_t) r1 * rb) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
             if (ok) basalt::kernels::q80p_vhead_prepare();   // launched behind the peer's persistent window later
         }
@@ -108,11 +109,16 @@ void Verifier::hs_init() {
             basalt::log::warn("basalt verify", "the head stays whole on CUDA0: no room for the peer's share");
             return;
         }
-        hs_rows_ = rows;
         hs_dev_ = dm_->pdev;
-        hs_two_ = true;
         hs_seq_ = 0;
         hs_k_ = (int*) ((uint8_t*) hs_xq_ + (xk - 16));
+        if (defer) {
+            hs_pending_ = rows;
+            hs_pending_two_ = true;
+            return;
+        }
+        hs_rows_ = rows;
+        hs_two_ = true;
         {   // one pass of the peer's part at load (window 0, list length 0, met at once by the zeroed link): its first
             // launches on the persistent window's stream are not paid by a request
             const OnDevice on(dm_->pdev);
@@ -142,8 +148,9 @@ void Verifier::hs_init() {
              cudaMalloc((void**) &hs_y_, (size_t) max_t_ * r1 * 4) == cudaSuccess &&
              cudaStreamCreateWithFlags(&hs_s_, cudaStreamNonBlocking) == cudaSuccess &&
              cudaEventCreateWithFlags(&hs_out_, cudaEventDisableTiming) == cudaSuccess;
-        ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
-                                  (size_t) r1 * rb) == cudaSuccess;
+        if (!defer)
+            ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
+                                      (size_t) r1 * rb) == cudaSuccess;
     }
     {
         const OnDevice on(device_);
@@ -158,12 +165,44 @@ void Verifier::hs_init() {
         basalt::log::warn("basalt verify", "the head stays whole on CUDA0: no room for the peer's share");
         return;
     }
-    hs_rows_ = rows;
     hs_dev_ = dm_->pdev;
+    if (defer) { hs_pending_ = rows; return; }
+    hs_rows_ = rows;
     basalt::log::info("basalt verify", "the head is split by vocabulary: CUDA0 %d rows, the peer %d rows", rows, r1);
 }
 
+// Upload a split in the same transfer budget as the experts. Until the last
+// copy lands, new windows use the complete head on the main device.
+bool Verifier::refill_head(uint64_t bytes, bool wait, std::string& err) {
+    if (!hs_pending_) return true;
+    const auto rb = head_->row_bytes();
+    const auto size = (size_t) (n_vocab_ - hs_pending_) * rb;
+    {
+        const OnDevice on(hs_dev_);
+        auto status = wait ? cudaStreamSynchronize(hs_s_) : cudaStreamQuery(hs_s_);
+        if (!wait && status == cudaErrorNotReady) return true;
+        if (status == cudaSuccess && hs_sent_ < size) {
+            const size_t n = std::min<size_t>(bytes, size - hs_sent_);
+            const auto* src = (const uint8_t*) head_->weights() + hs_pending_ * rb + hs_sent_;
+            status = cudaMemcpyPeerAsync((uint8_t*) hs_w_ + hs_sent_, hs_dev_, src, device_, n, hs_s_);
+            if (status == cudaSuccess) { hs_sent_ += n; return true; }
+        }
+        if (status != cudaSuccess) {
+            err = std::string("verify: uploading peer head: ") + cudaGetErrorString(status);
+            return false;
+        }
+    }
+    const OnDevice on(device_);
+    drop_split_graphs(!hs_pending_two_);
+    hs_rows_ = hs_pending_;
+    hs_two_ = hs_pending_two_;
+    hs_pending_ = 0;
+    return true;
+}
+
 void Verifier::hs_free() {
+    hs_sent_ = hs_pending_ = 0;
+    hs_pending_two_ = false;
     if (hs_dev_ >= 0 || hs_w_ != nullptr || hs_s_ != nullptr) {
         const OnDevice on(dm_ != nullptr && dm_->pdev >= 0 ? dm_->pdev : hs_dev_);
         if (hs_s_) { cudaStreamSynchronize(hs_s_); cudaStreamDestroy(hs_s_); }

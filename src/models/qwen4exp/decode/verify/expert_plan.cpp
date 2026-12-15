@@ -135,6 +135,7 @@ bool Verifier::dm_sync(std::string& err) {
     }
     // further peers: pageable sources, so each copy has taken its bytes when the call returns
     for (DecMoe::XPeer& x : d->xp) {
+        if (!x.ps) continue;
         ch.clear();
         const int32_t* now = x.peer->residency().data();
         if (std::memcmp(now, x.shadow.data(), LE * 4) != 0)

@@ -56,6 +56,7 @@ bool Verifier::dm_begin(std::string& err, DecodeGaps* gm) {
         dm_->peer_live = true;
     }
     for (DecMoe::XPeer& x : dm_->xp) {   // further peers: the same window on their own ring
+        if (!x.ps) continue;
         for (int w : {0, 16, 32}) *(volatile uint32_t*) (x.h_w + w) = 0;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const OnDevice on(x.dev);

@@ -86,7 +86,7 @@ void Verifier::batch_work(plan::Observation& out) const {
                 blocked = std::max(blocked, tail(service));
             };
             if (dm_->pdev >= 0) account(dm_->pdev, ring);
-            for (const auto& peer : dm_->xp) account(peer.dev, peer.h_ring[i]);
+            for (const auto& peer : dm_->xp) if (peer.ps) account(peer.dev, peer.h_ring[i]);
             const auto header = (5 + 2 * last_t_ * ss_->k) * sizeof(int32_t);
             input = header * (1 + dm_->xp.size()) + (ring.n_cpu ? x : 0) + (peers || warm ? xq : 0);
             output = (ring.n_cpu + peers) * row;

@@ -129,6 +129,10 @@ public:
     /// The peer expert tier the window drives itself (persistent kernel, mapped rings) instead of the pool launching it
     /// per layer.  Before init.
     void set_peer(PeerExperts* peer) { peer_ = peer; }
+    bool detach_peer(int dev, std::string& err);
+    bool attach_peer(PeerExperts* peer, std::string& err);
+    bool head_pending() const { return hs_pending_ > 0; }
+    bool refill_head(uint64_t bytes, bool wait, std::string& err);
     /// A further peer card's expert tier, served like the first by a persistent kernel of its own (its own ring,
     /// doorbell and done word); only with the device-planned MoE tail.  Before init, after set_peer.
     void add_peer(PeerExperts* peer) { xpeers_.push_back(peer); }
@@ -533,7 +537,11 @@ private:
     bool elastic_experts_ = false;
     bool dm_init(std::string& err);
     // the head split by vocabulary with the peer card, when the peer streams its rows faster than CUDA0 does
-    void hs_init();
+    void hs_init(bool defer = false);
+    void drop_split_graphs(bool batch);
+    int hs_pending_ = 0;
+    size_t hs_sent_ = 0;
+    bool hs_pending_two_ = false;
     void hs_free();
     /// The peer's share of this window's head (T columns), queued behind its persistent window: a no-op without the
     /// two-stage split or for an exact head.

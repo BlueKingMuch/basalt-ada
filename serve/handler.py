@@ -35,6 +35,7 @@ from serve.prompt import CTX_SLACK, PromptText, primed
 from serve.security import host_allowed, host_names_for, key_matches, origin_allowed, peer_of, remote_reason
 from serve.live import AnswerNowRefused
 from serve.monitor import clear as clear_monitor, gather
+from serve.peers import peer_request
 from serve.router import POOL_PREFIX_CHARS, Router
 from serve.startup import RETRY_AFTER_S
 from serve.service import LOG_FIRST_LINES, LOG_MAX_LINES, QUEUE_BEAT_S, Service, _debug_req
@@ -81,6 +82,7 @@ OWN_PAGE_ROUTES = {
     "/api/pricing": "pricing can be changed",
     "/api/totals-reset": "totals can be reset",
     "/v1/vram": "the VRAM reserve can be changed",
+    "/v1/peers": "peer GPUs can be released or attached",
     "/v1/trace": "a trace dump can be written",
 }
 _CORS_HEADER_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z, ]+")
@@ -598,6 +600,9 @@ def make_handler(target: Service | Router):
                     shown = router.shown()
                     loaded = not hasattr(shown.engine, "alive") or shown.engine.alive()
                     self._json(200, shown.slot_table()[0] if loaded else [])
+            elif path == "/v1/peers":
+                if self._authorized():
+                    self._peers()
             elif path == "/v1/status":
                 if self._authorized():
                     status = router.shown().v1_status() if router.services else {"service": "basalt"}
@@ -612,6 +617,13 @@ def make_handler(target: Service | Router):
                     self._json(404, {"error": {"message": "not found"}})
                 elif self._authorized():
                     self._unsupported(family)
+
+        def _peers(self, *args):
+            try:
+                self._json(200, router.peers(*args))
+            except (TimeoutError, EngineDied, ValueError) as e:
+                code = 504 if isinstance(e, TimeoutError) else 503 if isinstance(e, EngineDied) else 409
+                self._json(code, {"error": {"type": "server_error", "message": str(e)}})
 
         @starting_guard
         def do_POST(self):
@@ -746,6 +758,8 @@ def make_handler(target: Service | Router):
                     except AnswerNowRefused as e:
                         self._json(e.status, e.body())
                     return
+                if path == "/v1/peers":
+                    return self._peers(*peer_request(req))
                 if path == "/v1/vram":                       # resize the VRAM reserve
                     r = req.get("reserve_mib")
                     if r is not None and (isinstance(r, bool) or not isinstance(r, int) or r < 0):

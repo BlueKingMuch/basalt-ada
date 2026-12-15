@@ -22,6 +22,7 @@ import time
 from serve.engine.errors import EngineDied, EngineStartError, EngineStuck, GpuBusy, ModelUnavailable, ServerStarting
 from serve.live import LiveRequests
 from serve.parking import ModelCache
+from serve.peers import PeerPolicy
 from serve.service import available_ram_mib
 from serve.startup import FAILED, READY, REGISTER_WAIT_S, STARTING
 
@@ -81,6 +82,9 @@ class Router:
         self.services = list(services)
         self.pools = pools or {}
         self.engines = [r for s in self.services for r in self.replicas_for(s)]
+        self.peer_policy = PeerPolicy()
+        for engine in self.engines:
+            engine.peer_policy = self.peer_policy
         self.primary = {r: s for s, replicas in self.pools.items() for r in replicas}
         self.in_flight = collections.Counter()
         self.pool_sessions = collections.defaultdict(collections.OrderedDict)
@@ -138,6 +142,8 @@ class Router:
             if replicas:
                 self.pools[svc] = replicas
                 self.primary.update((r, svc) for r in replicas)
+            for replica in self.replicas_for(svc):
+                replica.peer_policy = self.peer_policy
             self.engines.extend(self.replicas_for(svc))
             self.services.append(svc)
             if self._front is None:
@@ -475,6 +481,9 @@ class Router:
             return {**result, "replicas": [{"gpu": r.gpu_index, **(result if r is active else r.vram(reserve_mib))}
                                           for r in replicas]}
         return result
+
+    def peers(self, action="status", target="*", reserve=None):
+        return self.peer_policy.request(self.shown() if self.services else None, action, target, reserve)
 
     def trace(self):
         """POST /v1/trace: the shown model's flight recorder dump."""

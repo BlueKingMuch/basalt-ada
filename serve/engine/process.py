@@ -1,6 +1,7 @@
 """ProcessEngine: one resident `basalt --serve` child process, driven over stdin and stdout.
 
 Protocol (one line each):
+  * PEER <ticket> <action> <target> <reserve_mib> -> PEER <ticket> <json> or PEER <ticket> ERR <why>.
   * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
     `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
@@ -135,7 +136,7 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BWAIT ", "BT ", "BP ", "BDONE ", "YIELDED ", "VRAM ", "TRACE ", "PEER ", "ENC ", "VIDEO ") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -310,6 +311,10 @@ class ProcessEngine:
         self.pump, self.err_pump, self.log = None, None, None
         if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
+        self.peer_q: queue.Queue = queue.Queue()
+        if "peer_lock" not in self.__dict__:
+            self.peer_lock = threading.Lock()
+            self.peer_ticket = 0
         self.ended, self.unloaded = True, True
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
             self.loading, self.load_status = False, {}
@@ -523,6 +528,7 @@ class ProcessEngine:
     def _pump(self):
         proc, lines, log = self.proc, self.lines, self.log   # a restart replaces all three
         slot_q, prompt_q, trace_q = self.slot_q, self.prompt_q, self.trace_q
+        peer_q = self.peer_q
         line = None
         try:
             for line in proc.stdout:
@@ -548,6 +554,9 @@ class ProcessEngine:
                             ct["restored_tokens"] += int(facts["restored"])
                             ct["restored_ms"] += float(facts.get("restored_ms") or 0.0)
                             self.conversation_totals = ct
+                    continue
+                if line.startswith("PEER "):
+                    peer_q.put(line)
                     continue
                 if line.startswith("TRACE "):               # the flight recorder's answer; never a reply line
                     if self.proc is proc:
@@ -589,6 +598,7 @@ class ProcessEngine:
             lines.put(None)
             prompt_q.put(None)
             trace_q.put(None)
+            peer_q.put(None)
             for q in slot_q:
                 q.put(None)
 
@@ -882,6 +892,30 @@ class ProcessEngine:
             if time.monotonic() > deadline:
                 self._retire(f"the {what} command timed out")
                 raise EngineDied(f"the engine did not answer the {what} command")
+
+    def peers(self, action="status", target="*", reserve_mib=None, timeout=None) -> dict:
+        """A PEER command runs at the next window boundary. Late answers belong to their ticket."""
+        with self.peer_lock, self.sleep_lock:
+            if not self.alive() or self.asleep:
+                raise EngineDied("the engine is not running")
+            self.peer_ticket += 1
+            q, ticket = self.peer_q, self.peer_ticket
+            self._send(f"PEER {ticket} {action} {target} {reserve_mib if reserve_mib is not None else -1}")
+            limit = self.silence_s if timeout is None else timeout
+            deadline = time.monotonic() + limit if limit else None
+            while True:
+                try:
+                    line = q.get(timeout=max(0, deadline - time.monotonic()) if deadline else None)
+                except queue.Empty:
+                    raise TimeoutError("the engine did not answer the PEER command") from None
+                if line is None:
+                    raise EngineDied("the engine ended")
+                prefix = f"PEER {ticket} "
+                if line.startswith(prefix):
+                    answer = line[len(prefix):].strip()
+                    if answer.startswith("ERR "):
+                        raise ValueError(answer[4:])
+                    return json.loads(answer)
 
     def trace(self, timeout: float = 15.0) -> dict:
         """TRACE: a flight recorder dump (--trace-ring), {"path": the file}. Asked any time, also while a request

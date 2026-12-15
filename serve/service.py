@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from serve.peers import PeerPolicy
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
@@ -351,6 +352,7 @@ class Service:
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
         self.before_load = None
+        self.peer_policy = PeerPolicy()
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
@@ -618,6 +620,7 @@ class Service:
         try:
             tries = 1 if self.booting else self.start_tries   # the start-up load tries once
             self.engine.restart(tries=tries) if tries else self.engine.restart()
+            self.peer_policy.restore(self.engine)
         except EngineStartError as e:                   # a line, not a traceback
             print(f"[server] error: {e}", flush=True)
             if e.log:
@@ -870,6 +873,7 @@ class Service:
         except (ValueError, EngineDied) as e:
             print(f"[server] warning: waking the model failed ({e}); loading it again", flush=True)
             return
+        self.peer_policy.restore(self.engine, wake=True)
         print(f"[server] model awake in {time.time() - t:.1f} s (driver restore {self.engine.restore_s:.1f} s)",
               flush=True)
         if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # a POST /v1/vram that came while it slept

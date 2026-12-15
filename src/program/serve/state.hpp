@@ -349,13 +349,17 @@ public:
     }
     bool has_pending_input() {
         std::lock_guard<std::mutex> lk(in_mu);
-        return !in_lines.empty() || in_eof;
+        return peer_pending || !in_lines.empty() || in_eof;
     }
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};
-    std::deque<std::string> in_lines{};
+    std::deque<std::string> in_lines{}, peer_lines{};
+    std::atomic<bool> peer_pending{};
+    bool peer_filling = false;
+    bool peer_boundary();
+    std::string peer_command(const std::string& command);
     bool in_eof{};
     std::atomic<bool> ram_stop{};
     uint64_t guard_floor{};

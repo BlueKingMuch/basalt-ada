@@ -1,6 +1,12 @@
 // src/program/serve/commands.cpp - scheduling and protocol command dispatch.
 #include "state.hpp"
 #include "trace_reply.hpp"
+#include "basalt/core/gpu_mem_info.hpp"
+#include "basalt/core/on_device.hpp"
+#include "basalt/program/community_row.hpp"
+#include "basalt/protocol.hpp"
+
+#include <sstream>
 #include "../cli/tokens.hpp"
 
 namespace basalt::program::serve {
@@ -152,7 +158,94 @@ void Runtime::stats_tick(bool force) {
     std::fflush(stdout);
 }
 
+namespace {
+struct Identity {
+    std::string uuid, bus, name;
+    explicit Identity(int dev) {
+        cudaDeviceProp p{};
+        char pci[32] = {};
+        if (cudaGetDeviceProperties(&p, dev) != cudaSuccess ||
+            cudaDeviceGetPCIBusId(pci, sizeof pci, dev) != cudaSuccess) return;
+        bus = pci;
+        name = p.name;
+        uuid = "GPU-";
+        for (size_t i = 0; i < sizeof p.uuid.bytes; ++i) {
+            if (i == 4 || i == 6 || i == 8 || i == 10) uuid += '-';
+            char hex[3];
+            std::snprintf(hex, sizeof hex, "%02x", (unsigned char) p.uuid.bytes[i]);
+            uuid += hex;
+        }
+    }
+};
+}  // namespace
+
+std::string Runtime::peer_command(const std::string& command) {
+    std::istringstream input(command);
+    std::string verb, action, target, extra;
+    uint64_t ticket = 0;
+    int64_t reserve = -1;
+    input >> verb >> ticket;
+    const auto prefix = "PEER " + std::to_string(ticket) + " ";
+    if (!(input >> action >> target >> reserve) || input >> extra ||
+        (action != "status" && action != "drain" && action != "attach") ||
+        reserve < -1 || (action != "attach" && reserve != -1))
+        return prefix + "ERR expected PEER ticket action target reserve_mib";
+    auto& session = slot_session(0);
+    auto peers = session.peer_state();
+    bool changed = false, found = target == "*";
+    const bool attach = action == "attach";
+    for (const auto& p : peers) {
+        const Identity id(p.device);
+        if (target != "*" && target != id.uuid && target != id.bus && target != std::to_string(p.device)) continue;
+        found = true;
+        if (action == "status" || p.active == attach) continue;
+        const auto result = session.change_peer(p.device, attach, reserve);
+        if (!result.ok()) return prefix + "ERR " + result.message;
+        changed = true;
+        peer_filling |= attach;
+    }
+    if (!found) return prefix + "ERR unknown peer device";
+    if (changed) peers = session.peer_state();
+    std::ostringstream out;
+    out << prefix << "{\"changed\":" << (changed ? "true" : "false") << ",\"peers\":[";
+    bool first = true;
+    for (const auto& p : peers) {
+        const Identity id(p.device);
+        const basalt::core::OnDevice on(p.device);
+        size_t free = 0, total = 0;
+        if (!basalt::core::nvml_device_memory(free, total) &&
+            basalt::core::gpu_mem_info(&free, &total) != cudaSuccess) return prefix + "ERR peer memory query failed";
+        out << (first ? "" : ",") << "{\"device\":" << p.device << ",\"pci_bus_id\":" << json_quote(id.bus)
+            << ",\"uuid\":" << json_quote(id.uuid) << ",\"name\":" << json_quote(id.name)
+            << ",\"state\":\"" << (!p.active ? "drained" : p.filling ? "filling" : "active")
+            << "\",\"expert_slots\":" << p.slots << ",\"resident_experts\":" << p.resident
+            << ",\"pending_experts\":" << p.pending << ",\"expert_cache_mib\":" << (p.cache_bytes >> 20)
+            << ",\"vram_free_mib\":" << (free >> 20) << ",\"vram_total_mib\":" << (total >> 20)
+            << ",\"reserve_mib\":" << p.reserve_mib << "}";
+        first = false;
+    }
+    return out.str() + "]}";
+}
+
+bool Runtime::peer_boundary() {
+    if (!peer_filling && !peer_pending) return true;
+    if (!drain_split_pipeline()) return false;
+    if (peer_pending) {
+        std::deque<std::string> commands;
+        {
+            std::lock_guard<std::mutex> guard(in_mu);
+            commands.swap(peer_lines);
+            peer_pending = false;
+            if (in_lines.empty() && !stop_req && !in_eof) set_host_yield(false);
+        }
+        for (const auto& cmd : commands) basalt::protocol::emit_text(peer_command(cmd) + "\n");
+    }
+    if (peer_filling) peer_filling = slot_session(0).refill_peers();
+    return true;
+}
+
 Flow Runtime::dispatch() {
+    if (!peer_boundary()) return Flow::error;
     if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
@@ -163,6 +256,10 @@ Flow Runtime::dispatch() {
             return Flow::quit;
         }
         bool held = hold_r == 1;
+        if (held && line == "PEER") {
+            if (!peer_boundary()) return Flow::error;
+            held = false;
+        }
         if (held && line == "TRACE") {   // a TRACE is not the awaited admission: it is answered here (no wait,
             trace_reply(false);          // the slots decode; gaps_flush answers the dump once it ends) and the
             held = false;                // hold ends as if no line had come
@@ -199,7 +296,12 @@ Flow Runtime::dispatch() {
         const auto idle_t0 = Clock::now();
         std::string pe;
         while (!got && (files_disk || !sealed_spilled || parking)) {
-            const int r = next_line_within(line, 1000);
+            // Poll only while a transfer is outstanding. Input always interrupts the wait.
+            const int r = next_line_within(line, peer_filling ? 2 : 1000);
+            if (!r && peer_filling) {
+                if (!peer_boundary()) return Flow::error;
+                continue;
+            }
             if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
             got = r == 1;
             if (!got && files_disk) {
@@ -225,6 +327,7 @@ Flow Runtime::dispatch() {
         }
         if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
     }
+    if (line == "PEER") return peer_boundary() ? Flow::next : Flow::error;
     // the slots: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {

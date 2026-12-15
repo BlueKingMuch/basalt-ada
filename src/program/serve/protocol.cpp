@@ -173,8 +173,9 @@ bool Runtime::admit_parking(uint64_t need, uint64_t floor, const char* what, siz
 bool Runtime::next_line(std::string& out) {
     const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
-    in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
+    in_cv.wait(lk, [&] { return peer_pending || !in_lines.empty() || in_eof; });
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
+    if (peer_pending) { out = "PEER"; return true; }
     if (in_lines.empty()) return false;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -185,9 +186,10 @@ bool Runtime::next_line(std::string& out) {
 int Runtime::next_line_within(std::string& out, int ms) {
     const Clock::time_point t0 = Clock::now();
     std::unique_lock<std::mutex> lk(in_mu);
-    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; });
+    const bool came = in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return peer_pending || !in_lines.empty() || in_eof; });
     gap_idle_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();   // idle (decode_gaps.hpp)
     if (!came) return 0;
+    if (peer_pending) { out = "PEER"; return 1; }
     if (in_lines.empty()) return -1;
     out = std::move(in_lines.front());
     in_lines.pop_front();
@@ -392,6 +394,14 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); set_host_yield(true); continue; }
+            if (l == "PEER" || l.rfind("PEER ", 0) == 0) {
+                std::lock_guard<std::mutex> lk(in_mu);
+                peer_lines.push_back(std::move(l));
+                peer_pending = true;
+                set_host_yield(true);
+                in_cv.notify_one();
+                continue;
+            }
             if (l == "TRACE") {   // a flight-recorder dump on request: the recorder's ticket is taken here (its
                 // calls are thread-safe), the one answer line comes from the command thread; a TRACE while one
                 // is outstanding is dropped (the server sends one at a time).  The reader writes nothing.

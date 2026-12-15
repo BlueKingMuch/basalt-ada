@@ -48,6 +48,7 @@ Flow Request::decode_loop(B& b) {
     WindowRecord rec;
     bool pen_ring_synced = false;
     while (!cancelled && produced_n < max_new && !batch_first) {   // (a batch slot's first token comes from the batch window)
+        if (!runtime_.peer_boundary()) return Flow::error;
         rec = WindowRecord{};   // this window's record, filled at its end
         int T = 1;
         if constexpr (kSpec) T = b.draft_window();

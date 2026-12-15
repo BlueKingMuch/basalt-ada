@@ -2005,10 +2005,19 @@ Flow SessionRequest::read_to(int64_t to) {
         basalt::model::ModelSession* owner = nullptr;
         ~PendingRead() { if (owner) owner->end_prompt(); }
     } pending;
+    auto peer_boundary = [&] {
+        if (pending.owner) {
+            if (!runtime_.peer_pending) return true;
+            pending.owner->end_prompt();
+            pending.owner = nullptr;
+        }
+        return runtime_.peer_boundary();
+    };
     bool after_image = false;
     const bool mixed = rt_.session().prefill_mixed_embeddings();
     std::vector<basalt::model::EmbeddingSpan> spans;
     while (at < to) {
+        if (!peer_boundary()) return Flow::error;
         const bool image = !mixed && next_block_ < blocks_.size() && blocks_[next_block_].at == at;
         after_image = image;
         basalt::model::Result r;
@@ -2114,7 +2123,7 @@ Flow SessionRequest::read_to(int64_t to) {
                 }
                 if (r.ok() && at < text_end && !beside) {
                     if (!prompt_decode_windows(pr.decode_rounds, [&] { return rt_.prompt_window_ready(); },
-                                               [&] { return rt_.next_batch_window(); })) return Flow::error;
+                                               [&] { return peer_boundary() && rt_.next_batch_window(); })) return Flow::error;
                     if (!rt_.drain_split_pipeline()) return Flow::error;
                     if (runtime_.halted()) { cancelled = true; return Flow::quit; }
                     continue;   // the synchronized chunk already reported its progress

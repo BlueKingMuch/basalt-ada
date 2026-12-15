@@ -377,6 +377,18 @@ public:
     virtual Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) { (void) row0; (void) n; (void) picks; (void) top; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
     /// The logits of row `row` of the last decoded window (n_vocab floats).
     virtual Result copy_logits(int row, float* out) { (void) row; (void) out; return {Status::NotImplemented, "this model keeps no logits"}; }
+    /// Live expert tiers. The scheduler calls these only at a window boundary outside a prompt loan.
+    struct PeerState {
+        int device;
+        int64_t reserve_mib;
+        size_t slots, resident, pending;
+        uint64_t cache_bytes;
+        bool active, filling;
+    };
+    virtual std::vector<PeerState> peer_state() const { return {}; }
+    virtual Result change_peer(int, bool, int64_t) { return {Status::NotImplemented, "no live peer tier"}; }
+    /// Run one refill slice. True while more work remains.
+    virtual bool refill_peers() { return false; }
     /// low: the VRAM the session can give back goes back to the driver; else it is taken again. The slots it holds now,
     /// left at -1 by a session with no cache to lend (it answers ok and SLEEP goes on to the driver). Without this the
     /// model cannot sleep.

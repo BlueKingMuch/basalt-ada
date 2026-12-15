@@ -230,6 +230,9 @@ private:
     static constexpr int64_t kStepChunks[] = {6144, 4096, 3072, 2048, 1536, 1024, 512};
     int64_t split_chunk_max{};
     bool split_ready{};
+    bool stages_detached_ = false;
+    void detach_prompt_stages();
+    void init_prompt_stages();
     std::vector<uint32_t> split_hist, split_suffix;   // scratch for one synchronous read across stages
     int64_t split_hist_tokens{};
     // the penalty-history buffer: one row per verify-window row (`penalty_rows`), each the last `penalty_last_n`

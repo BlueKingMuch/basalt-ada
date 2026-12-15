@@ -76,6 +76,22 @@ int main() {
     };
     std::string err;
 
+    {
+        WeightTable stage;
+        uint8_t image[32], moved[32], shared[32];
+        WeightTableFixture::put(stage, "proj", 1, 1, WeightKind::Verbatim);
+        auto* p = WeightTableFixture::row(stage, "proj");
+        p->data = image;
+        p->native_data = image + 4;
+        p->native_q8_1 = image + 8;
+        p->i8 = image + 12;
+        p->i8_scales = shared;
+        stage.relocate_image((uintptr_t) image, moved, sizeof image);
+        check(p->data == moved && p->native_data == moved + 4 && p->native_q8_1 == moved + 8 &&
+                  p->i8 == moved + 12 && p->i8_scales == shared && !p->fp8_scales,
+              "moving a stage changed the wrong addresses");
+    }
+
     WeightTable t;
     build(t, g);
     check(check_all(t, g, err), "the canonical table was refused");

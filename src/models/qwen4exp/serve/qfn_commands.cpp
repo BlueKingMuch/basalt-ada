@@ -89,6 +89,7 @@ bool QfnEngine::switch_peer(size_t index, bool attach, int64_t reserve, std::str
     std::fill(xlanding.begin(), xlanding.end(), 0);
     const auto release = [&]() {
         if (!ver.detach_peer(dev, e)) return false;
+        detach_prompt_stages();
         if (!index) {
             sp.set_ring_peer(nullptr);
             sp.set_peer(nullptr, e);
@@ -155,6 +156,7 @@ bool QfnSession::refill_peers() {
         }
         more |= p.seeding() || (!i && e_.ver.head_pending());
     }
+    if (!more && e_.stages_detached_) e_.init_prompt_stages();
     return more;
 }
 

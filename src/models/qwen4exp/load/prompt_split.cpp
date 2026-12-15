@@ -331,6 +331,7 @@ int prompt_split(Context& context) {
             }
         }
         if (ok) {
+            st.image_address = (uintptr_t) w_at;
             images[j].to_host(w_at, st.image_bytes, st.image);
             // the main card holds the hyper-connection down and up matrices only as their 8-bit copies and reads the
             // prompt with them widened to bf16 (Gemm::bf16_w): the stage's image takes those widened values in place of

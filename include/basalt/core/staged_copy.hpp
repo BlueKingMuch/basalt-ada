@@ -34,8 +34,9 @@ public:
     /// Waits until every queued copy has landed.
     bool wait(std::string& err);
 
-private:
     void release();
+
+private:
     int src_dev_ = -1, dst_dev_ = -1;
     size_t piece_ = 0;
     uint8_t* buf_[kBufs] = {};

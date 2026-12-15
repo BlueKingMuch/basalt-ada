@@ -153,6 +153,8 @@ public:
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,
     /// hc_fused.hpp's hc8_adopt); its readers resolve that form.  False when there is no such row.
     bool rebind(const std::string& name, const void* data);
+    /// Retarget the rows of a staged image when its backing allocation moves.
+    void relocate_image(uintptr_t from, uint8_t* to, uint64_t bytes);
     /// Add a row the dense pool does not hold: an E4M3 matrix with its codes [ne1][ne0] at `codes` and its BF16 row
     /// scales [ne1] at `scales` (WeightRef::fp8_scales), both on the table's device; both null: a row this device does
     /// not hold (resident false).  False when the row exists.

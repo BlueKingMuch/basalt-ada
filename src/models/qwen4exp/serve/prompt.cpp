@@ -290,6 +290,30 @@ int QfnEngine::init_prompt() {
         split_peer_rows = sp.peer_routed_rows_max();
     }
 
+    init_prompt_stages();
+    return 0;
+}
+
+void QfnEngine::detach_prompt_stages() {
+    if (pstages.empty() || stages_detached_) return;
+    split_ready = false;
+    stages_detached_ = true;
+    split_chunk_cap = 0;
+    for (auto& stage : pstages) {
+        auto& st = *stage;
+        const basalt::core::OnDevice on(st.dev);
+        st.sp.reset();
+        st.state_in.release();
+        st.state_back.release();
+        if (st.stream) cudaStreamDestroy(st.stream);
+        st.stream = nullptr;
+    }
+}
+
+void QfnEngine::init_prompt_stages() {
+    for (const auto& stage : pstages)
+        if (!stage->tier->valid() || stage->tier->seeding()) return;
+    stages_detached_ = false;
     // its buffers' and the hand-off buffers' size; a larger chunk reads on CUDA0
     split_chunk_max = read_cap();
     split_ready = split_stages >= 2 && !pstages.empty();
@@ -331,6 +355,10 @@ int QfnEngine::init_prompt() {
              st.state_in.init(0, st.dev, 8u << 20, err) && st.state_back.init(st.dev, 0, 8u << 20, err);
         if (ok) {
             st.res.assign((size_t) (g.n_layers * g.n_expert), basalt::core::kNotResident);
+            if (st.image_address != (uintptr_t) region.weights) {
+                st.wt.relocate_image(st.image_address, region.weights, st.image_bytes);
+                st.image_address = (uintptr_t) region.weights;
+            }
             st.sp.set_stage(st.lo, -1, nullptr);
             ok = st.sp.init(st.wt, g, st.ss, srcp, &st.tier->cache(), st.res.data(), split_chunk_max,
                             (void*) st.stream, err, region.buffers, (uint64_t) (region.session - region.buffers));
@@ -371,7 +399,6 @@ int QfnEngine::init_prompt() {
     if (split_ready && pstages.size() >= 2)
         basalt::log::info("basalt serve", "prompt split: up to %d stages over CUDA0 and %zu tier cards", split_stages,
                           pstages.size());
-    return 0;
 }
 
 }  // namespace basalt::models::qwen4exp::serve

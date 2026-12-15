@@ -189,6 +189,7 @@ struct PromptStage {
     basalt::core::NativeDense dense;      ///< its native projections' rows (in the image) and their scratch
     uint8_t* image = nullptr;             ///< pinned: the weights' bytes, the arena, the int8 then the native blocks
     uint64_t arena_bytes = 0, i8_bytes = 0, image_bytes = 0;
+    uintptr_t image_address = 0;
     basalt::core::SessionState ss;        ///< carved per prompt in the lent slots
     basalt::prefill::Prefill sp;
     cudaStream_t stream = nullptr;

@@ -474,6 +474,21 @@ const WeightRef* WeightTable::find(const std::string& name) const {
     return it == table_.end() ? nullptr : &it->second;
 }
 
+void WeightTable::relocate_image(uintptr_t from, uint8_t* to, uint64_t bytes) {
+    const auto move = [&](auto& p) {
+        const auto address = reinterpret_cast<uintptr_t>(p);
+        if (p && address >= from && address - from < bytes) p = to + (address - from);
+    };
+    for (auto& [name, row] : table_) {
+        move(row.data);
+        move(row.native_data);
+        move(row.native_q8_1);
+        move(row.i8);
+        move(row.i8_scales);
+        move(row.fp8_scales);
+    }
+}
+
 bool WeightTable::rebind(const std::string& name, const void* data) {
     const auto it = table_.find(name);
     if (it == table_.end() || data == nullptr) return false;

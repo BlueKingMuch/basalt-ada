@@ -487,6 +487,36 @@ void reuse() {
     check(!single.step(), "a single burst triggered migration");
 }
 
+void refill_price() {
+    Fixture f(128);
+    f.window.lanes.front().limit = 0;
+    f.window.useful_windows = 2;
+    auto& refill = f.window.lanes[1].refill;
+    auto count = [&] { return f.planner.select(f.window, f.owners).size(); };
+    auto& q = f.planner.forecast;
+    q.hit.resize(f.owners.size());
+    q.variance.resize(f.owners.size());
+    std::fill_n(q.hit.begin() + 64, 4, 1);
+    check(count() == 4, "quiet peer did not admit the working set");
+    // Four 0.25 ms refills. A late join early in the cycle must
+    // still count when the last window saw no transfer at all.
+    refill.pending_ms = 0.75;
+    refill.age(0.5);
+    refill.finish(1);
+    check(std::abs(refill.cost(0.25) - 0.15) < 1e-12 && !count(), "quiet window hid a burst");
+    refill.pending_ms = 2;
+    refill.finish(0);
+    check(!refill.pending_ms && refill.blocked_ms == 0.75, "attributed an untimed wait");
+    refill.age(0.5);
+    refill.finish(1);
+    check(count() == 4, "covered copies never restored admission");
+    refill.fraction = 0.5;
+    check(refill.cost(0.25) == 0.125 && !count(), "ignored current link contention");
+    refill.pending_ms = 2;
+    refill.finish(1);
+    check(refill.blocked_ms == 1.375, "charged more than the copy time");
+}
+
 void budgets() {
     Fixture f(128);
     std::fill_n(f.routes.begin() + 64, 64, 1);
@@ -1075,7 +1105,7 @@ void uniform_hinges() {
 int main() {
     try {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
-        shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets();
+        shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets(); refill_price();
         attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
         evidence_blocks(); prior_uncertainty(); split_round(); short_turns();
     }

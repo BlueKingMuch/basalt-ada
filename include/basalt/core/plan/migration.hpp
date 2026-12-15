@@ -59,6 +59,14 @@ private:
 // transfer budget and refill cost. Negative indices never name a device.
 struct Migration {
     static constexpr int host = -1, busy = -2;
+    // A transfer can hold up the next layer and finish well before
+    // the next planning boundary. Pair the excess wait with that copy.
+    struct Refill {
+        double pending_ms = 0, blocked_ms = 0, copy_ms = 0, fraction = 0;
+        void age(double keep);
+        void finish(double elapsed_ms);
+        double cost(double transfer_ms) const;
+    };
     struct Lane {
         size_t root = 0;
         double bytes_ms = 0, occupied_bytes = 0, tail_per_hit_ms = 0;
@@ -72,6 +80,7 @@ struct Migration {
         // With layers: the time one routed byte adds to this card's part
         // of a layer, the primary's own cover or a peer's service.
         double service_ms_per_byte = 0;
+        Refill refill{};
     };
     // One producer at one layer, averaged over recent windows. The layer
     // ends max(0, service - cover) late. exposed_ms is the mean of what

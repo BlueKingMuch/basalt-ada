@@ -181,6 +181,7 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
             // over the entire interval since the last placement decision.
             if (new_cycle || lane.root == main.root) lane.cycle_ms = lane.occupied_bytes = 0;
             lane.cycle_ms += obs.gpu_core_ms;
+            lane.refill.age(fast_decay);
             lane.tail_per_hit_ms = 0;
             lane.interference_ms_per_byte = ram * (lane.exclusive ? 2 : 1);
             for (const auto& p : obs.peers) {
@@ -190,8 +191,7 @@ void QfnEngine::observe_migration(const basalt::core::plan::Traffic& exposed_sta
                 // transfer time only for the fraction of this window for
                 // which the peer alone held up the layer join.
                 const double exposed = std::min(p.link.exposed.ms, p.link.marginal_ms);
-                if (lane.bytes_ms > 0 && obs.wall_ms > 0)
-                    lane.interference_ms_per_byte += exposed / obs.wall_ms / lane.bytes_ms;
+                if (obs.wall_ms > 0) lane.refill.fraction = std::min(1.0, exposed / obs.wall_ms);
                 if (hits[i]) lane.tail_per_hit_ms = exposed / hits[i];
             }
         }
@@ -305,7 +305,11 @@ void QfnEngine::observe_layers() {
             // took. A wait beyond that is a queue ahead of the layer,
             // such as a refill on the same stream, not this layer's load.
             const double explained = bytes[d] * (d ? w.lanes[d].service_ms_per_byte : w.host_ms_per_byte);
-            const double exposed = std::min(explained, (d == last ? first - second : 0) + (d ? 0 : staged_exposed));
+            const double lead = (d == last ? first - second : 0) + (d ? 0 : staged_exposed);
+            const double exposed = std::min(explained, lead);
+            // Only the part beyond the routed work can be due to a
+            // queued refill. Discard it unless a timed copy confirms it.
+            if (d && !o.reproducible) w.lanes[d].refill.pending_ms += lead - exposed;
             const double slack = exposed > 0 ? 0 : std::max(0.0, cover + others - service[d]);
             auto& sum = book.sums[l * stride + d];
             double& routed = book.bytes[l * stride + d];
@@ -505,8 +509,13 @@ bool QfnEngine::xq_round(int64_t remaining) {
         auto& p = *migration_peers_[i];
         auto& lane = prices_.lanes[i + 1];
         double bytes, ms;
-        if (!o.reproducible && p.copy_time(bytes, ms)) sample_rate(lane.bytes_ms, bytes / ms);
         const bool busy = p.has_pending();
+        if (!o.reproducible) {
+            if (p.copy_time(bytes, ms)) {
+                sample_rate(lane.bytes_ms, bytes / ms);
+                lane.refill.finish(ms);
+            } else if (!busy) lane.refill.finish(0);
+        }
         lane.limit = busy ? 0 : o.peer_adapt_swaps;
         const auto& res = p.residency();
         for (size_t j = 0; j < res.size(); ++j)

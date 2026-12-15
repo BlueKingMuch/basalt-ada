@@ -252,6 +252,27 @@ bool SessionDemand::load(Profile& slot, const uint8_t* src, size_t len) const {
     return true;
 }
 
+void Migration::Refill::age(double keep) {
+    blocked_ms *= keep;
+    copy_ms *= keep;
+    fraction = 0;
+}
+
+void Migration::Refill::finish(double elapsed_ms) {
+    blocked_ms += std::min(pending_ms, elapsed_ms);
+    copy_ms += elapsed_ms;
+    pending_ms = 0;
+}
+
+double Migration::Refill::cost(double transfer_ms) const {
+    if (transfer_ms <= 0) return 0;
+    // The current load gives the prior for one transfer. Evidence
+    // specific to a refill is conditional on time actually copying,
+    // not the duration of all the quiet windows between refills.
+    const double observed = (blocked_ms + fraction * transfer_ms) / (copy_ms + transfer_ms);
+    return transfer_ms * std::max(fraction, observed);
+}
+
 void Migration::reset(const std::vector<size_t>& layer_bytes, size_t experts) {
     *this = {};
     experts_ = experts;
@@ -502,7 +523,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             if (price <= 0 || budget.room(from, to, sizes_[c]) < 1) return;
             const auto cost = [&](int i) {
                 const auto& lane = w.lanes[i];
-                return lane.launch_ms + lane.interference_ms_per_byte * sizes_[c];
+                const double copy = lane.bytes_ms > 0 ? sizes_[c] / lane.bytes_ms : 0;
+                return lane.launch_ms + lane.interference_ms_per_byte * sizes_[c] +
+                       lane.refill.cost(lane.exclusive ? 2 * copy : copy);
             };
             const double fee = cost(to) + (from == host ? 0 : cost(from));
             const double gain = price * w.useful_windows;

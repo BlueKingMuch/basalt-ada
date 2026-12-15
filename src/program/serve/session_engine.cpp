@@ -67,8 +67,20 @@ public:
             bs.resize((size_t) o.batch);
             slot_sampling.resize((size_t) o.batch);
         }
-        conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots,
-                              o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value);
+        if (o.conversation_cache_auto) {
+            const auto free = basalt::core::conversation_available_memory().value_or(0) >> 20;
+            const auto floor = (uint64_t) std::max(o.ram_reserve_mib, o.conversation_cache_min_free_mib);
+            o.conversation_cache_mib = free > floor ? (int64_t) (free - floor) : 0;
+        }
+        const size_t budget = (size_t) o.conversation_cache_mib << 20;
+        // Every nonempty park contains at least one token. The byte budget alone limits their count.
+        const size_t slots = o.conversation_slots_auto ? budget / sizeof(int32_t) : (size_t) o.conversation_cache_slots;
+        conversations.emplace(budget, slots, o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value,
+                              o.kv_cache_tiers != 0);
+        if (o.kv_cache_tiers)
+            basalt::log::info("basalt serve", "KV tiers %d: RAM %lld MiB, slots %s", o.kv_cache_tiers,
+                              (long long) o.conversation_cache_mib,
+                              o.conversation_slots_auto ? "auto" : std::to_string(slots).c_str());
         session().bind_conversations(&*conversations);
         if (o.conversation_cache_mib > 0 && o.conversation_cache_eviction == CommonOptions::ConversationEviction::Value)
             basalt::log::info("basalt serve", "conversation cache: value eviction, the least expected prefill saved per MiB kept leaves first");
@@ -97,6 +109,7 @@ public:
                     std::max<uint64_t>(kMiB, ((raw_cells + (256ull << 10) + kMiB - 1) / kMiB) * kMiB);
                 basalt::core::ConversationStore::ArenaConfig acfg;
                 acfg.path = o.kv_ssd_path;
+                acfg.auto_size = o.kv_ssd_auto;
                 acfg.arena_bytes = o.kv_ssd_gb > 0 ? ((uint64_t) o.kv_ssd_gb << 30) : 0;
                 acfg.unit_bytes = unit_bytes;
                 acfg.extent_cells = (uint32_t) o.kv_ssd_extent_cells;
@@ -395,7 +408,8 @@ public:
                                          disk.enabled() ? disk_floor : 0, basalt::platform::ram_reserve()});
         const bool keep = has_conv && (o.conversation_cache_min_tokens <= 0 || positions >= o.conversation_cache_min_tokens);
         const bool direct_arena = disk.is_arena() && session().direct_arena_kv_capable();
-        const bool to_ram = keep && conversations->enabled() && capture_admit_shedding(cell_est, floor);
+        const bool to_ram = keep && conversations->enabled() && conversations->admits_slot(cell_est) &&
+                            capture_admit_shedding(cell_est, floor);
         bool on_disk = keep && !to_ram && disk.enabled() && positions >= effective_disk_min_tokens() &&
                        disk_has(ids, imgs, cks, cvec, /*exact=*/direct_arena);
         bool parked_direct = false;
@@ -788,7 +802,9 @@ public:
         const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
         size_t pool = asked;
         if (known) {
-            const uint64_t allowed = budget > headroom ? budget - headroom : 0;
+            const uint64_t floor = o.kv_cache_tiers ? std::max(reserve_ram, (uint64_t) o.conversation_cache_min_free_mib << 20)
+                                                    : reserve_ram;
+            const uint64_t allowed = free_ram > floor + headroom ? free_ram - floor - headroom : 0;
             const uint64_t fit = held + allowed / bytes;   // one block stays for the save in flight
             pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
         }
@@ -884,7 +900,7 @@ public:
         const bool keep = o.conversation_cache_min_tokens <= 0 || tokens >= o.conversation_cache_min_tokens;
         const bool direct_arena = disk.is_arena() && session().direct_arena_kv_capable();
         const bool prefer_direct_disk = direct_arena && !conversations->enabled() && tokens >= effective_disk_min_tokens();
-        bool to_ram = keep && !prefer_direct_disk && capture_admit_shedding(est, floor);
+        bool to_ram = keep && !prefer_direct_disk && conversations->admits_slot(est) && capture_admit_shedding(est, floor);
         size_t bytes = 0;
         if (to_ram) {
             basalt::core::SavedConversation image;

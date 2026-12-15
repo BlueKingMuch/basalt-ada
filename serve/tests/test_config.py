@@ -159,6 +159,22 @@ class ConfigFile(unittest.TestCase):
         self.assertNotIn("--resident-experts", bfile)
         self.assertNotIn("--route-tail-skip", bfile)
 
+    def test_kv_cache_tiers(self):
+        for mode in (1, "2", 3):
+            _, _, words, _ = parse([], {"engine": {"kv_cache_tiers": mode}})
+            self.assertEqual(flag_value(words, "--kv-cache-tiers"), str(mode))
+        for bad in (False, True, 0, 4, 2.0, "2x", [3], None):
+            with self.assertRaisesRegex(ValueError, "kv-cache-tiers"):
+                parse([], {"engine": {"kv-cache-tiers": bad}})
+        for words in (["--kv-cache-tiers"], ["--kv-cache-tiers", "4"],
+                      ["--kv-cache-tiers", "2", "--prompt-cache", "0"]):
+            with self.assertRaisesRegex(ValueError, "kv-cache-tiers"):
+                parse(words)
+        cfg = {"engine": {"kv-cache-tiers": 3, "conversation-cache-mib": 0}}
+        parse(["--kv-cache-tiers=1"], cfg)
+        with self.assertRaisesRegex(ValueError, "conversation-cache-mib"):
+            parse([], cfg)
+
     def test_the_ram_reserve(self):
         p = conf({"engine": {"ram-reserve-mib": 4096}, "models": [{"model": "a.basalt"}, {"model": "b.basalt"}]})
         for _, _, words, _ in model_settings(build_parser(), ["--config", p]):
@@ -642,17 +658,18 @@ class EveryOption(unittest.TestCase):
                 continue
             if flag[2:] in ENGINE_VALUE_FORMS:             # the flags that take several values
                 continue
-            cli = [flag, "5"] if takes_value else [flag]
-            cfgv = 5 if takes_value else True
+            value = 2 if flag == "--kv-cache-tiers" else 5
+            cli = [flag, str(value)] if takes_value else [flag]
+            cfgv = value if takes_value else True
             _, _, _, cli_words = parse(cli)
             _, _, file_words, _ = parse([], {"engine": {flag: cfgv}})
             self.assertEqual(cli_words[:1], [flag], flag)
-            self.assertEqual(cli_words[1:], ["5"] * takes_value, flag)
+            self.assertEqual(cli_words[1:], [str(value)] * takes_value, flag)
             if takes_value and flag[2:] in ENGINE_PATH_FLAGS:
                 self.assertEqual(file_words[:1], [flag], flag)
                 self.assertEqual(Path(file_words[1]).name, "5", flag)
             else:
-                self.assertEqual(file_words, [flag, "5"] if takes_value else [flag], flag)
+                self.assertEqual(file_words, cli, flag)
             check_engine_flags(cli_words, known, "cli")
             check_engine_flags(file_words, known, "config")
 

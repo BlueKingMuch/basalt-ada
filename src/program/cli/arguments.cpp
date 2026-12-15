@@ -18,6 +18,7 @@
 namespace basalt::program::cli {
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
+    bool ram_given = false, slots_given = false, eviction_given = false, ssd_given = false, pool_given = false;
     const bool batches = adapter == nullptr || adapter->max_slots() > 1;   // a one-slot model has no slot flags
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -192,6 +193,14 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--reproducible") o.reproducible = true;
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
+        else if (a == "--kv-cache-tiers") {
+            const std::string v = next("--kv-cache-tiers");
+            if (v != "1" && v != "2" && v != "3") {
+                basalt::log::error("basalt", "--kv-cache-tiers expects 1, 2 or 3");
+                return 2;
+            }
+            o.kv_cache_tiers = v.front() - '0';
+        }
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
@@ -206,17 +215,18 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 basalt::log::error("basalt", "%s needs a nonnegative integer within range", a.c_str());
                 return 2;
             }
-            if (a == "--conversation-cache-mib") o.conversation_cache_mib = number;
+            if (a == "--conversation-cache-mib") { o.conversation_cache_mib = number; ram_given = true; }
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
             else if (a == "--conversation-cache-disk-mib") o.conversation_cache_disk_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = (int) number;
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
-            else if (a == "--checkpoint-pool-mib") o.checkpoint_pool_mib = number;
-            else o.conversation_cache_slots = (int) number;
+            else if (a == "--checkpoint-pool-mib") { o.checkpoint_pool_mib = number; pool_given = true; }
+            else { o.conversation_cache_slots = (int) number; slots_given = true; }
         }
         else if (a == "--conversation-cache-eviction") {
             const std::string v = next("--conversation-cache-eviction");
             if (v != "lru" && v != "value") { basalt::log::error("basalt", "--conversation-cache-eviction: lru or value"); return 2; }
+            eviction_given = true;
             o.conversation_cache_eviction = v == "lru" ? CommonOptions::ConversationEviction::Lru
                                                        : CommonOptions::ConversationEviction::Value;
         }
@@ -230,6 +240,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
                 basalt::log::error("basalt", "--kv-ssd-gb needs a nonnegative integer within range");
                 return 2;
             }
+            ssd_given = true;
             o.kv_ssd_gb = number;
         }
         else if (a == "--kv-ssd-extent-cells") {
@@ -297,6 +308,37 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         }
     }
     basalt::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
+    // Resolve only after all overrides. An omitted tier count preserves independent legacy options.
+    if (o.kv_cache_tiers) {
+        o.conversation_cache_dir.clear();
+        o.conversation_cache_disk_mib = 0;
+        if (o.kv_cache_tiers < 3) {
+            o.kv_ssd_path.clear();
+            o.kv_ssd_gb = 0;
+        } else {
+            o.kv_ssd_auto = !ssd_given;
+            if (o.kv_ssd_path.empty())
+                o.kv_ssd_path = o.model.substr(0, o.model.find_last_of("/\\") + 1) + "kv-ssd";
+        }
+        if (o.kv_cache_tiers == 1) {
+            o.conversation_cache_mib = o.conversation_cache_slots = o.prompt_cache = 0;
+        } else {
+            if (!o.prompt_cache || (slots_given && !o.conversation_cache_slots) ||
+                (ram_given && !o.conversation_cache_mib) || !o.checkpoint_pool_mib) {
+                basalt::log::error("basalt", "--kv-cache-tiers 2 and 3 require positive prompt, checkpoint and RAM cache settings");
+                return 2;
+            }
+            if (!eviction_given) o.conversation_cache_eviction = CommonOptions::ConversationEviction::Value;
+            o.conversation_cache_auto = !ram_given;
+            o.conversation_slots_auto = !slots_given;
+            if (!pool_given) {
+                // The checkpoint chains bound demand. The loader and runtime recheck the free RAM.
+                const uint64_t free = basalt::platform::available_memory() >> 20;
+                const auto floor = (uint64_t) std::max(o.ram_reserve_mib, o.conversation_cache_min_free_mib);
+                if (free > floor) o.checkpoint_pool_mib = (int64_t) (free - floor);
+            }
+        }
+    }
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         basalt::log::warn("basalt", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
     // a model of several slots makes them from its KV pool (vLLM's max_num_seqs caps them); a model of one has no slot flags

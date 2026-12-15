@@ -101,6 +101,8 @@ def engine_words(key: str, value, here: Path | None = None) -> list[str]:
     otherwise."""
     name = str(key).strip().lower().replace("_", "-").removeprefix("--")
     flag = "--" + name
+    if name == "kv-cache-tiers" and str(value) not in ("1", "2", "3"):
+        raise ValueError(f"{flag} expects 1, 2 or 3")
     if isinstance(value, bool):
         return [flag] if value else []
     form = ENGINE_VALUE_FORMS.get(name)
@@ -305,6 +307,15 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
     a_cli, extras = ap.parse_known_args(cli)
     cli_words = split_engine_extras(extras)
     file_argv, file_words = [*server_argv, *model_argv], list(words)
+    options = {}
+    for group in engine_groups(file_words + cli_words):
+        if group[0] == "--kv-cache-tiers" and group[1:] not in (["1"], ["2"], ["3"]):
+            raise ValueError("--kv-cache-tiers expects 1, 2 or 3")
+        options[group[0]] = group[1:]
+    if options.get("--kv-cache-tiers") in (["2"], ["3"]):
+        for flag in ("--prompt-cache", "--checkpoint-pool-mib", "--conversation-cache-mib", "--conversation-cache-slots"):
+            if flag in options and (len(options[flag]) != 1 or not options[flag][0].isdecimal() or int(options[flag][0]) < 1):
+                raise ValueError(f"--kv-cache-tiers requires a positive {flag}")
     a = ap.parse_known_args(file_argv + cli)[0]
     a.skipped = []
     a.sampling_launch = {k: getattr(a, k) for k in SAMPLING_KEYS if getattr(a, k) is not None}

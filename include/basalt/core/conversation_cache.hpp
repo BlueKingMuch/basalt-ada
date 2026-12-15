@@ -413,8 +413,9 @@ public:
         bool live = false;
     };
 
-    ConversationCache(size_t budget, size_t slots, bool value_eviction = false)
-        : budget_(budget), slots_(slots), value_eviction_(value_eviction) {}
+    ConversationCache(size_t budget, size_t slots, bool value_eviction = false, bool shared_budget = false)
+        : budget_(budget), slots_(slots), value_eviction_(value_eviction), shared_budget_(shared_budget) {}
+    bool admits_slot(size_t bytes) const { return !shared_budget_ || (enabled() && bytes <= budget_); }
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     size_t bytes() const { return bytes_ + reuse_.bytes(); }
     size_t size() const { return entries_.size(); }
@@ -517,6 +518,12 @@ public:
     /// distinct conversations within `budget_` so serial multi-session workflows (e.g. planner/worker hand-offs with
     /// `max-running=1`) keep waiting conversations parked; the longest parked leaves first (to disk when spilling).
     void put_slot(SavedConversation&& image, size_t keep) {
+        // With explicit tiers a parked slot competes in the same value order
+        // and byte budget as every other park, even when only one slot runs.
+        if (shared_budget_) {
+            if (!put(std::move(image)) && spill_) spilled_.push_back(std::move(image));
+            return;
+        }
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
         const size_t limit = keep == 0 ? 0 : (enabled() ? std::max(keep, slots_) : keep);
         const size_t n = image.bytes();
@@ -677,7 +684,7 @@ private:
     uint64_t epoch_ = 0, last_park_ = 0;
     size_t budget_ = 0, slots_ = 0, bytes_ = 0, evictions_ = 0, superseded_ = 0;
     size_t slot_bytes_ = 0, slot_count_ = 0;
-    bool value_eviction_ = false;
+    bool value_eviction_ = false, shared_budget_ = false;
     std::deque<SavedConversation> entries_; // oldest first; the value policy removes budgeted entries by score
     bool spill_ = false;
     std::vector<SavedConversation> spilled_;

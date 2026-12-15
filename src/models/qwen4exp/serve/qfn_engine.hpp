@@ -444,7 +444,7 @@ private:
         Demand::Profile profile;
         Demand::Prompt part;
         std::vector<uint32_t> prompt, window;
-        int64_t prompt_rows = 0, window_rows = 0, last_rem_tokens = 0;
+        int64_t prompt_rows = 0, window_rows = 0, cohort_rows = 0, last_rem_tokens = 0;
     };
     std::vector<SlotRoutes> routes_;
     std::vector<int> route_slots_;

@@ -744,6 +744,29 @@ void prior_uncertainty() {
                 uncertainty(cold), brief, uncertainty(warm), common);
 }
 
+void split_round() {
+    SessionDemand d;
+    d.reset(1, 16, 1);
+    SessionDemand::Forecast one, split;
+    d.predict({{nullptr, 1}}, one);
+    d.predict(std::vector<SessionDemand::Active>(16, {nullptr, 1}), split, 8);
+    const double p = one.hit[0], gradient = 8 * std::pow(1 - p, 7);
+    const double shared = p * (1 - p) / (d.recurrence() + 1);
+    const double variance = gradient * gradient * (shared + (one.variance[0] - shared) / 16);
+    check(std::abs(split.hit[0] - (1 - std::pow(1 - p, 8))) < 1e-6 &&
+          std::abs(split.variance[0] - variance) < 1e-6, "split round lost covariance or pooled distinct dispatches");
+
+    SessionDemand::Profile a, b;
+    std::vector<uint32_t> row(16);
+    row[0] = 16;
+    d.observe(a, row, 16, false);
+    std::swap(row[0], row[1]);
+    d.observe(b, row, 16, false);
+    d.predict({{&a, 2}, {&a, 1}, {&b, 1}, {&b, 1}, {&a, 1}}, split, 2);
+    check(std::abs(split.hit[0] - 2.0 / 3) < 1e-6 && std::abs(split.hit[1] - 1.0 / 3) < 1e-6 &&
+          !split.variance[0] && !split.variance[1], "partial final window or deterministic hit");
+}
+
 void short_turns() {
     ShortTurns mixed;
     mixed.run(16, 64, 1, 0);
@@ -1054,7 +1077,7 @@ int main() {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets();
         attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
-        evidence_blocks(); prior_uncertainty(); short_turns();
+        evidence_blocks(); prior_uncertainty(); split_round(); short_turns();
     }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;

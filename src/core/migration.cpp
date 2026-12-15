@@ -129,15 +129,16 @@ float power(float base, int n) {
 }
 }  // namespace
 
-void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out) const {
+void SessionDemand::predict_window(const Active* hot, size_t count, bool correlated, Forecast& out) const {
     // Propagate variances through the product. This form also covers p=1
     // and never divides by a vanishing survival probability.
     out.hit.assign(size(), 0);
     out.variance.assign(size(), 0);
     out.sampling.assign(size(), 0);
-    out.common.assign(hot.size() > 1 ? size() : 0, 0);
+    out.common.assign(correlated ? size() : 0, 0);
     auto& common = out.common;
-    for (const auto& [slot, rows] : hot) {
+    for (size_t j = 0; j < count; ++j) {
+        const auto& [slot, rows] = hot[j];
         if (rows <= 0) continue;
         const bool observed = slot && !slot->p.empty() && slot->mass > 0;
         const double mass = observed ? slot->mass : recurrence_;
@@ -161,9 +162,35 @@ void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out) const
             out.hit[i] += (1 - out.hit[i]) * (1 - survive);
         }
     }
-    for (size_t i = 0; i < common.size(); ++i) {
-        common[i] *= common[i];
-        out.variance[i] += common[i];
+}
+
+void SessionDemand::predict(const std::vector<Active>& hot, Forecast& out, size_t width) const {
+    if (!width || width > hot.size()) width = hot.size();
+    predict_window(hot.data(), width, hot.size() > 1, out);
+    if (width < hot.size()) {
+        // Disjoint windows do not share expert reads. Their independent
+        // variances add, but the error of their common prior adds linearly.
+        Forecast part;
+        for (size_t start = width; start < hot.size(); start += width) {
+            predict_window(hot.data() + start, std::min(width, hot.size() - start), true, part);
+            for (size_t i = 0; i < size(); ++i) {
+                out.hit[i] += part.hit[i];
+                out.variance[i] += part.variance[i];
+                out.sampling[i] += part.sampling[i];
+                out.common[i] += part.common[i];
+            }
+        }
+        const float scale = 1.0f / (1 + (hot.size() - 1) / width);
+        for (size_t i = 0; i < size(); ++i) {
+            out.hit[i] *= scale;
+            out.variance[i] *= scale * scale;
+            out.sampling[i] *= scale * scale;
+            out.common[i] *= scale;
+        }
+    }
+    for (size_t i = 0; i < out.common.size(); ++i) {
+        out.common[i] *= out.common[i];
+        out.variance[i] += out.common[i];
     }
 }
 

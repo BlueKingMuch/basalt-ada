@@ -178,17 +178,24 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
         prior_usage_ = drive.d.usage;
         return true;
     }
-    // Only now are the segments of this verifier window known. Other
-    // windows in the same round do not share its expert dispatch.
+    // A placement lasts beyond this dispatch. Include the other slots
+    // of a split round at their guaranteed next row.
     if (held_read_ || xq_stage || ba_win % o.adapt_every || learned_windows_ <= planned_windows_) return true;
     const auto start = Clock::now();
     std::vector<Demand::Active> hot;
-    hot.reserve(n);
+    hot.reserve(std::max((size_t) n, planned_slots_.size()));
     for (int i = 0; i < n; ++i) {
         flush_slot_routes(slots[i]);
         hot.push_back({&routes_[slots[i]].profile, lens[i]});
     }
-    demand_.predict(hot, migration_.forecast);
+    if (planned_slots_.size() > (size_t) n) {
+        for (int b : planned_slots_) {
+            if ((size_t) b >= routes_.size() || std::find(slots, slots + n, b) != slots + n) continue;
+            flush_slot_routes(b);
+            hot.push_back({&routes_[b].profile, 1});
+        }
+    }
+    demand_.predict(hot, migration_.forecast, n);
     const int64_t np0 = xq_noplace;
     if (!xq_round()) { err = "an adaptive refill failed"; return false; }
     ba_swaps += (int64_t) xq.size();
@@ -203,14 +210,15 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
 void QfnEngine::flush_slot_routes(int b, bool prompt) {
     auto& r = routes_[b];
     if (!r.window_rows) return;
-    demand_.observe(r.profile, r.window, r.window_rows, prompt, r.last_rem_tokens);
+    demand_.observe(r.profile, r.window, r.window_rows, prompt, r.last_rem_tokens, {},
+                    (double) r.cohort_rows / r.window_rows);
     if (prompt) {
         if (r.prompt.empty()) r.prompt.resize(r.window.size());
         for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
         r.prompt_rows += r.window_rows;
     }
     std::fill(r.window.begin(), r.window.end(), 0);
-    r.window_rows = 0;
+    r.window_rows = r.cohort_rows = 0;
 }
 
 void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n, bool ok) {
@@ -221,9 +229,12 @@ void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* 
         if (!ok) {
             // A failed verifier may have counted only a subset of layers.
             r.window.clear();
-            r.window_rows = 0;
+            r.window_rows = r.cohort_rows = 0;
             continue;
         }
+        // Preserve the actual width at observation time. A checkpoint
+        // or a later request can flush after the active set has changed.
+        r.cohort_rows += (int64_t) route_slots_.size() + std::max<int64_t>(0, (int64_t) planned_slots_.size() - n);
         r.window_rows += reqs[i].n_tokens;
         r.last_rem_tokens = reqs[i].rem_tokens;
         if (verify_read_) flush_slot_routes(slots[i], true);

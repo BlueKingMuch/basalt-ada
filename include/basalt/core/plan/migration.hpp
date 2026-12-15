@@ -41,12 +41,15 @@ public:
     // slot. The population learns from answers, as inherited evidence runs out.
     void observe(Profile& slot, const std::vector<uint32_t>& counts, int64_t rows, bool prompt,
                  int64_t rem_tokens = 0, const std::vector<float>& suffix = {}, double cohort = 1);
-    void predict(const std::vector<Active>& hot, Forecast& out) const;
+    // A round can dispatch separate windows. Price the average dispatch,
+    // with the given number of slots per window (zero for a single one).
+    void predict(const std::vector<Active>& hot, Forecast& out, size_t width = 0) const;
     size_t bytes() const;
     void save(const Profile& slot, uint8_t* dst) const;
     bool load(Profile& slot, const uint8_t* src, size_t bytes) const;
 
 private:
+    void predict_window(const Active* hot, size_t count, bool correlated, Forecast& out) const;
     size_t experts_ = 0, k_ = 0;
     double recurrence_ = 0, votes_ = 0;
     std::vector<double> population_;

@@ -547,6 +547,62 @@ struct Layered {
     }
 };
 
+// A steep head keeps the whole population dispersed, even after the
+// last real arrival. Neither that head nor a spread of refill premiums
+// is evidence for an admission from the noisy tail.
+void evidence_blocks() {
+    constexpr int width = 512, layers = 4;
+    Layered f(layers, width);
+    auto& q = f.planner.forecast;
+    std::vector<float> recent(f.owners.size());
+    f.window.lanes.front().bytes_ms = width * 1000;
+    for (int l = 0; l < layers; ++l) {
+        f.window.layers[l] = {1, 11, 10, 0, 1, 1};
+        for (int e = 0; e < width; ++e) {
+            const int i = l * width + e;
+            recent[i] = 1.0f / (e + 1);
+            if (e < width / 2) q.hit[i] = std::pow(e + 1, -0.85);
+            else {
+                f.owners[i] = Migration::host;
+                q.hit[i] = 0.015f;
+                q.variance[i] = 0.01f / (2 * std::log1p(layers * width / 2));
+            }
+        }
+    }
+    // A covered layer contributes genuine, unrelated dispersion to RAM.
+    f.window.layers.back() = {11, 1, 0, 10, 0};
+    for (int e = width / 2; e < width; ++e)
+        q.hit[(layers - 1) * width + e] = std::pow(e - width / 2 + 1, -0.85);
+    f.planner.finish_parked(0, 0, 1, recent);
+    for (int leaders = 1; leaders <= 3; ++leaders) {
+        const int head = leaders * width - 1;
+        q.hit[head] = 0.85f;
+        q.variance[head] = 0.001f;
+        const auto moves = f.planner.select(f.window, f.owners);
+        std::printf("leaders %d, noisy tail %zu, admitted %zu\n", leaders, f.owners.size() / 2 - leaders, moves.size());
+        check(moves.size() == (size_t) leaders, "tail borrowed evidence from strong admissions");
+        for (auto m : moves) check(q.hit[m.in] == 0.85f, "a noisy candidate displaced a leader");
+    }
+
+    // One leader followed by a single moderate pair, then enough
+    // moderate pairs for a fresh block. The joint margin of four
+    // uncertain arrivals still exceeds their gain at this hinge.
+    Layered h(1, width);
+    h.window.layers[0] = {1, 11, 10, 0, 1, 1};
+    h.demand(0, 0, width / 2, 0.0f, 0);
+    h.demand(0, width / 2, width / 2, 0.015f, Migration::host);
+    h.demand(0, width / 2, 1, 0.9f, Migration::host);
+    auto& v = h.planner.forecast.variance;
+    std::fill(v.begin() + width / 2 + 1, v.end(), 0.0001f);
+    v[width / 2] = 0.01f;
+    for (int limit : {2, 5}) {
+        h.window.lanes.front().limit = limit;
+        check(h.planner.select(h.window, h.owners).size() == 1, "clipped hinge or shared prefix margin");
+    }
+    h.window.lanes.front().limit = 7;
+    check(h.planner.select(h.window, h.owners).size() == 7, "a new block could not stand on its own");
+}
+
 void attribution() {
     // Each layer routes one expert per row. A leads in layer 0 with 150
     // of 200 rows, B follows in layer 1 with 50. The windows waited 50 ms
@@ -829,7 +885,7 @@ int main() {
     try {
         spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets();
-        attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();
+        attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges(); evidence_blocks();
     }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;

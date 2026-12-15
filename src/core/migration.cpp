@@ -641,7 +641,10 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
                 const double saved = exchange(trial, lead, stride, path, la, in.probability, lb, leaving);
                 gain = (saved - premium(out)) * w.useful_windows - path.fee;
                 if (gain <= 0) break;
-                const double less = std::max(0.0, in.probability - std::sqrt(in_variance));
+                // Stress the signed load change, not a second probability.
+                // Beyond zero the same producer takes on work. Its burden
+                // slope is at least the relief slope, even at a short lead.
+                const double less = in.probability - std::sqrt(in_variance);
                 const double more = leaving + std::sqrt(out_variance);
                 in_variance = (saved - exchange(trial, lead, stride, path, la, less, lb, leaving)) * w.useful_windows;
                 out_variance = (saved - exchange(trial, lead, stride, path, la, in.probability, lb, more)) * w.useful_windows;
@@ -672,16 +675,18 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         bounds.clear();
         for (size_t k = 0; k < cold.size(); ++k) {
             const double v = forecast.variance[cold[k].id];
-            const double lower = cold[k].probability - std::sqrt(v);
+            // The refill premium affects the price, not routing dispersion.
+            const double p = forecast.hit[cold[k].id];
+            const double lower = p - std::sqrt(v);
             if (lower > top) continue;
-            background.update(cold[k].probability, v);
+            background.update(p, v);
             if (lower > reach) bounds.emplace_back(lower, k);
         }
         std::sort(bounds.begin(), bounds.end());
 
         // A hinge already states its gains and margins in time.
         const double unit = layered ? 1 : path.gain;
-        double sum = 0, variance = 0, best = 0;
+        double sum = 0, variance = 0;
         size_t count = 0;
         bool pool = population.dispersed();
         reach = top;
@@ -692,17 +697,31 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             reach = std::min(reach, in.probability);
             while (!bounds.empty() && bounds.back().first > reach) {
                 const size_t k = bounds.back().second;
-                if (rank[k] >= j) background.update(cold[k].probability, forecast.variance[cold[k].id], -1);
+                if (rank[k] >= j) background.update(forecast.hit[cold[k].id], forecast.variance[cold[k].id], -1);
                 bounds.pop_back();
             }
             pool = pool && background.dispersed();
-            if (!pool && pair.gain <= unit * (std::sqrt(pair.in_variance) + std::sqrt(pair.out_variance))) break;
+            // Ranking selects positive errors. Sharing the search penalty
+            // requires positive excess signal power in each pair even
+            // before correcting for the number of choices.
+            const double noise = pair.in_variance / from + pair.out_variance / to;
+            if (pair.gain * pair.gain <= unit * unit * noise) break;
+            if (!pool) {
+                const double margin = std::sqrt(pair.in_variance) + std::sqrt(pair.out_variance);
+                if (j != count || pair.gain <= unit * margin) break;
+            }
             background.update(in.probability, forecast.variance[in.id], -1);
-            background.update(out.probability, forecast.variance[out.id], -1);
+            const double p = forecast.hit[out.id], v = forecast.variance[out.id];
+            if (p - std::sqrt(v) <= reach) background.update(p, v, -1);
+
+            // Close the shortest self-supporting block. A later rank
+            // cannot share either its surplus or its variance.
             sum += pair.gain;
             variance += pair.in_variance + pair.out_variance;
-            const double net = sum - unit * std::sqrt(variance);
-            if (net > best) { count = j + 1; best = net; }
+            if (sum > unit * std::sqrt(variance)) {
+                count = j + 1;
+                sum = variance = 0;
+            }
         }
         for (size_t j = 0; j < count; ++j) {
             const Entry& in = hot[pairs[j].in];

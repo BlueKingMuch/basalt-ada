@@ -18,7 +18,8 @@ public:
     ~QfnRead();
 
     /// Positions [a0, b0) read into the session (across the cards when the part is long enough and they are idle).
-    bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e);
+    bool read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e,
+              basalt::model::PrefillYield* interrupt = nullptr);
     /// The prompt is read: every lent slot gets its expert back and the memory of its own goes.
     bool finish(std::string& e);
     struct SplitPlan {

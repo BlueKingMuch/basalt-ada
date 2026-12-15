@@ -2084,6 +2084,11 @@ Flow SessionRequest::read_to(int64_t to) {
                 progress_line("PL", base + k);
             };
             pr.stop = [this] { return runtime_.halted(); };
+            basalt::model::PrefillYield control;
+            if (!gs.beside && spans.empty()) {
+                control.requested = [&](int, int) { return runtime_.peer_pending.load(); };
+                pr.interrupt = &control;
+            }
             basalt::model::PrefillYield give_way;
             pr.chunk_rows = (int) resumed_chunk;
             if (can_yield) {
@@ -2106,6 +2111,14 @@ Flow SessionRequest::read_to(int64_t to) {
                 r = beside ? read_beside(pr, failed) : rt_.session().prefill_chunk(pr);
             }
             if (failed) return Flow::error;
+            if (r.ok() && control.tokens && !runtime_.halted()) {
+                // A model may run several physical chunks in one request. It has
+                // committed exactly this prefix and closed the memory loan.
+                at = base + control.tokens;
+                pending.owner = &rt_.session();
+                if (!peer_boundary()) return Flow::error;
+                continue;
+            }
             if (r.ok() && !pr.decode_rounds) pending.owner = nullptr;
             if (r.ok() && give_way.tokens > 0 && !runtime_.halted()) {
                 at = base + give_way.tokens;

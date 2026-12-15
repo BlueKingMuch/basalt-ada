@@ -66,6 +66,11 @@ bool Prefill::Run::execute() {
         if (flow < 0) return false;
         if (chunk.timing) chunk.timing->finish = Clock::now();
         if (flow > 0) break;
+        const int64_t done = c0 + chunk.T;
+        if (done < n && owner.interrupt_after && owner.interrupt_after(done)) {
+            if (m.hist_on && !rows_in_place) m.hist_tokens -= n - done;
+            break;
+        }
     }
     return finish();
 }

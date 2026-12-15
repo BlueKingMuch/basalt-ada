@@ -960,13 +960,13 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
             const auto end = r.pos + r.n_tokens;
             stop = r.rows_after >= 0 ? end + r.rows_after : std::max(stop, end);
         }
-        bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e);
+        bool ok = rd.read(r.pos, r.pos + r.n_tokens, [&](int64_t done) { if (r.progress) r.progress((int) (done - r.pos)); }, e, r.interrupt);
         if (!held_read_) owner.reset();
         const auto count = sp.stats().chunks - chunks;
         if (ok && count > 0 && !multi_gpu) {
             const double wall = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
             basalt::log::info("basalt resource", "batched read pos=%lld rows=%d chunks=%lld ms=%.3f",
-                              (long long) r.pos, r.n_tokens, (long long) count, wall);
+                              (long long) r.pos, r.interrupt && r.interrupt->tokens ? r.interrupt->tokens : r.n_tokens, (long long) count, wall);
         }
         // the read advanced the PLE hash's token window on the view: it is the slot's
         slot.ple_prev[0] = view.ple_prev[0];

@@ -191,6 +191,7 @@ struct PrefillRequest {
     bool cached_prefix = false;        ///< first span after restoring a conversation prefix
     int64_t text_remaining = 0;         ///< rows remaining in the scheduler's contiguous text span
     bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
+    PrefillYield* interrupt = nullptr;   ///< Resume in this slot after an out-of-band control operation.
     PrefillYield* yield = nullptr;       ///< optional cooperative return, only when prefill_yieldable() is true
     int chunk_rows = 0;                  ///< the original chunk partition of a cooperatively resumed part
     bool beside = false;                 ///< other sessions' decode windows run while this reads (read_beside): the read may

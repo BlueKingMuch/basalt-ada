@@ -642,7 +642,8 @@ bool QfnRead::lend(int64_t tokens, std::string& e, int64_t chunk, int64_t head, 
 }
 
 
-bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e) {
+bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& progress, std::string& e,
+                   basalt::model::PrefillYield* interrupt) {
     // A compatible tail still contains scratch. No expert has been
     // republished, and a smaller last chunk can use the same layout.
     const auto start = Clock::now();
@@ -705,6 +706,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     basalt::core::plan::LoanGuard guard([&] {
         each([](auto& sp) { sp.on_sample = nullptr; });
         head.on_chunk = nullptr;
+        head.interrupt_after = nullptr;
         progress_ = {};
         if (success && keep_tail()) {
             rt_.held_read_ = this;
@@ -739,7 +741,20 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     }
     if (ok) {
         if (split.chunk > 0) ok = read_split(a0, b0, split, ran, e);
-        else ok = read_part(a0, b0, e);
+        else {
+            // Merely request a short return here. The serving thread handles the
+            // command only after finish(), route accounting and the pool guard.
+            if (interrupt && !rt_.multi_gpu && !rt_.o.peer_devices.empty()) {
+                head.interrupt_after = [&](int64_t done) {
+                    if (!interrupt->requested((int) done, (int) head.chunk())) return false;
+                    interrupt->tokens = (int) done;
+                    end_ = b0 = a0 + done;
+                    rounds_ = 0;
+                    return true;
+                };
+            }
+            ok = read_part(a0, b0, e);
+        }
         if (!ok && !ran) {   // the split could not start: the main card reads the part
             basalt::log::warn("basalt serve", "%s; read on CUDA0", e.c_str());
             e.clear();

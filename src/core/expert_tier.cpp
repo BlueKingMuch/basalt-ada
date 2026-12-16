@@ -429,10 +429,9 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
     const int dev = peers_[card]->device();
-    auto share = std::make_unique<prefill::PeerShare>();
-    if (!share->open(main_dev, dev, d, err)) return false;
-    shares_[card] = std::move(share);
-    return true;
+    auto& share = shares_[card];
+    if (!share) share = std::make_unique<prefill::PeerShare>();
+    return share->open(main_dev, dev, d, err);
 }
 
 // Each layer's prompt-share prices, from the main card and the card that holds the layer (blocks_ is set).

@@ -384,12 +384,13 @@ public:
     }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
     prefill::PeerShare* peer_share() const {
-        for (const auto& s : shares_) if (s) return s.get();
+        for (const auto& s : shares_) if (s && s->is_open()) return s.get();
         return nullptr;
     }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
     prefill::PeerShare* share_for(int layer) const {
-        return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+        auto* share = shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
+        return share && share->is_open() ? share : nullptr;
     }
     /// Of a prompt layer's experts in pinned RAM (`ram_rows`, in the order the second card takes them), how many the second
     /// card computes beside its own experts' `peer_rows`, against the main card's `main_rows` and bus bytes `main_bytes`, at

@@ -777,11 +777,13 @@ int main() {
             const auto result = live.change_peer(1, true, reserve);
             if (!result.ok()) { std::fprintf(stderr, "attach: %s\n", result.message.c_str()); return 1; }
             CHECK(state().active && state().filling && state().slots == state().pending && state().resident == 0);
+            CHECK(live.peer_share() && live.peer_share() == live.share_for(0));
             CHECK(live.refill_peers());
             CHECK(!live.locate(0, hot).peer);   // never expose a submitted but unconfirmed copy
             if (i == 0) {
                 CHECK(live.change_peer(1, false, -1).ok());
                 CHECK(!live.refill_peers() && !state().active && !state().pending);
+                CHECK(!live.peer_share() && !live.share_for(0));
                 CHECK(live.locate(0, hot).pinned);
             }
         }

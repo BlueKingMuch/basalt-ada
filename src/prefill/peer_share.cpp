@@ -55,7 +55,7 @@ std::vector<std::pair<size_t, size_t>> cut_groups(const std::vector<PeerShare::E
 struct PeerShare::Impl {
     int main = -1, peer = -1;
     Dims d;
-    std::vector<void*> dev_peer, host;
+    std::vector<void*> dev_peer;
     // main card
     cudaStream_t s_main = nullptr, s_rows = nullptr;
     cudaEvent_t ev_x = nullptr, ev_xq = nullptr, ev_end = nullptr, ev_rows[kMaxBufs] = {};
@@ -233,12 +233,16 @@ struct PeerShare::Impl {
                 if (e) cudaEventDestroy(e);
             if (dxq) cudaFree(dxq);
         }
-        for (void* p : host) cudaFreeHost(p);
     }
 };
 
 PeerShare::PeerShare() = default;
-PeerShare::~PeerShare() = default;
+PeerShare::~PeerShare() {
+    close_device();
+    for (const auto& buf : host_) if (buf.data) cudaFreeHost(buf.data);
+}
+
+void PeerShare::close_device() { m_.reset(); }
 
 // The buffers in one place, so that the sizes `open` takes and the ones the plans count are the same.
 template <class Peer, class Host>
@@ -280,6 +284,7 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         err = "peer share: 2 or 3 launch buffers, 1 to 3 staging buffers";
         return false;
     }
+    close_device();
     auto m = std::make_unique<Impl>();
     m->d = d;
     bool ok = true;
@@ -330,10 +335,19 @@ bool PeerShare::open(int main_device, int peer_device, const Dims& d, std::strin
         for (int b = 0; ok && b < kMaxBufs; ++b) ok = cudaEventCreateWithFlags(&m->ev_rows[b], cudaEventDisableTiming) == cudaSuccess;
         ok = ok && cudaMalloc(&m->dxq, mmq::q8_bytes(kQuantRows, d.n_embd)) == cudaSuccess;
         layout(d, [](size_t) {}, [&](size_t b) {
-            void* p = nullptr;
-            if (ok && cudaHostAlloc(&p, b, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess)
-                hv.push_back(p), m->host.push_back(p);
-            else ok = false;
+            if (!ok) return;
+            if (hv.size() == host_.size()) host_.emplace_back();
+            auto& buf = host_[hv.size()];
+            if (buf.bytes < b) {
+                if (buf.data) cudaFreeHost(buf.data);
+                buf = {};
+                if (cudaHostAlloc(&buf.data, b, cudaHostAllocPortable | cudaHostAllocMapped) != cudaSuccess) {
+                    ok = false;
+                    return;
+                }
+                buf.bytes = b;
+            }
+            hv.push_back(buf.data);
         });
         if (ok) {
             size_t i = 0;

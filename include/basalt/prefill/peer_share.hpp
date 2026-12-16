@@ -44,6 +44,9 @@ public:
     PeerShare& operator=(const PeerShare&) = delete;
 
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
+    /// Stop the worker and free both cards' resources. Keep only the portable host buffers for reattachment.
+    void close_device();
+    bool is_open() const { return m_ != nullptr; }
 
     /// One launch as the caller's steps see it (second card).
     struct Launch {
@@ -95,6 +98,11 @@ public:
     bool join(void* stream, std::string& err);
 
 private:
+    struct HostBuffer {
+        void* data = nullptr;
+        size_t bytes = 0;
+    };
+    std::vector<HostBuffer> host_;
     struct Impl;
     std::unique_ptr<Impl> m_;
 };

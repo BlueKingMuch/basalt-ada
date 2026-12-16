@@ -84,7 +84,7 @@ bool ExpertTier::drain_peer(size_t c, std::string& err) {
     if (fetch_peer_ == p.get()) fetch_peer_ = nullptr;
     for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) peer_owner_[l].clear();
     const int dev = p->device();
-    shares_[c].reset();
+    if (shares_[c]) shares_[c]->close_device();
     p->close();   // includes the scratch fetch stream
     std::erase_if(fetching_, [&](const FetchSource& f) {
         if (f.peer != p.get()) return false;

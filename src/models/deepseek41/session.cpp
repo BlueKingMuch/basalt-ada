@@ -451,6 +451,95 @@ public:
     int max_window() const override { return std::clamp(m_.tiers().spec, 1, kMaxWindow); }
     // every row is drawn on its own and compared with its draft, so a lookup proposal is verified like the drafter's
     bool copy_drafts() const override { return max_window() > 1; }
+    uint64_t compile_events() const override { return compile_events_ + (drafter_ ? drafter_->compile_events() : 0); }
+    bool window_cold() const override { return window_cold_; }
+    double window_capture_ms() const override { return capture_ms_; }
+
+    double off_card_expert_share() const override {
+        std::string e;
+        int64_t gpu = 0, pairs = 0;
+        for (int c = 0; c < nc_; ++c) {
+            const core::ExpertTier* t = op_[(size_t) c] ? op_[(size_t) c]->expert_tier(e) : nullptr;
+            if (t == nullptr) continue;
+            gpu += t->gpu_slots();
+            pairs += (int64_t) m_.tier_layers(c) * g_.n_expert;
+        }
+        if (pairs <= 0) return 0.0;
+        return std::clamp(1.0 - (double) gpu / (double) pairs, 0.0, 1.0);
+    }
+
+    // Physical cost prior of a verify window on the main card (including peer-tier experts): dense weights once per window,
+    // compressor slot state, 4-stream mHC + Engram + head row activations, 384/top-8 routed experts priced from live GPU
+    // hit share and parallel PCIe + CPU + file miss throughput, MLA 128-token window ring + top-512 compressed latent reads
+    // + 2-level sparse indexer key scan, and the single-pass 5-token DSpark block drafter (draft_chain = false).
+    bool verify_cost_prior(model::VerifyCostPrior& p) override {
+        if (max_window() <= 1 || !drafter_ || split_) return false;
+        if (!rates_read_) {
+            rates_ = core::device_rates(m_.card_device(0));
+            dense_bytes_ = 0.0;
+            for (const auto& kv : m_.pack().tensors) {
+                if (kv.first == "token_embd.weight") continue;
+                dense_bytes_ += (double) kv.second.bytes;
+            }
+            rates_read_ = true;
+        }
+        if (!(rates_.mem_bytes > 0.0)) return false;
+        p = {};
+        p.dram_bytes_ms = rates_.mem_bytes / 1e3;
+        p.fixed_bytes = dense_bytes_;
+        const CacheFormat fmt = m_.cache_format();
+        const double win_b = (double) win_row_bytes(fmt);
+        const double comp_b = (double) comp_row_bytes(fmt);
+        const double idx_b = (double) idx_row_bytes(fmt);
+        for (int il = 0; il < g_.n_layers; ++il) {
+            const int ratio = (size_t) il < g_.compress_ratio.size() ? g_.compress_ratio[(size_t) il] : 0;
+            if (ratio <= 0) continue;
+            p.slot_bytes += 4.0 * (double) ratio * (double) kLatent * sizeof(float);
+            p.kv_row_bytes += comp_b;
+            if (m_.tensor(il, "indexer.proj.weight") != nullptr && il <= g_.n_layers / 2)
+                p.kv_scan_bytes += idx_b / (double) ratio;
+        }
+        const EngramInfo& en = m_.pack().engram;
+        const double engram_row =
+            en.present ? (double) en.layers.size() * (double) (5 * g_.n_embd + en.hash.n_cols() * 256) * sizeof(float) : 0.0;
+        p.row_bytes = 4.0 * (double) g_.n_layers * (double) (kHcMult * g_.n_embd) * sizeof(float) +
+                      2.0 * (double) g_.n_vocab * sizeof(float) + engram_row;
+        const int moe_lo = m_.tier_lo(0), moe_n = m_.tier_layers(0);
+        if (moe_n > 0 && g_.n_expert > 0 && g_.n_used > 0) {
+            p.n_expert = g_.n_expert;
+            p.k_expert = g_.n_used;
+            for (int l = 0; l < moe_n; ++l)
+                p.expert_bytes += (double) m_.pack().experts[(size_t) (moe_lo + l)].blob_bytes;
+            std::string te;
+            const core::ExpertTier* tier = op_[0] ? op_[0]->expert_tier(te) : nullptr;
+            if (tier != nullptr && !tier->all_on_main()) {
+                const int64_t total_routed = tier->lookups() + tier->offloaded();
+                const int64_t gpu_hits = tier->hits() + tier->peer_hits();
+                p.expert_card_share = total_routed > 0 ? (double) gpu_hits / (double) total_routed
+                                                       : 1.0 - off_card_expert_share();
+                const prefill::ShareRates& sr = tier->share_rates(0);
+                const double bus_bw = sr.link0 + sr.link1;
+                const double cpu_bw = bus_bw > 0.0 ? tier->cpu_bytes_per_second(0, 2) : 0.0;
+                const double ram_bw = bus_bw + cpu_bw > 0.0 ? bus_bw + cpu_bw : rates_.link_bytes;
+                const int64_t misses = std::max<int64_t>(0, total_routed - gpu_hits);
+                const double file_share =
+                    misses > 0 ? std::clamp((double) tier->file_lookups() / (double) misses, 0.0, 1.0) : 0.0;
+                const double disk_bw = tier->file_bytes_per_second();
+                const double ram_ms = ram_bw > 0.0 ? p.expert_bytes / (ram_bw / 1e3) : 0.0;
+                const double disk_ms = disk_bw > 0.0 ? p.expert_bytes / (disk_bw / 1e3) : ram_ms;
+                p.expert_off_ms = (1.0 - file_share) * ram_ms + file_share * (ram_ms + disk_ms);
+            } else if (rates_.link_bytes > 0.0) {
+                p.expert_off_ms = p.expert_bytes / (rates_.link_bytes / 1e3);
+            }
+        }
+        p.kv_seg_win_cells = g_.window > 0 ? g_.window : kWindow;
+        p.kv_seg_win_bytes = (double) g_.n_layers * win_b;
+        p.kv_row_cells = g_.idx_top_k > 0 ? g_.idx_top_k : kTopK;
+        p.draft_chain = false;
+        p.draft_fixed_bytes = (double) drafter_->device_bytes();
+        p.draft_slot_bytes = (double) (3 * kDsparkWindow * kLatent * sizeof(uint16_t));
+        return true;
+    }
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!drafter_) {
@@ -546,6 +635,8 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override {
         LossyWindow lossy(*this);
         in_prompt_ = false;
+        window_cold_ = false;
+        capture_ms_ = 0.0;
         fast_accept_req_ = false;
         gpu_pen_active_ = false;
         if (r.n_tokens < 1) return {model::Status::Error, "deepseek41: empty decode window"};
@@ -1211,6 +1302,8 @@ protected:
     // What step() does before the layers, on this session's stream: the draw, the drafter's rows of the last window, the
     // history, the positions staged (the last window's compressor commit), the rows' embeddings and their Engram reads.
     bool batch_reserve(const model::DecodeRequest& r, std::string& err) override {
+        window_cold_ = false;
+        capture_ms_ = 0.0;
         const int T = r.n_tokens;
         if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
             err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -1225,6 +1318,8 @@ protected:
         return true;
     }
     bool batch_reserve_stage0(const model::DecodeRequest& r, std::string& err) override {
+        window_cold_ = false;
+        capture_ms_ = 0.0;
         const int T = r.n_tokens;
         if (T > kMaxWindow || (!r.row_tokens && T > 1)) {
             err = "a batch window of " + std::to_string(T) + " rows without row picks";
@@ -2150,6 +2245,7 @@ private:
     template <class F>
     bool run_graph(cudaGraphExec_t& exec, F&& body) {
         if (!exec) {
+            const auto cap0 = std::chrono::steady_clock::now();
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed) != cudaSuccess)
                 return fail("cannot begin a graph capture");
             const bool ok = body();
@@ -2162,6 +2258,8 @@ private:
             const cudaError_t ci = cudaGraphInstantiateWithFlags(&exec, g, cudaGraphInstantiateFlagUseNodePriority);
             cudaGraphDestroy(g);
             if (ci != cudaSuccess) return fail(std::string("graph instantiate: ") + cudaGetErrorString(ci));
+            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cap0).count();
+            ++compile_events_;
         }
         DS_CUDA(core::window_sync::timed_graph_launch(exec, stream_));
         return true;
@@ -2533,6 +2631,7 @@ private:
         const bool graphs =
             dump_dir_.empty() && op_[(size_t) 0]->graph_capable() && (!split_ || op_[(size_t) head_]->graph_capable());
         fused_ = graphs;
+        if (!graphs) window_cold_ = true;
 
         // embeddings, each repeated into the four streams; row 0's may have been made while the drafter ran
         const int from = take_row0(tokens[0], pos) ? 1 : 0;
@@ -3044,6 +3143,12 @@ private:
     cudaEvent_t feat_ev_ = nullptr;          // the last target layer's rows are in dfeat_
     cudaEvent_t feat_xfer_ev_ = nullptr;     // this card's feature rows crossed the cut (order only, never host-synced)
     int tap_rows_ = 0;           // the rows the running prompt chunk leaves in dfeat_
+    uint64_t compile_events_ = 0;
+    bool window_cold_ = false;
+    double capture_ms_ = 0.0;
+    bool rates_read_ = false;
+    core::DeviceRates rates_{};
+    double dense_bytes_ = 0.0;
 };
 
 }  // namespace

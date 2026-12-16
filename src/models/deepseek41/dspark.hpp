@@ -62,6 +62,7 @@ public:
     int feature_floats() const;   ///< n_target_layers * n_embd
     int device() const;
     uint64_t device_bytes() const;   ///< what it took on its card
+    uint64_t compile_events() const; ///< monotonic count of lazy CUDA graph captures inside the drafter
     const std::string& kept() const;   ///< how many experts each stage kept, and why all when that was not asked
 
     /// Window `w`'s latents of positions pos0.. from `n_rows` rows of target features (host, feature_floats() each).

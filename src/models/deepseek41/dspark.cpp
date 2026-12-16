@@ -185,6 +185,7 @@ struct DsparkDrafter::Impl {
     int n_out = kT;   // the rows the live block drafts
     std::string kept_note;
     uint64_t bytes_taken = 0;
+    uint64_t compile_events = 0;
     int64_t blocks = 0;
     double ms_body = 0, ms_head = 0;
 
@@ -694,6 +695,7 @@ struct DsparkDrafter::Impl {
                 err = std::string("dspark: graph capture: ") + cudaGetErrorString(ci);
                 return false;
             }
+            ++compile_events;
         }
         if (cudaGraphLaunch(exec, st) != cudaSuccess) {
             err = "dspark: graph launch failed";
@@ -754,6 +756,7 @@ int DsparkDrafter::feature_slot(int il) const {
 }
 int DsparkDrafter::device() const { return p_->device; }
 uint64_t DsparkDrafter::device_bytes() const { return p_->bytes_taken; }
+uint64_t DsparkDrafter::compile_events() const { return p_->compile_events; }
 const std::string& DsparkDrafter::kept() const { return p_->kept_note; }
 
 int DsparkDrafter::open_window() { return p_->opened < (int) p_->ring_pos.size() ? p_->opened++ : -1; }

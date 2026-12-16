@@ -447,6 +447,54 @@ void brute_force() {
     check(ok, "the plan is within 0.1 % of the best of every allocation (2 and 3 slots, 4 drafts each)");
 }
 
+void deepseek41_ssd_long_context() {
+    // 384-expert top-8 MLA + 2-level DSA MoE with 4-tier SSD spill and a 1.5 ms 5-token block drafter at 129K context:
+    // sporadic SSD O_DIRECT miss spikes on T=2..5 windows must never lock a solo slot into T=1 (0 drafts), and flat
+    // MLA/DSA verify latency at 129K keeps >= 3 drafts/window active.
+    VerifyCostPrior prior;
+    prior.dram_bytes_ms = 637.3 * kGbs;
+    prior.fixed_bytes = 7.77e9;
+    prior.slot_bytes = 38.0 * 4.0 * 2.0 * 512.0 * sizeof(float);
+    prior.row_bytes = 4.0 * 41.0 * 20480.0 * sizeof(float) + 2.0 * 129280.0 * sizeof(float);
+    prior.n_expert = 384;
+    prior.k_expert = 8;
+    prior.expert_bytes = 40.0 * 12.45 * 1048576.0;
+    prior.expert_card_share = 0.75;
+    prior.expert_off_ms = prior.expert_bytes / (36.0 * kGbs);
+    prior.kv_seg_win_cells = 128;
+    prior.kv_seg_win_bytes = 41.0 * 528.0;
+    prior.kv_row_cells = 512;
+    prior.kv_row_bytes = 38.0 * 288.0;
+    prior.kv_scan_bytes = 4.0 * 40.0;
+    prior.draft_chain = false;
+    prior.draft_fixed_bytes = 2.41e9;
+    prior.draft_slot_bytes = 3.0 * 128.0 * 512.0 * 2.0;
+
+    DraftCost dc;
+    dc.set_prior(prior);
+    constexpr int64_t kCtx = 129261;
+    const double kv_seg = prior.kv_segment(kCtx), kv_row = prior.kv_row(kCtx);
+    for (int w = 0; w < 120; ++w) {
+        const int r = 1 + (w % 6);
+        const double spike = (r >= 2 && w % 7 == 0) ? 65.0 : 0.0;   // sporadic NVMe O_DIRECT file-miss spike
+        const double win_ms = (78.0 + 13.0 * (r - 1) + spike) * jitter();
+        dc.observe_window({1.0, (double) r, kv_seg, kv_row * r}, win_ms);
+        dc.observe_rest(1.0, 0.0, 1.55 * jitter());
+    }
+    std::vector<SlotOffer> solo(1);
+    solo[0].rows = 1;
+    solo[0].most = 6;
+    solo[0].kv_seg = kv_seg;
+    solo[0].kv_row = kv_row;
+    double all = 1.0;
+    const double step_acc[5] = {0.82, 0.76, 0.70, 0.63, 0.56};
+    for (double p : step_acc) solo[0].joint.push_back(all *= p);
+    const RowPlan p0 = plan_rows(dc, solo, 64, 64, 64, [](int r) { return r; }, 0);
+    const RowPlan p_hi = plan_rows(dc, solo, 64, 64, 64, [](int r) { return r; }, 1);
+    check(p0.rows[0] >= 4 && p_hi.rows[0] >= 3,
+          "deepseek41 129K SSD-spilled block drafter: keeps >= 3 drafts/window despite sporadic SSD miss spikes");
+}
+
 }  // namespace
 
 int run_draft_cost_test() {
@@ -460,6 +508,7 @@ int run_draft_cost_test() {
     groups_and_classes();
     chain_drafter();
     brute_force();
+    deepseek41_ssd_long_context();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

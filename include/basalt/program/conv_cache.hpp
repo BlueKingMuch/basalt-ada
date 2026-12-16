@@ -24,6 +24,8 @@
 // the oldest checkpoint leaves - the previous behaviour, one slot = the newest point only.
 #pragma once
 
+#include "basalt/platform/memory.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -68,6 +70,20 @@ inline size_t pool_checkpoints(uint64_t pool_bytes, uint64_t checkpoint_bytes, i
     if (checkpoint_bytes == 0) return (size_t) most;
     const uint64_t fit = pool_bytes / checkpoint_bytes;
     return fit < 2 ? 0 : (size_t) std::min(fit - 1, most);
+}
+
+/// The low-memory guard already includes the critical floor. Only the deferred
+/// copy's bounce buffer and blocks still to allocate consume additional free RAM.
+/// Keep one block for the save in flight and at least two for the chain.
+inline size_t host_checkpoints(size_t asked, size_t held, uint64_t checkpoint_bytes, uint64_t free_ram,
+                               uint64_t floor, uint64_t bounce_bytes) {
+    if (!checkpoint_bytes) return asked;
+    const uint64_t guard = std::max(floor, platform::ram_hard_floor(floor));
+    const uint64_t room = free_ram > guard ? free_ram - guard : 0;
+    const uint64_t blocks = room > bounce_bytes ? (room - bounce_bytes) / checkpoint_bytes : 0;
+    if (held > asked || blocks > asked - held) return asked;
+    const size_t fit = held + (size_t) blocks;
+    return fit > 2 ? fit - 1 : 0;
 }
 
 /// The checkpoint to drop once the chains hold more than the pool: `chains[c]` are chain c's stamps, its root first.

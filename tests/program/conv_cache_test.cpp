@@ -36,6 +36,21 @@ void check(bool ok, const char* what) {
 int run_conv_cache_test() {
     std::printf("conv_cache_test\n");
     {
+        using basalt::program::conv_cache::host_checkpoints;
+        constexpr uint64_t MiB = 1ull << 20, floor = 2048 * MiB, bytes = 2936012;
+        const auto count = [&](uint64_t free, size_t held = 0) {
+            return host_checkpoints(6, held, bytes, free, floor, MiB);
+        };
+        check(count(2437 * MiB) == 6, "low guard includes the critical floor");
+        check(count(0) == 0 && count(floor) == 0 && count(2049 * MiB) == 0, "no room above guard and bounce");
+        check(count(floor + MiB + 3 * bytes - 1) == 0, "two chain blocks and one save must fit");
+        check(count(floor + MiB + 3 * bytes) == 2, "one save at the exact boundary");
+        check(count(floor + MiB + 5 * bytes, 2) == 6, "already reserved blocks count once");
+        check(count(floor + MiB, 7) == 6, "fully prepaid pool");
+        check(host_checkpoints(6, 0, bytes, 512 * MiB + MiB + 7 * bytes, 512 * MiB, MiB) == 6,
+              "an explicit small reserve also covers its own critical guard");
+    }
+    {
         const std::vector<uint64_t> stamps = {1, 2, 3, 4, 5, 6, 7};   // chat A: root + six turns, one over
         check(eviction_victim(stamps.data(), stamps.size(), 6) == 1,
               "over budget with fresh stamps: the oldest leaf leaves (the FIFO it was)");

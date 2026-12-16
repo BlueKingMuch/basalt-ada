@@ -817,14 +817,12 @@ public:
         const uint64_t budget = basalt::platform::ram_budget(&known);
         const uint64_t reserve_ram = basalt::platform::ram_reserve();
         const uint64_t free_ram = known ? budget + reserve_ram : 0;
-        const uint64_t headroom = basalt::platform::kRamHardFloor + basalt::core::CheckpointDeferral::kBounceBytes;
         size_t pool = asked;
         if (known) {
             const uint64_t floor = o.kv_cache_tiers ? std::max(reserve_ram, (uint64_t) o.conversation_cache_min_free_mib << 20)
                                                     : reserve_ram;
-            const uint64_t allowed = free_ram > floor + headroom ? free_ram - floor - headroom : 0;
-            const uint64_t fit = held + allowed / bytes;   // one block stays for the save in flight
-            pool = fit > 1 ? (size_t) std::min<uint64_t>(asked, fit - 1) : 0;
+            pool = basalt::program::conv_cache::host_checkpoints(asked, held, bytes, free_ram, floor,
+                                                                   basalt::core::CheckpointDeferral::kBounceBytes);
         }
         size_t pinned = 0;
         if (pool < 2) {

@@ -454,6 +454,25 @@ int main() {
             CHECK(tier.locate(0, e).dev);
             check_places();
         }
+
+        // A temporary bus copy still earns a home after the same uses as a CPU miss.
+        spec.admit_uses = 0;
+        core::ExpertTier counted(spec);
+        core::LoadPlan second;
+        if (!counted.open({}, nullptr, second, err) || !loader.run(second, err) || !counted.attach(err)) return 1;
+        for (int i = 1; i <= core::policy::kPromoteUses; ++i) {
+            const int32_t ids[] = {kSlots + 1, 2 * kSlots + i};
+            counted.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(counted.lookup(0, ids, 2, lk, err));
+            CHECK(counted.fetch(0, lk) == 1 && lk.fetched[0]);
+            counted.await_fetch(nullptr);
+            counted.release_fetch(nullptr);
+            CHECK(counted.await_reads(err));
+            counted.promote(0, lk);
+            counted.settle();
+            CHECK((counted.locate(0, ids[0]).dev != nullptr) == (i == core::policy::kPromoteUses));
+        }
     }
     // the CPU takes a miss first (cpu_first), a window of a listed width copies the experts most rows use first
     // (fetch_by_rows), and start_cpu with the caller's flag quantizes an activation once

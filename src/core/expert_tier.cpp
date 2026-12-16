@@ -1437,6 +1437,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         }
     }
     const auto earns_slot = [&](int i) -> bool {
+        if (defer_admission()) return false;   // keep both cards' home selection on the normal promotion path
         if (s_.admit_uses > 0 && !lk.again[i]) return false;
         if (s_.admit_margin > 0 && !looks_.empty()) {
             uint64_t best = 0;
@@ -1510,7 +1511,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
 void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
 
 void ExpertTier::promote_entry(int layer, const Lookup& lk, int i) {
-    if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i]) return;
+    if (lk.dropped[i]) return;
+    if (lk.fetched[i]) {
+        if (!defer_admission()) return;
+    } else if (lk.dev[i] || lk.peer[i]) return;
     if (lk.reading[i] && reads_.busy()) return;   // only await_reads releases the file's destination
     const int e = lk.experts[i];
     const size_t idx = (size_t) layer * n_expert_ + e;

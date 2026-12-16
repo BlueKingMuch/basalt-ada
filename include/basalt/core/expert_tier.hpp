@@ -522,6 +522,8 @@ private:
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
+    /// The file tier counts uses at promotion, after the window's row filter. A scratch fetch must still count.
+    bool defer_admission() const { return reads_.is_open() && fetch_scratch_ && s_.admit_uses == 0; }
     void promote_entry(int layer, const Lookup& lk, int i);
 
     const ExpertTierSpec s_;

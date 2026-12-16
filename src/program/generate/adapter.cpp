@@ -453,6 +453,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.pool_affinity = o.pool_affinity;
         lreq.pool_affinity_given = o.pool_affinity_given;
         lreq.peer_reserve_mib = o.peer_reserve_mib;
+        lreq.peer_drained = o.peer_drained && o.gpus.mode == basalt::program::GpuMode::Peer;
         lreq.prompt_skip = !o.no_prompt_skip;
         lreq.vram_reserve_mib = o.vram_reserve_given ? o.vram_reserve_mib : 0;
         lreq.vram_reserve_given = o.vram_reserve_given;
@@ -478,6 +479,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
                     probe_devs.push_back(c.device);
             if (probe_devs.empty()) probe_devs.push_back(0);
             for (const int d : probe_devs) {
+                if (lreq.peer_drained && d != probe_devs.front()) continue;
                 const double bw = basalt::core::device_h2d_gbps(d);
                 if (bw > 0.0) {
                     started.card_h2d_gbps.emplace_back(d, bw);

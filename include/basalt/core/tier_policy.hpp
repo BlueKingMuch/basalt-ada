@@ -245,9 +245,6 @@ inline int bus_count(int pinned, int file, int cpu_extra = 0) {
     return n < 0 ? 0 : n > pinned ? pinned : n;
 }
 
-/// Scratch slots on a second card for the misses its own link fetches: the most a layer sends it.
-constexpr int kPeerFetchSlots = 8;
-
 /// Splits `bus` PCIe-fetched misses between the main card's link (`link0`) and the peer card's link (`link1`),
 /// weighted by their measured PCIe link rates. On symmetric links (`link0 == link1`), equals `bus / 2` for `bus >= 2`;
 /// on asymmetric links (e.g., PCIe 5.0 x16 + PCIe 4.0 x4), keeps proportionally more misses on the faster link so the

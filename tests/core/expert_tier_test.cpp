@@ -10,12 +10,14 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace basalt;
@@ -738,7 +740,75 @@ int main() {
             CHECK(peer_seen > 0);
             std::printf("expert_tier_test: two cards, %lld second-card or bus-fetched lookups, %d experts held by the second card\n",
                         (long long) tier.offloaded(), peer_seen);
+            const auto peers = tier.peer_state();
+            CHECK(peers.size() == 1 && peers[0].active && !peers[0].filling);
+            CHECK(peers[0].resident == (size_t) peer_seen);
+            CHECK(tier.change_peer(1, false, -1).ok());
+            CHECK(!tier.peer() && !tier.peer_share() && !tier.peer_state()[0].active);
+            // An initially file-free tier also has a lossless pack fallback.
+            for (int l = 0; l < kLayers; ++l)
+                for (int32_t e = 0; e < kExperts; ++e) {
+                    core::ExpertTier::Lookup lk;
+                    CHECK(tier.lookup(l, &e, 1, lk, err) && tier.await_reads(err));
+                    CHECK(!lk.peer[0]);
+                    if (lk.host[0]) CHECK(std::memcmp(lk.host[0], data.data() + (l * kExperts + e) * blob, blob) == 0);
+                }
         }
+        spec.peer_drained = true;
+        spec.diag_tier_ram = kSlots;
+        spec.gpus.cards[1].h2d = blob / 0.04;   // synthetic slow link, one expert per slice
+        core::ExpertTier live(spec);
+        core::LoadPlan start;
+        core::Loader loader;
+        if (!live.open({}, h_rows, start, err) || !loader.run(start, err) || !live.attach(err)) {
+            std::fprintf(stderr, "drained start: %s\n", err.c_str());
+            return 1;
+        }
+        const auto state = [&] { return live.peer_state().at(0); };
+        CHECK(!state().active && state().slots == 0 && !live.peer() && !live.peer_share());
+        CHECK(!live.change_peer(0, true, 0).ok());
+        CHECK(!live.change_peer(1, true, INT64_MAX).ok() && !live.peer());
+        CHECK(!live.change_peer(1, true, (int64_t) (total1 >> 20)).ok() && !live.peer());
+        const int32_t hot = kSlots + 1;
+        core::ExpertTier::Lookup lk;
+        for (int i = 0; i < 5; ++i) CHECK(live.lookup(0, &hot, 1, lk, err));
+        for (int i = 0; i < 2; ++i) {
+            const int64_t reserve = i ? spec.peer_reserve_mib - (int64_t) (kLayers * kExperts * blob >> 20) : -1;
+            const auto result = live.change_peer(1, true, reserve);
+            if (!result.ok()) { std::fprintf(stderr, "attach: %s\n", result.message.c_str()); return 1; }
+            CHECK(state().active && state().filling && state().slots == state().pending && state().resident == 0);
+            CHECK(live.refill_peers());
+            CHECK(!live.locate(0, hot).peer);   // never expose a submitted but unconfirmed copy
+            if (i == 0) {
+                CHECK(live.change_peer(1, false, -1).ok());
+                CHECK(!live.refill_peers() && !state().active && !state().pending);
+                CHECK(live.locate(0, hot).pinned);
+            }
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        size_t last = 0;
+        while (live.refill_peers() && std::chrono::steady_clock::now() < deadline) {
+            const auto s = state();
+            CHECK(s.resident >= last && s.resident <= last + 1 && s.pending + s.resident == s.slots);
+            if (s.resident > 0) CHECK(live.locate(0, hot).peer);
+            last = s.resident;
+            std::this_thread::yield();
+        }
+        CHECK(state().active && !state().filling && state().resident == state().slots);
+        std::vector<uint8_t> back(blob);
+        size_t checked = 0;
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e) {
+                const auto src = live.locate(l, e);
+                if (!src.peer) continue;
+                CHECK(!src.dev);
+                CHECK(cudaMemcpy(back.data(), src.peer, blob, cudaMemcpyDefault) == cudaSuccess);
+                CHECK(std::memcmp(back.data(), data.data() + (l * kExperts + e) * blob, blob) == 0);
+                ++checked;
+            }
+        CHECK(checked == state().slots && checked > kSlots * kLayers);   // also seeded from file
+        CHECK(live.change_peer(1, false, -1).ok() && !live.refill_peers());
+        CHECK(live.locate(0, hot).pinned && !live.peer_for(0) && !live.share_for(0));
         cudaFreeHost(h_rows);
     }
     platform::close_fd(fd);

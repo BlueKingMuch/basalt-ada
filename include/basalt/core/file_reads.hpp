@@ -47,6 +47,11 @@ public:
     /// Starts reading `blobs` (the previous batch was waited for). Their destinations stay untouched by the caller until `wait`.
     void start(const std::vector<Blob>& blobs);
     bool busy() const { return started_; }
+    /// Poll an optional background read without joining the I/O thread.
+    bool ready() {
+        std::lock_guard<std::mutex> g(mu_);
+        return !started_ || done_;
+    }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
 

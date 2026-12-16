@@ -23,7 +23,7 @@
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/kernels/route_lossy.hpp"
-#include "basalt/model/peer_hooks.hpp"
+#include "basalt/model/adapter.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
@@ -69,6 +69,7 @@ struct ExpertTierSpec {
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
+    bool peer_drained = false;
     int expert_cache = 0;
     uint64_t resident_budget = 0;
     int pool_workers = 0;
@@ -364,15 +365,28 @@ public:
     /// neither has it (it is on a card).
     const uint8_t* host_blob(int layer, int e) const;
     /// The first second card (null without any): for "is there a second card" questions; per-layer work takes peer_for.
-    core::PeerExperts* peer() const { return peers_.empty() ? nullptr : peers_[0].get(); }
+    core::PeerExperts* peer() const {
+        for (const auto& p : peers_) if (p) return p.get();
+        return nullptr;
+    }
+    std::vector<model::ModelSession::PeerState> peer_state() const;
+    model::Result change_peer(int device, bool attach, int64_t reserve_mib);
+    bool refill_peers();
     /// The second card that holds `layer`'s second-card homes (each card owns a block of layers), or null.
     core::PeerExperts* peer_for(int layer) const {
         return peers_.empty() ? nullptr : peers_[(size_t) layer_card_[(size_t) layer]].get();
     }
     /// Every second card, in block order (for work each card does once, such as loading kernel modules).
-    const std::vector<std::unique_ptr<core::PeerExperts>>& peers() const { return peers_; }
+    std::vector<core::PeerExperts*> peers() const {
+        std::vector<core::PeerExperts*> active;
+        for (const auto& p : peers_) if (p) active.push_back(p.get());
+        return active;
+    }
     /// The first second card's share of a prompt chunk's experts; null without a second card.
-    prefill::PeerShare* peer_share() const { return shares_.empty() ? nullptr : shares_[0].get(); }
+    prefill::PeerShare* peer_share() const {
+        for (const auto& s : shares_) if (s) return s.get();
+        return nullptr;
+    }
     /// The share of `layer`'s prompt experts, opened on peer_for(layer)'s card; null without a second card.
     prefill::PeerShare* share_for(int layer) const {
         return shares_.empty() ? nullptr : shares_[(size_t) layer_card_[(size_t) layer]].get();
@@ -458,6 +472,7 @@ private:
         uint64_t bytes, out_off = 0, in_off = 0;
         int64_t out_mark = -1, in_mark = -1;
         bool retired = false;   ///< the old owner is now readable in RAM
+        bool copy = false;      ///< both experts retain their RAM places
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
@@ -471,6 +486,27 @@ private:
     bool load_ram(core::LoadPlan& reads, std::string& err);
     bool land_ram(std::string& err);
     bool open_share(size_t card, std::string& err);
+    bool open_peer_slots(size_t card, int per_layer, uint64_t keep, std::string& err);
+    struct Seed {
+        int layer, expert, slot, place;
+    };
+    struct LivePeer {
+        int64_t reserve_mib = 0;
+        size_t resident = 0;
+        int64_t mark = -1;
+        std::vector<Seed> pending;   ///< submitted DMA, invisible to lookups until the fence
+        std::unique_ptr<FileReads> reader;
+        uint8_t* stage = nullptr;    ///< only when no eligible expert is pinned
+        Seed cold{};
+    };
+    std::vector<LivePeer> live_peers_;
+    std::vector<uint8_t> seeding_;   ///< [layer * n_expert + e] reserved for a peer
+    bool refill_peer(size_t card, std::string& err);
+    bool drain_peer(size_t card, std::string& err);
+    void release_seed(const Seed& seed);
+    void close_seed(size_t card);
+    int peer_local(int layer, int index) const;
+    int peer_width() const;
     void fill_share_rates();
     // model::PeerHooks: each second card's plain slots and prompt share, the blocks dealt by the rooms they leave
     bool peer_card(size_t card, int device, std::string& err) override;
@@ -478,7 +514,7 @@ private:
     model::PeerSpec peer_spec() const override;
     bool peer_place(const model::PeerPlacement& p, std::string& err) override;
     std::string peer_main() const override;
-    float* peer_rows_ = nullptr;            ///< the mapped rows the second cards share with the CPU pool, while open() runs
+    float* peer_rows_ = nullptr;            ///< mapped rows shared with the CPU pool over the tier lifetime
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
     bool load_rank(std::string& err);
     /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
@@ -577,7 +613,7 @@ private:
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
-    std::vector<int32_t> peer_owner_;       ///< [second card slot] expert it holds or is receiving
+    std::vector<std::vector<int32_t>> peer_owner_;   ///< [layer][slot within layer], -1 until published
     std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
     std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
     std::vector<int> free_events_;
@@ -621,7 +657,7 @@ private:
     // Physical places keep their original allocation even when another layer owns them.
     std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] global place or -1
     std::map<uint64_t, std::vector<int>> ram_classes_;   ///< stride -> layers
-    enum : uint8_t { Moving = 1, Reading = 2, MainFetch = 4, PeerFetch = 8 };
+    enum : uint8_t { Moving = 1, Reading = 2, MainFetch = 4, PeerFetch = 8, Seeding = 16 };
     std::vector<uint8_t> ram_busy_;         ///< [place] transfers holding the place
     std::vector<int32_t> reading_places_;
     struct FetchSource { int32_t place; core::PeerExperts* peer; };
@@ -693,5 +729,25 @@ inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int
     }
     return used;
 }
+
+/// Bridge the shared model tier to the scheduler's window-boundary hooks.
+template<class Base>
+class ExpertTierSession : public Base {
+    virtual ExpertTier* live_tier() const = 0;
+
+public:
+    std::vector<model::ModelSession::PeerState> peer_state() const override {
+        if (auto* tier = live_tier()) return tier->peer_state();
+        return {};
+    }
+    model::Result change_peer(int device, bool attach, int64_t reserve_mib) override {
+        if (auto* tier = live_tier()) return tier->change_peer(device, attach, reserve_mib);
+        return {model::Status::Refused, "no expert tier"};
+    }
+    bool refill_peers() override {
+        auto* tier = live_tier();
+        return tier && tier->refill_peers();
+    }
+};
 
 }  // namespace basalt::core

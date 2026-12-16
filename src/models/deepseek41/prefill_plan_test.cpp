@@ -91,6 +91,28 @@ int main() {
             if (n >= 480) CHECK(!time.prefer_step());
             CHECK(std::abs(time.chunk - prompt_times(m, n, W, 0, 0).chunk - restore) < 1e-10);
         }
+        // A live chunk boundary before the first decode. The file accounts for
+        // 9 of 1000 routes although a third of the experts live there.
+        Layer tail = hybrid;
+        tail.vram -= 22;
+        tail.ram += 22;
+        PromptRoutes routes;
+        CHECK(!routes.apply(tail, 22));
+        routes.main = 259;
+        routes.peer = 55;
+        routes.file = 9;
+        routes.pinned.assign(tail.ram, 0);
+        std::fill_n(routes.pinned.end() - 22, 22, 20);
+        for (int j = 0; j < 237; ++j) ++routes.pinned[j % (tail.ram - 22)];
+        CHECK(routes.apply(tail, 22));
+        CHECK(tail.file_mass == hybrid.file_mass && tail.reopening_mass == 0.44);
+        Dims active = m;
+        active.layers.assign(40, tail);
+        for (int n : {97, 114}) {
+            CHECK(!prompt_cost(active, n).stream());
+            CHECK(prompt_times(active, n, W, 0, 0).prefer_step());
+            CHECK(std::abs(step_window_seconds(active, W, n) - step_window_seconds(m, W, n)) < 1e-10);
+        }
         const auto initial = prompt_times(m, 114, W, 0, restore);
         std::printf("initial steps %.3f s, chunk %.3f s\n", initial.step, initial.chunk);
         CHECK(initial.prefer_step());

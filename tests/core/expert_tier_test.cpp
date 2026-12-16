@@ -162,7 +162,9 @@ int main() {
         CHECK(uses > 0 && tier.release_decode());
         CHECK(tier.slots() == base && !tier.locate(0, hot).dev);
         tier.note_prompt_routes(0, &fresh, 1, 1);
+        CHECK(tier.prompt_routes(0) && tier.prompt_routes(0)[fresh] == 1);
         tier.finish_prompt();
+        CHECK(!tier.prompt_routes(0));
         CHECK(tier.recent_uses(0, hot) == uses);
         CHECK(tier.slots() == kLayers * kExperts);
         std::vector<uint8_t> back(blob);

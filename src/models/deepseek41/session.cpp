@@ -2205,6 +2205,8 @@ private:
         }
         const int width = step_width();
         const auto times = prefillp::prompt_times(d, tokens, width, width == timed_width_ ? step_seconds_ : 0, restore);
+        basalt::log::info("basalt deepseek41", "prompt span %d tokens via %s, expected %.0f ms in windows of %d, %.0f ms in chunks (%.0f ms restore)",
+                          tokens, times.prefer_step() ? "steps" : "prefill", times.step * 1000, width, times.chunk * 1000, restore * 1000);
         return times.prefer_step();
     }
 

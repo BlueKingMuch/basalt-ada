@@ -376,6 +376,11 @@ public:
         const double bus = bus_share_[policy::bus_regime(rows)].load(std::memory_order_relaxed);
         return (rates_[layer].link0 + rates_[layer].link1) * (1 - bus) / bus;
     }
+    /// Routes still live between prompt chunks, before finish_prompt seeds the copies.
+    const uint16_t* prompt_routes(int layer) const {
+        return prompt_hits_.empty() ? nullptr : prompt_hits_.data() + (size_t) layer * n_expert_;
+    }
+    int reopening_copies() const { return ext_per_layer_ ? 0 : (int) ext_n_; }
     int recent_uses(int layer, int e) const {
         return looks_.empty() ? 0 : looks_[(size_t) layer * n_expert_ + e];
     }

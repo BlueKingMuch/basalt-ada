@@ -344,16 +344,31 @@ prefillp::Dims DsModel::prompt_dims() const {
             a.memory = memory;
             a.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier->file_bytes_per_second();
             a.cpu = tier->cpu_bytes_per_second(l, prefillp::kCpuRows);
+            const auto* hits = tier->prompt_routes(l);
+            prefillp::PromptRoutes routes;
             double total = 0;
             for (int e = 0; e < g.n_expert; ++e) {
                 const auto src = tier->locate(l, e);
                 const int uses = tier->recent_uses(l, e);
-                if (src.dev) ++a.vram;
-                else if (src.peer) { ++a.peer; a.peer_mass += uses; }
-                else if (src.pinned) { ++a.ram; a.ram_mass += uses; }
-                else { ++a.file; continue; }
+                if (src.dev) {
+                    ++a.vram;
+                    if (hits) routes.main += hits[e];
+                } else if (src.peer) {
+                    ++a.peer;
+                    a.peer_mass += uses;
+                    if (hits) routes.peer += hits[e];
+                } else if (src.pinned) {
+                    ++a.ram;
+                    a.ram_mass += uses;
+                    if (hits) routes.pinned.push_back(hits[e]);
+                } else {
+                    ++a.file;
+                    if (hits) routes.file += hits[e];
+                    continue;
+                }
                 total += uses;
             }
+            if (hits && routes.apply(a, tier->reopening_copies())) continue;
             // File misses become pinned on arrival. Use their measured incidence before
             // that move, then distribute the remaining demand across the current homes.
             const double samples = (double) (tier->lookups() + tier->offloaded());

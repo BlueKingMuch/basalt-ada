@@ -58,6 +58,32 @@ struct Layer {
     double blob = 0, memory = 0, disk = 0, cpu = 0;
     prefill::ShareRates gpu;
     double peer_mass = 0, ram_mass = 0, file_mass = 0;  // fractions of routes
+    int reopening = 0;
+    double reopening_mass = 0;
+};
+
+/// The preceding chunk sampled file routes without promoting them into RAM. A step
+/// gives back its workspace first, so price the same hottest pinned copies that
+/// finish_prompt will put in the extension. Another chunk keeps those copies lent.
+struct PromptRoutes {
+    int main = 0, peer = 0, file = 0;
+    std::vector<int> pinned;
+
+    bool apply(Layer& l, int copies) {
+        int host = 0;
+        for (int h : pinned) host += h;
+        const double total = main + peer + file + host;
+        if (!total) return false;
+        l.peer_mass = peer / total;
+        l.file_mass = file / total;
+        l.ram_mass = host / total;
+        l.reopening = std::min(copies, (int) pinned.size());
+        std::sort(pinned.rbegin(), pinned.rend());
+        int moved = 0;
+        for (int i = 0; i < l.reopening; ++i) moved += pinned[i];
+        l.reopening_mass = moved / total;
+        return true;
+    }
 };
 
 /// The model sizes the prompt workspaces depend on.
@@ -140,10 +166,11 @@ inline double step_window_seconds(const Dims& d, int width, int tokens) {
     double time = 0;
     for (const Layer& l : d.layers) {
         const double k = (double) d.n_used;
-        const double local = distinct(l.vram, k * std::max(0., 1 - l.ram_mass - l.peer_mass - l.file_mass), width);
-        const double ram = distinct(l.ram, k * l.ram_mass, width);
+        const double host = l.ram_mass - l.reopening_mass;
+        const double local = distinct(l.vram + l.reopening, k * std::max(0., 1 - host - l.peer_mass - l.file_mass), width);
+        const double ram = distinct(l.ram - l.reopening, k * host, width);
         const double peer = width * k * l.peer_mass;
-        const double traffic = k * (l.ram_mass + l.file_mass);
+        const double traffic = k * (host + l.file_mass);
         const int span = traffic > 0 ? std::max(width, (int) std::min<double>(tokens, l.ram / traffic)) : width;
         const double file = distinct(l.file, k * l.file_mass, span) * width / span;
         const double disk = seconds(file * l.blob, l.disk);

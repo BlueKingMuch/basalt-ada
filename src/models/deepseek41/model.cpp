@@ -285,11 +285,11 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.share_max_tokens = prefillp::kMaxChunk;
     // The decode fills the card down to the reserve with copies, a row at a time.
     s.decode_rows = true;
-    // A bus copy reaches the card after about 0.95 ms on the machine this was measured on (RTX 4080 SUPER, PCIe 4), a CPU
-    // expert takes about 0.45 ms: the CPU takes one miss first, so two misses stay off the bus.
-    // BASALT_DEEPSEEK_CPU_EXTRA=n sets that count (0: the even split).
+    // A single verify window can request this many distinct experts in a layer. The tier fits the scratch
+    // beside the resident slots and prompt workspace on this card.
+    s.fetch_scratch = std::min(s.n_expert, s.top_k * std::clamp(tiers_.spec, 1, kMaxT));
+    // A positive explicit CPU share overrides the tier's feedback from the copy streams.
     if (const char* v = std::getenv("BASALT_DEEPSEEK_CPU_EXTRA"); v && *v) s.cpu_first = std::max(0, std::atoi(v));
-    else s.cpu_first = 1;
     // Windows of 2..8 rows copy the experts with the most rows first, breaking ties toward earlier window rows.
     s.fetch_by_rows = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
     s.victim_half_life = 256;

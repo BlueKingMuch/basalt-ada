@@ -116,8 +116,7 @@ struct ExpertTierSpec {
     /// layer down to the free floor once a window has loaded its kernels and mapped its cache pages, and a prompt, an image
     /// or the caches take them back, the last first (release_row, release_next). Off: the size planned at the start stays.
     bool decode_rows = false;
-    /// Misses of a layer the CPU takes before the rest splits between it and the bus (core::policy::bus_count); 0: the even
-    /// split. It pays where a bus copy reaches the card later than the CPU finishes an expert.
+    /// Misses the CPU takes before an even split of the rest. Zero selects the adaptive split.
     int cpu_first = 0;
     /// Window widths (bit w: a window of w rows) whose bus copies go to the experts with the most rows first, one copy
     /// then serving several rows; 0: the lookup's order.
@@ -125,7 +124,7 @@ struct ExpertTierSpec {
     /// The copies beside the base arena are seeded after a prompt from its last chunk's routes (note_prompt_routes), the
     /// profile's order among equals. Off: what the prompt took off the card comes back first, then the profile's order.
     bool prompt_seed = false;
-    /// Per-tier device scratch blob slots reserved for non-evicting fetch() transfers of cold RAM misses (0: off,
+    /// Requested device scratch slots for non-evicting fetch() transfers of cold RAM misses (0: off,
     /// fetch() claims permanent LRU slots as before). When > 0, all pinned RAM misses are eligible for PCIe fetch:
     /// misses that satisfy admit_uses/admit_margin claim a permanent slot, while cold misses stage into scratch
     /// without evicting hot resident experts. Callers must call release_fetch(main) after consuming fetched experts.
@@ -331,7 +330,7 @@ public:
     /// the copies land, issues them behind the layer's experts in the next window and lands them (settle) after it.
     void issue_after(int layer, cudaEvent_t ev);
     static constexpr int kAllPieces = 1 << 20;
-    /// Starts the bus copy of the pinned misses of `lk` beyond the CPU's half (core::policy::bus_count) into the VRAM tier; those
+    /// Starts the bus share of ready pinned misses in `lk` (never a slot a file read is filling). Those
     /// experts get a device blob in `lk`, marked `fetched`, so the GPU computes them while the CPU does the rest. With a
     /// second card, core::policy::peer_bus_count of them cross its own link into its scratch slots instead (`peer`, marked
     /// `fetched`); their VRAM tier copies follow off the token path. How many the main card's link started; `await_fetch`
@@ -523,7 +522,7 @@ private:
     /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
     /// lookups before the main card's oldest.
     bool move_to_peer(int layer, int e, const uint8_t* src);
-    void promote_entry(int layer, int e, const uint8_t* host, bool check_use, bool again);
+    void promote_entry(int layer, const Lookup& lk, int i);
 
     const ExpertTierSpec s_;
     int home_guard_ = 0;

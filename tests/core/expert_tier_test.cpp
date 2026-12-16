@@ -10,6 +10,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -98,6 +99,9 @@ int main() {
     {
         Lcg r{7};
         for (uint8_t& b : data) b = (uint8_t) r.next();
+        // Finite Q4_K scales for the two synthetic file experts whose CPU rows are checked below.
+        for (int e : {2 * kSlots, 2 * kSlots + 1})
+            std::fill_n(data.data() + 256 + e * (blob + 256), blob, (uint8_t) (0x24 + e % 2));
         std::ofstream f(path, std::ios::binary | std::ios::trunc);
         f.write((const char*) data.data(), (std::streamsize) data.size());
     }
@@ -366,7 +370,8 @@ int main() {
         spec.name = "test";
         spec.n_layers = 1;
         spec.n_expert = kExperts;
-        spec.top_k = 1;
+        spec.top_k = 2;
+        spec.fetch_scratch = spec.top_k;
         spec.n_embd = spec.n_ff = kDim;
         spec.layers = {{kQ4K, kQ4K, 0, bytes, 0.f}};
         spec.path = path;
@@ -401,12 +406,49 @@ int main() {
         };
         check_places();
         for (int32_t e = 2 * kSlots; e < kExperts; ++e) {
-            tier.begin_token(1);
+            const bool window = e % 2 != 0;
+            tier.begin_token(window ? 2 : 1);
+            // Put the file miss last so a reverse-order fetch would take it first without the reading guard.
+            const int32_t ids[] = {kSlots + 1, e};
+            const int start[] = {0, 1, 2}, tok[] = {0, 1}, row[] = {0, 1};
             core::ExpertTier::Lookup lk;
-            CHECK(tier.lookup(0, &e, 1, lk, err));
-            CHECK(lk.reading[0] && lk.host[0]);
+            CHECK(tier.lookup(0, ids, 2, lk, err));
+            CHECK(!lk.reading[0] && lk.reading[1] && lk.host[1]);
+            const int64_t before = tier.offloaded();
+            CHECK((window ? tier.fetch_rows(0, lk, start, 2, tok) : tier.fetch(0, lk)) == 1);
+            CHECK(tier.offloaded() == before + 1);
+            CHECK(lk.fetched[0] && lk.dev[0]);
+            CHECK(!lk.fetched[1] && !lk.dev[1] && !lk.peer[1]);
+            if (!lk.dev[0] || !lk.host[1]) return 1;
+            tier.await_fetch(nullptr);
+            std::vector<uint8_t> back(bytes);
+            CHECK(cudaMemcpy(back.data(), lk.dev[0], bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+            tier.release_fetch(nullptr);
+            CHECK(std::memcmp(back.data(), source(ids[0]), bytes) == 0);
+            // Even a premature promotion must leave the file slot alone until the caller has joined the read.
+            if (window) tier.promote_rows(0, lk, start, tok);
+            else tier.promote(0, lk);
             CHECK(tier.await_reads(err));
-            CHECK(std::memcmp(lk.host[0], source(e), bytes) == 0);
+            tier.settle();
+            CHECK(!tier.locate(0, e).dev && !tier.locate(0, ids[0]).dev);
+            CHECK(std::memcmp(lk.host[1], source(e), bytes) == 0);
+            if (e < 2 * kSlots + 2) {
+                std::vector<float> x(2 * kDim, 0.25f), result(2 * kDim), reference(2 * kDim);
+                const auto run = [&](float* rows, bool reading) {
+                    if (window) tier.start_cpu_rows(0, x.data(), lk, start, tok, row, rows, reading);
+                    else tier.start_cpu(0, x.data(), lk, rows, reading);
+                    tier.finish_cpu();
+                };
+                run(result.data(), false);
+                CHECK(std::all_of(result.begin(), result.end(), [](float v) { return v == 0; }));
+                run(result.data(), true);
+                auto* host = lk.host[1];
+                lk.host[1] = source(e);
+                run(reference.data(), true);
+                lk.host[1] = host;
+                CHECK(std::isfinite(result[kDim]) && result[kDim] != 0);
+                CHECK(std::memcmp(result.data(), reference.data(), result.size() * sizeof(float)) == 0);
+            }
             tier.promote(0, lk);
             tier.settle();
             CHECK(tier.locate(0, e).dev);

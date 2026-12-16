@@ -108,18 +108,6 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         one_each_ram += e.blob_bytes;
         max_blob = std::max(max_blob, aligned);
     }
-    if (s_.fetch_scratch > 0 && max_blob > 0) {
-        if (cudaEventCreateWithFlags(&fetch_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
-            cudaMalloc(&fetch_scratch_, (size_t) s_.fetch_scratch * (size_t) max_blob) == cudaSuccess) {
-            fetch_scratch_stride_ = max_blob;
-            fetch_scratch_cap_ = s_.fetch_scratch;
-        } else {
-            (void) cudaGetLastError();
-            if (fetch_done_ev_) { cudaEventDestroy(fetch_done_ev_); fetch_done_ev_ = nullptr; }
-            fetch_scratch_ = nullptr;
-            fetch_scratch_cap_ = 0;
-        }
-    }
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -237,6 +225,23 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
         else
             err = s_.name + ": not enough device memory for the expert tier";
         return false;
+    }
+    // Spend only the remainder after complete rows of homes or copies and their workspace, on this device.
+    const uint64_t keep = asked_free + (homes_.main > 0 ? reserve.homes : reserve.copies) + per_layer_ * one_each;
+    const int scratch = s_.diag_tier_frozen ? 0 : (int) core::policy::slots_beside(
+        free_b, keep, max_blob, std::min(s_.fetch_scratch, homes_.ram));
+    if (scratch > 0) {
+        if (cudaEventCreateWithFlags(&fetch_done_ev_, cudaEventDisableTiming) == cudaSuccess &&
+            cudaMalloc(&fetch_scratch_, (size_t) scratch * (size_t) max_blob) == cudaSuccess) {
+            fetch_scratch_stride_ = max_blob;
+            fetch_scratch_cap_ = scratch;
+            basalt::log::info(s_.area.c_str(), "bus fetch scratch: %d slots, %.1f MiB", scratch, scratch * max_blob / 1048576.0);
+        } else {
+            (void) cudaGetLastError();
+            if (fetch_done_ev_) { cudaEventDestroy(fetch_done_ev_); fetch_done_ev_ = nullptr; }
+            fetch_scratch_ = nullptr;
+            fetch_scratch_cap_ = 0;
+        }
     }
     if (!open_base(per_layer_, err)) return false;
     res_.assign((size_t) n_layers_ * n_expert_, -1);
@@ -1349,14 +1354,15 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, int width, c
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, int width, const int* tok) {
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
-    // with the RAM tier caching the file the bus stays with the reads and the promotions
-    if (s_.diag_tier_frozen || reads_.is_open()) return 0;
+    if (s_.diag_tier_frozen) return 0;
     const bool use_scratch = fetch_scratch_ != nullptr && fetch_scratch_cap_ > 0;
     int np = 0, nf = 0;
     // Without scratch, only an expert that earned a permanent slot goes over the bus; with non-evicting fetch scratch,
     // every pinned RAM miss is eligible (hot ones claim a permanent slot, cold ones stage in scratch without thrashing LRU).
     const auto eligible = [&](int i) {
-        return !lk.dropped[i] && pinned(layer, lk.experts[i]) && (use_scratch || s_.admit_uses == 0 || lk.again[i]);
+        // read_misses assigns the RAM index before the file read lands. Neither link may read that slot.
+        return !lk.dropped[i] && !lk.reading[i] && pinned(layer, lk.experts[i]) &&
+               (use_scratch || s_.admit_uses == 0 || lk.again[i]);
     };
     for (int i = 0; i < lk.k; ++i)
         if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
@@ -1498,15 +1504,15 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
 
 void ExpertTier::await_fetch(cudaStream_t main) { cudaStreamWaitEvent(main, fetch_ev_, 0); }
 
-void ExpertTier::promote_entry(int layer, int e, const uint8_t* host, bool check_use, bool again) {
-    if (s_.diag_tier_frozen) return;
+void ExpertTier::promote_entry(int layer, const Lookup& lk, int i) {
+    if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i]) return;
+    if (lk.reading[i] && reads_.busy()) return;   // only await_reads releases the file's destination
+    const int e = lk.experts[i];
     const size_t idx = (size_t) layer * n_expert_ + e;
-    if (res_[idx] >= 0 || !pinned(layer, e)) return;   // pinned sources only
+    if (res_[idx] >= 0 || !pinned(layer, e)) return;
     if (!peers_.empty() && peer_for(layer)->slot_ptr(layer, e)) return;
-    if (check_use) {
-        // with the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss
-        if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[idx]) : !again) return;
-    }
+    // With the RAM tier caching the file, the experts the CPU keeps computing; else a repeat miss.
+    if (reads_.is_open() && s_.admit_uses == 0 ? !core::policy::count_use(uses_[idx]) : !lk.again[i]) return;
     if (!looks_.empty() && (s_.admit_margin > 0 || home_guard_ > 0)) {   // only an expert looked up enough more than its victim
         uint64_t best = 0;
         const int32_t vs = oldest_slot(layer, /*homes_too=*/true, best);
@@ -1518,7 +1524,7 @@ void ExpertTier::promote_entry(int layer, int e, const uint8_t* host, bool check
             if (need > 0 && (int) looks_[idx] < lv + need) return;
         }
     }
-    const uint8_t* src = host ? host : blob_of(layer, e);
+    const uint8_t* src = lk.host[i] ? lk.host[i] : blob_of(layer, e);
     if (!move_to_peer(layer, e, src))
         claim(layer, e, src, copy_stream_, /*homes_too=*/true, /*whole=*/false, /*later=*/true);
 }
@@ -1530,34 +1536,29 @@ void ExpertTier::release_fetch(cudaStream_t main) {
 }
 void ExpertTier::promote(int layer, const Lookup& lk) {
     if (s_.diag_tier_frozen) return;
-    for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i]) continue;
-        promote_entry(layer, lk.experts[i], lk.host[i], /*check_use=*/true, lk.again[i]);
-    }
+    for (int i = 0; i < lk.k; ++i) promote_entry(layer, lk, i);
 }
 
 void ExpertTier::promote_window(int layer, const Lookup& lk, const Use* use) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i]) continue;
         if (use != nullptr) {
             const int min_tok = use[i].nt > 0 ? use[i].tok[0] : kMaxWindow;
             if (!(min_tok <= 1 || use[i].nt >= 2)) continue;
         }
-        promote_entry(layer, lk.experts[i], lk.host[i], /*check_use=*/true, lk.again[i]);
+        promote_entry(layer, lk, i);
     }
 }
 
 void ExpertTier::promote_rows(int layer, const Lookup& lk, const int* start, const int* tok) {
     if (s_.diag_tier_frozen) return;
     for (int i = 0; i < lk.k; ++i) {
-        if (lk.dev[i] || lk.peer[i] || lk.fetched[i] || lk.dropped[i]) continue;
         if (start != nullptr && tok != nullptr) {
             const int nt = start[i + 1] - start[i];
             const int min_tok = nt > 0 ? tok[start[i]] : kMaxRows;
             if (!(min_tok <= 1 || nt >= 2)) continue;
         }
-        promote_entry(layer, lk.experts[i], lk.host[i], /*check_use=*/true, lk.again[i]);
+        promote_entry(layer, lk, i);
     }
 }
 

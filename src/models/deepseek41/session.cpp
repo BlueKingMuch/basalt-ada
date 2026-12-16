@@ -51,17 +51,15 @@
 namespace basalt::models::deepseek41 {
 namespace {
 constexpr int kLendTierTokens = 4096;   // a prompt this long reads without the VRAM tier, in larger chunks
-constexpr int kStepTailTokens = 48;     // a short prompt/tail below this runs decode windows beside the tier instead of lending it
 
-int short_step_prompt_tokens() {
-    constexpr int kDefault = prefillp::kStepPrompt;
+int step_override() {
     const char* v = std::getenv("BASALT_DEEPSEEK_SHORT_READ");
-    if (!v || !*v) return kDefault;
+    if (!v || !*v) return -1;
     char* end = nullptr;
     errno = 0;
     const long parsed = std::strtol(v, &end, 10);
-    if (errno != 0 || end == v || *end != '\0' || parsed < 0 || parsed > std::numeric_limits<int>::max()) return kDefault;
-    return parsed == 0 ? prefillp::kStepPrompt : static_cast<int>(parsed);
+    if (errno != 0 || end == v || *end != '\0' || parsed < 0 || parsed > std::numeric_limits<int>::max()) return -1;
+    return static_cast<int>(parsed);
 }
 
 #define DS_CUDA(call)                                                                                   \
@@ -595,78 +593,58 @@ public:
             reopen_plan_ = 0;
         }
         in_prompt_ = r.more;
-        const int short_cap = short_step_prompt_tokens();
-        if (r.n_tokens > 1 && (prefill_ || std::max(r.total_tokens, r.n_tokens) > short_cap)) {
-            std::string err;
-            const int batched = r.n_tokens;
-            // a read closed between chunks for the windows opens again as it was planned
-            const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
-            reopen_plan_ = 0;
-            // a final short tail (< kStepTailTokens) after a yield boundary runs decode windows on the whole tier
-            // instead of lending the tier and reopening a wide prompt workspace just for a handful of tokens
-            if (!prefill_ && !r.more && r.n_tokens < kStepTailTokens && plan_tokens >= kLendTierTokens) {
-                if (!ensure_positions(r.pos + r.n_tokens, err)) return prompt_failed(err);
-                if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
-                    in_prompt_ = false;
-                    return {model::Status::Error, err};
-                }
-                return {};
-            }
-            {
-                if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
-                open_prompt_path(plan_tokens);
-                if (plan_tokens >= kLendTierTokens) {   // a main card of copies only lends them all; homes stay anyway
-                    std::string te;
-                    for (int c = 0; c < nc_; ++c) {
-                        core::OnDevice here(cs_[(size_t) c].dev);
-                        if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te); t && (!t->main_homes() || t->peer_share()))
-                            t->lend_all();
-                    }
-                }
-                // the caches take their memory before the prompt workspaces do
-                if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
-                if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
-                    // a long context's caches left no room: a short prompt/tail (< kStepTailTokens) runs decode windows
-                    // beside the hot VRAM tier without lending it; a longer read borrows the tier's memory
-                    if (r.n_tokens < kStepTailTokens) {
-                        close_prompt_path(/*reset_prompt=*/!r.more);
-                        if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
-                            in_prompt_ = false;
-                            return {model::Status::Error, err};
-                        }
-                        return {};
-                    }
-                    err.clear();
-                    short_prompt_ = false;
-                    lend_tiers();
-                    if (!make_prefill_fit(plan_tokens, err)) return prompt_no_room(err);
-                }
-                if (split_) prefill_->open_split_shares(plan_tokens);
-                prefill_->progress = r.progress;
-                prefill_->live = r.live;
-                prefill_->stop = r.stop;
-                tap_features();
-                if (!prefill_->run(r.tokens, batched, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
-                    return prompt_failed(err);
-                kv_valid_ = (int64_t) hist_.size();
-                if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
-                if (!r.more) {
-                    close_prompt_path();
-                } else if (r.between) {   // the windows run on the whole tier between the chunks
-                    reopen_plan_ = plan_tokens;
-                    close_prompt_path(/*reset_prompt=*/false);
-                }
-            }
-            return {};
-        }
-        // a short tail of a read in chunks takes the decode path on the whole tier, as after a read that closed for the windows
-        if (prefill_ && !short_prompt_) close_prompt_path(/*reset_prompt=*/false);
-        {
-            std::string err;
+        std::string err;
+        // A yield or checkpoint can leave a short final span even with a wide workspace open.
+        // Price the tokens actually offered, keeping the original size only for reopening.
+        const int plan_tokens = reopen_plan_ > 0 ? reopen_plan_ : std::max(r.total_tokens, r.n_tokens);
+        reopen_plan_ = 0;
+        const auto read_steps = [&]() -> model::Result {
+            if (prefill_) close_prompt_path(/*reset_prompt=*/!r.more);
+            if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
             if (!step_prompt_tokens(r.tokens, r.n_tokens, r.pos, r.progress, r.stop, err)) {
                 in_prompt_ = false;
                 return {model::Status::Error, err};
             }
+            return {};
+        };
+        if (prefer_step_prompt(r.n_tokens)) return read_steps();
+
+        if (plan_tokens > prefillp::kShortPrompt) release_short_prompt();
+        open_prompt_path(plan_tokens);
+        if (plan_tokens >= kLendTierTokens) {
+            std::string te;
+            for (int c = 0; c < nc_; ++c) {
+                core::OnDevice here(cs_[(size_t) c].dev);
+                if (core::ExpertTier* t = op_[(size_t) c]->expert_tier(te); t && (!t->main_homes() || t->peer_share()))
+                    t->lend_all();
+            }
+        }
+        if (!ensure_positions(r.pos + r.n_tokens, err)) return positions_failed(err);
+        if (!prefill_ && !make_prefill_fit(plan_tokens, err)) {
+            err.clear();
+            short_prompt_ = false;
+            lend_tiers();
+            if (!make_prefill_fit(plan_tokens, err)) {
+                // A step still fits when no chunk workspace can be opened.
+                close_prompt_path(/*reset_prompt=*/!r.more);
+                err.clear();
+                return read_steps();
+            }
+        }
+        if (split_) prefill_->open_split_shares(plan_tokens);
+        prefill_->progress = r.progress;
+        prefill_->live = r.live;
+        prefill_->stop = r.stop;
+        tap_features();
+        if (!prefill_->run(r.tokens, r.n_tokens, r.pos, r.rows_after, hist_, err, r.next_tokens, r.next_n))
+            return prompt_failed(err);
+        kv_valid_ = (int64_t) hist_.size();
+        if (prefill_->left_rows()) whole_from_ = prefillp::whole_from(r.pos + r.n_tokens + r.rows_after, kWindow);
+        if (!r.more) {
+            close_prompt_path();
+        } else if (r.between) {
+            reopen_plan_ = plan_tokens;
+            close_prompt_path(/*reset_prompt=*/false);
         }
         return {};
     }
@@ -1522,10 +1500,8 @@ private:
         const uint64_t margin = std::max(beside ? prefillp::kShortMargin : prefillp::kMargin, floor_b);
         // a short read's chunk holds the prompt, at most kShortChunk tokens, and takes back the rows of decode copies its
         // workspaces need, the last first (the planned copies only when no row is left); the others stay
-        int short_chunk = prefillp::kShortChunk;
+        const int short_chunk = prefillp::short_capacity(tokens);
         if (beside) {
-            short_chunk = prefillp::kMinChunk;
-            while (short_chunk < std::min(tokens, prefillp::kShortChunk)) short_chunk *= 2;
             const uint64_t need = prefillp::chunk_bytes(d, short_chunk, tokens) + margin;
             if (!release_cards_below(need)) return false;
         }
@@ -2202,16 +2178,51 @@ private:
         return run_graph(tail_g_[(size_t) graph_row(T) * g_.n_layers + il], [&]() { return enqueue_tail(il, pos, stream_, T); });
     }
 
-    // Feeds a short prompt or tail through decode windows without lending the VRAM expert tier.
-    // Uses kMaxWindow-sized windows when CUDA graphs are available; falls back to 1 token when dumping or without graphs.
-    bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
-                            const std::function<bool()>& stop, std::string& err) {
+    int step_width() const {
         const bool can_win = dump_dir_.empty() && op_[0] && op_[0]->graph_capable() &&
                              (!split_ || (op_[(size_t) head_] && op_[(size_t) head_]->graph_capable()));
-        const int wmax = can_win ? kMaxWindow : 1;
+        return can_win ? kMaxWindow : 1;
+    }
+
+    bool prefer_step_prompt(int tokens) const {
+        if (const int limit = step_override(); limit >= 0) return tokens <= limit;
+        if (tokens <= 0) return true;
+        const auto d = m_.prompt_dims();
+        double restore = 0;
+        for (int c = 0; !prefill_ && c < nc_; ++c) {
+            const auto& tier = m_.shared_tier(c).tier;
+            if (!tier || !tier->copy_bytes()) continue;
+            uint64_t free = 0, total = 0;
+            std::string why;
+            if (!core::device_memory(m_.card_device(c), free, total, why)) continue;
+            const bool beside = tokens <= prefillp::kShortPrompt;
+            const uint64_t margin = std::max(tier->free_floor(), beside ? prefillp::kShortMargin : prefillp::kMargin);
+            const int cap = beside ? prefillp::short_capacity(tokens) : prefillp::even_cap(std::min(tokens, prefillp::kMaxChunk), 1);
+            const uint64_t need = prefillp::chunk_bytes(d, cap, tokens) + margin;
+            const uint64_t bytes = !beside && tier->peer_share() ? tier->copy_bytes()
+                                     : tier->borrow_bytes(need > free ? need - free : 0);
+            restore += prefillp::seconds((double) bytes, tier->share_rates(0).link0);
+        }
+        const int width = step_width();
+        const auto times = prefillp::prompt_times(d, tokens, width, width == timed_width_ ? step_seconds_ : 0, restore);
+        return times.prefer_step();
+    }
+
+    // Keep the mean of the last span's complete windows. A partial tail or a callback
+    // must not change the estimate for a full window.
+    bool step_prompt_tokens(const int32_t* tokens, int n, int64_t pos, const std::function<void(int)>& progress,
+                            const std::function<bool()>& stop, std::string& err) {
+        const int wmax = step_width();
+        int measured = 0;
         for (int i = 0; i < n;) {
             const int w = std::min(wmax, n - i);
+            const auto start = std::chrono::steady_clock::now();
             if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
+            if (w == wmax) {
+                const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                step_seconds_ += (elapsed - step_seconds_) / ++measured;
+                timed_width_ = wmax;
+            }
             i += w;
             if (progress) progress(i);
             if (stop && stop()) break;
@@ -2952,6 +2963,8 @@ private:
     float* h_feat_ = nullptr;         // the feature rows a stage waits for, per slot and row
     std::unique_ptr<Prefill> prefill_;
     bool short_prompt_ = false;   // prefill_ is a short read's; it goes back when the read ends
+    double step_seconds_ = 0;
+    int timed_width_ = 0;
     bool in_prompt_ = false;      // a multi-chunk prompt is in flight (more chunks follow)
     int reopen_plan_ = 0;         // a read closed between its chunks for the windows: the tokens its path was planned for
     std::unique_ptr<VisionEncoder> vis_;

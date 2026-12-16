@@ -232,6 +232,12 @@ public:
     /// Bytes of the copies open beside the base arena (decode rows and planned copies): what a prompt can take back
     /// without the base arena.
     uint64_t copy_bytes() const { return row_bytes_ + (uint64_t) ext_per_layer_ * one_each_; }
+    /// Copy bytes that release_next would return to meet a workspace shortfall, top row first.
+    uint64_t borrow_bytes(uint64_t shortfall) const {
+        uint64_t bytes = 0;
+        for (auto it = rows_.rbegin(); bytes < shortfall && it != rows_.rend(); ++it) bytes += (*it)->bytes;
+        return bytes < shortfall ? copy_bytes() : bytes;
+    }
     /// The main card holds homes (which stay through prompts), not only copies.
     bool main_homes() const { return homes_.main > 0; }
     /// With ExpertTierSpec::decode_rows and an auto-sized tier: opens empty copy slots in the memory left after a decode

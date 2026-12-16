@@ -34,7 +34,6 @@ constexpr int kEmbedRows = 512;                    // token embeddings a chunk s
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
 constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
-constexpr int kStepPrompt = 12;                    // a prompt this short reads one decode step at a time, faster than a chunk's bus copies
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
@@ -132,6 +131,48 @@ inline Cost prompt_cost(const Dims& d, int tokens) {
         cost.ahead += price(true);
     }
     return cost;
+}
+
+/// Before the first timed window, use the actual links, the pool's share of misses and
+/// the distinct reads of a window. A newly read file expert can serve later windows until
+/// the RAM tier turns over. Count no reuse beyond the number of rows it can cover.
+inline double step_window_seconds(const Dims& d, int width, int tokens) {
+    double time = 0;
+    for (const Layer& l : d.layers) {
+        const double k = (double) d.n_used;
+        const double local = distinct(l.vram, k * std::max(0., 1 - l.ram_mass - l.peer_mass - l.file_mass), width);
+        const double ram = distinct(l.ram, k * l.ram_mass, width);
+        const double peer = width * k * l.peer_mass;
+        const double traffic = k * (l.ram_mass + l.file_mass);
+        const int span = traffic > 0 ? std::max(width, (int) std::min<double>(tokens, l.ram / traffic)) : width;
+        const double file = distinct(l.file, k * l.file_mass, span) * width / span;
+        const double disk = seconds(file * l.blob, l.disk);
+        const double pool = seconds((ram + file) * l.blob, l.cpu + l.gpu.link0 + l.gpu.link1);
+        const double far = seconds(peer * d.n_embd * (4 + 36. / 32), l.gpu.link1);
+        const double main = std::max(seconds(local * l.blob, l.memory), seconds(width * k - peer, l.gpu.rows0));
+        time += seconds(width * kPreRouteCycles, l.gpu.sm_hz0) + std::max({disk, pool, far, main});
+    }
+    return time;
+}
+
+inline int short_capacity(int tokens) {
+    int cap = kMinChunk;
+    while (cap < std::min(tokens, kShortChunk)) cap *= 2;
+    return cap;
+}
+
+struct PromptTimes {
+    double step, chunk;
+    bool prefer_step() const { return step <= chunk; }
+};
+
+inline PromptTimes prompt_times(const Dims& d, int tokens, int width, double measured_window_s, double restore_s) {
+    const int windows = 1 + (tokens - 1) / width;
+    const double window = measured_window_s > 0 ? measured_window_s : step_window_seconds(d, width, tokens);
+    const int cap = tokens <= kShortPrompt ? short_capacity(tokens) : kMaxChunk;
+    const int passes = 1 + (tokens - 1) / cap;
+    const Cost cost = prompt_cost(d, 1 + (tokens - 1) / passes);
+    return {windows * window, passes * std::min(cost.routed, cost.ahead) + restore_s};
 }
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows

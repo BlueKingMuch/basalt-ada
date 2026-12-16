@@ -53,6 +53,54 @@ int main() {
     tier.peer_mass = 0.05;
     d.layers.push_back(tier);
 
+    {
+        Dims m = d;
+        m.n_expert = 384;
+        constexpr int W = 8;
+        Layer local = tier;
+        local.vram = 384;
+        local.peer = local.ram = local.file = 0;
+        local.peer_mass = local.ram_mass = local.file_mass = 0;
+        local.blob = 12443904;
+        m.layers.assign(40, local);
+        const auto gpu = prompt_times(m, 2 * W + 1, W, 0, 0);
+        CHECK(!gpu.prefer_step());
+        for (auto& l : m.layers) l.gpu.link0 = l.disk = 0;
+        CHECK(gpu.chunk == prompt_times(m, 2 * W + 1, W, 0, 0).chunk);
+
+        // A warmed four-tier conversation, with the file accounting for less
+        // than one percent of routes. Prices are seconds, including H2D restore.
+        Layer hybrid = tier;
+        hybrid.vram = 41;
+        hybrid.peer = 14;
+        hybrid.ram = 201;
+        hybrid.file = 128;
+        hybrid.blob = local.blob;
+        hybrid.file_mass = 0.009;
+        hybrid.peer_mass = 0.055;
+        hybrid.ram_mass = 0.178 - hybrid.file_mass + 0.068;   // CPU and fetched misses
+        // The observed wide-window split gives the bus 38% of RAM misses.
+        hybrid.cpu = (hybrid.gpu.link0 + hybrid.gpu.link1) * (1 - 0.38) / 0.38;
+        m.layers.assign(40, hybrid);
+        const double restore = 4 * 40 * hybrid.blob / hybrid.gpu.link0;
+        for (int n : {114, 185, 240, 350, 480, 780}) {
+            const auto time = prompt_times(m, n, W, 0.12, restore);
+            std::printf("prompt %d: steps %.3f s, chunk %.3f s\n", n, time.step, time.chunk);
+            CHECK(std::abs(time.step - ((n + W - 1) / W) * 0.12) < 1e-10);
+            if (n <= 240) CHECK(time.prefer_step());
+            if (n >= 480) CHECK(!time.prefer_step());
+            CHECK(std::abs(time.chunk - prompt_times(m, n, W, 0, 0).chunk - restore) < 1e-10);
+        }
+        const auto initial = prompt_times(m, 114, W, 0, restore);
+        std::printf("initial steps %.3f s, chunk %.3f s\n", initial.step, initial.chunk);
+        CHECK(initial.prefer_step());
+        Dims slower = m;
+        for (auto& l : slower.layers) l.cpu = tier.cpu;
+        CHECK(!prompt_times(slower, 114, W, 0, restore).prefer_step());
+        CHECK(!prompt_times(m, 185, 1, 0.12, restore).prefer_step());
+        CHECK(prompt_times(m, 480, W, 0.05, restore).prefer_step());
+    }
+
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
     // a short chunk's launches hold its rows only; the long ones are capped

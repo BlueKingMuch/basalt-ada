@@ -925,6 +925,7 @@ void ExpertTier::begin_token(int n_tokens) {
     token_ += (uint64_t) n_tokens;
     claims_ = 0;
     claim_cap_ = s_.claims_per_row > 0 ? s_.claims_per_row * std::max(n_tokens, 1) : (int) kMaxPending;
+    window_fetched_ = false;
     window_tokens_.store(std::max(n_tokens, 1), std::memory_order_relaxed);
 }
 
@@ -1368,13 +1369,16 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         if (!lk.dev[i] && !lk.peer[i] && !lk.dropped[i]) ++(eligible(i) ? np : nf);
     // Learn the PCIe-bus vs. CPU split dynamically in both single-link (one/split) and dual-link (peer) modes so the
     // machine's real PCIe bandwidth(s) and CPU memory throughput stay balanced across narrow and wide windows.
+    // A forced probe on every small group can keep a slow link on the critical path even at the lowest share.
+    // With a file tier, use the read latency to cover probes, or sample when the window has no transfer yet.
+    const bool probe = !reads_.is_open() || reads_.busy() || !window_fetched_;
     // An explicit cpu_first floor overrides the adaptive split.
     int left = s_.cpu_first > 0
                    ? core::policy::bus_count(np, nf, s_.cpu_first)
                    : core::policy::adaptive_bus_count(
                          np, nf,
                          bus_share_[core::policy::bus_regime(window_tokens_.load(std::memory_order_relaxed))].load(
-                             std::memory_order_relaxed));
+                             std::memory_order_relaxed), probe);
     // A second card fetches a link-weighted share of the bus's misses over its own link into a scratch slot and computes
     // them there (half on symmetric links; proportionally less/more on asymmetric PCIe topologies). Their main card slots
     // are claimed all the same (when they earn one), filled behind the window's work as a promotion is.
@@ -1495,6 +1499,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
     if (started > 0 || far_started > 0) {
+        window_fetched_ = true;
         fetch_main_ = started > 0;
         fetch_peer_ = far_started > 0 ? pc : nullptr;
         fetch_active_.store(true, std::memory_order_release);   // finish_cpu weighs the fetch event(s) against the CPU share

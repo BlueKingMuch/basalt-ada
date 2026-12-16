@@ -112,6 +112,9 @@ int main() {
     CHECK(adaptive_bus_count(1, 0, kBusShareMin) == 0);   // single miss stays on the CPU (matches bus_count)
     CHECK(adaptive_bus_count(6, 0, kBusShareMin) == 1);   // small-K T=1 window (e.g. deepseek41 K=6) still probes the bus at the floor
     CHECK(adaptive_bus_count(2, 0, kBusShareMin) == 1);
+    CHECK(adaptive_bus_count(2, 0, kBusShareMin, false) == 0);   // a probe already ran, no file latency to hide it
+    CHECK(adaptive_bus_count(1, 1, kBusShareMin, true) == 1);    // a file read covers another probe
+    CHECK(adaptive_bus_count(6, 0, kBusShareInit, false) == 3);  // regular transfers still use the learned share
     CHECK(adaptive_bus_count(10, 0, kBusShareMin) >= 1);  // the floor share still keeps a pinned miss on the bus
 
     // one fetch observation nudges one step toward the idle side and the share never leaves the band

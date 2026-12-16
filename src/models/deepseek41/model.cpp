@@ -337,6 +337,21 @@ prefillp::Dims DsModel::prompt_dims() const {
         const auto& tier = shared_tier(c).tier;
         if (!tier) continue;  // sizing KV before the tier opens
         const double memory = core::device_rates(card_device(c)).mem_bytes;
+        double l0_peer = 0, l0_ram = 0, l0_file = 0;
+        bool has_l0_obs = false;
+        if (const uint64_t s0 = tier->observed_total(0); s0 > 0) {
+            if (const uint32_t* o0 = tier->observed_routes(0)) {
+                const double inv = 1.0 / (double) s0;
+                for (int e = 0; e < g.n_expert; ++e) {
+                    const auto src = tier->locate(0, e);
+                    if (src.dev) continue;
+                    else if (src.peer) l0_peer += o0[e] * inv;
+                    else if (src.pinned) l0_ram += o0[e] * inv;
+                    else l0_file += o0[e] * inv;
+                }
+                has_l0_obs = true;
+            }
+        }
         for (int l = 0; l < tier_layers(c); ++l) {
             auto& a = d.layers.emplace_back();
             a.blob = (double) pack_.experts[tier_lo(c) + l].blob_bytes;
@@ -345,6 +360,54 @@ prefillp::Dims DsModel::prompt_dims() const {
             a.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier->file_bytes_per_second();
             a.cpu = tier->cpu_bytes_per_second(l, prefillp::kCpuRows);
             const auto* hits = tier->prompt_routes(l);
+            const uint32_t* obs = tier->observed_routes(l);
+            const uint64_t obs_sum = tier->observed_total(l);
+            if (obs && obs_sum > 0) {
+                const double k = (double) g.n_used;
+                const double prior = k / (double) g.n_expert;
+                const double denom = (double) obs_sum + k;
+                std::vector<std::pair<int, double>> pinned_hits;
+                int hit_sum = 0;
+                for (int e = 0; e < g.n_expert; ++e) {
+                    const auto src = tier->locate(l, e);
+                    const double p = std::min(1.0, k * ((double) obs[e] + prior) / denom);
+                    const int h = hits ? (int) hits[e] : 0;
+                    hit_sum += h;
+                    if (src.dev) {
+                        ++a.vram;
+                        a.vram_p.push_back(p);
+                    } else if (src.peer) {
+                        ++a.peer;
+                        a.peer_mass += p / k;
+                    } else if (src.pinned) {
+                        ++a.ram;
+                        a.ram_mass += p / k;
+                        a.ram_p.push_back(p);
+                        if (hits) pinned_hits.emplace_back(h, p);
+                    } else {
+                        ++a.file;
+                        a.file_mass += p / k;
+                        a.file_p.push_back(p);
+                    }
+                }
+                const int copies = tier->reopening_copies();
+                if (hit_sum > 0 && copies > 0 && !pinned_hits.empty()) {
+                    std::sort(pinned_hits.begin(), pinned_hits.end(),
+                              [](const auto& x, const auto& y) { return x.first > y.first; });
+                    a.reopening = std::min(copies, (int) pinned_hits.size());
+                    a.step_vram_p = a.vram_p;
+                    double moved_p = 0;
+                    for (int i = 0; i < a.reopening; ++i) {
+                        a.step_vram_p.push_back(pinned_hits[(size_t) i].second);
+                        moved_p += pinned_hits[(size_t) i].second;
+                    }
+                    a.step_ram_p.reserve(pinned_hits.size() - (size_t) a.reopening);
+                    for (size_t i = (size_t) a.reopening; i < pinned_hits.size(); ++i)
+                        a.step_ram_p.push_back(pinned_hits[i].second);
+                    a.reopening_mass = std::min(a.ram_mass, moved_p / k);
+                }
+                continue;
+            }
             prefillp::PromptRoutes routes;
             double total = 0;
             for (int e = 0; e < g.n_expert; ++e) {
@@ -369,6 +432,12 @@ prefillp::Dims DsModel::prompt_dims() const {
                 total += uses;
             }
             if (hits && routes.apply(a, tier->reopening_copies())) continue;
+            if (has_l0_obs) {
+                a.peer_mass = a.peer ? l0_peer : 0;
+                a.ram_mass = a.ram ? l0_ram : 0;
+                a.file_mass = a.file ? l0_file : 0;
+                continue;
+            }
             // File misses become pinned on arrival. Use their measured incidence before
             // that move, then distribute the remaining demand across the current homes.
             const double samples = (double) (tier->lookups() + tier->offloaded());

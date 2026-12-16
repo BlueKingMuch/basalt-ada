@@ -60,6 +60,8 @@ struct Layer {
     double peer_mass = 0, ram_mass = 0, file_mass = 0;  // fractions of routes
     int reopening = 0;
     double reopening_mass = 0;
+    std::vector<double> vram_p, ram_p, file_p;          // per-expert per-token route incidence
+    std::vector<double> step_vram_p, step_ram_p;        // after finish_prompt reopens extension copies
 };
 
 /// The preceding chunk sampled file routes without promoting them into RAM. A step
@@ -105,20 +107,33 @@ inline double distinct(int n, double routes, int tokens) {
     return n ? n * (1 - std::pow(1 - std::min(1.0, routes / n), tokens)) : 0;
 }
 
+inline double expected_distinct(const std::vector<double>& probs, int n, double routes, int tokens) {
+    if (tokens <= 0 || n <= 0) return 0;
+    if (probs.empty()) return distinct(n, routes, tokens);
+    double sum = 0;
+    for (double p : probs)
+        if (p > 0) sum += 1.0 - std::pow(1.0 - std::min(1.0, p), tokens);
+    return sum;
+}
+
 struct Cost {
     double routed = 0, ahead = 0;
     bool stream() const { return ahead < routed; }
 };
 
-inline Cost prompt_cost(const Dims& d, int tokens) {
+inline Cost prompt_cost(const Dims& d, const int* layer_tokens, int layer_lo, int n_layers, int fallback_tokens = 0) {
     Cost cost;
-    for (const Layer& l : d.layers) {
+    const int end = std::min<int>((int) d.layers.size(), layer_lo + std::max(0, n_layers));
+    for (int il = std::max(0, layer_lo); il < end; ++il) {
+        const Layer& l = d.layers[(size_t) il];
+        const int tokens = layer_tokens ? layer_tokens[il - layer_lo] : fallback_tokens;
+        if (tokens <= 0) continue;
         const auto& g = l.gpu;
         const double k = (double) d.n_used, pairs = tokens * k;
         const double lead = seconds(tokens * kPreRouteCycles, g.sm_hz0);
-        const double file = distinct(l.file, k * l.file_mass, tokens);
-        const double ram = distinct(l.ram, k * l.ram_mass, tokens);
-        const double local = distinct(l.vram, k * std::max(0., 1 - l.ram_mass - l.file_mass - l.peer_mass), tokens);
+        const double file = expected_distinct(l.file_p, l.file, k * l.file_mass, tokens);
+        const double ram = expected_distinct(l.ram_p, l.ram, k * l.ram_mass, tokens);
+        const double local = expected_distinct(l.vram_p, l.vram, k * std::max(0., 1 - l.ram_mass - l.file_mass - l.peer_mass), tokens);
         // Same order and row budget as plan_share. Binomial probability of c rows for a RAM expert.
         double jobs = 0, cpu_rows = 0;
         if (tokens <= d.share_rows && l.ram && l.cpu > 0) {
@@ -146,17 +161,22 @@ inline Cost prompt_cost(const Dims& d, int tokens) {
             const double peer_s = std::max(seconds(taken * l.blob + far * (in + out), g.link1), seconds(far, g.rows1));
             const double ram_s = seconds((host - taken) * l.blob + far * out, g.link0);
             const double h2d = seconds(files * l.blob, g.link0), disk = seconds(files * l.blob, l.disk);
+            const double tail_h2d = seconds(std::min<double>(files, kStageExperts) * l.blob, g.link0);
             const double mmq = std::max(seconds(pairs - far - cpu, g.rows0),
                                         seconds((local + host - taken + files) * l.blob, l.memory));
             // A stream covers the next layer's reads even before its router. A routed
-            // batch can overlap only the resident work, then still has to upload its tail.
+            // batch overlaps wave reads with resident H2D/MMQ, leaving at most one staging wave's H2D tail.
             if (ahead) return std::max({lead + std::max(peer_s, mmq), disk, ram_s + h2d});
-            return lead + std::max({peer_s, mmq, std::max(ram_s, disk) + h2d, seconds(jobs * l.blob, l.cpu)});
+            return lead + std::max({peer_s, mmq, ram_s + h2d, disk + tail_h2d, seconds(jobs * l.blob, l.cpu)});
         };
         cost.routed += price(false);
         cost.ahead += price(true);
     }
     return cost;
+}
+
+inline Cost prompt_cost(const Dims& d, int tokens) {
+    return prompt_cost(d, nullptr, 0, (int) d.layers.size(), tokens);
 }
 
 /// Before the first timed window, use the actual links, the pool's share of misses and
@@ -167,12 +187,14 @@ inline double step_window_seconds(const Dims& d, int width, int tokens) {
     for (const Layer& l : d.layers) {
         const double k = (double) d.n_used;
         const double host = l.ram_mass - l.reopening_mass;
-        const double local = distinct(l.vram + l.reopening, k * std::max(0., 1 - host - l.peer_mass - l.file_mass), width);
-        const double ram = distinct(l.ram - l.reopening, k * host, width);
+        const auto& vp = !l.step_vram_p.empty() ? l.step_vram_p : l.vram_p;
+        const auto& rp = !l.step_ram_p.empty() ? l.step_ram_p : l.ram_p;
+        const double local = expected_distinct(vp, l.vram + l.reopening, k * std::max(0., 1 - host - l.peer_mass - l.file_mass), width);
+        const double ram = expected_distinct(rp, l.ram - l.reopening, k * host, width);
         const double peer = width * k * l.peer_mass;
         const double traffic = k * (host + l.file_mass);
         const int span = traffic > 0 ? std::max(width, (int) std::min<double>(tokens, l.ram / traffic)) : width;
-        const double file = distinct(l.file, k * l.file_mass, span) * width / span;
+        const double file = expected_distinct(l.file_p, l.file, k * l.file_mass, span) * width / span;
         const double disk = seconds(file * l.blob, l.disk);
         const double pool = seconds((ram + file) * l.blob, l.cpu + l.gpu.link0 + l.gpu.link1);
         const double far = seconds(peer * d.n_embd * (4 + 36. / 32), l.gpu.link1);
@@ -194,8 +216,13 @@ struct PromptTimes {
 };
 
 inline PromptTimes prompt_times(const Dims& d, int tokens, int width, double measured_window_s, double restore_s) {
+    const int eff_w = std::min(std::max(tokens, 1), width);
     const int windows = 1 + (tokens - 1) / width;
-    const double window = measured_window_s > 0 ? measured_window_s : step_window_seconds(d, width, tokens);
+    double window = measured_window_s > 0 ? measured_window_s : step_window_seconds(d, eff_w, tokens);
+    if (measured_window_s > 0 && eff_w < width) {
+        const double full = step_window_seconds(d, width, width);
+        if (full > 0) window = measured_window_s * (step_window_seconds(d, eff_w, tokens) / full);
+    }
     const int cap = tokens <= kShortPrompt ? short_capacity(tokens) : kMaxChunk;
     const int passes = 1 + (tokens - 1) / cap;
     const Cost cost = prompt_cost(d, 1 + (tokens - 1) / passes);

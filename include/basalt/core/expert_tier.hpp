@@ -380,6 +380,12 @@ public:
     const uint16_t* prompt_routes(int layer) const {
         return prompt_hits_.empty() ? nullptr : prompt_hits_.data() + (size_t) layer * n_expert_;
     }
+    const uint32_t* observed_routes(int layer) const {
+        return observed_.empty() ? nullptr : observed_.data() + (size_t) layer * n_expert_;
+    }
+    uint64_t observed_total(int layer) const {
+        return layer >= 0 && (size_t) layer < observed_total_.size() ? observed_total_[(size_t) layer] : 0;
+    }
     int reopening_copies() const { return ext_per_layer_ ? 0 : (int) ext_n_; }
     int recent_uses(int layer, int e) const {
         return looks_.empty() ? 0 : looks_[(size_t) layer * n_expert_ + e];
@@ -625,6 +631,9 @@ private:
     bool decode_plan_pending_ = true;       ///< grow_decode has rows to plan (the start, or a row went back)
     bool low_memory_ = false;               ///< set_low_memory: no decode row opens
     std::vector<uint16_t> prompt_hits_;     ///< [layer * n_expert + e] routes of the last prompt chunk's last rows (prompt_seed)
+    std::vector<uint32_t> observed_;        ///< [layer * n_expert + e] decaying empirical route counts across prompt and decode
+    std::vector<uint64_t> observed_total_;  ///< [layer] sum of observed_ in layer
+    void note_observed(int layer, int e);
     bool ram_queued_ = false;               ///< the RAM tier's reads are in the start's pass
     std::chrono::steady_clock::time_point ram_t0_{};
     int64_t ext_n_ = 0;                     ///< the slots per layer `grow` opens in `ext_`: planned at the start (and by replan)

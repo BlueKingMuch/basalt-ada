@@ -121,6 +121,34 @@ int main() {
         CHECK(!prompt_times(slower, 114, W, 0, restore).prefer_step());
         CHECK(!prompt_times(m, 185, 1, 0.12, restore).prefer_step());
         CHECK(prompt_times(m, 480, W, 0.05, restore).prefer_step());
+        // Sub-window spans (e.g. 2-token post-image checkpoint suffixes) scale a measured
+        // full-window time down to their partial window width instead of opening PrefillFfn.
+        CHECK(prompt_times(m, 2, W, 0.242, restore).prefer_step());
+
+        // Skewed per-expert cold-tail incidence + far_below split layer token spans:
+        // medium turns (642, 921, or 2865 with 197 past layer 20) select routed instead
+        // of reading all 137 file experts per layer via routed_ahead, while wide chunks stream.
+        Layer skewed = hybrid;
+        skewed.vram = 13;
+        skewed.peer = 14;
+        skewed.ram = 220;
+        skewed.file = 137;
+        skewed.vram_p.assign(13, 8.0 * 0.52 / 13.0);
+        skewed.peer_mass = 0.09;
+        skewed.ram_mass = 0.36;
+        skewed.ram_p.assign(220, 8.0 * 0.36 / 220.0);
+        skewed.file_mass = 0.03;
+        skewed.file_p.assign(137, 0.0001);
+        for (int e = 0; e < 35; ++e) skewed.file_p[(size_t) e] = 8.0 * 0.029 / 35.0;
+        Dims sk = m;
+        sk.n_used = 8;
+        sk.layers.assign(40, skewed);
+        CHECK(!prompt_cost(sk, 642).stream());
+        CHECK(!prompt_cost(sk, 921).stream());
+        std::vector<int> split_2865(40, 2865);
+        for (int il = 20; il < 40; ++il) split_2865[(size_t) il] = 197;
+        CHECK(!prompt_cost(sk, split_2865.data(), 0, 40).stream());
+        CHECK(prompt_cost(sk, 16384).stream());
     }
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);

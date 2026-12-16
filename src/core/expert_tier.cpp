@@ -278,6 +278,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     }
     stamp_.assign((size_t) n_layers_ * n_expert_, 0);
     if (s_.victim_half_life > 0 || reads_.is_open() || !peers_.empty()) looks_.assign((size_t) n_layers_ * n_expert_, 0);
+    observed_.assign((size_t) n_layers_ * n_expert_, 0);
+    observed_total_.assign((size_t) n_layers_, 0);
     owner_.assign((size_t) base_slots(), -1);
     busy_.assign((size_t) base_slots(), 0);
     int lo_prio = 0, hi_prio = 0;
@@ -783,7 +785,21 @@ void ExpertTier::set_base(int64_t per_layer) {
     for (int l = 0; l < n_layers_; ++l) base_lo_[(size_t) l + 1] = base_lo_[(size_t) l] + n[(size_t) l];
 }
 
+void ExpertTier::note_observed(int layer, int e) {
+    if (observed_.empty() || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_) return;
+    uint32_t* row = observed_.data() + (size_t) layer * n_expert_;
+    if (observed_total_[(size_t) layer] >= (1ull << 30)) {
+        uint64_t sum = 0;
+        for (int j = 0; j < n_expert_; ++j) sum += (row[j] >>= 1);
+        observed_total_[(size_t) layer] = sum;
+    }
+    ++row[e];
+    ++observed_total_[(size_t) layer];
+}
+
 void ExpertTier::note_prompt_routes(int layer, const int32_t* ids, int tokens, int used) {
+    for (int i = 0; i < tokens * used; ++i)
+        if (ids[i] >= 0 && ids[i] < n_expert_) note_observed(layer, ids[i]);
     if (!s_.prompt_seed || (ext_n_ < 1 && !s_.decode_rows)) return;
     if (prompt_hits_.empty()) prompt_hits_.resize((size_t) n_layers_ * n_expert_);
     uint16_t* hits = prompt_hits_.data() + (size_t) layer * n_expert_;
@@ -941,6 +957,15 @@ void ExpertTier::forget_use() {
     window_seconds_ = 0;
     // Keep evidence from previous requests for the file cache, with the same decay as a sweep.
     for (auto& u : looks_) u = reads_.is_open() ? u >> 1 : 0;
+    for (int l = 0; l < n_layers_ && !observed_.empty(); ++l) {
+        uint32_t* row = observed_.data() + (size_t) l * n_expert_;
+        uint64_t sum = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            row[e] = reads_.is_open() ? (row[e] >> 1) : 0;
+            sum += row[e];
+        }
+        observed_total_[(size_t) l] = sum;
+    }
 }
 
 bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
@@ -970,6 +995,7 @@ bool ExpertTier::lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk,
         stamp_[idx] = now;
         map_.note(layer, e);
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
+        note_observed(layer, e);
         const int32_t s = res_[idx];
         lk.peer[i] = nullptr;
         if (s >= 0) {

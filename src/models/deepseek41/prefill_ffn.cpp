@@ -180,6 +180,7 @@ public:
         }
         run_layers_ = (int) tokens.size();
         layer_tokens_ = tokens;
+        layer0_noted_ = false;
     }
 
     void prepare_routed(int il, int T, const int32_t* ids, void* stream) override {
@@ -195,6 +196,11 @@ public:
         if (il == tier_lo_) {
             stop_prefetch();
             ahead_ = false;
+            layer0_noted_ = false;
+            if (tier_->observed_total(0) == 0) {
+                ahead_primed_ = false;
+                return;
+            }
             ahead_primed_ = true;
             if (use_stream(T)) {
                 ahead_ = start_ahead();
@@ -224,6 +230,26 @@ public:
         if (il == tier_lo_ && !ahead_primed_) {   // this card's first layer of the chunk: the read-ahead starts over
             stop_prefetch();
             ahead_ = false;
+            layer0_noted_ = false;
+            if (tier_->observed_total(0) == 0) {
+                if (ids_staged_layer_ == il && ids_staged_tokens_ == T) {
+                    cudaEventSynchronize(ids_ev_out_);
+                } else {
+                    cudaStreamSynchronize(st);
+                    basalt::core::device_copy(h_ids_, ids, (size_t) T * K * 4, cudaMemcpyDeviceToHost);
+                    ids_staged_layer_ = il;
+                    ids_staged_tokens_ = T;
+                    cudaEventRecord(ids_ev_out_, ids_st_);
+                }
+                for (int e = 0; e < T * K; ++e) {
+                    if (h_ids_[e] < 0 || h_ids_[e] >= g_.n_expert) {
+                        err = "deepseek41: router returned a bad expert id";
+                        return false;
+                    }
+                }
+                tier_->note_prompt_routes(0, h_ids_, T, K);
+                layer0_noted_ = true;
+            }
             if (use_stream(T)) ahead_ = start_ahead();
         }
         ahead_primed_ = false;
@@ -250,7 +276,8 @@ public:
             }
             by[(size_t) h_ids_[e]].push_back(e);
         }
-        tier_->note_prompt_routes(il - tier_lo_, h_ids_, T, K);
+        if (!(il == tier_lo_ && layer0_noted_)) tier_->note_prompt_routes(il - tier_lo_, h_ids_, T, K);
+        layer0_noted_ = false;
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
@@ -726,7 +753,10 @@ private:
 
     bool use_stream(int tokens) {
         const auto d = m_.prompt_dims();
-        const auto cost = prefillp::prompt_cost(d, tokens);
+        const int n = run_layers_ > 0 ? std::min<int>(run_layers_, std::max(0, (int) d.layers.size() - tier_lo_))
+                                      : std::max(0, (int) d.layers.size() - tier_lo_);
+        const int* per_layer = (!layer_tokens_.empty() && (int) layer_tokens_.size() >= n) ? layer_tokens_.data() : nullptr;
+        const auto cost = prefillp::prompt_cost(d, per_layer, tier_lo_, n, tokens);
         if (!cost.stream()) return false;
         if (ahead_ready_) return true;
         uint64_t free = 0, total = 0;
@@ -922,7 +952,8 @@ private:
             }
             by[(size_t) h_ids_[e]].push_back(e);
         }
-        tier_->note_prompt_routes(il - tier_lo_, h_ids_, T, K);
+        if (!(il == tier_lo_ && layer0_noted_)) tier_->note_prompt_routes(il - tier_lo_, h_ids_, T, K);
+        layer0_noted_ = false;
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
         const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];
@@ -1102,7 +1133,7 @@ private:
     cudaEvent_t ids_ev_in_ = nullptr, ids_ev_out_ = nullptr;
     int ids_staged_layer_ = -1, ids_staged_tokens_ = 0;
     uint64_t launch_ = 0;
-    bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false;
+    bool ahead_ = false, ahead_primed_ = false, ahead_ready_ = false, layer0_noted_ = false;
     int run_layers_ = 0;
     std::vector<int> layer_tokens_;                 // [layer] the chunk's tokens through it
     std::vector<std::vector<uint8_t>> on_peer_;     // [layer][expert] the second card computes it in a long chunk

@@ -249,6 +249,7 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.route_prior = tiers_.route.prior;
     s.vram_reserve_mib = tiers_.vram_reserve_mib;
     s.peer_reserve_mib = tiers_.peer_reserve_mib;
+    s.peer_drained = tiers_.peer_drained;
     s.expert_cache = tiers_.expert_cache;
     s.resident_budget = tiers_.resident_budget;
     if (cards() == 1) {

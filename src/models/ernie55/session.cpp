@@ -219,7 +219,9 @@ struct PromptBufs {
     }
 };
 
-class ErnieSession final : public model::ModelSession {
+class ErnieSession final : public core::ExpertTierSession<model::ModelSession> {
+    core::ExpertTier* live_tier() const override { return m_.shared_tier().tier.get(); }
+
 public:
     explicit ErnieSession(ErnieModel& m) : m_(m), g_(m.geo()) {}
 

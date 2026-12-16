@@ -179,7 +179,9 @@ struct Scratch {
     }
 };
 
-class Session final : public model::BatchSession {
+class Session final : public core::ExpertTierSession<model::BatchSession> {
+    core::ExpertTier* live_tier() const override { return m_.shared_tier().tier.get(); }
+
 public:
     explicit Session(Hy4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {

@@ -158,6 +158,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
     // Honour explicit --vram-reserve-mib as requested, and avoid stacking 1536 MiB on every card of a layer split.
     s.vram_reserve_mib = ctxp::tier_vram_reserve_mib(flags_.vram_reserve_mib, flags_.vram_reserve_given, cards());
     s.peer_reserve_mib = flags_.peer_reserve_mib;
+    s.peer_drained = flags_.peer_drained;
     s.expert_cache = flags_.expert_cache;
     s.resident_budget = flags_.resident_budget;
     if (cards() == 1) {

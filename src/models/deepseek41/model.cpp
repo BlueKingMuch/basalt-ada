@@ -270,7 +270,6 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
-    s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // The decode fills the card down to the reserve with copies, a row at a time.
     s.decode_rows = true;
@@ -301,11 +300,13 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (card == 0) {
         s.host.open = [this](std::string& err) {
             if (tiers_.vision && !vision_blas().open(err)) return false;
-            return prompt_host_.open(*this, 0, sessions(), tiers_.vision, err);
+            return prompt_host_.open(*this, sessions(), tiers_.vision, err);
         };
         s.host.bytes = [this] { return prompt_host_.bytes() + (engram_ ? engram_->ram_bytes() : 0); };
     }
     s.host.set_ring = [this](int pieces, std::string& err) {
+        pieces = std::max(pieces, prefillp::kStageExperts);  // one launch must fit even after a peer drain
+        if (!prompt_host_.reads.is_open() && !prompt_host_.reads.open(path(), experts_fd(), err)) return false;
         if (pieces <= prompt_host_.ring_pieces) return true;
         return prompt_host_.set_ring(pieces, err);
     };
@@ -328,7 +329,45 @@ prefillp::Dims DsModel::prompt_dims() const {
     d.engram_cols = (int64_t) pack_.engram.hash.n_cols() * 256;
     d.engram_row_bytes = (uint64_t) pack_.engram.hash.n_cols() * pack_.engram.row_bytes;
     for (const ExpertLayer& e : pack_.experts) {
-        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, e.blob_bytes);
+        d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, staged_stride(e));
+    }
+    d.share_rows = prompt_host_.share_rows;
+    const auto& io = prompt_host_.reads.stats();
+    for (int c = 0; c < cards(); ++c) {
+        const auto& tier = shared_tier(c).tier;
+        if (!tier) continue;  // sizing KV before the tier opens
+        const double memory = core::device_rates(card_device(c)).mem_bytes;
+        for (int l = 0; l < tier_layers(c); ++l) {
+            auto& a = d.layers.emplace_back();
+            a.blob = (double) pack_.experts[tier_lo(c) + l].blob_bytes;
+            a.gpu = tier->share_rates(l);
+            a.memory = memory;
+            a.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier->file_bytes_per_second();
+            a.cpu = tier->cpu_bytes_per_second(l, prefillp::kCpuRows);
+            double total = 0;
+            for (int e = 0; e < g.n_expert; ++e) {
+                const auto src = tier->locate(l, e);
+                const int uses = tier->recent_uses(l, e);
+                if (src.dev) ++a.vram;
+                else if (src.peer) { ++a.peer; a.peer_mass += uses; }
+                else if (src.pinned) { ++a.ram; a.ram_mass += uses; }
+                else { ++a.file; continue; }
+                total += uses;
+            }
+            // File misses become pinned on arrival. Use their measured incidence before
+            // that move, then distribute the remaining demand across the current homes.
+            const double samples = (double) (tier->lookups() + tier->offloaded());
+            a.file_mass = !a.file ? 0 : samples ? tier->file_lookups() / samples : (double) a.file / g.n_expert;
+            if (!total) {
+                total = g.n_expert - a.file;
+                a.peer_mass = a.peer;
+                a.ram_mass = a.ram;
+            }
+            if (total) {
+                a.peer_mass *= (1 - a.file_mass) / total;
+                a.ram_mass *= (1 - a.file_mass) / total;
+            }
+        }
     }
     d.attn_fixed_bytes = attn_batch_fixed_bytes(cache_format_);
     d.attn_token_bytes = attn_batch_token_bytes();

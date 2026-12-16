@@ -230,7 +230,7 @@ public:
     void open_split_shares(int total_tokens) override {
         if (nc_ < 2 || dev_[0] == dev_[1] || total_tokens < kMinSplitShareTokens) return;
         if (split_share_[0] || split_share_[1]) return;
-        const size_t slot = m_.prompt_host().slot;
+        const size_t slot = m_.prompt_host().device_stride;
         if (slot == 0) return;
         const double macs = 3.0 * (double) g_.n_embd * (double) g_.n_ff_exp;
         const core::DeviceRates r[2] = {core::device_rates(dev_[0]), core::device_rates(dev_[1])};
@@ -243,11 +243,12 @@ public:
             rates[c].rows1 = rp.sm_hz * prefill::kMmqMacsPerSmCycle / macs;
             rates[c].sm_hz0 = rm.sm_hz;
         }
-        const int64_t pairs = (int64_t) std::min(cap_, total_tokens) * (int64_t) g_.n_used;
+        const auto dims = m_.prompt_dims();
+        const bool ahead = prefillp::prompt_cost(dims, std::min(cap_, total_tokens)).stream();
         uint64_t ahead_need[2] = {0, 0};
         uint64_t floor_c[2] = {0, 0};
         for (int c = 0; c < 2; ++c) {
-            if (pairs >= prefillp::kAheadPairs) ahead_need[c] = prefillp::ahead_bytes(m_.prompt_dims());
+            if (ahead) ahead_need[c] = prefillp::ahead_bytes(dims);
             std::string te;
             if (const core::ExpertTier* t = op_[c] ? op_[c]->expert_tier(te) : nullptr) floor_c[c] = t->free_floor();
         }

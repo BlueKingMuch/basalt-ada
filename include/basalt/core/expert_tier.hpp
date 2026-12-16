@@ -133,13 +133,12 @@ struct ExpertTierSpec {
     struct Host {
         std::function<bool(std::string&)> open;                 ///< before the RAM tier is sized
         std::function<uint64_t()> bytes;                        ///< what `open` took
-        std::function<bool(int, std::string&)> set_ring;        ///< the pinned ring of file reads, `ring_pieces` experts
+        std::function<bool(int, std::string&)> set_ring;        ///< space for a layer's file and drainable peer experts
         std::function<void()> ram_only;                         ///< no expert is left in the file
     } host;
     /// Host bytes the model will claim in RAM after tier sizing (such as a `--ple-io ram` n-gram table locked/touched
     /// in attach) that `host_available_memory` still counts as available; subtracted when sizing the RAM expert tier.
     uint64_t host_cache_keep = 0;
-    int ring_pieces = 0;
     uint64_t share_stride = 0;   ///< bytes between experts in a second card's prompt staging (the largest layer's)
     int share_max_tokens = 0;    ///< most tokens of a prompt chunk
     /// --route-tail-skip R and --route-prior LAMBDA (basalt/model/route_flags.hpp; 0 = off): the tier keeps the device
@@ -359,6 +358,19 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// Prices and observed demand used to plan a prompt after settling the tier.
+    const prefill::ShareRates& share_rates(int layer) const { return rates_[layer]; }
+    double file_bytes_per_second() const {
+        const auto& io = reads_.stats();
+        return io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : load_bytes_s_;
+    }
+    double cpu_bytes_per_second(int layer, int rows) const {
+        const double bus = bus_share_[policy::bus_regime(rows)].load(std::memory_order_relaxed);
+        return (rates_[layer].link0 + rates_[layer].link1) * (1 - bus) / bus;
+    }
+    int recent_uses(int layer, int e) const {
+        return looks_.empty() ? 0 : looks_[(size_t) layer * n_expert_ + e];
+    }
     /// The expert at place `r` of the layer's routing order (the profile's, the most routed first; the file's own without one).
     int ranked(int layer, int r) const;
     /// The host bytes of (layer, e): its pinned RAM place, else the mapped file when the file holds experts; null when
@@ -622,7 +634,7 @@ private:
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int64_t claim_cap_ = 0;
     std::chrono::steady_clock::time_point window_start_{};
-    double window_seconds_ = 0;
+    double window_seconds_ = 0, load_bytes_s_ = 0;
     int64_t peer_promoted_ = 0;
     std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
     /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts

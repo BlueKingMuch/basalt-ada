@@ -4,7 +4,10 @@
 
 #include "models/deepseek41/context_policy.hpp"
 
+#include "basalt/prefill/peer_share.hpp"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -27,8 +30,6 @@ constexpr int64_t kKeepPositions = 32768;          // a new sequence keeps the c
 constexpr uint64_t kTrimBytes = 256ull << 20;      // ... and gives back the rest only when it is at least this much
 constexpr int64_t kStageRows = 16384;              // (token, slot) rows one expert launch handles
 constexpr int kStageExperts = 32;                  // experts staged per launch, two launches in flight
-constexpr int kRing = 5;                           // layers of file experts read ahead
-constexpr int kRingPieces = kRing * 48;            // most experts the pinned ring of those reads holds
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
@@ -37,7 +38,7 @@ constexpr int kStepPrompt = 12;                    // a prompt this short reads 
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
-constexpr int64_t kAheadPairs = 50000;              // (token, slot) pairs from which a chunk stages its groups ahead: past a short chunk
+constexpr int kCpuRows = 8;                       // short native CPU products
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -51,14 +52,87 @@ inline bool may_save(int64_t pos, int64_t whole) { return pos >= whole; }
 /// `held`: the positions read. Forward and the start need nothing behind them.
 inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos == 0 || pos >= held || pos >= whole; }
 
+/// Sources are disjoint, including RAM copies currently promoted to the main card.
+/// Rates are bytes/s, product rows/s and aggregate SM cycles/s.
+struct Layer {
+    int vram = 0, peer = 0, ram = 0, file = 0;
+    double blob = 0, memory = 0, disk = 0, cpu = 0;
+    prefill::ShareRates gpu;
+    double peer_mass = 0, ram_mass = 0, file_mass = 0;  // fractions of routes
+};
+
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
+    std::vector<Layer> layers;
+    int share_rows = 0;
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;
     int64_t hc_coef = 24, hc_splits = 8, engram_cols = 0;
     uint64_t expert_blob_bytes = 0;   // the largest expert
     uint64_t engram_row_bytes = 0;    // one token's raw Engram rows, staged for the card to expand
     uint64_t attn_fixed_bytes = 0, attn_token_bytes = 0;   // the batched attention's workspaces
 };
+
+inline double seconds(double work, double rate) { return rate > 0 ? work / rate : 0; }
+
+/// Each expert can occur at most once per token. Price the union over tokens, separately
+/// for each population so the cold tail does not inherit the frequency of a VRAM hit.
+inline double distinct(int n, double routes, int tokens) {
+    return n ? n * (1 - std::pow(1 - std::min(1.0, routes / n), tokens)) : 0;
+}
+
+struct Cost {
+    double routed = 0, ahead = 0;
+    bool stream() const { return ahead < routed; }
+};
+
+inline Cost prompt_cost(const Dims& d, int tokens) {
+    Cost cost;
+    for (const Layer& l : d.layers) {
+        const auto& g = l.gpu;
+        const double k = (double) d.n_used, pairs = tokens * k;
+        const double lead = seconds(tokens * kPreRouteCycles, g.sm_hz0);
+        const double file = distinct(l.file, k * l.file_mass, tokens);
+        const double ram = distinct(l.ram, k * l.ram_mass, tokens);
+        const double local = distinct(l.vram, k * std::max(0., 1 - l.ram_mass - l.file_mass - l.peer_mass), tokens);
+        // Same order and row budget as plan_share. Binomial probability of c rows for a RAM expert.
+        double jobs = 0, cpu_rows = 0;
+        if (tokens <= d.share_rows && l.ram && l.cpu > 0) {
+            const double p = std::min(1., k * l.ram_mass / l.ram);
+            double prob = std::pow(1 - p, tokens);
+            for (int c = 1; c <= std::min(tokens, kCpuRows); ++c) {
+                prob = p == 1 ? double(c == tokens) : prob * (tokens - c + 1) / c * p / (1 - p);
+                const double room = std::min((ram - jobs - cpu_rows) / (c + 1), (kShareRows - cpu_rows) / c);
+                const double take = std::max(0., std::min(l.ram * prob, room));
+                jobs += take;
+                cpu_rows += take * c;
+            }
+        }
+        const double in = d.n_embd * 36. / 32, out = d.n_embd * 4.;
+        const auto price = [&](bool ahead) {
+            const double files = ahead ? l.file : file, host = ahead ? l.ram : ram - jobs;
+            const double cpu = ahead ? 0 : cpu_rows;
+            const double peer = pairs * l.peer_mass;
+            const double rows = std::max(0., pairs * l.ram_mass - cpu);
+            const double each = host > 0 ? rows / host : 0;
+            const int taken = prefill::peer_take(g, std::vector<int64_t>((size_t) host, std::llround(each)),
+                std::llround(pairs - peer - cpu - rows), files * l.blob, std::llround(peer),
+                l.blob, in, out, ahead ? lead : 0.);
+            const double far = peer + taken * each;
+            const double peer_s = std::max(seconds(taken * l.blob + far * (in + out), g.link1), seconds(far, g.rows1));
+            const double ram_s = seconds((host - taken) * l.blob + far * out, g.link0);
+            const double h2d = seconds(files * l.blob, g.link0), disk = seconds(files * l.blob, l.disk);
+            const double mmq = std::max(seconds(pairs - far - cpu, g.rows0),
+                                        seconds((local + host - taken + files) * l.blob, l.memory));
+            // A stream covers the next layer's reads even before its router. A routed
+            // batch can overlap only the resident work, then still has to upload its tail.
+            if (ahead) return std::max({lead + std::max(peer_s, mmq), disk, ram_s + h2d});
+            return lead + std::max({peer_s, mmq, std::max(ram_s, disk) + h2d, seconds(jobs * l.blob, l.cpu)});
+        };
+        cost.routed += price(false);
+        cost.ahead += price(true);
+    }
+    return cost;
+}
 
 /// Device bytes that grow with the chunk: streams and scratch rows, router outputs, the expert inputs, the experts' rows
 /// with their row map, the chunk's q8 input buffer, and the attention's positions and selected rows.
@@ -96,8 +170,7 @@ struct Fit {
 
 /// What a chunk of `chunk` tokens takes on the device for a prompt of `tokens`: its workspaces and, in a long one, the staged groups.
 inline uint64_t chunk_bytes(const Dims& d, int chunk, int tokens) {
-    const int64_t pairs = (int64_t) (chunk < tokens ? chunk : tokens) * d.n_used;
-    return workspace_bytes(d, chunk) + (pairs >= kAheadPairs ? ahead_bytes(d) : 0);
+    return workspace_bytes(d, chunk) + (prompt_cost(d, std::min(chunk, tokens)).stream() ? ahead_bytes(d) : 0);
 }
 
 /// The compact path keeps the residual in place and reuses one Engram piece.

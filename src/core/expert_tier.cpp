@@ -205,7 +205,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     // A peer home can become file-only at any window boundary. Prepare its
     // file layout now so drain never needs to move or repin the host pool.
     if (homes_.file > 0 || homes_.peer > 0) {
-        if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
+        if (s_.host.set_ring && !s_.host.set_ring(homes_.file + homes_.peer, err)) return false;
         avail = available();
         // A victim slot must fit every expert of its layer, including the two partial file pages.
         one_each_ram = 0;
@@ -746,6 +746,7 @@ bool ExpertTier::land_ram(std::string& err) {
     // what the load left in the page cache goes
     platform::advise_dontneed(s_.fd, s_.range.offset, s_.range.size());
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - ram_t0_).count();
+    if (s > 0) load_bytes_s_ = (double) per_layer * (cover_ + homes_.main + homes_.peer) / s;
     basalt::log::info(s_.area.c_str(), "RAM expert tier %.1f GiB (%d of %d experts per layer) loaded in %.1f s",
                  (double) per_layer * cover_ / 1073741824.0, cover_, n_expert_, s);
     return true;

@@ -2,6 +2,7 @@
 #include "models/deepseek41/prompt_host.hpp"
 
 #include "basalt/ggml/ggml.h"
+#include "basalt/log.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "basalt/models/deepseek41/vision.hpp"
@@ -17,6 +18,13 @@
 
 namespace basalt::models::deepseek41 {
 
+constexpr size_t kPage = platform::DirectFile::alignment();
+
+core::FileReads::Blob PromptHost::blob(int64_t seq, uint64_t off, uint64_t bytes) const {
+    const size_t head = (kPage - (uintptr_t) ring_ % kPage) % kPage;
+    return {off, bytes, ring_ + head + (seq % ring_pieces) * slot + off % kPage, true};
+}
+
 uint64_t staged_stride(const ExpertLayer& e) {
     uint64_t unit = 1;
     for (int t : {e.gu_type, e.d_type}) {
@@ -27,16 +35,26 @@ uint64_t staged_stride(const ExpertLayer& e) {
 }
 
 PromptHost::~PromptHost() {
-    for (void* p : {(void*) ring, (void*) stage[0], (void*) stage[1], (void*) hx, (void*) hrows, (void*) engram_rows})
+    std::string ignored;
+    reads.wait(ignored);
+    const auto& io = reads.stats();
+    if (io.direct_bytes || io.cached_bytes)
+        basalt::log::info("basalt deepseek41", "prefill file reads %llu direct bytes, %llu cached bytes, %llu staged bytes, "
+                          "%.2f ms reading, %.2f ms waiting", (unsigned long long) io.direct_bytes,
+                          (unsigned long long) io.cached_bytes, (unsigned long long) io.staged_bytes,
+                          io.read_us / 1e3, io.wait_us / 1e3);
+    for (void* p : {(void*) ring_, (void*) hx, (void*) hrows, (void*) engram_rows})
         if (p) cudaFreeHost(p);
     platform::free_aligned(act);
 }
 
-bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std::string& err) {
+bool PromptHost::open(const DsModel& m, int slots, bool vision, std::string& err) {
     const Geometry& g = m.geo();
     const size_t n = (size_t) g.n_embd;
-    for (const ExpertLayer& e : m.pack().experts) slot = std::max<size_t>(slot, (size_t) staged_stride(e));
-    share_rows = (int) ((prefillp::kAheadPairs + g.n_used - 1) / g.n_used);   // a read past this stages its groups ahead
+    for (const ExpertLayer& e : m.pack().experts)
+        device_stride = std::max<size_t>(device_stride, staged_stride(e));
+    slot = (device_stride + kPage - 1) / kPage * kPage + 2 * kPage;
+    share_rows = prefillp::kShareRows;
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -46,11 +64,7 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
         return true;
     };
     constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
-    ring_pieces = pieces;
-    bool ok = pin(ring, (size_t) pieces * slot, kPortable) &&
-              pin(stage[0], (size_t) prefillp::kStageExperts * slot, kPortable) &&
-              pin(stage[1], (size_t) prefillp::kStageExperts * slot, kPortable) &&
-              pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
+    bool ok = pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();
@@ -85,20 +99,20 @@ bool PromptHost::open(const DsModel& m, int pieces, int slots, bool vision, std:
 
 bool PromptHost::set_ring(int pieces, std::string& err) {
     if (pieces == ring_pieces) return true;
-    if (ring) cudaFreeHost(ring);
-    pinned_ -= (uint64_t) ring_pieces * slot;
-    bytes_ -= (uint64_t) ring_pieces * slot;
-    ring = nullptr;
+    const auto bytes = [&](int n) -> size_t { return n ? (size_t) n * slot + kPage - 1 : 0; };
+    if (ring_) cudaFreeHost(ring_);
+    pinned_ -= bytes(ring_pieces);
+    bytes_ -= bytes(ring_pieces);
+    ring_ = nullptr;
     ring_pieces = 0;
-    if (pieces > 0 && cudaHostAlloc((void**) &ring, (size_t) pieces * slot, cudaHostAllocPortable) != cudaSuccess) {
+    if (pieces && cudaHostAlloc((void**) &ring_, bytes(pieces), cudaHostAllocPortable) != cudaSuccess) {
         cudaGetLastError();
-        ring = nullptr;
         err = "deepseek41: out of host memory for the prompt path's ring";
         return false;
     }
     ring_pieces = pieces;
-    pinned_ += (uint64_t) pieces * slot;
-    bytes_ += (uint64_t) pieces * slot;
+    pinned_ += bytes(pieces);
+    bytes_ += bytes(pieces);
     return true;
 }
 

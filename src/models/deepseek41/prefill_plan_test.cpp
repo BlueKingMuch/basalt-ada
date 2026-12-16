@@ -37,6 +37,21 @@ int main() {
     Dims d;
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
+    d.share_rows = kShareRows;
+    Layer tier;
+    tier.vram = 40;
+    tier.peer = 16;
+    tier.file = 100;
+    tier.ram = 100;
+    tier.blob = (double) d.expert_blob_bytes;
+    tier.memory = 600e9;
+    tier.disk = 3.5e9;
+    tier.cpu = 18e9;
+    tier.gpu = basalt::prefill::share_rates(13e9, 200e9, 1.5e9, 60e9, d.n_embd, d.n_ff_exp);
+    tier.file_mass = 0.01;
+    tier.ram_mass = 0.25;
+    tier.peer_mass = 0.05;
+    d.layers.push_back(tier);
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);
     CHECK(workspace_bytes(d, 8192) - workspace_bytes(d, 4096) == per_token_bytes(d) * 4096);
@@ -69,13 +84,22 @@ int main() {
     CHECK(plan_chunk(d, 24 * GiB, kMargin, 554).chunk == 1024);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2).chunk == kMaxChunk / 2);
     CHECK(plan_chunk(d, 24 * GiB, kMargin, kMaxChunk / 2 + 1).chunk == kMaxChunk);
-    // the staged groups count from the pairs a chunk of this prompt holds
+    // Reading the cold tail in full loses to overlapped selective reads, until
+    // routes saturate the file tier. A slower SSD increases the cost of over-reading.
+    CHECK(!prompt_cost(d, 554).stream());
     CHECK(chunk_bytes(d, 1024, 554) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 1024, 5000) == workspace_bytes(d, 1024));
     CHECK(chunk_bytes(d, 16384, 20000) == workspace_bytes(d, 16384) + ahead_bytes(d));
-    // a chunk that fits only without its staged groups does not fit
-    const int64_t pairs_chunk = (kAheadPairs + d.n_used - 1) / d.n_used;
-    CHECK(chunk_bytes(d, (int) pairs_chunk, kLong) == workspace_bytes(d, (int) pairs_chunk) + ahead_bytes(d));
+    Dims sparse = d;
+    sparse.layers.front().file_mass = 0.001;
+    CHECK(prompt_cost(sparse, 8192).stream());
+    sparse.layers.front().disk /= 4;
+    CHECK(!prompt_cost(sparse, 8192).stream());
+    CHECK(distinct(0, 0, 100) == 0 && distinct(1, 1, 1) == 1);
+    Dims no_cpu = d;
+    no_cpu.share_rows = 0;
+    CHECK(prompt_cost(no_cpu, kShareRows + 1).routed == prompt_cost(d, kShareRows + 1).routed);
+    CHECK(prompt_cost(no_cpu, 128).routed >= prompt_cost(d, 128).routed);
     CHECK(plan_chunk(d, workspace_bytes(d, 16384) + kMargin, kMargin, kLong).chunk < 16384);
     // the batched attention is a prompt workspace: it counts in every chunk, so the room a tier leaves beside a short
     // read (the short chunk's workspaces and kShortMargin) holds it, and a chunk is never planned without it

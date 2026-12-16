@@ -1,6 +1,7 @@
 // src/models/deepseek41/prompt_host.hpp - the host memory prompts and images take at their peak, allocated once at start.
 #pragma once
 
+#include "basalt/core/file_reads.hpp"
 #include "basalt/vision/preprocess.hpp"
 #include "models/deepseek41/pack.hpp"
 
@@ -25,19 +26,20 @@ public:
     PromptHost(const PromptHost&) = delete;
     PromptHost& operator=(const PromptHost&) = delete;
 
-    /// `ring_pieces`: experts the pinned ring of file and second-card reads holds (0: none); `slots`: sessions;
+    /// One set of prompt buffers and one image buffer per session.
     /// `vision`: each slot gets the buffers of the largest image.
-    bool open(const DsModel& m, int ring_pieces, int slots, bool vision, std::string& err);
+    bool open(const DsModel& m, int slots, bool vision, std::string& err);
     /// The ring at `pieces` experts (its contents are not kept).
     bool set_ring(int pieces, std::string& err);
     /// Page-locked bytes, which the driver keeps tracking memory for.
     uint64_t pinned_bytes() const { return pinned_; }
     uint64_t bytes() const { return bytes_; }
 
-    size_t slot = 0;                    ///< bytes of one staged expert (staged_stride of the largest layer)
-    uint8_t* ring = nullptr;            ///< [ring_pieces][slot], pinned
+    size_t device_stride = 0;           ///< largest staged_stride, no host padding
+    size_t slot = 0;                    ///< whole pages including both partial file pages
     int ring_pieces = 0;
-    uint8_t* stage[2] = {};             ///< [kStageExperts][slot] each, pinned: a short read's two launches
+    core::FileReads reads;
+    core::FileReads::Blob blob(int64_t seq, uint64_t off, uint64_t bytes) const;
     float* hx = nullptr;                ///< [share_rows][n_embd] a short read's activations, pinned
     float* hrows = nullptr;             ///< [kShareRows][n_embd] rows the CPU returns, pinned and mapped
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized activations
@@ -55,6 +57,7 @@ public:
     Image* take_image();
 
 private:
+    uint8_t* ring_ = nullptr;           ///< allocation before aligning the first page
     std::vector<Image> images_;
     int images_taken_ = 0;
     uint64_t pinned_ = 0, bytes_ = 0;

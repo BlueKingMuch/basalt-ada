@@ -1053,7 +1053,7 @@ bool Runtime::batch_round() {
     // slot's (the model's solo path) by its own fit. Where the widths must not follow timing (--reproducible, a lone slot
     // of a model with untimed windows) the drafter's own rule and the fixed policies plan them: the prior alone prices a
     // window's fixed cost and a sequence's shared experts too coarsely to plan by
-    if (basalt::model::VerifyCostPrior prior; spec && !o.reproducible && (n_act > 1 || slot_session(act[0]).timed_windows()) &&
+    if (basalt::model::VerifyCostPrior prior; spec && !o.reproducible && (n_act > 1 || slot_session(act[0]).solo_verify_cost()) &&
                                              slot_session(act[0]).verify_cost_prior(prior)) {
         cost = n_act == 1 ? &dcost_solo : &dcost;
         cost->set_prior(prior);

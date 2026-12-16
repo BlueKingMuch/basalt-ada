@@ -85,6 +85,12 @@ public:
     /// Device tensor `blk.<layer>.<suffix>` or a global name; null when absent.
     const DevTensor* tensor(const std::string& name) const;
     const DevTensor* tensor(int layer, const char* suffix) const { return tensor("blk." + std::to_string(layer) + "." + suffix); }
+    /// Total device bytes of the loaded dense tensors (excludes file-backed token embeddings, PLE/Engram and routed experts).
+    uint64_t dense_device_bytes() const {
+        uint64_t n = 0;
+        for (const auto& kv : dev_) n += kv.second.bytes;
+        return n;
+    }
     /// One token-embedding row, dequantised into `out` (n_embd floats).
     bool embedding_row(int32_t token, float* out, std::string& err) const;
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor

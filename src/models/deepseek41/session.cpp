@@ -454,6 +454,7 @@ public:
     uint64_t compile_events() const override { return compile_events_ + (drafter_ ? drafter_->compile_events() : 0); }
     bool window_cold() const override { return window_cold_; }
     double window_capture_ms() const override { return capture_ms_; }
+    bool solo_verify_cost() const override { return !(off_card_expert_share() > 0.0); }
 
     double off_card_expert_share() const override {
         std::string e;
@@ -476,11 +477,7 @@ public:
         if (max_window() <= 1 || !drafter_ || split_) return false;
         if (!rates_read_) {
             rates_ = core::device_rates(m_.card_device(0));
-            dense_bytes_ = 0.0;
-            for (const auto& kv : m_.pack().tensors) {
-                if (kv.first == "token_embd.weight") continue;
-                dense_bytes_ += (double) kv.second.bytes;
-            }
+            dense_bytes_ = (double) m_.dense_device_bytes();
             rates_read_ = true;
         }
         if (!(rates_.mem_bytes > 0.0)) return false;
@@ -515,8 +512,22 @@ public:
             if (tier != nullptr && !tier->all_on_main()) {
                 const int64_t total_routed = tier->lookups() + tier->offloaded();
                 const int64_t gpu_hits = tier->hits() + tier->peer_hits();
-                p.expert_card_share = total_routed > 0 ? (double) gpu_hits / (double) total_routed
-                                                       : 1.0 - off_card_expert_share();
+                if (total_routed > 0) {
+                    p.expert_card_share = (double) gpu_hits / (double) total_routed;
+                } else {
+                    uint64_t obs_gpu = 0, obs_all = 0;
+                    for (int l = 0; l < moe_n; ++l) {
+                        const uint64_t s = tier->observed_total(l);
+                        const uint32_t* row = s > 0 ? tier->observed_routes(l) : nullptr;
+                        if (!row) continue;
+                        obs_all += s;
+                        for (int e = 0; e < g_.n_expert; ++e) {
+                            const auto src = tier->locate(l, e);
+                            if (src.dev || src.peer) obs_gpu += row[e];
+                        }
+                    }
+                    p.expert_card_share = obs_all > 0 ? (double) obs_gpu / (double) obs_all : 1.0 - off_card_expert_share();
+                }
                 const prefill::ShareRates& sr = tier->share_rates(0);
                 const double bus_bw = sr.link0 + sr.link1;
                 const double cpu_bw = bus_bw > 0.0 ? tier->cpu_bytes_per_second(0, 2) : 0.0;
@@ -663,11 +674,19 @@ public:
                 return {model::Status::Error, err};
         }
         fast_accept_req_ = false;
+        const auto grow0 = std::chrono::steady_clock::now();
+        bool grew_decode = false;
         for (int c = 0; c < nc_; ++c)
             if (const auto& t = m_.shared_tier(c).tier) {
                 core::OnDevice here(cs_[(size_t) c].dev);
+                const int64_t before = t->slots();
                 t->grow_decode();
+                if (t->slots() != before) grew_decode = true;
             }
+        if (grew_decode) {
+            capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow0).count();
+            window_cold_ = true;
+        }
         return {};
     }
 

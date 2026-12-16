@@ -966,6 +966,87 @@ int main() {
         tier.finish_prompt_admit(&adm_b, 1, /*ok=*/true);
         CHECK(tier.locate(0, miss_b).pinned == dst_b);
         CHECK(std::memcmp(dst_b, source(miss_b), bytes) == 0);
+        // Multi-turn empirical route-share protection (`observed_`): a heavily-routed text working set in RAM survives
+        // 120 decode sweeps (which decay `looks_` back to 0) against a transient visual/noise burst on file misses,
+        // while an unrouted 0-observed RAM slot yields immediately and a genuinely hotter file miss displaces a colder
+        // observed RAM slot even when that colder slot has recent `looks_`.
+        {
+            core::ExpertTier multi(spec);
+            core::LoadPlan mp;
+            CHECK(multi.open({}, nullptr, mp, err) && loader.run(mp, err) && multi.attach(err));
+            std::vector<int> ram_slots;
+            for (int e = 0; e < kExperts; ++e)
+                if (multi.locate(0, e).pinned) ram_slots.push_back(e);
+            CHECK((int) ram_slots.size() == kSlots);
+            const int unused_ram = ram_slots.back();
+            const int cold_ram = ram_slots[ram_slots.size() - 2];
+            // 500 tokens x top-2 routes across the hot text RAM working set (all RAM slots except `unused_ram` and `cold_ram`).
+            std::vector<int32_t> prompt_ids;
+            std::vector<int> stamped;
+            for (size_t i = 0; i + 2 < ram_slots.size(); ++i) stamped.push_back(ram_slots[i]);
+            for (int t = 0; t < 500; ++t) {
+                prompt_ids.push_back(stamped[(size_t) t % stamped.size()]);
+                prompt_ids.push_back(stamped[(size_t) (t + 1) % stamped.size()]);
+            }
+            // Give `cold_ram` only 4 routes total across the prompt.
+            for (int t = 0; t < 2; ++t) {
+                prompt_ids.push_back(cold_ram);
+                prompt_ids.push_back(cold_ram);
+            }
+            stamped.push_back(cold_ram);
+            multi.note_prompt_routes(0, prompt_ids.data(), (int) prompt_ids.size() / 2, 2);
+            multi.stamp_prompt_chunk(0, stamped.data(), (int) stamped.size());
+            // Simulate 120 decode windows on VRAM slot 0 so `looks_` on every RAM slot decays back to 0, then give
+            // `cold_ram` 1 stray decode lookup (`looks_ == 1`, `observed_ == 5`).
+            for (int w = 0; w < 120; ++w) multi.begin_token(1);
+            {
+                multi.begin_token(1);
+                const int32_t stray[2] = {cold_ram, 0};
+                core::ExpertTier::Lookup lk;
+                CHECK(multi.lookup(0, stray, 2, lk, err));
+            }
+            // Transient 2-token screenshot burst on two file misses (`vis_a`, `vis_b`, 2 routes each):
+            // `vis_a` claims the single `0`-observed `unused_ram` slot, while `vis_b` (2 routes) is blocked from
+            // evicting `cold_ram` (5 routes) and every hot text RAM slot (~100+ routes).
+            const int vis_a = 2 * kSlots, vis_b = 2 * kSlots + 1, hot_code = 2 * kSlots + 2;
+            const int32_t vis_ids[4] = {vis_a, vis_b, vis_a, vis_b};
+            const int vis_used[2] = {vis_a, vis_b};
+            multi.note_prompt_routes(0, vis_ids, 2, 2);
+            multi.stamp_prompt_chunk(0, vis_used, 2);
+            core::ExpertTier::PromptAdmit adm_va, adm_vb, adm_hc;
+            uint8_t* dst_va = multi.admit_prompt_miss(0, vis_a, adm_va);
+            CHECK(dst_va != nullptr && !multi.locate(0, unused_ram).pinned);
+            prompt_reads.start({{base + (uint64_t) vis_a * bytes, bytes, dst_va, /*padded=*/true}});
+            CHECK(prompt_reads.wait(err));
+            multi.finish_prompt_admit(&adm_va, 1, /*ok=*/true);
+            CHECK(multi.locate(0, vis_a).pinned == dst_va);
+            CHECK(multi.admit_prompt_miss(0, vis_b, adm_vb) == nullptr);   // hot text working set + 5-route cold_ram stay intact
+            for (size_t i = 0; i + 1 < ram_slots.size(); ++i) CHECK(multi.locate(0, ram_slots[i]).pinned != nullptr);
+            // A genuinely hotter code file miss (20 routes > `vis_a`'s 2 routes and `cold_ram`'s 5 routes) evicts `vis_a`
+            // first, and a second 20-route code miss evicts `cold_ram` despite `cold_ram`'s non-zero `looks_`.
+            std::vector<int32_t> code_ids;
+            const int hot_code2 = 2 * kSlots + 3;
+            for (int t = 0; t < 20; ++t) {
+                code_ids.push_back(hot_code);
+                code_ids.push_back(hot_code2);
+            }
+            const int code_used[2] = {hot_code, hot_code2};
+            multi.note_prompt_routes(0, code_ids.data(), 20, 2);
+            multi.stamp_prompt_chunk(0, code_used, 2);
+            uint8_t* dst_hc1 = multi.admit_prompt_miss(0, hot_code, adm_hc);
+            CHECK(dst_hc1 != nullptr && !multi.locate(0, vis_a).pinned);
+            prompt_reads.start({{base + (uint64_t) hot_code * bytes, bytes, dst_hc1, /*padded=*/true}});
+            CHECK(prompt_reads.wait(err));
+            multi.finish_prompt_admit(&adm_hc, 1, /*ok=*/true);
+            core::ExpertTier::PromptAdmit adm_hc2;
+            uint8_t* dst_hc2 = multi.admit_prompt_miss(0, hot_code2, adm_hc2);
+            CHECK(dst_hc2 != nullptr && !multi.locate(0, cold_ram).pinned);
+            prompt_reads.start({{base + (uint64_t) hot_code2 * bytes, bytes, dst_hc2, /*padded=*/true}});
+            CHECK(prompt_reads.wait(err));
+            multi.finish_prompt_admit(&adm_hc2, 1, /*ok=*/true);
+            CHECK(multi.locate(0, hot_code).pinned == dst_hc1 && multi.locate(0, hot_code2).pinned == dst_hc2);
+            for (size_t i = 0; i + 2 < ram_slots.size(); ++i) CHECK(multi.locate(0, ram_slots[i]).pinned != nullptr);
+        }
         std::printf("expert_tier_test: prompt file-miss zero-copy RAM admission and multi-use victim protection hold\n");
     }
     platform::close_fd(fd);

@@ -2242,15 +2242,62 @@ void ExpertTier::retire_fetches() {
     fetching_.resize(keep);
 }
 
+bool ExpertTier::prompt_yields_before(int a, int b) const {
+    if (!observed_.empty()) {
+        const int la = a / n_expert_, lb = b / n_expert_;
+        const uint64_t ta = observed_total_[(size_t) la], tb = observed_total_[(size_t) lb];
+        if (ta > 0 || tb > 0) {
+            const uint64_t oa = ta > 0 ? observed_[(size_t) a] : 0;
+            const uint64_t ob = tb > 0 ? observed_[(size_t) b] : 0;
+            const uint64_t lhs = tb > 0 ? oa * tb : oa;
+            const uint64_t rhs = ta > 0 ? ob * ta : ob;
+            if (lhs != rhs) return lhs < rhs;
+        }
+    }
+    return !looks_.empty() ? policy::yields_before(looks_[(size_t) a], stamp_[(size_t) a], looks_[(size_t) b], stamp_[(size_t) b])
+                           : stamp_[(size_t) a] < stamp_[(size_t) b];
+}
+
+bool ExpertTier::ram_yields_before(int a, int b) const {
+    if (!looks_.empty() && looks_[(size_t) a] != looks_[(size_t) b])
+        return looks_[(size_t) a] < looks_[(size_t) b];
+    return prompt_yields_before(a, b);
+}
+
 int ExpertTier::ram_victim(int layer) const {
     int victim = -1;
     for (int l : ram_classes_.at(ram_stride_[layer])) {
         const int base = l * n_expert_;
-        const int e = policy::pick_victim(&ram_idx_[base], &stamp_[base], &looks_[base], n_expert_,
-                                         ram_busy_.data(), tick_, l == layer ? 0 : ram_floor_);
-        if (e < 0) continue;
-        const int v = base + e;
-        if (victim < 0 || policy::yields_before(looks_[v], stamp_[v], looks_[victim], stamp_[victim])) victim = v;
+        int best = -1, available = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int place = ram_idx_[base + e];
+            if (place < 0 || ram_busy_[place]) continue;
+            ++available;
+            if (stamp_[base + e] == tick_) continue;
+            if (best < 0 || ram_yields_before(base + e, base + best)) best = e;
+        }
+        if (available <= (l == layer ? 0 : ram_floor_) || best < 0) continue;
+        const int v = base + best;
+        if (victim < 0 || ram_yields_before(v, victim)) victim = v;
+    }
+    return victim;
+}
+
+int ExpertTier::prompt_ram_victim(int layer) const {
+    int victim = -1;
+    for (int l : ram_classes_.at(ram_stride_[layer])) {
+        const int base = l * n_expert_;
+        int best = -1, available = 0;
+        for (int e = 0; e < n_expert_; ++e) {
+            const int place = ram_idx_[base + e];
+            if (place < 0 || ram_busy_[place]) continue;
+            ++available;
+            if (stamp_[base + e] == tick_) continue;
+            if (best < 0 || prompt_yields_before(base + e, base + best)) best = e;
+        }
+        if (available <= (l == layer ? 0 : ram_floor_) || best < 0) continue;
+        const int v = base + best;
+        if (victim < 0 || prompt_yields_before(v, victim)) victim = v;
     }
     return victim;
 }
@@ -2314,9 +2361,8 @@ uint8_t* ExpertTier::admit_prompt_miss(int layer, int e, PromptAdmit& out) {
     if (res_[idx] >= 0 || pinned(layer, e) || seeding_[idx] || (peer_for(layer) && peer_for(layer)->slot_ptr(layer, e)))
         return nullptr;
     retire_fetches();
-    const int v = ram_victim(layer);
-    if (v < 0) return nullptr;
-    if (!looks_.empty() && !policy::yields_before(looks_[v], stamp_[v], looks_[idx], stamp_[idx])) return nullptr;
+    const int v = prompt_ram_victim(layer);
+    if (v < 0 || !prompt_yields_before(v, (int) idx)) return nullptr;
     const int place = ram_idx_[v];
     ram_idx_[v] = -1;
     ram_busy_[place] |= Reading;

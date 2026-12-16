@@ -249,6 +249,11 @@ public:
     /// fitted draft cost), not by the wall-clock time rounds took, so the window widths a request runs (and with them
     /// everything counted in windows) do not vary with timing. True: measured.
     virtual bool timed_windows() const { return true; }
+    /// True when a lone active slot also plans its draft rows through `DraftCost` (`verify_cost_prior`) rather than
+    /// `DraftPolicy` (`bpolicy`). Off-card tiered MoE models whose consecutive same-sequence tokens share routed experts
+    /// and whose tier hit rate shifts across turns keep `DraftPolicy`'s fast scale tracker for solo windows while still
+    /// pricing multi-slot batch rounds (`n_act > 1`) through `verify_cost_prior`.
+    virtual bool solo_verify_cost() const { return timed_windows(); }
     /// True: the engine shapes this model's rounds by what they measured (serve's batch_plan.hpp): it cuts a round's windows into
     /// groups (GroupPolicy) and lets a round run one row a slot, without drafts (SpecPolicy), where that gave more tokens a ms.
     /// For a model whose cost a row is not smooth in a window's rows (a device-planned tail that holds a few rows). False keeps

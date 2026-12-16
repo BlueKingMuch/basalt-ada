@@ -270,8 +270,9 @@ public:
         int place = -1;
     };
     /// Claims a colder same-stride RAM victim for a prompt chunk's file miss `(layer, e)` when the file cache is open
-    /// and `(layer, e)` beats `ram_victim(layer)` under `policy::yields_before`. Marks the claimed place `Reading` and
-    /// returns its sub-page-aligned zero-copy `O_DIRECT` destination (`padded = true`), or null when no victim yields.
+    /// and `(layer, e)` beats `prompt_ram_victim(layer)` on empirical route share (breaking ties by lookup count and
+    /// recency). Marks the claimed place `Reading` and returns its sub-page-aligned zero-copy `O_DIRECT` destination
+    /// (`padded = true`), or null when no victim yields.
     uint8_t* admit_prompt_miss(int layer, int e, PromptAdmit& out);
     /// Releases `Reading` on `admitted[0..n)` after their `FileReads::wait()` returns; publishes their RAM places when `ok`.
     void finish_prompt_admit(PromptAdmit* admitted, size_t n, bool ok);
@@ -578,6 +579,9 @@ private:
     /// Reserves same-stride RAM places outside the lookup and starts the file reads.
     int ram_victim(int layer) const;
     void retire_fetches();
+    bool prompt_yields_before(int a, int b) const;
+    bool ram_yields_before(int a, int b) const;
+    int prompt_ram_victim(int layer) const;
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     uint64_t file_offset(int layer, int e) const;
     uint8_t* ram_place(int layer, int place, int e) const;

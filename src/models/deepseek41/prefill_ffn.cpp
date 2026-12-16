@@ -1000,6 +1000,10 @@ private:
         }
         if (!(il == tier_lo_ && layer0_noted_)) tier_->note_prompt_routes(il - tier_lo_, h_ids_, T, K);
         layer0_noted_ = false;
+        std::vector<int> used_ahead;
+        for (int e = 0; e < NE; ++e)
+            if (!by[(size_t) e].empty()) used_ahead.push_back(e);
+        tier_->stamp_prompt_chunk(il - tier_lo_, used_ahead.data(), (int) used_ahead.size());
         // the main card's rows first, expert by expert (the second card's experts take none here); the second card's block
         // after them
         const std::vector<uint8_t>& away = on_peer_[(size_t) (il - tier_lo_)];

@@ -3,6 +3,7 @@
 
 #include "basalt/platform/file.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <random>
@@ -39,8 +40,69 @@ int main() {
     CHECK(fd >= 0);
     FileReads reads;
     std::string err;
-    CHECK(reads.open(path, fd, err));
+    if (!reads.open(path, fd, err)) return 1;
     std::printf("file_reads_test: %s\n", reads.unbuffered() ? "unbuffered" : "through the file cache");
+
+    constexpr size_t page = basalt::platform::DirectFile::alignment();
+    constexpr uint8_t guard = 0xa5;
+    // A caller may own both edge pages, or only the payload. Check the bytes on both sides too.
+    const auto scatter = [&](size_t count, bool padded, bool paired, bool eof) {
+        std::vector<std::vector<uint8_t>> dst(count);
+        std::vector<FileReads::Blob> blobs;
+        uint64_t expected_stage = 0, expected_io = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t len = i == 0 ? (3u << 20) + 77 : (i % 7 + 1) * page + i % page;
+            const size_t off = eof ? kBytes - len : (i * 131071 + 17) % (kBytes - len - page);
+            dst[i].assign(len + 4 * page, guard);
+            uint8_t* base = dst[i].data() + page;
+            base -= (uintptr_t) base % page;
+            uint8_t* payload = base + (off + !paired) % page;
+            blobs.push_back({off, len, payload, padded});
+            const size_t head = off % page, tail = (off + len) % page;
+            expected_io += head + len + (eof ? 0 : (page - tail) % page);
+            if (!paired) expected_stage += len;
+            else if (!padded) expected_stage += (page - head) % page + tail;
+            else if (eof) expected_stage += tail;
+        }
+        const auto before = reads.stats();
+        reads.start(blobs);
+        CHECK(reads.wait(err));
+        if (reads.unbuffered()) {
+            CHECK(reads.stats().direct_bytes - before.direct_bytes == expected_io);
+            CHECK(reads.stats().staged_bytes - before.staged_bytes == expected_stage);
+            CHECK(reads.stats().cached_bytes == before.cached_bytes);
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const auto& b = blobs[i];
+            CHECK(std::memcmp(b.dst, data.data() + b.off, b.bytes) == 0);
+            uint8_t* lo = b.dst;
+            uint8_t* hi = lo + b.bytes;
+            if (padded) {
+                lo -= b.off % page;
+                if (!eof) hi += (page - (b.off + b.bytes) % page) % page;
+            }
+            const auto untouched = [](uint8_t x) { return x == guard; };
+            CHECK(std::all_of(dst[i].data(), lo, untouched));
+            CHECK(std::all_of(hi, dst[i].data() + dst[i].size(), untouched));
+        }
+    };
+    scatter(521, true, true, false);   // more requests than a default kernel queue, no copies
+    scatter(41, false, true, false);   // only the two partial pages
+    scatter(1, false, false, false);   // reuse scratch for successive pieces
+    scatter(37, false, false, false);
+    scatter(1, true, true, true);      // short last page at EOF
+    scatter(1, false, true, true);
+    // A direct open failure uses the caller's cached descriptor.
+    {
+        FileReads cached;
+        if (!cached.open(path + ".missing", fd, err)) return 1;
+        CHECK(!cached.unbuffered());
+        std::vector<uint8_t> dst(page + 37);
+        cached.start({{11, dst.size(), dst.data()}});
+        CHECK(cached.wait(err));
+        CHECK(cached.stats().cached_bytes == dst.size());
+        CHECK(std::memcmp(dst.data(), data.data() + 11, dst.size()) == 0);
+    }
 
     // blobs at aligned and unaligned offsets, shorter and longer than a piece, one ending at the end of the file
     const uint64_t offs[] = {0, 4096, 1, 4095, 123457, (3u << 20) - 7, kBytes - 2500000, kBytes - 777};

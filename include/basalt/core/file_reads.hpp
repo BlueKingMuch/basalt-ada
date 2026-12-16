@@ -1,9 +1,7 @@
 // include/basalt/core/file_reads.hpp - expert blobs read from the pack into RAM places, off the caller's thread.
 //
-// A lookup that routes to experts only the file holds reads each one whole into a place of the RAM tier. The reads go
-// around the OS file cache (platform::DirectFile) in aligned pieces staged through a few buffers, so the CPU never
-// faults the file in a page at a time and the file cache does not compete with the RAM tier for memory. A file system
-// that refuses unbuffered reads is read through the file cache instead.
+// DirectFile can scatter straight into a page-aligned slot. For ordinary destinations only the partial pages
+// and transfers with incompatible alignment need staging.
 #pragma once
 
 #include "basalt/platform/direct_file.hpp"
@@ -23,7 +21,16 @@ public:
     struct Blob {
         uint64_t off = 0, bytes = 0;
         uint8_t* dst = nullptr;
+        /// The caller owns both partial pages in full and permits overwriting their padding.
+        bool padded = false;
     };
+
+    struct Stats {
+        uint64_t direct_bytes = 0, cached_bytes = 0, staged_bytes = 0;
+        double read_us = 0, wait_us = 0;
+    };
+    /// Totals through the last wait. Read time includes work overlapped with the CPU, wait time excludes it.
+    const Stats& stats() const { return total_; }
 
     FileReads() = default;
     ~FileReads();
@@ -45,19 +52,21 @@ public:
 
 private:
     struct Piece {
-        uint64_t at = 0;          ///< aligned file offset of the read
-        uint32_t length = 0;      ///< aligned length of the read
-        uint32_t skip = 0;        ///< bytes of the read before the wanted ones
-        uint32_t copy = 0;        ///< wanted bytes
-        uint8_t* dst = nullptr;
+        uint8_t* dst;         ///< destination of the wanted bytes
+        uint32_t skip, copy;  ///< their offset and length in the aligned request
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
     bool read_buffered(const std::vector<Blob>& blobs);
+    bool by_cache(uint64_t off, uint8_t* dst, uint64_t bytes);
 
     platform::DirectFile direct_;
     int fd_ = -1;
-    uint8_t* stage_ = nullptr;    ///< kDepth aligned buffers of one piece each
+    Stats current_, total_;
+    uint8_t* stage_ = nullptr;
+    size_t stage_bytes_ = 0;
+    std::vector<platform::ReadRequest> requests_;
+    std::vector<platform::Completion> completed_;
     std::vector<Piece> pieces_;
     std::thread thread_;
     std::mutex mu_;

@@ -324,18 +324,23 @@ inline int64_t reclaim_slots(uint64_t free_bytes, uint64_t room, uint64_t floor,
     return whole == lent ? lent : slots_beside(free_bytes, room + floor, one_each, lent);
 }
 
-/// The pinned expert of a layer to give up: the least recently used one not in `busy[0..n_busy)`; ties to the lowest id.
-/// `idx[e] >= 0` marks pinned experts, `stamp[e]` the last use. Returns -1 when none qualifies.
-inline int pick_victim(const int32_t* idx, const uint64_t* stamp, int n_expert, const int* busy, int n_busy) {
-    int best = -1;
+/// A sweep at top_k new experts per lookup, measured in windows.
+inline int ram_sweep(int places, int top_k) {
+    return 1 + (std::max(places, 1) - 1) / std::max(top_k, 1);
+}
+
+/// The coldest accessible RAM owner of one layer. Count available places before
+/// borrowing one, so another layer keeps its working set even during transfers.
+inline int pick_victim(const int32_t* idx, const uint64_t* stamp, const uint16_t* looks, int n_expert,
+                       const uint8_t* busy, uint64_t now, int floor) {
+    int best = -1, available = 0;
     for (int e = 0; e < n_expert; ++e) {
-        if (idx[e] < 0) continue;
-        bool skip = false;
-        for (int i = 0; i < n_busy; ++i) skip = skip || busy[i] == e;
-        if (skip) continue;
-        if (best < 0 || stamp[e] < stamp[best]) best = e;
+        if (idx[e] < 0 || busy[idx[e]]) continue;
+        ++available;
+        if (stamp[e] == now) continue;
+        if (best < 0 || yields_before(looks[e], stamp[e], looks[best], stamp[best])) best = e;
     }
-    return best;
+    return available > floor ? best : -1;
 }
 
 }  // namespace basalt::core::policy

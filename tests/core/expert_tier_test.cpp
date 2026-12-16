@@ -474,6 +474,79 @@ int main() {
             CHECK((counted.locate(0, ids[0]).dev != nullptr) == (i == core::policy::kPromoteUses));
         }
     }
+    // Two layers share a stride. The third has a different page span and must never donate.
+    // Keep a home exchange outstanding in the first layer while the second scans the file.
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "pool";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 4;
+        spec.n_embd = spec.n_ff = kDim;
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = spec.diag_tier_vram = kSlots;
+        spec.admit_uses = 1;
+        const uint64_t page = platform::DirectFile::alignment();
+        for (int l = 0; l < kLayers; ++l)
+            spec.layers.push_back({kQ4K, kQ4K, l * kExperts * blob, l == 2 ? blob - 2 * page : blob, 0.f});
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) return 1;
+        const auto original = [&](int l, int e) {
+            return data.data() + spec.layers[l].offset + e * spec.layers[l].blob_bytes;
+        };
+        const auto count = [&](int l) {
+            int n = 0;
+            for (int e = 0; e < kExperts; ++e)
+                if (const auto* p = tier.locate(l, e).pinned) {
+                    ++n;
+                    CHECK(std::memcmp(p, original(l, e), spec.layers[l].blob_bytes) == 0);
+                }
+            return n;
+        };
+        core::ExpertTier::Lookup lk;
+        tier.begin_token();
+        const int32_t hot[] = {8, 9, 10, 11};
+        for (int i = 0; i < 3; ++i) CHECK(tier.lookup(0, hot, 4, lk, err));
+        const int32_t in = 12;
+        CHECK(tier.lookup(0, &in, 1, lk, err));
+        tier.promote(0, lk);
+        const auto* held = lk.host[0];
+        const auto scan = [&](int32_t e) {
+            const int32_t ids[] = {e, e, e + 1};
+            CHECK(tier.lookup(1, ids, 3, lk, err));
+            CHECK(lk.reading[0] && lk.reading[1] && lk.reading[2] && lk.host[0] == lk.host[1]);
+            CHECK(lk.host[0] != held && lk.host[2] != held);
+            CHECK(tier.await_reads(err));
+            for (int i = 0; i < 3; ++i) CHECK(std::memcmp(lk.host[i], original(1, ids[i]), blob) == 0);
+        };
+        for (int32_t e = 16; e < 32; e += 2) {
+            if (e == 24) tier.pump(-1, core::ExpertTier::kAllPieces);
+            scan(e);
+        }
+        CHECK(tier.locate(0, in).pinned == held);
+        CHECK(count(0) == 5 && count(1) == 11 && count(2) == kSlots);
+        tier.settle();
+        std::vector<uint8_t> back(blob);
+        CHECK(cudaMemcpy(back.data(), tier.locate(0, in).dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+        CHECK(std::memcmp(back.data(), original(0, in), blob) == 0);
+        held = nullptr;
+        scan(32);
+        CHECK(count(0) == spec.top_k && count(1) == 12 && count(2) == kSlots);
+        for (int e : hot) CHECK(tier.locate(0, e).pinned);
+        const auto before = tier.file_lookups();
+        for (int t = 0; t < 20; ++t) {
+            tier.begin_token();
+            CHECK(tier.lookup(0, hot, 4, lk, err));
+            CHECK(tier.await_reads(err));
+        }
+        CHECK(tier.file_lookups() == before);
+    }
     // the CPU takes a miss first (cpu_first), a window of a listed width copies the experts most rows use first
     // (fetch_by_rows), and start_cpu with the caller's flag quantizes an activation once
     {

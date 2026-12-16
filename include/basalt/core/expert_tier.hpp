@@ -2,8 +2,8 @@
 //
 // An expert's home is a slot of the main card, a slot of a second card, the pinned RAM tier or the pack file mapped
 // read-only (core::policy::Homes); the routing order deals them out at the start. With experts left in the file, the RAM tier
-// is also a cache of it: a lookup reads the file experts it routes to into the places of the layer's least recently used
-// pinned ones (FileReads), and the CPU computes them from there. The main card's other slots (shared
+// is also a cache of it: a lookup reads the file experts it routes to into the coldest free places of the same stride
+// across layers (FileReads), and the CPU computes them from there. The main card's other slots (shared
 // core::ExpertCache storage) hold copies of pinned experts; its homes and copies share a per-layer LRU, and a home that
 // loses its slot, on either card, goes to RAM, into the place of the expert taking the slot. The GPUs compute the experts they
 // hold; the CPU pool computes the rest from RAM or the mapped file while the GPUs work, and the pinned experts it
@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <chrono>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -94,8 +95,8 @@ struct ExpertTierSpec {
     /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
     /// experts about as hot costs more reads than it saves); 0: every admitted expert, the way the first model ran them.
     int admit_margin = 0;
-    /// Tokens after which the lookup counts that pick the main card's victims halve; 0: the slot used longest ago gives way,
-    /// the way the first model ran them. With N, the slot whose expert was looked up least lately gives way (every lookup
+    /// Tokens after which the lookup counts that pick the main card's victims halve; 0: one RAM sweep for file tiers,
+    /// otherwise recency alone. With N, the slot whose expert was looked up least lately gives way (every lookup
     /// counts, hits too, and the counts halve every N tokens), the one used longest ago among equals: an expert that recurs
     /// over hundreds of tokens keeps its slot through a run of experts that come once.
     int victim_half_life = 0;
@@ -493,8 +494,9 @@ private:
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
-    /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
-    /// and starts reading them there; `reading[i]` marks those of `ids`.
+    /// Reserves same-stride RAM places outside the lookup and starts the file reads.
+    int ram_victim(int layer) const;
+    void retire_fetches();
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     uint64_t file_offset(int layer, int e) const;
     uint8_t* ram_place(int layer, int place, int e) const;
@@ -572,7 +574,7 @@ private:
     int64_t planned_per_layer_ = 0;         ///< the base slots a reclaim opens again when they fit (the largest lent)
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
-    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] lookups, halved every victim_half_life tokens (empty when 0)
+    std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decaying lookup counts
     std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     std::vector<Pending> pending_;          ///< issued copies not landed yet
@@ -616,7 +618,16 @@ private:
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
-    std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] pinned slot or -1
+    // Physical places keep their original allocation even when another layer owns them.
+    std::vector<int32_t> ram_idx_;          ///< [layer * n_expert + e] global place or -1
+    std::map<uint64_t, std::vector<int>> ram_classes_;   ///< stride -> layers
+    enum : uint8_t { Moving = 1, Reading = 2, MainFetch = 4, PeerFetch = 8 };
+    std::vector<uint8_t> ram_busy_;         ///< [place] transfers holding the place
+    std::vector<int32_t> reading_places_;
+    struct FetchSource { int32_t place; core::PeerExperts* peer; };
+    std::vector<FetchSource> fetching_;
+    int ram_floor_ = 0;
+    uint64_t windows_ = 0;
     std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;

@@ -241,11 +241,51 @@ int main() {
     // victim choice: least recently used pinned expert, ties to the lowest id, unpinned and busy ones skipped
     int32_t idx[6] = {0, -1, 2, 3, -1, 5};
     uint64_t st[6] = {50, 1, 20, 20, 0, 90};
-    CHECK(pick_victim(idx, st, 6, nullptr, 0) == 2);
-    int busy[1] = {2};
-    CHECK(pick_victim(idx, st, 6, busy, 1) == 3);
+    uint8_t busy[6] = {};
+    uint16_t looks[6] = {};
+    const auto victim = [&](int floor) { return pick_victim(idx, st, looks, 6, busy, 99, floor); };
+    CHECK(victim(0) == 2);
+    busy[2] = 1;
+    CHECK(victim(0) == 3);
+    CHECK(victim(3) == -1);
+    looks[3] = 2;
+    looks[0] = 1;
+    CHECK(victim(0) == 5);
+    st[5] = 99;
+    CHECK(victim(0) == 0);
     int32_t none[3] = {-1, -1, -1};
-    CHECK(pick_victim(none, st, 3, nullptr, 0) == -1);
+    CHECK(pick_victim(none, st, looks, 3, busy, 99, 0) == -1);
+    CHECK(ram_sweep(222, 6) == 37 && ram_sweep(223, 6) == 38);
+
+    // Repeated hot owners outlive a scan longer than all the available places.
+    const auto rereads = [](bool protect) {
+        std::vector<int32_t> slots(64, -1);
+        std::vector<uint64_t> stamp(slots.size());
+        std::vector<uint16_t> hits(slots.size());
+        uint8_t busy[4] = {};
+        for (int i = 0; i < 4; ++i) slots[i] = i;
+        int misses = 0;
+        uint64_t now = 0;
+        const auto touch = [&](int e) {
+            stamp[e] = ++now;
+            if (slots[e] < 0) {
+                const int v = pick_victim(slots.data(), stamp.data(), hits.data(), (int) slots.size(), busy, now, 0);
+                CHECK(v >= 0);
+                if (v < 0) return;
+                std::swap(slots[e], slots[v]);
+                misses += e < 2;
+            }
+            if (protect) count_look(hits[e]);
+        };
+        for (int e : {0, 1, 0, 1}) touch(e);
+        for (int i = 4; i < 64; ++i) {
+            touch(i);
+            if (i % 5 == 3) { touch(0); touch(1); }
+        }
+        return misses;
+    };
+    CHECK(rereads(false) == 24);
+    CHECK(rereads(true) == 0);
 
     // swap-slot accounting on a model of one layer: a spare slot, a victim and a candidate per swap; the slot set
     // stays a permutation and exactly one expert changes sides each time
@@ -254,10 +294,12 @@ int main() {
     for (int e = 0; e < cover; ++e) ri[(size_t) e] = e;
     int spare = cover;
     std::vector<uint64_t> stamp(n, 0);
+    std::vector<uint16_t> cold(n, 0);
+    std::vector<uint8_t> free_places(cover + 1, 0);
     for (int step = 0; step < 50; ++step) {
         const int cand = cover + step % (n - cover);   // cycles through file-backed ids
         if (ri[(size_t) cand] >= 0) continue;
-        const int v = pick_victim(ri.data(), stamp.data(), n, nullptr, 0);
+        const int v = pick_victim(ri.data(), stamp.data(), cold.data(), n, free_places.data(), step + 1, 0);
         CHECK(v >= 0);
         const int32_t vs = ri[(size_t) v];
         ri[(size_t) cand] = spare;

@@ -355,6 +355,64 @@ int main() {
         }
         cudaFreeHost(h_rows);
     }
+    // A non-page-aligned section with a different sub-page offset for each expert. The initial load, a file victim
+    // and a GPU home swapped back to the spare must all use the same layout.
+    {
+        constexpr uint64_t base = 256;
+        const uint64_t bytes = blob + 256;
+        const auto source = [&](int e) { return data.data() + base + e * bytes; };
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = 1;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = spec.n_ff = kDim;
+        spec.layers = {{kQ4K, kQ4K, 0, bytes, 0.f}};
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, base, kExperts * bytes);
+        spec.diag_tier_ram = spec.diag_tier_vram = kSlots;
+        spec.admit_uses = 1;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        if (!tier.open({}, nullptr, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "file tier: %s\n", err.c_str());
+            return 1;
+        }
+        CHECK(tier.main_homes() && tier.spill().experts == kExperts - 2 * kSlots);
+        constexpr size_t page = platform::DirectFile::alignment();
+        uint64_t stride = 0;
+        for (int e = 0; e < kExperts; ++e)
+            stride = std::max(stride, ((base + e * bytes) % page + bytes + page - 1) / page * page);
+        CHECK(tier.ram_bytes() == stride * (kSlots + 1));
+        const auto check_places = [&] {
+            int places = 0;
+            for (int e = 0; e < kExperts; ++e) {
+                const auto* p = tier.locate(0, e).pinned;
+                if (!p) continue;
+                CHECK((uintptr_t) p % page == (base + e * bytes) % page);
+                CHECK(std::memcmp(p, source(e), bytes) == 0);
+                ++places;
+            }
+            CHECK(places == kSlots);
+        };
+        check_places();
+        for (int32_t e = 2 * kSlots; e < kExperts; ++e) {
+            tier.begin_token(1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, &e, 1, lk, err));
+            CHECK(lk.reading[0] && lk.host[0]);
+            CHECK(tier.await_reads(err));
+            CHECK(std::memcmp(lk.host[0], source(e), bytes) == 0);
+            tier.promote(0, lk);
+            tier.settle();
+            CHECK(tier.locate(0, e).dev);
+            check_places();
+        }
+    }
     // the CPU takes a miss first (cpu_first), a window of a listed width copies the experts most rows use first
     // (fetch_by_rows), and start_cpu with the caller's flag quantizes an activation once
     {

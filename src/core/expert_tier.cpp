@@ -34,6 +34,7 @@
 namespace basalt::core {
 namespace {
 
+constexpr uint64_t kPage = platform::DirectFile::alignment();
 constexpr size_t kMaxPending = 128;              // copies claimed a window
 constexpr size_t kEvents = 2 * kMaxPending;      // a window's and the last one's copies
 }  // namespace
@@ -103,6 +104,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     for (const ExpertTierSpec::Layer& e : s_.layers) {
         const uint64_t aligned = (e.blob_bytes + 255) / 256 * 256;
         one_each += aligned;
+        ram_stride_.push_back(e.blob_bytes);
         one_each_ram += e.blob_bytes;
         max_blob = std::max(max_blob, aligned);
     }
@@ -195,15 +197,25 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (homes_.file > 0) {   // experts stay in the file: the ring of its reads takes RAM before the tier is sized
         if (s_.host.set_ring && !s_.host.set_ring(s_.ring_pieces, err)) return false;
         avail = available();
-        // and they read through the OS file cache, which keeps its floor beside the reserve (the ring holds a prompt's
-        // reads, so only the layers count)
-        core::FileCache cache;
-        for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
-        if (!ram_given)
-            tier_reserve = ram_reserve + core::pinned_cache_keep(
+        // A victim slot must fit every expert of its layer, including the two partial file pages.
+        one_each_ram = 0;
+        for (int l = 0; l < n_layers_; ++l) {
+            const uint64_t bytes = s_.layers[(size_t) l].blob_bytes;
+            if (!bytes) continue;
+            uint64_t head = 0;
+            for (int e = 0; e < n_expert_; ++e) head = std::max(head, file_offset(l, e) % kPage);
+            ram_stride_[(size_t) l] = (head + bytes + kPage - 1) / kPage * kPage;
+            one_each_ram += ram_stride_[(size_t) l];
+        }
+        if (ram_in() > 0 && !reads_.open(s_.path, s_.fd, err)) return false;
+        if (!ram_given && !reads_.unbuffered()) {
+            core::FileCache cache;
+            for (const auto& e : s_.layers) cache.layer_bytes = std::max<uint64_t>(cache.layer_bytes, (uint64_t) n_expert_ * e.blob_bytes);
+            tier_reserve += core::pinned_cache_keep(
                 core::file_cache_keep(avail, ram_reserve, true,
                                       (uint64_t) (homes_.ram + homes_.file + 1) * one_each_ram, cache),
                 hm.available - hm.pinnable);
+        }
         ram_slots = ram_in();
         homes_ = core::policy::plan_homes(n_expert_, main_homes, peer_slots, ram_slots, ram_cap);
     }
@@ -307,11 +319,7 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             kernels::cpu::start_pool_workers(s_.pool_workers, s_.pool_affinity_given, affinity), affinity);
 
     if (!load_ram(reads, err)) return false;
-    if (homes_.file > 0 && cover_ > 0) {
-        if (!reads_.open(s_.path, s_.fd, err)) return false;
-        uses_.assign((size_t) n_layers_ * n_expert_, 0);
-    }
-    if (s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
+    if (reads_.is_open() || s_.admit_uses > 0) uses_.assign((size_t) n_layers_ * n_expert_, 0);
     // what the start picked by itself, on the server's auto line; secondary split tiers joining a shared pool omit a
     // second stdout relay line (their own RAM/VRAM details still go to the engine log below)
     if (!s_.shared_pool) {
@@ -574,13 +582,12 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     // the layout: one span per layer, each with its swap spare
     ram_allocations_.resize((size_t) n_layers_);
     uint64_t ram_total = 0;
-    for (const auto& el : s_.layers)
-        ram_total += cover_ > 0 ? core::ram_padded(el.blob_bytes * (uint64_t) (cover_ + 1)) : 0;
+    for (uint64_t stride : ram_stride_)
+        ram_total += cover_ > 0 ? core::ram_padded(stride * (uint64_t) (cover_ + 1)) : 0;
     const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
     for (int l = 0; l < n_layers_; ++l) {
-        const ExpertTierSpec::Layer& el = s_.layers[(size_t) l];
         if (cover_ <= 0) continue;
-        const uint64_t span = el.blob_bytes * (uint64_t) (cover_ + 1);
+        const uint64_t span = ram_stride_[(size_t) l] * (uint64_t) (cover_ + 1);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;
@@ -598,10 +605,10 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
             const size_t idx = (size_t) l * n_expert_ + (size_t) e;
             core::LoadItem it;
             it.file = experts_file;
-            it.off = s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+            it.off = file_offset(l, e);
             it.bytes = el.blob_bytes;
             if (ram_idx_[idx] >= 0) {
-                it.host = ram_[(size_t) l] + (size_t) ram_idx_[idx] * (size_t) el.blob_bytes;
+                it.host = ram_place(l, ram_idx_[idx], e);
                 plan.add(it);
                 it.host = nullptr;
             }
@@ -800,11 +807,20 @@ void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
     land_all();
 }
 
+uint64_t ExpertTier::file_offset(int layer, int e) const {
+    const auto& el = s_.layers[(size_t) layer];
+    return s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+}
+
+uint8_t* ExpertTier::ram_place(int layer, int place, int e) const {
+    // The sub-page offset belongs to the incoming expert, even on a swap back from a GPU.
+    const uint64_t head = homes_.file > 0 ? file_offset(layer, e) % kPage : 0;
+    return ram_[(size_t) layer] + (size_t) place * ram_stride_[(size_t) layer] + head;
+}
+
 const uint8_t* ExpertTier::blob_of(int layer, int e) const {
-    const ExpertTierSpec::Layer& el = s_.layers[(size_t) layer];
     const int32_t r = ram_idx_[(size_t) layer * n_expert_ + e];
-    if (r >= 0) return ram_[(size_t) layer] + (size_t) r * el.blob_bytes;
-    return file_.data() + s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes;
+    return r >= 0 ? ram_place(layer, r, e) : file_.data() + file_offset(layer, e);
 }
 
 const uint8_t* ExpertTier::slot_ptr(int32_t slot) const {
@@ -969,9 +985,8 @@ std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
 }
 
 uint64_t ExpertTier::ram_bytes() const {
-    if (ram_.empty()) return 0;
     uint64_t n = 0;
-    for (const ExpertTierSpec::Layer& l : s_.layers) n += (uint64_t) (cover_ + 1) * l.blob_bytes;
+    for (const auto& a : ram_allocations_) n += a.bytes();
     return n;
 }
 
@@ -1163,7 +1178,8 @@ bool ExpertTier::move_to_peer(int layer, int e, const uint8_t* src) {
     const uint64_t bytes = s_.layers[(size_t) layer].blob_bytes;
     // `slot` is global (peer_owner_'s); the card is told its own number for it
     const int32_t local = core::policy::local_slot(blocks_, homes_.peer, layer, (int) (slot - (int64_t) layer * homes_.peer));
-    peer_moves_.push_back({layer, e, peer_owner_[(size_t) slot], local, place, ram_[(size_t) layer] + (size_t) place * bytes, src, bytes});
+    const int out = peer_owner_[(size_t) slot];
+    peer_moves_.push_back({layer, e, out, local, place, ram_place(layer, place, out), src, bytes});
     peer_owner_[(size_t) slot] = e;
     ++promoted_;
     return true;
@@ -1199,12 +1215,13 @@ int32_t ExpertTier::claim(int layer, int e, const uint8_t* src, cudaStream_t str
     free_events_.pop_back();
     ++promoted_;
     ++claims_;
+    uint8_t* home_to = home ? ram_place(layer, place, o) : nullptr;
     if (later) {
-        Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src, home ? ram_[(size_t) layer] + (size_t) place * bytes : nullptr, bytes};
+        Queued q{{layer, e, slot, ev, home ? o : -1, place}, dst, src, home_to, bytes};
         queue_.push_back(q);
         return slot;
     }
-    if (home) pieces(ram_[(size_t) layer] + (size_t) place * bytes, dst, cudaMemcpyDeviceToHost);
+    if (home) pieces(home_to, dst, cudaMemcpyDeviceToHost);
     pieces(dst, src, cudaMemcpyHostToDevice);
     cudaEventRecord(events_[(size_t) ev], stream);
     pending_.push_back({layer, e, slot, ev, home ? o : -1, place});
@@ -2084,8 +2101,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (v < 0) continue;   // every place holds one of `ids`: the CPU reads this one from the mapped file
         ram_idx_[base + e] = ram_idx_[base + v];
         ram_idx_[base + v] = -1;
-        blobs_.push_back({s_.range.offset + el.offset + (uint64_t) e * el.blob_bytes, el.blob_bytes,
-                          ram_[(size_t) layer] + (size_t) ram_idx_[base + e] * el.blob_bytes});
+        blobs_.push_back({file_offset(layer, e), el.blob_bytes, ram_place(layer, ram_idx_[base + e], e), /*padded=*/true});
         reading[i] = true;
     }
     if (blobs_.empty()) return true;
@@ -2123,9 +2139,15 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: bus copies by row count: %s layer selections", tag, by_rows.c_str());
     if (reused_activations_)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld T1 CPU activation reuses", tag, (long long) reused_activations_);
-    if (reads_.is_open())
+    if (reads_.is_open()) {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");
+        const auto& io = reads_.stats();
+        basalt::log::info(s_.area.c_str(), "TIER %s: file reads %llu direct bytes, %llu cached bytes, %llu staged bytes, "
+                          "%.2f ms reading, %.2f ms waiting, %.3f GB/s", tag, (unsigned long long) io.direct_bytes,
+                          (unsigned long long) io.cached_bytes, (unsigned long long) io.staged_bytes, io.read_us / 1e3,
+                          io.wait_us / 1e3, io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) / (io.read_us * 1e3) : 0.0);
+    }
     unsigned long long c[8] = {};
     if (route_counts_ != nullptr && basalt::core::device_copy(c, route_counts_, sizeof c, cudaMemcpyDeviceToHost) == cudaSuccess)
         for (const std::string& line : route_report(c, route_tail_skip_, route_prior_))

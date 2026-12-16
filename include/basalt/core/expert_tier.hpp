@@ -497,6 +497,8 @@ private:
     /// Gives the file experts of `ids` the RAM places of the layer's least recently used pinned experts outside `ids`
     /// and starts reading them there; `reading[i]` marks those of `ids`.
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
+    uint64_t file_offset(int layer, int e) const;
+    uint8_t* ram_place(int layer, int place, int e) const;
     const uint8_t* blob_of(int layer, int e) const;
     const uint8_t* slot_ptr(int32_t slot) const;
     /// The first slot number of the decode rows: they are numbered after the base arena and the planned copies.
@@ -607,6 +609,7 @@ private:
 
     std::vector<core::RamAllocation> ram_allocations_;
     std::vector<core::RamPin> ram_pins_;    ///< [layer] what each span's pin got
+    std::vector<uint64_t> ram_stride_;     ///< [layer] bytes reserved for one interchangeable place
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (the last starts as the spare)
     core::policy::Homes homes_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order

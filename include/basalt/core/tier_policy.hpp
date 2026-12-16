@@ -11,13 +11,10 @@ namespace basalt::core::policy {
 
 constexpr int kPromoteWindow = 64;              // tokens within which a repeat miss earns a VRAM slot
 constexpr uint64_t kPieceBytes = 1ull << 20;    // largest single promotion copy
-constexpr int kPeerGapPieces = 3;               // second card exchange pieces per layer: about what one head leaves its bus
-constexpr uint64_t kPeerMoveAge = 1280;         // lookups (~32 windows) the second card's victim must be older than the main card's
-constexpr int kPromoteUses = 12;                // CPU uses that earn a VRAM slot when the RAM tier caches the file
 constexpr int kUseHalfLife = 128;               // tokens after which those counts halve
 
 /// One more CPU use of an expert: true, and the count starts over, when it reaches `threshold` (1: every use admits).
-inline bool count_use(uint16_t& uses, int threshold = kPromoteUses) {
+inline bool count_use(uint16_t& uses, int threshold) {
     if (++uses < threshold) return false;
     uses = 0;
     return true;
@@ -31,13 +28,22 @@ inline bool crosses(uint64_t token, uint64_t n, uint64_t period) {
 /// Whether the tokens from `token` to `token + n` cross a kUseHalfLife boundary.
 inline bool use_half_life(uint64_t token, uint64_t n) { return crosses(token, n, kUseHalfLife); }
 
-/// The most lookups a tier that picks its main card victims by use counts for an expert: one that was hot long ago gives way
-/// within a few halvings.
-constexpr uint16_t kLookCap = 15;
-
-/// One more lookup of an expert, for a tier that picks its main card victims by use; the count stops at kLookCap.
+/// Saturate only at the counter's representation limit. Slow links can cost many main-link hits.
 inline void count_look(uint16_t& looks) {
-    if (looks < kLookCap) ++looks;
+    if (looks != UINT16_MAX) ++looks;
+}
+
+/// Net saving in units of one avoided main-link fetch. A home also sends the
+/// displaced blob back. A slower card spends part of each saving on its extra row time.
+inline double promotion_gain(int candidate, int victim, bool home, double bytes,
+                             double main_link, double link, double extra_seconds = 0) {
+    const int lead = candidate - victim;
+    if (candidate < 2 || lead <= 0) return 0;
+    const int transfers = home ? 2 : 1;
+    if (main_link <= 0 || link <= 0 || bytes <= 0) return lead - transfers;
+    const double fetch = bytes / main_link;
+    const double saving = std::max(0.0, fetch - extra_seconds);
+    return lead * (saving / fetch) - transfers * (main_link / link);
 }
 
 /// With victims picked by use: whether a slot whose expert has `looks_a` lookups and was last used at `stamp_a` gives way

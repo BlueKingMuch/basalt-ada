@@ -460,7 +460,13 @@ int main() {
         core::ExpertTier counted(spec);
         core::LoadPlan second;
         if (!counted.open({}, nullptr, second, err) || !loader.run(second, err) || !counted.attach(err)) return 1;
-        for (int i = 1; i <= core::policy::kPromoteUses; ++i) {
+        // Warm one home. A moderate candidate takes an unused one on its third look.
+        const int32_t hot = 0;
+        for (int i = 0; i < 10; ++i) {
+            core::ExpertTier::Lookup lk;
+            CHECK(counted.lookup(0, &hot, 1, lk, err));
+        }
+        for (int i = 1; i <= 3; ++i) {
             const int32_t ids[] = {kSlots + 1, 2 * kSlots + i};
             counted.begin_token(1);
             core::ExpertTier::Lookup lk;
@@ -471,7 +477,8 @@ int main() {
             CHECK(counted.await_reads(err));
             counted.promote(0, lk);
             counted.settle();
-            CHECK((counted.locate(0, ids[0]).dev != nullptr) == (i == core::policy::kPromoteUses));
+            CHECK((counted.locate(0, ids[0]).dev != nullptr) == (i == 3));
+            CHECK(counted.locate(0, hot).dev);
         }
     }
     // Two layers share a stride. The third has a different page span and must never donate.

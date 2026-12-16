@@ -479,7 +479,11 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
             if (probe_devs.empty()) probe_devs.push_back(0);
             for (const int d : probe_devs) {
                 const double bw = basalt::core::device_h2d_gbps(d);
-                if (bw > 0.0) started.card_h2d_gbps.emplace_back(d, bw);
+                if (bw > 0.0) {
+                    started.card_h2d_gbps.emplace_back(d, bw);
+                    for (auto& card : lreq.gpus.cards)
+                        if (card.device == d) card.h2d = bw * 1e9;
+                }
             }
         }
         const basalt::model::Result r = adapter->start(lreq, started);

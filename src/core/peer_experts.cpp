@@ -231,8 +231,8 @@ bool PeerExperts::open_plain(int device, int64_t n_layers, int64_t n_expert, int
     On on(device);
     device_ = device;
     const size_t row_bytes = (size_t) n_embd * sizeof(float);
-    constexpr int kMarks = 256;   // marks outstanding at once: a few exchanges per layer of two windows
-    marks_.assign(kMarks, nullptr);
+    // One exchange per layer, with an outgoing and an incoming fence.
+    marks_.assign((size_t) n_layers * 2, nullptr);
     bool made = true;
     for (cudaEvent_t& e : marks_) made = made && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
     const bool ok =
@@ -300,6 +300,12 @@ bool PeerExperts::read_wait(std::string& err) {
     On on(device_);
     window_clock::Timer t(window_clock::Part::gpu_wait);
     return ck(cudaStreamSynchronize(refill_), "reading experts", err);
+}
+
+bool PeerExperts::read_ready(int64_t m) const {
+    On on(device_);
+    if (m < 0 || m + (int64_t) marks_.size() <= marks_made_) return cudaStreamQuery(refill_) == cudaSuccess;
+    return cudaEventQuery(marks_[(size_t) (m % (int64_t) marks_.size())]) == cudaSuccess;
 }
 
 bool PeerExperts::read_until(int64_t m, std::string& err) {

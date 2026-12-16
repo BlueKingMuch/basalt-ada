@@ -85,11 +85,9 @@ struct ExpertTierSpec {
     /// computing `plan_homes`'s `ram_cap` (`core::policy::split_ram_share`). 0/0: the tier owns every MoE layer.
     int profile_layers = 0;
     int profile_layer_lo = 0;
-    /// CPU uses that earn a slot (policy::count_use) for every placement; 0: the repeat-miss rule with RAM holding all
-    /// experts and kPromoteUses with the file's, the way the first model ran them.
+    /// Explicit use threshold. Zero uses the measured cost of replacing a slot on a file or peer tier.
     int admit_uses = 0;
-    /// Copies (bus fetches and promotions) a window may claim per row; 0: 128 a window whatever its rows, the way the first
-    /// model ran them. A window's rows route to mostly different experts, so a per-row budget keeps their admissions.
+    /// Optional per-row claim budget. Zero lets placement and the available slots decide.
     int claims_per_row = 0;
     /// With victim_half_life: an admitted expert is promoted only when its lookup count is at least this much above its
     /// victim's (a promotion moves two experts' bytes through RAM, the victim out and the expert in, so swapping two
@@ -284,8 +282,7 @@ public:
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
     /// routing history, as if every copy had landed at the window's start.
     void begin_token(int n_tokens = 1);
-    /// A prompt starts, which may change the topic: the use counts that pick the main card's victims start again (with
-    /// ExpertTierSpec::victim_half_life; the slots keep their experts).
+    /// A prompt starts. Decay the file cache's history, clear it for a fully resident tier.
     void forget_use();
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
@@ -310,8 +307,8 @@ public:
                         bool reading = false);
     void finish_cpu();
     /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
-    /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there (and at most
-    /// core::policy::kPeerGapPieces exchange pieces on the second card's bus), after the next launches went out (the next
+    /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there, scaled by the
+    /// link rates for a second card, after the next launches went out (the next
     /// layer's head; at the window's end, its output), so they do not take the host memory's bandwidth from the CPU's
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
     /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
@@ -459,12 +456,13 @@ private:
         uint8_t* to;
         const uint8_t* from;
         uint64_t bytes, out_off = 0, in_off = 0;
-        int64_t in_mark = -1;   ///< the second card's mark behind its last piece
+        int64_t out_mark = -1, in_mark = -1;
+        bool retired = false;   ///< the old owner is now readable in RAM
     };
     /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
     /// the main card's and the second card's.
     void issue(int layer, int pieces);
-    void issue_peer(int layer, int pieces);
+    void issue_peer(int layer, int pieces, bool settle = false);
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
     void land_all();
@@ -521,11 +519,10 @@ private:
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup).
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best) const;
-    /// Moves (layer, e) into the second card when the expert it replaces there was last used core::policy::kPeerMoveAge
-    /// lookups before the main card's oldest.
-    bool move_to_peer(int layer, int e, const uint8_t* src);
-    /// The file tier counts uses at promotion, after the window's row filter. A scratch fetch must still count.
-    bool defer_admission() const { return reads_.is_open() && fetch_scratch_ && s_.admit_uses == 0; }
+    bool priced() const { return s_.admit_uses == 0 && (reads_.is_open() || !peers_.empty()); }
+    double main_gain(int layer, int e, int32_t slot) const;
+    bool move_to_peer(int layer, int e, const uint8_t* src, double main_gain);
+    bool defer_admission() const { return priced() && fetch_scratch_; }
     void promote_entry(int layer, const Lookup& lk, int i);
 
     const ExpertTierSpec s_;
@@ -585,7 +582,10 @@ private:
     std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
     std::vector<int> free_events_;
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
-    int claim_cap_ = 0;                     ///< what this window may claim
+    int64_t claim_cap_ = 0;
+    std::chrono::steady_clock::time_point window_start_{};
+    double window_seconds_ = 0;
+    int64_t peer_promoted_ = 0;
     std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
     /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
     /// split a window, learned without a sync from finish_cpu's non-blocking query of fetch_ev_ (and peer fetch_ev_)
@@ -634,7 +634,7 @@ private:
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
     std::vector<core::FileReads::Blob> blobs_;    ///< the reads of the last lookup
-    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] CPU uses toward a promotion, with reads_ open
+    std::vector<uint16_t> uses_;            ///< [layer * n_expert + e] uses with an explicit admission threshold
     int64_t read_ = 0;                      ///< experts read into the RAM tier
     uint64_t host_bytes_ = 0;               ///< what the model's host buffers took
     std::vector<std::unique_ptr<core::PeerExperts>> peers_;   ///< [card] the second cards, each holding blocks_'s layers

@@ -31,15 +31,6 @@ namespace basalt::models::deepseek41 {
 
 namespace {
 
-// copies a decode window may claim per row (a window's rows route to mostly different experts)
-constexpr int kClaimsPerRow = 128;
-// tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
-// tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
-// the counts, session.cpp)
-constexpr int kVictimHalfLife = 256;
-// how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
-constexpr int kAdmitMargin = 2;
-
 // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
 // what a card holds for a forward's row buffers and state whatever its layers (the prompt path halves its chunk until
@@ -278,9 +269,6 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
         s.profile_layers = g.n_layers;
         s.profile_layer_lo = lo;
     }
-    s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
     s.ring_pieces = prefillp::kRingPieces;
     s.share_max_tokens = prefillp::kMaxChunk;
     // The decode fills the card down to the reserve with copies, a row at a time.
@@ -292,10 +280,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     if (const char* v = std::getenv("BASALT_DEEPSEEK_CPU_EXTRA"); v && *v) s.cpu_first = std::max(0, std::atoi(v));
     // Windows of 2..8 rows copy the experts with the most rows first, breaking ties toward earlier window rows.
     s.fetch_by_rows = (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
-    s.victim_half_life = 256;
     if (const char* v = std::getenv("BASALT_DEEPSEEK_VICTIM_HALF_LIFE"); v && *v)
         s.victim_half_life = std::max(0, std::atoi(v));
-    s.admit_margin = 2;
     if (const char* v = std::getenv("BASALT_DEEPSEEK_ADMIT_MARGIN"); v && *v)
         s.admit_margin = std::max(0, std::atoi(v));
     if (const char* v = std::getenv("BASALT_DEEPSEEK_CLAIMS_PER_ROW"); v && *v)

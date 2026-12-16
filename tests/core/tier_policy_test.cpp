@@ -355,14 +355,28 @@ int main() {
         }
     }
 
-    // promotion by CPU uses: the kPromoteUses-th use earns it and the count starts over; the counts halve once per
-    // kUseHalfLife tokens, however the tokens come in windows
+    // A copy pays one transfer, a home two. Equal demand never trades places.
     {
-        uint16_t uses = 0;
-        for (int i = 1; i < kPromoteUses; ++i) CHECK(!count_use(uses));
-        CHECK(count_use(uses));
-        CHECK(uses == 0);
-        CHECK(!count_use(uses));
+        constexpr double bytes = 12e6, link = 12e9;
+        CHECK(promotion_gain(1, 0, false, bytes, link, link) <= 0);
+        CHECK(promotion_gain(2, 0, false, bytes, link, link) > 0);
+        CHECK(promotion_gain(2, 0, true, bytes, link, link) <= 0);
+        CHECK(promotion_gain(3, 0, true, bytes, link, link) > 0);
+        CHECK(promotion_gain(16, 0, true, bytes, link, link / 8) <= 0);
+        CHECK(promotion_gain(17, 0, true, bytes, link, link / 8) > 0);
+        CHECK(promotion_gain(17, 0, true, bytes, link, link / 8, 0.0001) <= 0);
+        int churn = 0;
+        for (int i = 0; i < 128; ++i)
+            for (int diff : {-1, 0, 1})
+                churn += promotion_gain(i + diff, i, false, bytes, link, link) > 0;
+        CHECK(churn == 0);
+        // Six hits per 128 tokens can never reach the former fixed threshold.
+        int old = 0;
+        for (int period = 0; period < 128; ++period) {
+            old = (old >> 1) + 6;
+            CHECK(old < 12 && promotion_gain(old, 0, true, bytes, link, link) > 0);
+        }
+        CHECK(old == 11);
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * kUseHalfLife; t += 3) halvings += use_half_life(t, 3);
         CHECK(halvings == 10);
@@ -374,8 +388,8 @@ int main() {
     // way first, the one used longest ago among equals
     {
         uint16_t looks = 0;
-        for (int i = 0; i < 3 * kLookCap; ++i) count_look(looks);
-        CHECK(looks == kLookCap);
+        for (int i = 0; i <= UINT16_MAX; ++i) count_look(looks);
+        CHECK(looks == UINT16_MAX);
         int halvings = 0;
         for (uint64_t t = 0; t < 10 * 256; t += 3) halvings += crosses(t, 3, 256);
         CHECK(halvings == 10);

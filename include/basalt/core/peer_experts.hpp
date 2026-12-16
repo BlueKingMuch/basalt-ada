@@ -87,6 +87,7 @@ public:
     /// A mark behind the pieces queued so far; `read_until` waits until they landed.
     int64_t mark_in();
     bool read_until(int64_t mark, std::string& err);
+    bool read_ready(int64_t mark) const;
     /// open_plain: a share queued on the card before its plan is known, so it starts when the plan does, not a launch
     /// later.  `arm` queues a wait for a word in mapped memory and behind it the quantize of the pinned activations `x`
     /// [n_tok][n_embd] with the plan's copy to the card, the grouped kernels (`L`) over at most n_tok * k entries,

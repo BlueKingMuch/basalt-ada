@@ -276,22 +276,56 @@ public:
             }
             by[(size_t) h_ids_[e]].push_back(e);
         }
-        if (!(il == tier_lo_ && layer0_noted_)) tier_->note_prompt_routes(il - tier_lo_, h_ids_, T, K);
+        const int tl = il - tier_lo_;
+        if (!(il == tier_lo_ && layer0_noted_)) tier_->note_prompt_routes(tl, h_ids_, T, K);
         layer0_noted_ = false;
         std::vector<int> used;
         for (int e = 0; e < g_.n_expert; ++e)
             if (!by[(size_t) e].empty()) used.push_back(e);
+        tier_->stamp_prompt_chunk(tl, used.data(), (int) used.size());
         Share share;
         if (!plan_share(il, T, x, by, used, share, map_h, stream, err)) return false;
 
         // Only the launch order changes. map_h still maps every original slot to its product.
         const auto first = std::stable_partition(used.begin(), used.end(), [&](int e) {
-            const auto src = tier_->locate(il - tier_lo_, e);
+            const auto src = tier_->locate(tl, e);
             return src.dev || src.pinned;
         });
         const size_t resident = (size_t) (first - used.begin());
+        if (used.size() - resident > 1) {
+            std::stable_sort(first, used.end(), [&](int a, int b) {
+                const size_t ca = by[(size_t) a].size(), cb = by[(size_t) b].size();
+                if (ca != cb) return ca > cb;
+                const int la = tier_->recent_uses(tl, a), lb = tier_->recent_uses(tl, b);
+                return la != lb ? la > lb : a < b;
+            });
+        }
         size_t wave = resident, end = resident;
         std::vector<core::FileReads::Blob> batch;
+        std::vector<core::ExpertTier::PromptAdmit> wave_admit;
+        bool wave_inflight = false;
+        struct WaveCleanup {
+            core::FileReads& reads;
+            core::ExpertTier* tier;
+            std::vector<core::ExpertTier::PromptAdmit>& admit;
+            bool& inflight;
+            ~WaveCleanup() {
+                if (!inflight) return;
+                std::string ignored;
+                const bool ok = reads.wait(ignored);
+                tier->finish_prompt_admit(admit.data(), admit.size(), ok);
+                admit.clear();
+                inflight = false;
+            }
+        } wave_cleanup{host_.reads, tier_, wave_admit, wave_inflight};
+        const auto wait_wave = [&]() {
+            if (!wave_inflight) return true;
+            const bool ok = host_.reads.wait(err);
+            tier_->finish_prompt_admit(wave_admit.data(), wave_admit.size(), ok);
+            wave_admit.clear();
+            wave_inflight = false;
+            return ok;
+        };
         const auto submit = [&]() {
             if (end == used.size()) return true;
             if (!host_.ring_pieces) {
@@ -307,8 +341,20 @@ public:
             wave = end;
             end = std::min(used.size(), wave + host_.ring_pieces);
             batch.clear();
-            for (size_t i = wave; i < end; ++i) batch.push_back(file_blob(el, used[i], i - wave));
+            wave_admit.clear();
+            const uint64_t base_off = m_.pack().experts_range.offset + el.offset;
+            for (size_t i = wave; i < end; ++i) {
+                const int e = used[i];
+                core::ExpertTier::PromptAdmit adm;
+                if (uint8_t* dst = tier_->admit_prompt_miss(tl, e, adm)) {
+                    wave_admit.push_back(adm);
+                    batch.push_back({base_off + (uint64_t) e * el.blob_bytes, el.blob_bytes, dst, /*padded=*/true});
+                } else {
+                    batch.push_back(file_blob(el, e, (int64_t) (i - wave)));
+                }
+            }
             host_.reads.start(batch);
+            wave_inflight = true;
             return true;
         };
         if (!submit()) return false;
@@ -326,7 +372,7 @@ public:
             int64_t rows = 0, max_rows = 0;
             if (b0 >= resident) {
                 if (b0 == end && !submit()) return false;
-                if (b0 == wave && !host_.reads.wait(err)) return false;
+                if (b0 == wave && !wait_wave()) return false;
             }
             const size_t stop = b0 < resident ? resident : end;
             while (b0 + (size_t) nb < stop && nb < kStageExperts) {
@@ -342,7 +388,7 @@ public:
             for (int q = 0; q < nb; ++q) {
                 const int e = used[b0 + (size_t) q];
                 uint8_t* dst = B.blobs + staged_stride(el) * (size_t) q;
-                const auto src = tier_->locate(il - tier_lo_, e);
+                const auto src = tier_->locate(tl, e);
                 if (src.dev && zero_copy) {
                     B.h_w_gu[q] = src.dev;
                     B.h_w_dn[q] = (const uint8_t*) src.dev + L.down_off;

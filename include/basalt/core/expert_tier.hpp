@@ -260,6 +260,21 @@ public:
     /// With ExpertTierSpec::prompt_seed: a prompt chunk routed `tokens` rows of `used` experts each through `layer`
     /// (`ids`, row after row); its last 128 rows are what the next seeding of the copies goes by.
     void note_prompt_routes(int layer, const int32_t* ids, int tokens, int used);
+    /// A prompt chunk's distinct routed experts in `layer`: stamps every routed expert at a fresh tick (protecting
+    /// resident RAM places while the chunk's shares read them) and records one lookup each on the tier's use scale.
+    void stamp_prompt_chunk(int layer, const int* experts, int n);
+    /// One file-backed expert admitted into the pinned RAM tier during a prompt chunk (`finish_prompt_admit` publishes it).
+    struct PromptAdmit {
+        int layer = -1;
+        int expert = -1;
+        int place = -1;
+    };
+    /// Claims a colder same-stride RAM victim for a prompt chunk's file miss `(layer, e)` when the file cache is open
+    /// and `(layer, e)` beats `ram_victim(layer)` under `policy::yields_before`. Marks the claimed place `Reading` and
+    /// returns its sub-page-aligned zero-copy `O_DIRECT` destination (`padded = true`), or null when no victim yields.
+    uint8_t* admit_prompt_miss(int layer, int e, PromptAdmit& out);
+    /// Releases `Reading` on `admitted[0..n)` after their `FileReads::wait()` returns; publishes their RAM places when `ok`.
+    void finish_prompt_admit(PromptAdmit* admitted, size_t n, bool ok);
     /// A long prompt streams every expert to the main card and needs the card for its chunks: the slots that are
     /// copies go back whole, and reclaim() opens the same number again (an error if the card cannot hold them any
     /// more): empty, or with `restore` holding the experts the lend took off the card, the most recently used first,

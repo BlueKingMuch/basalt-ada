@@ -902,6 +902,72 @@ int main() {
         CHECK(cold.change_peer(1, false, -1).ok() && !cold.refill_peers());
         cudaFreeHost(h_rows);
     }
+    // Prompt chunk file-miss admission into the pinned RAM tier: zero-copy O_DIRECT sub-page alignment, deferred
+    // publication until FileReads::wait() succeeds, protection of same-chunk routed RAM hits, and frequency protection
+    // of multi-use decode RAM slots against one-off prompt noise.
+    {
+        constexpr uint64_t base = 256;
+        const uint64_t bytes = blob + 256;
+        const auto source = [&](int e) { return data.data() + base + e * bytes; };
+        constexpr size_t page = platform::DirectFile::alignment();
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = 1;
+        spec.n_expert = kExperts;
+        spec.top_k = 2;
+        spec.n_embd = spec.n_ff = kDim;
+        spec.layers = {{kQ4K, kQ4K, 0, bytes, 0.f}};
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, base, kExperts * bytes);
+        spec.diag_tier_ram = spec.diag_tier_vram = kSlots;
+        core::ExpertTier tier(spec);
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        CHECK(tier.open({}, nullptr, plan, err) && loader.run(plan, err) && tier.attach(err));
+        core::FileReads prompt_reads;
+        CHECK(prompt_reads.open(path, fd, err));
+        // Protect all initial RAM experts except one cold 0-use slot (kSlots + kSlots - 1), and admit two file misses:
+        // only the single unprotected 0-use RAM slot may yield in this chunk.
+        std::vector<int> routed;
+        for (int e = kSlots; e < 2 * kSlots - 1; ++e) routed.push_back(e);
+        const int miss_a = 2 * kSlots, miss_b = 2 * kSlots + 1;
+        routed.push_back(miss_a);
+        routed.push_back(miss_b);
+        tier.stamp_prompt_chunk(0, routed.data(), (int) routed.size());
+        core::ExpertTier::PromptAdmit adm_a, adm_b;
+        uint8_t* dst_a = tier.admit_prompt_miss(0, miss_a, adm_a);
+        CHECK(dst_a != nullptr && adm_a.place >= 0);
+        CHECK((uintptr_t) dst_a % page == (base + (uint64_t) miss_a * bytes) % page);
+        CHECK(!tier.locate(0, miss_a).pinned);   // never expose an unconfirmed O_DIRECT buffer
+        CHECK(tier.admit_prompt_miss(0, miss_b, adm_b) == nullptr && adm_b.place < 0);   // protected chunk hits keep their places
+        for (int e = kSlots; e < 2 * kSlots - 1; ++e) CHECK(tier.locate(0, e).pinned != nullptr);
+        prompt_reads.start({{base + (uint64_t) miss_a * bytes, bytes, dst_a, /*padded=*/true}});
+        CHECK(prompt_reads.wait(err));
+        tier.finish_prompt_admit(&adm_a, 1, /*ok=*/true);
+        CHECK(tier.locate(0, miss_a).pinned == dst_a);
+        CHECK(std::memcmp(dst_a, source(miss_a), bytes) == 0);
+        // Warm every resident RAM expert to 3 uses: a 1-use prompt tail miss must not evict any 3-use RAM expert,
+        // whereas a recurring multi-turn file miss (4 prompt chunks) earns the oldest 3-use slot.
+        std::vector<int> all_ram;
+        for (int e = 0; e < kExperts; ++e)
+            if (tier.locate(0, e).pinned) all_ram.push_back(e);
+        CHECK((int) all_ram.size() == kSlots);
+        for (int pass = 0; pass < 3; ++pass) tier.stamp_prompt_chunk(0, all_ram.data(), (int) all_ram.size());
+        tier.stamp_prompt_chunk(0, &miss_b, 1);
+        CHECK(tier.admit_prompt_miss(0, miss_b, adm_b) == nullptr);
+        for (int pass = 0; pass < 3; ++pass) tier.stamp_prompt_chunk(0, &miss_b, 1);
+        uint8_t* dst_b = tier.admit_prompt_miss(0, miss_b, adm_b);
+        CHECK(dst_b != nullptr && adm_b.place >= 0);
+        prompt_reads.start({{base + (uint64_t) miss_b * bytes, bytes, dst_b, /*padded=*/true}});
+        CHECK(prompt_reads.wait(err));
+        tier.finish_prompt_admit(&adm_b, 1, /*ok=*/true);
+        CHECK(tier.locate(0, miss_b).pinned == dst_b);
+        CHECK(std::memcmp(dst_b, source(miss_b), bytes) == 0);
+        std::printf("expert_tier_test: prompt file-miss zero-copy RAM admission and multi-use victim protection hold\n");
+    }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");
     return g_fail ? 1 : 0;

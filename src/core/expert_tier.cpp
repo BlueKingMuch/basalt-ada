@@ -2294,6 +2294,49 @@ bool ExpertTier::await_reads(std::string& err) {
     return ok;
 }
 
+void ExpertTier::stamp_prompt_chunk(int layer, const int* experts, int n) {
+    if (layer < 0 || layer >= n_layers_ || n <= 0) return;
+    const uint64_t now = ++tick_;
+    const size_t base = (size_t) layer * n_expert_;
+    for (int i = 0; i < n; ++i) {
+        const int e = experts[i];
+        if (e < 0 || e >= n_expert_) continue;
+        stamp_[base + e] = now;
+        if (!looks_.empty()) core::policy::count_look(looks_[base + e]);
+    }
+}
+
+uint8_t* ExpertTier::admit_prompt_miss(int layer, int e, PromptAdmit& out) {
+    out = {};
+    if (!reads_.is_open() || ram_classes_.empty() || layer < 0 || layer >= n_layers_ || e < 0 || e >= n_expert_)
+        return nullptr;
+    const size_t idx = (size_t) layer * n_expert_ + e;
+    if (res_[idx] >= 0 || pinned(layer, e) || seeding_[idx] || (peer_for(layer) && peer_for(layer)->slot_ptr(layer, e)))
+        return nullptr;
+    retire_fetches();
+    const int v = ram_victim(layer);
+    if (v < 0) return nullptr;
+    if (!looks_.empty() && !policy::yields_before(looks_[v], stamp_[v], looks_[idx], stamp_[idx])) return nullptr;
+    const int place = ram_idx_[v];
+    ram_idx_[v] = -1;
+    ram_busy_[place] |= Reading;
+    out = {layer, e, place};
+    return ram_place(layer, place, e);
+}
+
+void ExpertTier::finish_prompt_admit(PromptAdmit* admitted, size_t n, bool ok) {
+    for (size_t i = 0; i < n; ++i) {
+        PromptAdmit& a = admitted[i];
+        if (a.place < 0) continue;
+        ram_busy_[a.place] &= ~Reading;
+        if (ok && a.layer >= 0 && a.layer < n_layers_ && a.expert >= 0 && a.expert < n_expert_) {
+            ram_idx_[(size_t) a.layer * n_expert_ + a.expert] = a.place;
+            ++read_;
+        }
+        a.place = -1;
+    }
+}
+
 uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
     uint64_t closed = 0;
     if (lent_per_layer_ > 0) closed += (uint64_t) std::max(lent_per_layer_, planned_per_layer_) * one_each_;

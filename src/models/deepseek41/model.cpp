@@ -289,8 +289,8 @@ core::ExpertTierSpec DsModel::tier_spec(int card) const {
     s.home_guard = 0;
     if (const char* v = std::getenv("BASALT_DEEPSEEK_HOME_GUARD"); v && *v)
         s.home_guard = std::max(0, std::atoi(v));
-    // BASALT_DEEPSEEK_PROMPT_SEED=1: after a prompt the copies are seeded from its last chunk's routes.
-    if (const char* v = std::getenv("BASALT_DEEPSEEK_PROMPT_SEED")) s.prompt_seed = std::strcmp(v, "1") == 0;
+    s.prompt_seed = true;
+    if (const char* v = std::getenv("BASALT_DEEPSEEK_PROMPT_SEED")) s.prompt_seed = std::strcmp(v, "0") != 0;
     // the image encoder's cuBLAS handle takes host memory when created, so it opens before the RAM tier reads the free
     // memory, with the prompt path's buffers: the first card's tier opens them once - PromptHost::open is not
     // idempotent, a second call would overwrite its pointers and leak the first allocation - and the second card's

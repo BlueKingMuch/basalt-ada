@@ -645,7 +645,7 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
 
 bool ExpertTier::attach(std::string& err) {
     if (!land_ram(err)) return false;
-    if (homes_.main == 0) seed_copies(0, /*base_shares=*/true);
+    if (homes_.main == 0) restore(true);
     promoted_ = 0;
     return plan_ext(err) && open_route(err);   // after the RAM tier is pinned: its registration takes VRAM too
 }
@@ -784,43 +784,12 @@ void ExpertTier::set_base(int64_t per_layer) {
 }
 
 void ExpertTier::note_prompt_routes(int layer, const int32_t* ids, int tokens, int used) {
-    if (!s_.prompt_seed || ext_n_ < 1) return;
+    if (!s_.prompt_seed || (ext_n_ < 1 && !s_.decode_rows)) return;
     if (prompt_hits_.empty()) prompt_hits_.resize((size_t) n_layers_ * n_expert_);
     uint16_t* hits = prompt_hits_.data() + (size_t) layer * n_expert_;
     std::fill_n(hits, n_expert_, (uint16_t) 0);
     for (int i = std::max(0, tokens - 128) * used; i < tokens * used; ++i)
         if (ids[i] >= 0 && ids[i] < n_expert_) ++hits[ids[i]];
-}
-
-// Copies the most routed RAM tier experts the main card does not hold yet into `n` slots of each layer: by the last
-// prompt chunk's routes when there are any (prompt_seed), the profile's order among equals and for unseen experts.
-void ExpertTier::seed_copies(int64_t n_each, bool base_shares) {
-    std::vector<int> order;
-    if (!prompt_hits_.empty()) order.resize((size_t) n_expert_);
-    for (int l = 0; l < n_layers_; ++l) {
-        if (!order.empty()) {
-            const uint16_t* hits = prompt_hits_.data() + (size_t) l * n_expert_;
-            for (int r = 0; r < n_expert_; ++r) order[(size_t) r] = ranked(l, r);
-            std::stable_sort(order.begin(), order.end(), [hits](int a, int b) { return hits[a] > hits[b]; });
-        }
-        const int64_t n = base_shares ? base_n(l) : n_each;
-        for (int64_t r = 0, placed = 0; r < n_expert_ && placed < n; ++r) {
-            const int e = order.empty() ? ranked(l, (int) r) : order[(size_t) r];
-            if (!pinned(l, e) || held(l, e) || seeding_[(size_t) l * n_expert_ + e]) continue;
-            ++tick_;
-            if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
-                if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-                    basalt::log::error(s_.area.c_str(), "tier seed copy sync: %s", cudaGetErrorString(ce));
-                land_all();
-                ++tick_;
-                if (claim(l, e, blob_of(l, e), copy_stream_) < 0) return;
-            }
-            ++placed;
-        }
-    }
-    if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
-        basalt::log::error(s_.area.c_str(), "tier seed sync: %s", cudaGetErrorString(ce));
-    land_all();
 }
 
 uint64_t ExpertTier::file_offset(int layer, int e) const {
@@ -1701,31 +1670,30 @@ void ExpertTier::recall(int layer, int64_t lo, int64_t n) {
     std::stable_sort(r.begin(), r.end(), [&](int32_t a, int32_t b) { return stamp_[base + a] > stamp_[base + b]; });
 }
 
-bool ExpertTier::recalled() const {
-    for (const auto& r : recall_)
-        if (!r.empty()) return true;
-    return false;
-}
-
 void ExpertTier::restore(bool ranked_too) {
     if (recall_.empty()) recall_.resize((size_t) n_layers_);
     cudaDeviceSynchronize();   // a slot arena opened or mapped again is zeroed off the copy stream: the copies go after it
-    const int64_t nb = base_slots(), promoted = promoted_;
+    // Restoration is outside any decode window. Leave its promotion accounting intact.
+    const int64_t cap = claim_cap_, promoted = promoted_;
+    const int claims = claims_;
+    claim_cap_ = 0;
+    std::vector<uint8_t> taken(n_expert_);
+    std::vector<int> order;
     for (int l = 0; l < n_layers_; ++l) {
-        const int64_t lo = base_lo_[(size_t) l], xlo = nb + (int64_t) l * ext_per_layer_;
+        std::fill(taken.begin(), taken.end(), 0);
         int64_t empty = 0;
-        for (int64_t s = lo; s < lo + live_n(l); ++s) empty += owner_[(size_t) s] < 0;
-        for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s) empty += owner_[(size_t) s] < 0;
-        const auto held = [&](int e) {   // resident, or claimed and not landed yet
-            if (res_[(size_t) l * n_expert_ + e] >= 0) return true;
-            for (int64_t s = lo; s < lo + live_n(l); ++s)
-                if (owner_[(size_t) s] == e) return true;
-            for (int64_t s = xlo; ext_per_layer_ && s < xlo + ext_per_layer_; ++s)
-                if (owner_[(size_t) s] == e) return true;
-            return false;
+        const auto count = [&](int64_t first, int64_t n) {
+            for (int64_t i = first; i < first + n; ++i) {
+                if (owner_[i] < 0) ++empty;
+                else taken[owner_[i]] = 1;   // includes claims still in flight
+            }
         };
+        count(base_lo_[l], live_n(l));
+        count(base_slots() + l * ext_per_layer_, ext_per_layer_);
+        for (size_t r = 0; r < rows_.size(); ++r)
+            if (l < rows_[r]->layers) count(row_first_[r] + l, 1);
         const auto place = [&](int e) {
-            if (!pinned(l, e) || held(e) || seeding_[(size_t) l * n_expert_ + e] || (peer_for(l) && peer_for(l)->slot_ptr(l, e))) return true;
+            if (taken[e] || !pinned(l, e) || seeding_[(size_t) l * n_expert_ + e] || held(l, e)) return true;
             ++tick_;
             if (claim(l, e, blob_of(l, e), copy_stream_) < 0) {
                 if (const cudaError_t ce = cudaStreamSynchronize(copy_stream_); ce != cudaSuccess)
@@ -1734,9 +1702,19 @@ void ExpertTier::restore(bool ranked_too) {
                 ++tick_;
                 if (claim(l, e, blob_of(l, e), copy_stream_) < 0) return false;
             }
+            taken[e] = 1;
             --empty;
             return true;
         };
+        if (empty && ranked_too && !prompt_hits_.empty()) {
+            const auto* hits = prompt_hits_.data() + (size_t) l * n_expert_;
+            order.clear();
+            for (int i = 0; i < n_expert_; ++i)
+                if (const int e = ranked(l, i); hits[e]) order.push_back(e);
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return hits[a] > hits[b]; });
+            for (int e : order)
+                if (!empty || !place(e)) break;
+        }
         std::vector<int32_t>& r = recall_[(size_t) l];
         size_t used = 0;
         for (; used < r.size() && empty > 0; ++used)
@@ -1750,6 +1728,8 @@ void ExpertTier::restore(bool ranked_too) {
     land_all();
     sync_res_ptrs();
     promoted_ = promoted;
+    claims_ = claims;
+    claim_cap_ = cap;
 }
 
 void ExpertTier::publish_slots() const {
@@ -1782,6 +1762,7 @@ bool ExpertTier::release_next() {
 }
 
 void ExpertTier::close_top_row() {
+    rows_borrowed_ = true;
     Row& row = *rows_.back();
     const int64_t first = row_first_.back();   // slot first + l is layer l's
     for (int l = 0; l < row.layers; ++l) {
@@ -2116,8 +2097,8 @@ bool ExpertTier::replan(int64_t mib, std::string& err) {
     return true;
 }
 
-void ExpertTier::grow() {
-    if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return;
+bool ExpertTier::open_extension() {
+    if (ext_per_layer_ > 0 || ext_n_ < 1 || per_layer_ >= n_expert_ || !cache_.valid()) return false;
     if (!rows_.empty()) release_decode();   // the rows are numbered after the planned copies
     const int64_t n = ext_n_;
     std::vector<int64_t> slot_bytes;
@@ -2127,31 +2108,40 @@ void ExpertTier::grow() {
     if (!ext_.open_sized(slot_bytes, n_layers_, n_expert_, err)) {
         basalt::log::warn(s_.area.c_str(), "VRAM expert tier cannot take back its %lld slots per layer beside the prompt workspaces: %s",
                           (long long) n, err.c_str());
-        return;
+        return false;
     }
     ext_per_layer_ = n;
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
     basalt::log::info(s_.area.c_str(), "VRAM expert tier %lld of %d experts per layer (%lld beside the prompt workspaces)",
                  (long long) (per_layer_ + n), n_expert_, (long long) per_layer_);
-    cudaDeviceSynchronize();   // the arena's zeroing is not ordered against the copy stream
-    if (prompt_hits_.empty() && recalled()) {   // what a shrink or lend took off the card goes back first
-        restore(true);
-        publish_slots();
-        return;
-    }
-    // by the last prompt's routes (prompt_seed), which say more about the decode that follows than what the card held
-    // before the prompt; else the profile's order
-    for (std::vector<int32_t>& r : recall_) r.clear();
-    const int64_t promoted = promoted_;
-    seed_copies(n);
-    promoted_ = promoted;
+    return true;
+}
+
+void ExpertTier::grow() {
+    if (!open_extension()) return;
+    restore(true);
     publish_slots();
+}
+
+void ExpertTier::finish_prompt(bool completed) {
+    if (!completed) prompt_hits_.clear();
+    const bool extended = open_extension();
+    const bool borrowed = decode_rows_calibrated_ && rows_borrowed_;
+    if (borrowed) grow_decode();
+    // Restore once, after all arenas have their final slot numbers. No prompt evidence
+    // survives to bias an unrelated grow or a later conversation.
+    if (cache_.valid() && (extended || borrowed || !recall_.empty())) restore(true);
+    if (extended) publish_slots();
+    prompt_hits_.clear();
+    recall_.clear();
 }
 
 void ExpertTier::grow_decode() {
     if (!s_.decode_rows || !decode_plan_pending_) return;
     decode_plan_pending_ = false;
+    decode_rows_calibrated_ = true;
+    rows_borrowed_ = false;
     if (low_memory_ || cap_per_layer_ >= 0 || s_.diag_tier_frozen || !cache_.valid() || cover_ == 0) return;
     if (!live_.empty() && cache_.mapped_bytes() < cache_.full_bytes()) return;   // part of the base arena is lent
 
@@ -2169,7 +2159,7 @@ void ExpertTier::grow_decode() {
     uint64_t free_b = 0, total_b = 0;
     std::string err;
     core::device_memory(-1, free_b, total_b, err);
-    // They start empty: the regular bus copies and promotions fill them, without a bulk copy between requests.
+    // The first window leaves empty rows for normal promotions. A returning prompt restores them together.
     const int top = rows_.back()->layers;
     basalt::log::info(s_.area.c_str(), "decode expert rows +%lld (+%lld copies, %lld MiB), %lld slots per layer%s, %lld MiB free",
                       (long long) (rows_.size() - opened), (long long) (slots() - had),

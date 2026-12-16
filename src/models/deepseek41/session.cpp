@@ -591,7 +591,7 @@ public:
             if (!flush_features(r.pos, fe)) return {model::Status::Error, fe};
         }
         if (!in_prompt_ || r.pos == 0) {
-            forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+            if (r.pos == 0) forget_tier_use();   // a resumed prefix retains its routing evidence
             reopen_plan_ = 0;
         }
         in_prompt_ = r.more;
@@ -1105,7 +1105,7 @@ public:
         settle_tier();
         std::string err;
         if (n_rows > prefillp::kShortPrompt) release_short_prompt();
-        if (!in_prompt_ || pos == 0) forget_tier_use();   // the prompt's first chunk: its topic may differ from the last one's
+        if (pos == 0) forget_tier_use();
         reopen_plan_ = 0;
         in_prompt_ = true;   // keep prompt state across text -> image -> text so trailing text chunks do not forget mid-prompt
         open_prompt_path(n_rows);
@@ -1622,7 +1622,7 @@ private:
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             if (!t) continue;
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-            t->grow();
+            t->finish_prompt(false);
         }
         return {status, err};
     }
@@ -1677,21 +1677,16 @@ private:
         if (!ops_->expert_tier(e)) return;
         for (int c = 0; c < nc_; ++c) cudaStreamSynchronize(stream_on(c));
         prefill_.reset();
-        if (short_prompt_) {
-            short_prompt_ = false;
-            for (int c = 0; c < nc_; ++c) {
-                core::OnDevice here(cs_[(size_t) c].dev);
-                if (core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e)) tc->grow();   // the planned rows it took back, when there were no others
-            }
-            return;
-        }
+        if (m_.short_prompt_holder() == this) m_.short_prompt_holder() = nullptr;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* tc = op_[(size_t) c]->expert_tier(e);
             if (!tc) continue;
-            if (!tc->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
-            tc->grow();
+            if (!short_prompt_ && !tc->reclaim(e))
+                basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
+            tc->finish_prompt();
         }
+        short_prompt_ = false;
     }
 
     // A chunk hands the drafter the target features of its last rows: the window a draft after it attends. Each card

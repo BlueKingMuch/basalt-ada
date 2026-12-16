@@ -111,6 +111,81 @@ int main() {
     CHECK(fd >= 0);
     if (fd < 0) return 1;
 
+    // Force a small copies-only base and no extension. Only a completed window may
+    // initially spend the available memory, then a prompt may return borrowed rows.
+    {
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "test";
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 1;
+        spec.n_embd = spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;
+        spec.admit_uses = spec.claims_per_row = 1;
+        spec.victim_half_life = kExperts;
+        spec.prompt_seed = spec.decode_rows = true;
+        core::ExpertTier tier(spec);
+        core::ExpertTier::Reserve reserve;
+        core::LoadPlan plan;
+        std::string err;
+        float* host = nullptr;
+        CHECK(cudaHostAlloc((void**) &host, 128 * kDim * sizeof(float), cudaHostAllocMapped) == cudaSuccess);
+        size_t free = 0, total = 0;
+        CHECK(cudaMemGetInfo(&free, &total) == cudaSuccess);
+        reserve.copies = free - kLayers * kSlots * ((blob + 255) / 256 * 256);
+        reserve.beside_homes = free;
+        core::Loader loader;
+        if (!tier.open(reserve, host, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "decode rows: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t base = tier.slots();
+        CHECK(base > 0 && base < (kExperts - 2) * kLayers);
+        tier.finish_prompt();
+        CHECK(tier.slots() == base);
+        tier.begin_token(1);
+        tier.grow_decode();
+        CHECK(tier.slots() == kLayers * kExperts);
+        const int32_t hot = kExperts - 2, fresh = kExperts - 1;
+        CHECK(!tier.locate(0, hot).dev);
+        core::ExpertTier::Lookup lk;
+        CHECK(tier.lookup(0, &hot, 1, lk, err));
+        tier.promote(0, lk);
+        tier.settle();
+        CHECK(tier.locate(0, hot).dev);
+        const int uses = tier.recent_uses(0, hot);
+        CHECK(uses > 0 && tier.release_decode());
+        CHECK(tier.slots() == base && !tier.locate(0, hot).dev);
+        tier.note_prompt_routes(0, &fresh, 1, 1);
+        tier.finish_prompt();
+        CHECK(tier.recent_uses(0, hot) == uses);
+        CHECK(tier.slots() == kLayers * kExperts);
+        std::vector<uint8_t> back(blob);
+        for (int l = 0; l < kLayers; ++l)
+            for (int e = 0; e < kExperts; ++e) {
+                const auto* dev = tier.locate(l, e).dev;
+                CHECK(dev != nullptr);
+                if (!dev) continue;
+                CHECK(cudaMemcpy(back.data(), dev, blob, cudaMemcpyDeviceToHost) == cudaSuccess);
+                CHECK(!std::memcmp(back.data(), data.data() + (l * kExperts + e) * blob, blob));
+            }
+        // The lowest rows survive the longest. Prompt hits take the first, recall the next.
+        while (tier.slots() > base + 2 * kLayers && tier.release_row()) {}
+        CHECK(tier.locate(0, fresh).dev && tier.locate(0, hot).dev);
+        CHECK(tier.release_row());
+        CHECK(tier.locate(0, fresh).dev && !tier.locate(0, hot).dev);
+        tier.finish_prompt();
+        CHECK(tier.locate(0, hot).dev);
+        tier.forget_use();
+        CHECK(tier.recent_uses(0, hot) == 0);
+        cudaFreeHost(host);
+    }
+
     for (int k : {1, 2, 3}) {
         core::ExpertTierSpec spec;
         spec.area = "basalt test";

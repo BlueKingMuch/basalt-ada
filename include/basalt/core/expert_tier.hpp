@@ -239,6 +239,8 @@ public:
     /// first layers it holds. The regular bus copies and promotions fill them. Call after a decode window; it plans once
     /// until a row goes back.
     void grow_decode();
+    /// Return borrowed prompt memory before decode, retaining the first window's capture headroom.
+    void finish_prompt(bool completed = true);
     /// Returns every decode row; the slots planned at the start stay. False when none was open.
     bool release_decode();
     /// Returns the last decode row (something else needs the memory): false when none is open.
@@ -531,14 +533,12 @@ private:
     float* peer_rows_ = nullptr;            ///< mapped rows shared with the CPU pool over the tier lifetime
     int main_homes_ = 0;                    ///< the homes the main card can hold, while open() runs
     bool load_rank(std::string& err);
-    /// `n` copies in each layer, or with `base_shares` each layer's base arena share (base_n).
-    void seed_copies(int64_t n, bool base_shares = false);
+    bool open_extension();
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
     /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
     std::vector<std::vector<int32_t>> recall_;
     void recall(int layer, int64_t lo, int64_t n);
-    bool recalled() const;
-    /// Fills each layer's empty slots with its recall_ experts, then with `ranked_too` the profile's order, and waits for
+    /// Fills empty copies from fresh routes and recall, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
@@ -610,6 +610,7 @@ private:
     std::vector<int64_t> row_first_;        ///< [row] its first slot; slot row_first_[r] + l is layer l's
     int64_t row_slots_ = 0;                 ///< the rows' slots
     uint64_t row_bytes_ = 0;                ///< the rows' bytes
+    bool decode_rows_calibrated_ = false, rows_borrowed_ = false;
     bool decode_plan_pending_ = true;       ///< grow_decode has rows to plan (the start, or a row went back)
     bool low_memory_ = false;               ///< set_low_memory: no decode row opens
     std::vector<uint16_t> prompt_hits_;     ///< [layer * n_expert + e] routes of the last prompt chunk's last rows (prompt_seed)

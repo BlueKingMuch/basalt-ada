@@ -150,6 +150,14 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
     if (npeer && s_.peer_drained) {
         blocks_ = policy::split_layers(n_layers_, (int) npeer);
         for (int l = 0; l < n_layers_; ++l) layer_card_[l] = policy::owner_of(blocks_, l);
+        // Keep the CPU side ready. A drained peer must not own a device allocation.
+        for (size_t c = 0; c < npeer; ++c) {
+            std::string why;
+            if (!open_share(c, why)) {
+                shares_[c].reset();
+                basalt::log::warn(s_.area.c_str(), "%s; retrying on attach", why.c_str());
+            }
+        }
     } else if (!peer_open(s_.gpus, err)) return false;
     if (rates_.empty()) fill_share_rates();
     const int peer_slots = peer_placement().homes;
@@ -428,10 +436,12 @@ bool ExpertTier::open_share(size_t card, std::string& err) {
     int main_dev = 0;
     cudaGetDevice(&main_dev);
     // the share runs on the card that holds the block's homes: start_peer hands it device pointers into that card's slots
-    const int dev = peers_[card]->device();
     auto& share = shares_[card];
     if (!share) share = std::make_unique<prefill::PeerShare>();
-    return share->open(main_dev, dev, d, err);
+    if (peers_[card]) return share->open(main_dev, peers_[card]->device(), d, err);
+    if (share->reserve_host(d)) return true;
+    err = "cannot pin the peer prompt buffers";
+    return false;
 }
 
 // Each layer's prompt-share prices, from the main card and the card that holds the layer (blocks_ is set).
@@ -448,7 +458,8 @@ void ExpertTier::fill_share_rates() {
     rates_.assign((size_t) n_layers_, prefill::share_rates(r0.link_bytes, r0.sm_hz, 0, 0, s_.n_embd, s_.n_ff));
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
         if (!peers_[card]) continue;
-        const auto r1 = rates(peers_[card]->device());
+        auto r1 = rates(peers_[card]->device());
+        if (live_peers_[card].refill_h2d > 0) r1.link_bytes = live_peers_[card].refill_h2d;
         basalt::log::info(s_.area.c_str(), "tier links: main %.2f GB/s, peer %d %.2f GB/s",
                           r0.link_bytes / 1e9, peers_[card]->device(), r1.link_bytes / 1e9);
         for (int l = blocks_.lo[card]; l < blocks_.hi[card]; ++l) {

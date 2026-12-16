@@ -145,8 +145,16 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
     auto& p = *peers_[c];
     const int lo = blocks_.lo[c], layers = blocks_.hi[c] - lo;
     const size_t slots = (size_t) p.cache().slots();
+    auto& link = live.refill_h2d;
+    if (link <= 0) link = s_.gpus.cards[c + 1].h2d;
     if (!live.pending.empty()) {
         if (!p.read_ready(live.mark)) return true;
+        double bytes, ms;
+        if (link <= 0 && p.copy_time(bytes, ms)) {
+            link = bytes * 1e3 / ms;
+            for (int l = lo; l < lo + layers; ++l) rates_[l].link1 = link;
+            basalt::log::info("basalt peer", "CUDA%d refill link %.2f GB/s", p.device(), link / 1e9);
+        }
         for (const Seed& seed : live.pending) {
             p.admit(seed.layer, seed.expert, peer_local(seed.layer, seed.slot));
             peer_owner_[seed.layer][seed.slot] = seed.expert;
@@ -221,10 +229,14 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
             ram_busy_[seed.place] |= Seeding;
             src = blob_of(l, seed.expert);
         }
-        p.slot_in(peer_local(l, seed.slot), src, 0, bytes);
+        // The drained start deliberately skipped the startup H2D probe. Its first
+        // real blob calibrates the remaining slices without any extra traffic.
+        const int slot = peer_local(l, seed.slot);
+        if (link <= 0) p.sample_slot_in(slot, src, bytes);
+        else p.slot_in(slot, src, 0, bytes);
         live.pending.push_back(seed);
         sent += bytes;
-        if (seed.place < 0) break;   // the single staging buffer is now a DMA source
+        if (link <= 0 || seed.place < 0) break;   // one sample or one file staging buffer
     }
     if (!live.pending.empty()) live.mark = p.mark_in();
     return true;

@@ -493,6 +493,7 @@ private:
     };
     struct LivePeer {
         int64_t reserve_mib = 0;
+        double refill_h2d = 0;   ///< bytes/s measured on the first real copy if the startup probe was skipped
         size_t resident = 0;
         int64_t mark = -1;
         std::vector<Seed> pending;   ///< submitted DMA, invisible to lookups until the fence

@@ -284,6 +284,18 @@ void PeerExperts::slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_
     cudaMemcpyAsync(const_cast<uint8_t*>(cache_.device_slot(slot)) + off, in + off, n, cudaMemcpyHostToDevice, refill_);
 }
 
+void PeerExperts::sample_slot_in(int32_t slot, const uint8_t* in, uint64_t bytes) {
+    On on(device_);
+    if (!copy_t0_ && cudaEventCreate(&copy_t0_) != cudaSuccess) (void) cudaGetLastError();
+    if (!copy_t1_ && cudaEventCreate(&copy_t1_) != cudaSuccess) (void) cudaGetLastError();
+    if (copy_t0_ && copy_t1_) copy_begin();
+    slot_in(slot, in, 0, bytes);
+    if (copy_open_) {
+        copy_bytes_ = (double) bytes;
+        copy_end();
+    }
+}
+
 int64_t PeerExperts::mark_in() {
     if (marks_.empty()) return -1;
     On on(device_);

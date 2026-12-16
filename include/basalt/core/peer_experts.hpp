@@ -81,6 +81,8 @@ public:
     /// `in + off` into the slot.
     void slot_out(int32_t slot, uint8_t* out, uint64_t off, uint64_t n);
     void slot_in(int32_t slot, const uint8_t* in, uint64_t off, uint64_t n);
+    /// Time one real refill on a link with no startup measurement. Read after the slot fence via copy_time.
+    void sample_slot_in(int32_t slot, const uint8_t* in, uint64_t bytes);
     /// The copies queued from now on start after `ev` (an event of any card).
     void copies_after(cudaEvent_t ev);
     bool read_wait(std::string& err);

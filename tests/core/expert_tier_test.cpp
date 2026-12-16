@@ -811,6 +811,18 @@ int main() {
         CHECK(checked == state().slots && checked > kSlots * kLayers);   // also seeded from file
         CHECK(live.change_peer(1, false, -1).ok() && !live.refill_peers());
         CHECK(live.locate(0, hot).pinned && !live.peer_for(0) && !live.share_for(0));
+        // A drained start with no link probe sends one real blob before pricing the next slice.
+        spec.gpus.cards[1].h2d = 0;
+        core::ExpertTier cold(spec);
+        core::LoadPlan cold_start;
+        CHECK(cold.open({}, h_rows, cold_start, err) && loader.run(cold_start, err) && cold.attach(err));
+        CHECK(!cold.peer_share() && cold.change_peer(1, true, -1).ok());
+        CHECK(cold.refill_peers());
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!cold.peer_state().at(0).resident && std::chrono::steady_clock::now() < until)
+            if (!cold.refill_peers()) break;
+        CHECK(cold.peer_state().at(0).resident == 1 && cold.peer_state().at(0).filling);
+        CHECK(cold.change_peer(1, false, -1).ok() && !cold.refill_peers());
         cudaFreeHost(h_rows);
     }
     platform::close_fd(fd);

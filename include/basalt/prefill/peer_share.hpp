@@ -43,6 +43,8 @@ public:
     PeerShare(const PeerShare&) = delete;
     PeerShare& operator=(const PeerShare&) = delete;
 
+    /// Pin the portable buffers on the main device before sizing the host tier, even on a drained start.
+    bool reserve_host(const Dims& d);
     bool open(int main_device, int peer_device, const Dims& d, std::string& err);
     /// Stop the worker and free both cards' resources. Keep only the portable host buffers for reattachment.
     void close_device();

@@ -143,6 +143,16 @@ public:
         if (m_res_h_) { kernels::free_mapped_host(m_res_h_); m_res_h_ = nullptr; m_res_d_ = nullptr; }
     }
 
+    // Each graph names this card's slot-local mappings. Keep the index for recapture after a restore.
+    void drop_window_graphs() {
+        for (auto* graphs : {&head_g_, &tail_g_})
+            for (auto& exec : *graphs)
+                if (exec) {
+                    cudaGraphExecDestroy(exec);
+                    exec = nullptr;
+                }
+    }
+
     // One card's streams, graphs and buffers, freed with that card current: a graph belongs to the context of the
     // card whose layer it replays, and a buffer to the device it was allocated on.
     void free_card(int c) {
@@ -154,12 +164,7 @@ public:
         }
         for (void* p : allocs_) cudaFree(p);
         allocs_.clear();
-        for (cudaGraphExec_t e : head_g_)
-            if (e) cudaGraphExecDestroy(e);
-        head_g_.clear();
-        for (cudaGraphExec_t e : tail_g_)
-            if (e) cudaGraphExecDestroy(e);
-        tail_g_.clear();
+        drop_window_graphs();
         for (cudaEvent_t e : mix_ev_)
             if (e) cudaEventDestroy(e);
         if (mix_st_) cudaStreamDestroy(mix_st_);
@@ -1252,7 +1257,13 @@ public:
         const int64_t keep = std::max<int64_t>(0, positions);
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
+            const bool parked = !keep && op_[(size_t) c]->kv_backing() && m_.sessions() > 1;
             op_[(size_t) c]->trim_to(keep);
+            // A parked slot also owes the expert tier the memory of its captured decode windows.
+            if (parked) {
+                ToCard card(*this, c);
+                drop_window_graphs();
+            }
         }
         kv_valid_ = std::min(kv_valid_, keep);
         if ((int64_t) hist_.size() > keep) {

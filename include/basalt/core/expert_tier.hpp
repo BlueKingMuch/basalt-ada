@@ -275,7 +275,7 @@ public:
         int place = -1;
     };
     /// Claims a colder same-stride RAM victim for a prompt chunk's file miss `(layer, e)` when the file cache is open
-    /// and `(layer, e)` beats `prompt_ram_victim(layer)` on empirical route share (breaking ties by lookup count and
+    /// and `(layer, e)` beats `ram_victim(layer, true)` on empirical route share (breaking ties by lookup count and
     /// recency). Marks the claimed place `Reading` and returns its sub-page-aligned zero-copy `O_DIRECT` destination
     /// (`padded = true`), or null when no victim yields.
     uint8_t* admit_prompt_miss(int layer, int e, PromptAdmit& out);
@@ -307,9 +307,7 @@ public:
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
 
-    /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
-    /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
-    /// routing history, as if every copy had landed at the window's start.
+    /// Routing evidence belongs to a conversation, independent of the physical GPU slot.
     struct Slot {
         plan::SessionDemand::Profile profile;
         plan::SessionDemand::Prompt prompt;
@@ -364,7 +362,7 @@ public:
     void warm_start(int layer, const float* x, int rows);
     void warm_stop();
 
-    /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
+    /// Looks up `ids[0..k)` of `layer` and stamps them as used. Finished copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
     bool lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err);
@@ -398,8 +396,7 @@ public:
     /// link rates for a second card, after the next launches went out (the next
     /// layer's head; at the window's end, its output), so they do not take the host memory's bandwidth from the CPU's
     /// share and the bus copies of a layer's misses. A copy queued after them on another stream (a layer's bus fetch)
-    /// waits for one piece at most. With `layer` >= 0 (called before the layer's lookup) that layer's queued copies first
-    /// go out whole and land.
+    /// waits for one piece at most. Before a lookup, publish completed copies and fence exclusive exchanges.
     void mark_gap(cudaStream_t main);
     void pump(int layer, int pieces);
     /// Prepares `layer` before its router/head runs so resident slot pointers in `dev_res_ptrs(layer)` are settled.
@@ -472,7 +469,7 @@ public:
     /// A wave of the tier's pool that a model's prompt path ran itself (plan::PoolPrice::add's arguments).
     void note_cpu_wave(double ms, double blob_bytes, std::span<const int> jobs_by_rows, double link_ms, double staged_blobs) {
         std::lock_guard<std::mutex> g(price_mu_);
-        cpu_price_.add(ms, blob_bytes, jobs_by_rows, link_ms, staged_blobs);
+        cpu_price_.add(ms, blob_bytes, jobs_by_rows, link_ms, staged_blobs, pool_ ? pool_->workers() : 1);
     }
     /// Routes still live between prompt chunks, before finish_prompt seeds the copies.
     const uint16_t* prompt_routes(int layer) const {
@@ -605,9 +602,8 @@ private:
         bool retired = false;   ///< the old owner is now readable in RAM
         bool copy = false;      ///< both experts retain their RAM places
     };
-    /// Issues what is left of `layer`'s queued copies (>= 0), then up to `pieces` pieces of the others, oldest first:
-    /// the main card's and the second card's.
-    void issue(int layer, int pieces);
+    /// Issue up to `pieces` on both links. Only an explicit layer fence or an unsecured home forces a flush.
+    void issue(int layer, int pieces, bool flush_layer = false);
     void issue_peer(int layer, int pieces, bool settle = false);
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
@@ -659,11 +655,10 @@ private:
     void restore(bool ranked_too);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Reserves same-stride RAM places outside the lookup and starts the file reads.
-    int ram_victim(int layer) const;
+    int ram_victim(int layer, bool prompt = false) const;
     void retire_fetches();
     bool prompt_yields_before(int a, int b) const;
     bool ram_yields_before(int a, int b) const;
-    int prompt_ram_victim(int layer) const;
     bool read_misses(int layer, const int32_t* ids, int k, bool* reading, std::string& err);
     uint64_t file_offset(int layer, int e) const;
     uint8_t* ram_place(int layer, int place, int e) const;
@@ -688,7 +683,8 @@ private:
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup).
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best) const;
-    void plan_window(int64_t remaining = 0, bool idle = false);
+    void plan_window(int64_t remaining = 0);
+    void index_vacancies(bool local = false);
     void fill_empty(plan::Migration::Window& w, std::vector<int>& location);
     bool queue_peer(int in, int out, int slot);
     int spare_index(int layer) const;
@@ -792,6 +788,8 @@ private:
     std::vector<uint64_t> ram_stride_;     ///< [layer] bytes reserved for one interchangeable place
     std::vector<uint8_t*> ram_;             ///< [layer] cover_ + 1 pinned expert slots (the last starts as the spare)
     core::policy::Homes homes_;
+    std::vector<std::pair<int32_t, int32_t>> global_order_;
+    std::map<uint64_t, std::vector<int>> vacancies_;
     std::vector<int32_t> rank_;             ///< [layer * n_expert + rank] expert; empty: the file's order
     int cover_ = 0;                         ///< experts per layer in the RAM tier
     // Physical places keep their original allocation even when another layer owns them.
@@ -834,6 +832,9 @@ private:
     std::chrono::steady_clock::time_point cpu_t0_{};   ///< when the running share was published
     int wave_jobs_[kernels::cpu::MAXT + 1] = {};   ///< its jobs by their rows
     double wave_blob_bytes_ = 0;            ///< its layer's blob
+    std::atomic<uint64_t> dma_epoch_{0};
+    uint64_t wave_epoch_ = 0;
+    bool wave_background_ = false;
     int wave_staged_ = 0;                   ///< the bus copies the lookup's fetch started beside it ...
     double wave_link_ms_ = 0;               ///< ... and the time their link needs for them
     /// A layer's pinned misses over the links and the pool (plan::MultiBusEqualizer), where the bus stages into scratch
@@ -864,7 +865,7 @@ private:
     plan::Migration migration_;
     std::vector<double> memory_ms_;
     int wave_layer_ = -1, read_layer_ = -1;
-    void note_wave(bool alone);
+    void note_wave();
     void count_wave(int layer);
     /// The warm-up: its predictor, the places it asks (a card's experts; the pinned ones no transfer holds), the layer
     /// a job is armed for, and what became of the jobs.

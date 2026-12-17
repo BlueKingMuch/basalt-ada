@@ -51,7 +51,6 @@ struct LayerLedger {
             const double local = r.main * main.service_ms_per_byte;
             const double stage = duration(r.staged, main.bytes_ms);
             m.staged(r.staged, stage, stage - local);
-            w.lanes[0].occupied_bytes += r.staged;
             m.cover_ms = std::max(local, stage) + r.staged * main.service_ms_per_byte;
             const double cpu = r.pool_ms > 0 ? r.pool_ms : r.host * w.host_ms_per_byte;
             m.cpu(cpu, cpu - m.cover_ms);
@@ -66,7 +65,9 @@ struct LayerLedger {
             }
             const auto join = m.join();
             m.wait_ms = join.first_ms;
-            w.cover_ms += m.cover_ms + m.wait_ms;
+            // Staging occupies the link. A late producer extends the
+            // critical path without opening a fresh transfer gap.
+            w.cover_ms += m.cover_ms - stage;
             const auto record = [&](int id, double n, double service, double price, Migration::Hinge& sum,
                                     double& volume, Migration::Hinge& h) {
                 const bool last = id == join.last;

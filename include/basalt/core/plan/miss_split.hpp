@@ -54,8 +54,9 @@ struct PoolPrice {
 
     // One wave over blobs of `blob_bytes`: its wall time, its jobs by their rows (`jobs_by_rows[r]` jobs of r rows),
     // and the transfers that read host memory beside it (`staged_blobs` over `link_ms`; zero: it ran alone).
-    void add(double ms, double blob_bytes, std::span<const int> jobs_by_rows, double link_ms = 0.0, double staged_blobs = 0.0) {
-        if (ms <= 0.0 || blob_bytes <= 0.0) return;
+    void add(double ms, double blob_bytes, std::span<const int> jobs_by_rows, double link_ms = 0.0, double staged_blobs = 0.0,
+             int workers = 1, bool background = false) {
+        if (background || ms <= 0.0 || blob_bytes <= 0.0) return;
         const bool alone = link_ms <= 0.0 || staged_blobs <= 0.0;
         const double p = pass_byte_ms(), r = row_byte_ms();
         double jobs = 0, units = 0, covered = 0, row_units = 0;   // all jobs, all rows; jobs a pass covers, rows of the others
@@ -67,7 +68,9 @@ struct PoolPrice {
             if ((double) rows * r > p) row_units += n * (double) rows;
             else covered += n;
         }
-        if (jobs <= 0.0) return;
+        // Wake latency can dominate a short wave. Keep it out of the
+        // bootstrap estimate as well as the steady-state memory price.
+        if (jobs < std::max(2, (workers + 1) / 2)) return;
         if (alone && units == jobs) {   // one-row jobs alone
             pass.add(ms, jobs * blob_bytes);
             return;

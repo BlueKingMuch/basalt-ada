@@ -7,6 +7,19 @@
 
 namespace basalt::core::plan {
 
+// The lists contain logical expert IDs in physical slot order. Equal
+// blobs can share a card arena, equal strides a RAM arena. A peer can
+// only serve its own layer block.
+struct SeedLayer {
+    uint64_t bytes, stride;
+    int block, main, peer, ram;
+};
+struct SeedSlots {
+    std::vector<int> main, peer, ram;
+};
+std::vector<SeedSlots> seed_experts(const std::vector<SeedLayer>& layers, int experts, int floor, bool copies,
+                                    const std::vector<std::pair<int32_t, int32_t>>& order);
+
 // Inclusion probabilities per routing row. Each layer sums to the router's
 // top-k. A profile belongs to one prefix, independent of its physical slot.
 class SessionDemand {
@@ -126,6 +139,7 @@ struct Migration {
         double disk_launch_ms = 0, disk_interference_ms_per_byte = 0;
         int disk_limit = -1;
         std::vector<Hinge> disk_layers;
+        std::vector<uint8_t> disk_fallback;   // primary residents with no RAM copy
     };
     struct Move {
         size_t in, out;

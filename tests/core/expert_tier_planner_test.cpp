@@ -17,6 +17,84 @@ void check(bool ok, const char* reason) {
     }
 }
 
+void seed() {
+    // Layer zero monopolizes the head, but cannot take another size,
+    // another peer block or the last two RAM experts of any layer.
+    const std::vector<SeedLayer> layout = {
+        {100, 128, 0, 1, 1, 4}, {100, 128, 0, 1, 1, 4},
+        {100, 128, 1, 1, 1, 4}, {200, 256, 1, 1, 1, 4}};
+    std::vector<std::pair<int32_t, int32_t>> order;
+    for (int l = 0; l < 4; ++l)
+        for (int e = 5; e >= 0; --e) order.emplace_back(l, e);
+    for (bool copies : {true, false}) {
+        const auto placed = seed_experts(layout, 6, 2, copies, order);
+        check(placed.size() == layout.size(), "infeasible placement");
+        std::vector<int> seen(24), pinned(4), main, peer;
+        for (int l = 0; l < 4; ++l) {
+            const auto& s = placed[l];
+            check(s.ram.size() == 4 && s.peer.size() == 1 && s.main.size() == !copies, "capacity");
+            for (int id : s.main) main.push_back(id);
+            for (int id : s.peer) {
+                check(layout[id / 6].block == layout[l].block, "peer block");
+                peer.push_back(id);
+            }
+            for (int id : s.ram) ++pinned[id / 6];
+            for (const auto* group : {&s.ram, &s.peer, &s.main})
+                for (int id : *group)
+                    check(++seen[id] == 1 && layout[id / 6].bytes == layout[l].bytes, "overlap or size");
+        }
+        check(*std::min_element(pinned.begin(), pinned.end()) >= 2, "RAM floor");
+        if (!copies) {
+            std::sort(main.begin(), main.end());
+            check(main == std::vector<int>({3, 4, 5, 23}), "global primary head");
+        }
+        check(std::find(peer.begin(), peer.end(), 2) != peer.end(), "peer skipped global head");
+        for (int id : {3, 4, 5, 23}) check(seen[id] && std::find(peer.begin(), peer.end(), id) == peer.end(), "copy reserve");
+    }
+    SessionDemand demand;
+    demand.reset(4, 6, 2, order);
+    SessionDemand::Profile empty;
+    SessionDemand::Forecast forecast;
+    demand.predict({{&empty, 1}}, forecast);
+    check(forecast.hit[5] > forecast.hit[0], "descending pack prior");
+}
+
+void free_link() {
+    Migration::Window w;
+    w.lanes.resize(1);
+    auto& main = w.lanes.front();
+    main.bytes_ms = 100;
+    main.service_ms_per_byte = 0.001;
+    LayerLedger ledger;
+    ledger.routed.resize(1);
+    auto& r = ledger.routed.front();
+    r.main = 3000;
+    r.staged = 100;
+    r.read_ms = 40;
+    r.pool_ms = 50;
+    ledger.observe(w, 0);
+    check(std::abs(w.cover_ms - 2.1) < 1e-6 && main.occupied_bytes == 0, "stage or wait billed twice");
+    r.pool_ms = 50;
+    ledger.observe(w, 0);
+    check(w.cover_ms == 0, "CPU stall became link credit");
+
+    Migration m;
+    m.reset({1000}, 3);
+    m.forecast.hit = {0.1f, 0.2f, 0.9f};
+    m.forecast.variance.resize(3);
+    const std::vector<int> location{0, 0, Migration::host};
+    w.layers.clear();
+    w.cover_ms = 11;
+    w.useful_windows = 30;
+    w.host_per_hit_ms = 1;
+    w.disk_ms_per_byte = 0.01;
+    const auto normal = m.select(w, location);
+    check(normal.size() == 1 && normal.front().out == 0, "host fallback");
+    w.disk_fallback = {1, 0, 0};
+    const auto costly = m.select(w, location);
+    check(costly.size() == 1 && costly.front().out == 1, "missing pack read premium");
+}
+
 void redistribute() {
     constexpr size_t layers = 40, experts = 384;
     std::vector<size_t> sizes;
@@ -191,6 +269,8 @@ void checkpoint() {
 }  // namespace
 
 int main() {
+    seed();
+    free_link();
     redistribute();
     slow_peer();
     cover();

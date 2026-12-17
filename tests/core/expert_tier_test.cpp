@@ -2,6 +2,7 @@
 // stream with an admission threshold exactly as a host model of the rule does, and every resident slot holds the pack's bytes.
 #include "basalt/core/expert_tier.hpp"
 
+#include "basalt/core/device.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
@@ -236,6 +237,7 @@ int main() {
                 tier.pump(-1, core::ExpertTier::kAllPieces);
                 model.look(l, id);
             }
+            tier.settle();   // the reference LRU assumes a completed window
             if (tier.hits() != model.hits) {
                 std::fprintf(stderr, "k=%d: token %d: tier %lld hits, rule %lld\n", k, t, (long long) tier.hits(), (long long) model.hits);
                 CHECK(false);
@@ -359,8 +361,8 @@ int main() {
                     tier.promote(l, lk);
                     tier.pump(-1, core::ExpertTier::kAllPieces);
                 }
+                tier.settle();   // the reference LRU assumes a completed window
             }
-            tier.settle();
         };
         if (ok) {
             run(400);
@@ -440,7 +442,7 @@ int main() {
         cudaFreeHost(h_rows);
     }
     // A non-page-aligned section with a different sub-page offset for each expert. The initial load, a file victim
-    // and a GPU home swapped back to the spare must all use the same layout.
+    // and a GPU copy falling back to the pack must use the same layout.
     {
         constexpr uint64_t base = 256;
         const uint64_t bytes = blob + 256;
@@ -476,8 +478,8 @@ int main() {
         const auto check_places = [&] {
             int places = 0;
             for (int e = 0; e < kExperts; ++e) {
-                const auto* p = tier.locate(0, e).pinned;
-                if (!p) continue;
+                if (!tier.same_ram_span(0, e, e)) continue;
+                const auto* p = tier.host_blob(0, e);
                 CHECK((uintptr_t) p % page == (base + e * bytes) % page);
                 CHECK(std::memcmp(p, source(e), bytes) == 0);
                 ++places;
@@ -499,6 +501,10 @@ int main() {
             core::ExpertTier::Lookup lk;
             CHECK(tier.lookup(0, ids, 2, lk, err));
             CHECK(!lk.reading[0] && lk.reading[1] && lk.host[1]);
+            if (e == 2 * kSlots + 1) {
+                CHECK(tier.locate(0, e - 1).dev);
+                CHECK(!tier.same_ram_span(0, e - 1, e - 1));
+            }
             const int64_t before = tier.offloaded();
             // The pinned miss crosses the bus by the learned share until the pool has shown a wave, then where the
             // pool's price and the link's say it finishes first: either way the miss being read never does.
@@ -543,13 +549,33 @@ int main() {
             tier.promote(0, lk);
             tier.settle();
             CHECK(tier.locate(0, e).dev);
+            CHECK(tier.same_ram_span(0, e, e));
             check_places();
         }
+        // The prompt can reclaim a duplicate too, while GPU ownership stays valid.
+        const int prompt_miss = 0;
+        tier.stamp_prompt_chunk(0, &prompt_miss, 1);
+        core::ExpertTier::PromptAdmit admitted;
+        auto* dst = tier.admit_prompt_miss(0, prompt_miss, admitted);
+        CHECK(dst && tier.locate(0, kExperts - 1).dev && !tier.same_ram_span(0, kExperts - 1, kExperts - 1));
+        if (!dst) return 1;
+        std::memcpy(dst, source(prompt_miss), bytes);
+        tier.finish_prompt_admit(&admitted, 1, true);
+        check_places();
+
+        // The first promoted expert lost its RAM place to the next
+        // read, then its GPU slot. Re-read it at its original page offset.
+        const int32_t evicted = 2 * kSlots;
+        CHECK(!tier.locate(0, evicted).dev && !tier.locate(0, evicted).pinned);
+        core::ExpertTier::Lookup reload;
+        CHECK(tier.lookup(0, &evicted, 1, reload, err) && reload.reading[0]);
+        CHECK(tier.await_reads(err) && !std::memcmp(reload.host[0], source(evicted), bytes));
+        check_places();
 
         // The experts a lookup is still reading join the CPU's share as their blobs land (finish_cpu_reads): beside a
         // running share, as a share of their own, for a window's rows and for a single token. Their rows are the ones
         // the same experts give from RAM in the two steps a second lookup takes.
-        CHECK(tier.cpu_price().measured());
+        CHECK(!tier.cpu_price().measured());   // only one-job waves so far
         for (int round = 0; round < 6; ++round) {
             const bool window = round % 2 == 0, beside = round < 4;
             int32_t pinned = -1;
@@ -679,6 +705,9 @@ int main() {
         // change its residency, even with overwhelming prompt demand.
         spec.admit_uses = 0;
         spec.reproducible = true;
+        spec.gpus.cards.resize(1);
+        spec.gpus.cards[0].device = 0;
+        spec.gpus.cards[0].h2d = core::device_rates(0).mem_bytes / 4;
         core::ExpertTier counted(spec);
         core::LoadPlan second;
         if (!counted.open({}, nullptr, second, err) || !loader.run(second, err) || !counted.attach(err)) return 1;
@@ -696,10 +725,15 @@ int main() {
         counted.promote(0, lk);
         counted.settle();
         for (int e : ids) CHECK(!counted.locate(0, e).dev);
-        // A window with no staged traffic leaves room for the exchange.
+        // Waiting for the host alone gives no credit. Five main hits
+        // on this synthetic link leave room for one background copy.
+        counted.begin_token(1);
+        for (int e : ids) CHECK(!counted.locate(0, e).dev);
+        const int32_t covered[] = {0, 1, 2, 3, 4, ids[0], ids[1]};
+        CHECK(counted.lookup(0, covered, 7, lk, err));
         counted.begin_token(1);
         CHECK(counted.lookup(0, ids, 2, lk, err));
-        counted.begin_token(1);
+        CHECK(lk.host[0] && lk.host[1]);   // lookup cannot force an unpumped copy
         counted.settle();
         CHECK(counted.locate(0, ids[0]).dev || counted.locate(0, ids[1]).dev);
         for (int e = 0; e < kExperts; ++e) {
@@ -1092,6 +1126,7 @@ int main() {
         core::ExpertTier::PromptAdmit adm_a, adm_b;
         uint8_t* dst_a = tier.admit_prompt_miss(0, miss_a, adm_a);
         CHECK(dst_a != nullptr && adm_a.place >= 0);
+        if (!dst_a) return 1;
         CHECK((uintptr_t) dst_a % page == (base + (uint64_t) miss_a * bytes) % page);
         CHECK(!tier.locate(0, miss_a).pinned);   // never expose an unconfirmed O_DIRECT buffer
         CHECK(tier.admit_prompt_miss(0, miss_b, adm_b) == nullptr && adm_b.place < 0);   // protected chunk hits keep their places
@@ -1113,6 +1148,7 @@ int main() {
         for (int pass = 0; pass < 3; ++pass) tier.stamp_prompt_chunk(0, &miss_b, 1);
         uint8_t* dst_b = tier.admit_prompt_miss(0, miss_b, adm_b);
         CHECK(dst_b != nullptr && adm_b.place >= 0);
+        if (!dst_b) return 1;
         prompt_reads.start({{base + (uint64_t) miss_b * bytes, bytes, dst_b, /*padded=*/true}});
         CHECK(prompt_reads.wait(err));
         tier.finish_prompt_admit(&adm_b, 1, /*ok=*/true);
@@ -1168,6 +1204,7 @@ int main() {
             core::ExpertTier::PromptAdmit adm_va, adm_vb, adm_hc;
             uint8_t* dst_va = multi.admit_prompt_miss(0, vis_a, adm_va);
             CHECK(dst_va != nullptr && !multi.locate(0, unused_ram).pinned);
+            if (!dst_va) return 1;
             prompt_reads.start({{base + (uint64_t) vis_a * bytes, bytes, dst_va, /*padded=*/true}});
             CHECK(prompt_reads.wait(err));
             multi.finish_prompt_admit(&adm_va, 1, /*ok=*/true);
@@ -1187,12 +1224,14 @@ int main() {
             multi.stamp_prompt_chunk(0, code_used, 2);
             uint8_t* dst_hc1 = multi.admit_prompt_miss(0, hot_code, adm_hc);
             CHECK(dst_hc1 != nullptr && !multi.locate(0, vis_a).pinned);
+            if (!dst_hc1) return 1;
             prompt_reads.start({{base + (uint64_t) hot_code * bytes, bytes, dst_hc1, /*padded=*/true}});
             CHECK(prompt_reads.wait(err));
             multi.finish_prompt_admit(&adm_hc, 1, /*ok=*/true);
             core::ExpertTier::PromptAdmit adm_hc2;
             uint8_t* dst_hc2 = multi.admit_prompt_miss(0, hot_code2, adm_hc2);
             CHECK(dst_hc2 != nullptr && !multi.locate(0, cold_ram).pinned);
+            if (!dst_hc2) return 1;
             prompt_reads.start({{base + (uint64_t) hot_code2 * bytes, bytes, dst_hc2, /*padded=*/true}});
             CHECK(prompt_reads.wait(err));
             multi.finish_prompt_admit(&adm_hc2, 1, /*ok=*/true);
@@ -1223,9 +1262,10 @@ int main() {
         spec.gpus.mode = basalt::program::GpuMode::Peer;
         spec.gpus.cards.resize(2);
         spec.gpus.cards[0].device = 0;
-        spec.gpus.cards[0].h2d = 1e9;
+        const double memory = core::device_rates(0).mem_bytes;
+        spec.gpus.cards[0].h2d = memory / 12;
         spec.gpus.cards[1].device = 1;
-        spec.gpus.cards[1].h2d = 1.44e9;
+        spec.gpus.cards[1].h2d = memory / 48;
         size_t free = 0, total = 0;
         cudaSetDevice(1);
         CHECK(core::gpu_mem_info(&free, &total) == cudaSuccess);
@@ -1282,12 +1322,20 @@ int main() {
             tier.note_prompt_routes(l, prompt.data(), 256, 2);
         }
         tier.finish_prompt();
-        tier.begin_token(1);
+        constexpr int rows_per_window = 8;
+        tier.begin_token(rows_per_window);
         for (int l = 0; l < kLayers; ++l) {
-            const int32_t ids[] = {l == 2 ? kExperts - 2 : 0, l == 1 ? 1 : kExperts - 1};
             core::ExpertTier::Lookup lk;
+            if (l == 1) {
+                // One distinct pair per row gives real GPU cover.
+                int32_t hits[2 * rows_per_window];
+                for (int i = 0; i < 2 * rows_per_window; ++i) hits[i] = i;
+                CHECK(tier.lookup(l, hits, 2 * rows_per_window, lk, err));
+                continue;
+            }
+            const int32_t ids[] = {l == 2 ? kExperts - 2 : 0, kExperts - 1};
             CHECK(tier.lookup(l, ids, 2, lk, err));
-            if (l != 1) CHECK(lk.host[1]);
+            CHECK(lk.host[1]);
             if (l == 2) {
                 // Charge a scratch fetch on the main link, leaving the
                 // second admission to the independent peer link.
@@ -1297,7 +1345,7 @@ int main() {
             }
         }
         tier.settle();
-        tier.begin_token(1);
+        tier.begin_token(rows_per_window);
         const auto moved = verify();
         for (int d : {0, kLayers}) {
             CHECK(moved[d] + moved[d + 1] + moved[d + 2] == before[d] + before[d + 1] + before[d + 2]);
@@ -1314,6 +1362,19 @@ int main() {
         verify();
         tier.grow_decode();
         CHECK(tier.slots() > base);
+        // The first bus copy after growth uses a vacancy directly.
+        int32_t candidates[2];
+        int n = 0;
+        for (int e = 0; e < kExperts && n < 2; ++e)
+            if (tier.locate(0, e).pinned) candidates[n++] = e;
+        if (n != 2) return 1;
+        core::ExpertTier::Lookup lk;
+        CHECK(tier.lookup(0, candidates, 2, lk, err) && tier.fetch(0, lk) == 1);
+        tier.await_fetch(nullptr);
+        tier.release_fetch(nullptr);
+        tier.settle();
+        const int chosen = lk.dev[0] ? 0 : 1;
+        CHECK(lk.dev[chosen] && tier.locate(0, candidates[chosen]).dev == lk.dev[chosen]);
         tier.finish_prompt();
         verify();
         CHECK(tier.release_row());

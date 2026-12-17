@@ -95,6 +95,26 @@ int main() {
         CHECK(!p.measured());
     }
 
+    // A worker wake-up or concurrent DMA must never set the pass price,
+    // including the very first estimate. Recheck after calibration.
+    {
+        PoolPrice p;
+        const int tiny[] = {0, 1}, short_wave[] = {0, 4}, full[] = {0, 6};
+        const auto contaminated = [&] {
+            p.add(0.95, 2.89e6, tiny);
+            p.add(2, 2.89e6, short_wave, 0, 0, 12);
+            p.add(3, 2.89e6, full, 0, 0, 12, true);
+            p.add(4, 2.89e6, full, 1, 2, 12, true);
+        };
+        contaminated();
+        CHECK(!p.measured());
+        p.add(6 * pass_true, kBlob, full, 0, 0, 12);
+        const double before = p.pass_byte_ms();
+        CHECK(near(p.pass_ms(kBlob), pass_true, 1e-9));
+        contaminated();
+        CHECK(before == p.pass_byte_ms() && p.displaced() == 0.0);
+    }
+
     // 2. A machine whose first waves hold several rows and run beside transfers (a prompt before any decode): every
     //    row is priced as a pass, so the wave's own time is what the price predicts for it, and each further such
     //    wave moves that price. Nothing is called measured alone.

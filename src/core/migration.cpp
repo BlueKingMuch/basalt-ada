@@ -8,6 +8,92 @@
 
 namespace basalt::core::plan {
 
+std::vector<SeedSlots> seed_experts(const std::vector<SeedLayer>& layers, int experts, int floor, bool copies,
+                                    const std::vector<std::pair<int32_t, int32_t>>& order) {
+    // Keep stride-compatible reserves for the peer and RAM even when a
+    // profile puts the entire head of the ranking in a single layer.
+    struct Group {
+        int main = 0, ram = 0;
+        struct Block { int peer = 0, excess = 0; };
+        std::map<int, Block> blocks;
+        std::vector<int> ids;
+    };
+    std::map<std::pair<uint64_t, uint64_t>, Group> groups;
+    std::vector<Group*> group;
+    std::vector<Group::Block*> block;
+    for (const auto& layer : layers) {
+        auto& g = groups[{layer.bytes, layer.stride}];
+        g.ids.push_back((int) group.size());
+        group.push_back(&g);
+        g.main += copies ? std::min(layer.main, layer.ram) : layer.main;
+        g.ram += layer.ram;
+        auto& b = g.blocks[layer.block];
+        block.push_back(&b);
+        b.peer += layer.peer;
+        b.excess += experts - floor - layer.peer;
+    }
+    std::vector<SeedSlots> slots(layers.size());
+    std::vector<uint8_t> taken(layers.size() * experts);
+    for (auto [l, e] : order) {
+        auto& g = *group[l];
+        auto& b = *block[l];
+        auto& v = copies ? slots[l].ram : slots[l].main;
+        const bool extra = !copies || (int) v.size() >= floor;
+        if (!g.main || (extra && !b.excess) || (int) v.size() >= experts - (copies ? 0 : floor)) continue;
+        --g.main;
+        if (extra) --b.excess;
+        if (copies) --g.ram;
+        v.push_back(l * experts + e);
+        taken[v.back()] = 1;
+    }
+    for (auto [l, e] : order) {
+        const int id = l * experts + e;
+        auto& s = slots[l];
+        if (!block[l]->peer || taken[id] ||
+            (int) (s.main.size() + s.peer.size()) + std::max(floor, (int) s.ram.size()) >= experts) continue;
+        --block[l]->peer;
+        s.peer.push_back(id);
+        taken[id] = 1;
+    }
+    // Reserve the floor before assigning the remainder by global rank.
+    for (bool reserve : {true, false})
+        for (auto [l, e] : order) {
+            const int id = l * experts + e;
+            if (!group[l]->ram || taken[id] || (reserve && (int) slots[l].ram.size() >= floor)) continue;
+            --group[l]->ram;
+            slots[l].ram.push_back(id);
+            taken[id] = 1;
+        }
+    // Keep each logical layer contiguous where possible. Only overflow
+    // crosses a physical boundary, preserving long prompt copies.
+    for (auto& [key, g] : groups) {
+        const auto pack = [&](auto ids, auto capacity, bool peer) {
+            std::map<int, std::vector<int>> extra;
+            for (int l : g.ids) {
+                auto& v = slots[l].*ids;
+                auto& dst = extra[peer ? layers[l].block : 0];
+                const size_t n = layers[l].*capacity;
+                if (v.size() <= n) continue;
+                dst.insert(dst.end(), v.begin() + n, v.end());
+                v.resize(n);
+            }
+            for (int l : g.ids) {
+                auto& v = slots[l].*ids;
+                auto& src = extra[peer ? layers[l].block : 0];
+                const size_t n = layers[l].*capacity - v.size();
+                if (n > src.size()) return false;
+                v.insert(v.end(), src.end() - n, src.end());
+                src.resize(src.size() - n);
+                std::sort(v.begin(), v.end());
+            }
+            return true;
+        };
+        if ((!copies && !pack(&SeedSlots::main, &SeedLayer::main, false)) ||
+            !pack(&SeedSlots::peer, &SeedLayer::peer, true) || !pack(&SeedSlots::ram, &SeedLayer::ram, false)) return {};
+    }
+    return slots;
+}
+
 void SessionDemand::reset(size_t layers, size_t experts, size_t k,
                           const std::vector<std::pair<int32_t, int32_t>>& order) {
     *this = {};
@@ -719,7 +805,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         for (size_t i = first; i < end; ++i) {
             if (location[i] != path.to || taken[i] || classes_[i] != path.format) continue;
             const double p = forecast.hit[i], protection = parked.empty() ? 0 : parked[i];
-            const double hold = p + (1 - p) * protection * path.exposure;
+            double hold = p + (1 - p) * protection * path.exposure;
+            if (path.to == 0 && i < w.disk_fallback.size() && w.disk_fallback[i])
+                hold += p * bytes * w.disk_ms_per_byte * w.useful_windows / path.gain;
             cold.push_back({hold, i});
             lowest = std::min(lowest, hold);
         }

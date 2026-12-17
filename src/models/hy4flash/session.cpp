@@ -884,8 +884,10 @@ public:
         big_.release();
         if (tier_) {
             std::string e;
-            if (lent_ && !tier_->reclaim(e, /*restore=*/true)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
-            tier_->grow();   // the slots beside the base arena, if a short prompt took them
+            if (lent_ && !tier_->reclaim(e)) basalt::log::warn("basalt hy4flash", "the expert tier stays small: %s", e.c_str());
+            // Publish the accumulated prompt routes before refilling any
+            // slots in the returned base arena or the extension.
+            tier_->finish_prompt();
         }
         lent_ = false;
     }

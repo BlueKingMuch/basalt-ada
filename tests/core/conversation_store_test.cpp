@@ -5,6 +5,7 @@
 // live end is a reply past it, the directory kept to its budget, and only a chat's root and last three turn-end states
 // written (a cut at a state not written goes back to the nearest one before it, refcounts of a shared root kept).
 #include "basalt/core/conversation_store.hpp"
+#include "basalt/core/kv_tier_pool.hpp"
 #include "basalt/core/plan/migration.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -1729,6 +1730,91 @@ void test_arena_direct_zerocopy(const std::string& base_dir) {
     remove_dir(dir);
 }
 
+// Compressed layers and a pooled index through the slice callbacks, including a cut and a dirty tail.
+void test_mapped_cells(const std::string& base) {
+    constexpr int E = 256, group = 16, sessions = 24;
+    const auto dir = base + "-mapped";
+    remove_dir(dir);
+    {
+        ConversationStore store;
+        store.set_row_cells(group);
+        std::string err;
+        CHECK(open_store(store, true, dir, 616, 0, 512ull << 20, 1ull << 20, err, E, true));
+        for (int turn = 0; turn < 2; ++turn) {
+            for (int i = 0; i < sessions; ++i) {
+                const int n = 9 * E + i;
+                ConversationCheckpoint src;
+                src.ids.assign(n, i + 1);
+                src.imgs = {{1, (uint64_t) (i + 1)}};
+                src.state_a = {(uint8_t) i, 17};
+                std::vector<uint8_t> k((n + E + 4) * 3), v((n + E + 4) * 2), sparse(n + E), pooled((n + E) * 2);
+                for (auto* a : {&k, &v, &sparse, &pooled})
+                    for (size_t j = 0; j < a->size(); ++j) (*a)[j] = (uint8_t) (j * 73 + i);
+                KvTierView view;
+                view.layers.resize(3);
+                auto describe = [&](int pos) {
+                    for (int j = 0; j < 2; ++j) {
+                        auto& l = view.layers[j];
+                        l.page_size = j ? 4 : 2;
+                        l.cells = (pos + l.page_size - 1) / l.page_size * l.page_size;
+                        l.rate_cell[j] = j ? 2 : 3;
+                        l.plane[j] = j ? v.data() : k.data();
+                    }
+                    auto& l = view.layers.back();
+                    l.cells = pos;
+                    l.rate_cell[0] = 1;
+                    l.plane[0] = sparse.data();
+                    l.pooled_rows = pos / group + 1;
+                    l.rate_row = 2 * group;
+                    l.pooled_bytes = 2 * pos;
+                    l.plane[4] = pooled.data();
+                };
+                describe(n);
+                NvmeCleanTracker clean;
+                if (!turn) {
+                    CHECK(view.park(store, clean, src, {}, true, err));
+                    CHECK(clean.keys(E) && clean.keys(E)->size() == 9);
+                    continue;
+                }
+                std::vector<ConversationCheckpoint> checkpoints;
+                ConversationCheckpoint dst;
+                bool cvec = false;
+                const auto load = [&](int pos) {
+                    auto ids = src.ids;
+                    ids.push_back(1);
+                    const auto m = store.best(ids.data(), ids.size(), src.imgs, true);
+                    CHECK(m.tokens == pos);
+                    const auto ek = k, ev = v, es = sparse, ep = pooled;
+                    for (auto* a : {&k, &v, &sparse, &pooled}) std::fill(a->begin(), a->end(), 0);
+                    CHECK(!view.resume(store, clean, m, 1, dst, checkpoints, cvec, err));
+                    CHECK(view.resume(store, clean, m, 2, dst, checkpoints, cvec, err));
+                    CHECK(dst.state_a == src.state_a && dst.ids == src.ids && dst.imgs == src.imgs && cvec);
+                    CHECK(std::equal(k.begin(), k.begin() + view.layers[0].cells * 3, ek.begin()));
+                    CHECK(std::equal(v.begin(), v.begin() + view.layers[1].cells * 2, ev.begin()));
+                    CHECK(std::equal(sparse.begin(), sparse.begin() + pos, es.begin()));
+                    CHECK(std::equal(pooled.begin(), pooled.begin() + 2 * pos, ep.begin()));
+                };
+                load(n);
+                const auto before = store.arena_stats();
+                clean.invalidate_from(8 * E + 13);
+                CHECK(clean.keys(E) && clean.keys(E)->size() == 8 && !clean.keys(E * 2));
+                src.ids.resize(n + E, 81);
+                src.ids[8 * E + 13] = 82;
+                k[(8 * E + 14) * 3] ^= 57;
+                src.state_a[1]++;
+                describe(n + E);
+                CHECK(view.park(store, clean, src, {}, true, err));
+                CHECK(store.arena_stats().clean_skips == before.clean_skips + 8);
+                load(n + E);
+            }
+        }
+        CHECK(store.arena_stats().clean_skips == sessions * 8);
+        std::printf("mapped cells: %d sessions, %llu clean skips\n", sessions,
+                    (unsigned long long) store.arena_stats().clean_skips);
+    }
+    remove_dir(dir);
+}
+
 // Thirty-two sessions through one to three tiers that together hold fewer.
 //   Tier 1, the card: four slots whose K/V extents take the expert cache's tail by the rule its segments are kept
 //     and mapped by (core/expert_cache.hpp), through the head's fine segments, down to the cache's floor. At the
@@ -2117,6 +2203,7 @@ int main(int argc, char** argv) {
     test_arena_ten_turn_append_tbw(dir);
     test_arena_edge_cases(dir);
     test_arena_direct_zerocopy(dir);
+    test_mapped_cells(dir);
     test_multisession_growth(dir, 3);
     if (failures) {
         std::fprintf(stderr, "conversation_store_test: %d failures\n", failures);

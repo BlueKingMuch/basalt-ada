@@ -11,6 +11,7 @@
 
 namespace basalt::core {
 class ExpertTier;
+struct KvTierView;
 }
 
 namespace basalt::models::deepseek41 {
@@ -80,6 +81,7 @@ public:
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }
     /// Total device KV cache bytes currently backed (window rings plus backed ElasticArray extents); -1 if unknown.
     virtual int64_t kv_backed_bytes() const { return -1; }
+    virtual bool mapped_cells(void* stream, int64_t positions, core::KvTierView& view, std::string& err) = 0;
     virtual bool save_cache(void* stream, int64_t positions, std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) positions; (void) kv; (void) err; return true; }
     virtual bool restore_cache(void* stream, const std::vector<core::ConversationKv>& kv, std::string& err) { (void) stream; (void) kv; (void) err; return true; }
     /// The rolling attention state (window rings, compressor partial groups): its bytes and where it lives.

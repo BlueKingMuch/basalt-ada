@@ -16,6 +16,7 @@
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/kernels/window_pipe.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/kv_tier_session.hpp"
 #include "basalt/models/deepseek41/attn_index.hpp"
 #include "basalt/models/deepseek41/kernels.hpp"
 #include "models/deepseek41/attn_batch.hpp"
@@ -109,7 +110,7 @@ struct WindowRows {
     }
 };
 
-class Session final : public core::ExpertTierSession<model::BatchSession> {
+class Session final : public core::ExpertTierSession<model::KvTierSession<model::BatchSession>> {
     core::ExpertTier* live_tier(int c = 0) const override { return m_.shared_tier(c).tier.get(); }
 
 public:
@@ -793,6 +794,7 @@ public:
     }
 
     model::Result running_restored(int64_t pos, const uint8_t* head) override {
+        clean_.invalidate_from(pos);
         if (!ops_) return {model::Status::Error, "no state yet"};
         if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
@@ -945,6 +947,7 @@ public:
 
     // The tokens below `positions` come back with them, so the n-gram history is the caller's `tokens`.
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        clean_.invalidate_from(0);
         if (!ops_) return {model::Status::Error, "no state yet"};
         std::string e;
         if (!ensure_positions(positions, e)) return {model::Status::Error, e};
@@ -957,13 +960,23 @@ public:
             const std::vector<core::ConversationKv> head_kv(kv.begin() + (ptrdiff_t) at, kv.end());
             if (!op_[(size_t) head_]->restore_cache(stream_on(head_), head_kv, e)) return {model::Status::Error, e};
         }
+        cells_restored(positions);
+        return {};
+    }
+
+    bool mapped_cells(int64_t pos, core::KvTierView& view, std::string& e) override {
+        for (int c = 0; c < nc_; ++c)
+            if (!op_[(size_t) c]->mapped_cells(stream_on(c), pos, view, e)) return false;
+        return true;
+    }
+
+    void cells_restored(int64_t positions) override {
         kv_valid_ = positions;
         feat_n_ = 0;
         staged_ = false;
         last_drawn_.drawn = false;
         has_sampling_ = false;
         if (drafter_) drafter_->reset(dwin_);
-        return {};
     }
 
     bool gpu_penalty_ring_capable() const override { return !split_ && dump_dir_.empty(); }
@@ -1226,6 +1239,7 @@ public:
         return {model::Status::Error, e};
     }
     void kv_trim(int64_t positions) override {
+        clean_.invalidate_from(positions);
         const int64_t keep = std::max<int64_t>(0, positions);
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
@@ -2380,6 +2394,7 @@ private:
     // Rows of a window past `pos` were not accepted: the compressor state keeps only the ones before it. A later position
     // than `pos` drops out of the n-gram history.
     void sync_rewind(int64_t pos) {
+        clean_.invalidate_from(pos);
         last_drawn_.drawn = false;
         if (pos == 0) {
             whole_from_ = 0;
@@ -2430,6 +2445,7 @@ private:
             if (!m_.embedding_row(tokens[t], row, e)) return fail(e);
             for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
         }
+        clean_.invalidate_from(pos);
         hist_.resize((size_t) pos);
         hist_.insert(hist_.end(), tokens, tokens + T);
         kv_valid_ = (int64_t) hist_.size();
@@ -2668,6 +2684,7 @@ private:
             for (int s = 1; s < kHcMult; ++s) std::copy(row, row + n, row + (size_t) s * n);
         }
         DS_CUDA(cudaMemcpyAsync(x_, h_emb4_, n * kHcMult * T * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        clean_.invalidate_from(pos);
         hist_.resize((size_t) pos);   // a position before the end drops the rejected rows of a window
         hist_.insert(hist_.end(), tokens, tokens + T);
         kv_valid_ = (int64_t) hist_.size();

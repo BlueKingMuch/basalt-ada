@@ -38,6 +38,7 @@
 #include "basalt/log.hpp"
 #include "basalt/kernels/window_pipe.hpp"
 #include "basalt/model/batch_driver.hpp"
+#include "basalt/model/kv_tier_session.hpp"
 #include "basalt/platform/compiler.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/models/hy4flash/kernels.hpp"
@@ -179,7 +180,7 @@ struct Scratch {
     }
 };
 
-class Session final : public core::ExpertTierSession<model::BatchSession> {
+class Session final : public core::ExpertTierSession<model::KvTierSession<model::BatchSession>> {
     core::ExpertTier* live_tier(int c = 0) const override { return m_.shared_tier(c).tier.get(); }
 
 public:
@@ -1076,6 +1077,7 @@ protected:
             const model::DecodeRequest& r = v.reqs[i];
             const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
             bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+            s->clean_.invalidate_from(r.pos);
             s->hist_.resize((size_t) r.pos);   // a position before the end drops the rows after it
             s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
             s->place_rope(r.pos, r.n_tokens);   // [vision]
@@ -1113,6 +1115,7 @@ protected:
             const model::DecodeRequest& r = v.reqs[i];
             const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
             bsegs_.push_back({s, sg.row0, sg.rows, r.pos, v.head[i]});
+            s->clean_.invalidate_from(r.pos);
             s->hist_.resize((size_t) r.pos);
             s->hist_.insert(s->hist_.end(), r.tokens, r.tokens + r.n_tokens);
             s->place_rope(r.pos, r.n_tokens);
@@ -1279,6 +1282,7 @@ protected:
 public:
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        clean_.invalidate_from(r.pos);
         tier_prompt(r.pos);
         const core::OnDevice on(m_.device());
         std::string err;
@@ -1397,6 +1401,7 @@ public:
     }
     // The rows of a picture block (newline rows included) at positions pos..: chunks of the row pass with the rows as the embeddings.
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {
+        clean_.invalidate_from(pos);
         tier_prompt(pos);
         const core::OnDevice on(m_.device());
         if (pos < 0 || n_rows <= 0 || rows == nullptr || grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
@@ -1544,6 +1549,7 @@ public:
         return {};
     }
     void kv_trim(int64_t positions) override {
+        clean_.invalidate_from(positions);
         const core::OnDevice on(m_.device());
         if (positions >= backed_) return;
         if (positions <= 0) release_slot_state();
@@ -1757,6 +1763,7 @@ public:
     }
 
     model::Result running_restored(int64_t pos, const uint8_t* head) override {
+        clean_.invalidate_from(pos);
         if (pos < 0) return {model::Status::Error, "hy4flash: negative restored position"};
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         rope_.rewind(pos);
@@ -1811,6 +1818,7 @@ public:
     }
 
     model::Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) override {
+        clean_.invalidate_from(0);
         const core::OnDevice on(m_.device());
         if (positions < 0 || positions > m_.context()) return {model::Status::Error, "hy4flash: positions past the context"};
         std::string e;
@@ -1837,12 +1845,42 @@ public:
                 return {model::Status::Error, "hy4flash: writing a cache back failed"};
             ++i;
         }
+        cells_restored(positions);
+        return {};
+    }
+
+    bool mapped_cells(int64_t pos, core::KvTierView& view, std::string& e) override {
+        if (pos <= 0 || pos > backed_) { e = "hy4flash: cache rows unavailable"; return false; }
+        for (int c = 0; c < m_.cards(); ++c) {
+            const core::OnDevice on(m_.card_device(c));
+            if (cudaStreamSynchronize(c ? cs_[1].stream : stream_) != cudaSuccess) {
+                e = "hy4flash: cache stream failed";
+                return false;
+            }
+        }
+        for (int l = 0; l < g_.n_layers; ++l) {
+            if (g_.swa[(size_t) l]) continue;
+            auto& k = view.layers.emplace_back();
+            k.device = m_.card_device(m_.card_of(l));
+            k.format = cell_format();
+            k.cells = pos;
+            k.rate_cell[0] = sparse_row_bytes();
+            k.plane[0] = cache_[(size_t) l];
+            k.pooled_rows = pos / g_.idx_pool + 1;
+            k.idx_dim = g_.idx_dim;
+            k.rate_row = g_.idx_dim * sizeof(uint16_t);
+            k.plane[4] = reinterpret_cast<uint8_t*>(ipool_[(size_t) l]);
+            k.pooled_bytes = pool_backed_bytes(backed_);
+        }
+        return true;
+    }
+
+    void cells_restored(int64_t) override {
         rope_.clear();
         rope_on_ = false;
         rope_uploaded_ = 0;
         gpu_pen_pending_ = false;
         dfly_.invalidate();   // DFLY HOOK
-        return {};
     }
 
     bool gpu_penalty_ring_capable() const override { return !split_ && !rope_on_ && m_.diag_dump().empty(); }
@@ -4669,6 +4707,7 @@ private:
             return false;
         }
         if (!ensure_positions(pos0 + R, err)) return false;   // before anything changes: a refusal leaves the state as it was
+        clean_.invalidate_from(pos0);
         hist_.resize((size_t) pos0);   // a position before the end drops the rows after it
         hist_.insert(hist_.end(), tokens, tokens + R);
         place_rope(pos0, R);   // [vision]

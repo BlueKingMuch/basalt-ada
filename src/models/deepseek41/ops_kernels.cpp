@@ -2,6 +2,7 @@
 // (window ring, compressor, indexer, query path, sparse MQA, grouped output) with per-layer state owned here. With
 // gpu-mode split one instance runs one card: it allocates only its own layers' state, on that card's device.
 #include "basalt/core/device_copy.hpp"
+#include "basalt/core/kv_tier_pool.hpp"
 #include "basalt/kernels/elementwise.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/log.hpp"
@@ -308,6 +309,32 @@ public:
     }
 
     int64_t kv_backed_bytes() const override { return (int64_t) kv_backing(); }
+
+    bool mapped_cells(void* stream, int64_t positions, core::KvTierView& view, std::string& err) override {
+        core::OnDevice here(dev_);
+        if (positions <= 0 || positions > backed_positions_ || cudaStreamSynchronize((cudaStream_t) stream) != cudaSuccess) {
+            err = "deepseek41: cache rows unavailable";
+            return false;
+        }
+        for (size_t il = 0; il < pk_.size(); ++il) {
+            if (pk_[il].empty()) continue;
+            const int64_t ratio = g_.compress_ratio[il];
+            if (ratio <= 0 || lat_b_ % ratio || idx_b_ % ratio) {
+                err = "deepseek41: compression ratio does not divide a cache row";
+                return false;
+            }
+            auto& l = view.layers.emplace_back();
+            l.device = dev_;
+            l.format = ctxp::cell_format(fmt_);
+            l.page_size = ratio;
+            l.cells = ((positions + ratio - 1) / ratio) * ratio;
+            l.rate_cell[0] = lat_b_ / ratio;
+            l.rate_cell[1] = idx_b_ / ratio;
+            l.plane[0] = comp_kv_[il];
+            l.plane[1] = comp_ik_[il];
+        }
+        return true;
+    }
 
     // Each kv-source layer as a K/V entry: its latents and index keys by row, a row being `ratio` cells, tagged with
     // the rows' format.

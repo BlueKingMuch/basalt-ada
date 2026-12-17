@@ -2,7 +2,7 @@
 // chances or max-min fair over its own window, and the first-fit groups that run as one batch (CPU).
 #include "program/serve/batch_plan.hpp"
 #include "program/serve/prompt_window.hpp"
-#include "models/qwen4exp/serve/resource_planner.hpp"
+#include "basalt/core/plan/rates.hpp"
 #include "basalt/model/prefill_yield.hpp"
 
 #include <algorithm>
@@ -46,7 +46,7 @@ void prompt_windows() {
     check(!prompt_window_queue(commands, slots), "no active slot: no window ready");
 
     using basalt::program::serve::prompt_decode_windows;
-    using basalt::models::qwen4exp::serve::DecodeService;
+    using basalt::core::plan::DecodeService;
     const DecodeService idle({}, 1, 2), busy({100}, 2, 2), short_jobs({4, 6, 100}, 2, 2);
     check(idle.turn(12).rounds == 0 && busy.turn(0).rounds == 0, "no gap without a waiting slot and a next chunk");
     check(busy.turn(12).rounds == 2 && busy.turn(128).rounds == 8,

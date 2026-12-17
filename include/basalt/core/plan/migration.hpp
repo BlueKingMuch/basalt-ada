@@ -63,6 +63,7 @@ private:
 // transfer budget and refill cost. Negative indices never name a device.
 struct Migration {
     static constexpr int host = -1, busy = -2;
+    static constexpr int disk = -3;
     // A transfer can hold up the next layer and finish well before
     // the next planning boundary. Pair the excess wait with that copy.
     struct Refill {
@@ -85,6 +86,9 @@ struct Migration {
         // of a layer, the primary's own cover or a peer's service.
         double service_ms_per_byte = 0;
         Refill refill{};
+        // On a peer, effective bytes of primary/peer exchanges per ms,
+        // including the return of the victim. Zero uses the host links.
+        double p2p_bytes_ms = 0;
     };
     // One producer at one layer, averaged over recent windows. The layer
     // ends max(0, service - cover) late. exposed_ms is the mean of what
@@ -103,6 +107,16 @@ struct Migration {
         // own hinge. Without it the per-hit prices above apply everywhere.
         std::vector<Hinge> layers;
         double host_ms_per_byte = 0;
+
+        // A disk hit still needs the host execution path after its read.
+        // Price only the extra read, by byte, per hit, or at the link rate.
+        // disk_layers has one optional read hinge per layer, independent
+        // of the host/peer stride. A zero read rate disables admissions.
+        double disk_bytes_ms = 0, disk_occupied_bytes = 0;
+        double disk_ms_per_byte = 0, disk_per_hit_ms = 0;
+        double disk_launch_ms = 0, disk_interference_ms_per_byte = 0;
+        int disk_limit = -1;
+        std::vector<Hinge> disk_layers;
     };
     struct Move {
         size_t in, out;
@@ -126,12 +140,13 @@ struct Migration {
                              const std::vector<int32_t>& primary_slots = {});
     // The layer hinges that remain once the selected moves have landed.
     const std::vector<Hinge>& settled() const { return settled_; }
+    const std::vector<Hinge>& settled_disk() const { return settled_disk_; }
 
 private:
     size_t experts_ = 0;
     std::vector<uint8_t> evicted_;
     std::vector<size_t> classes_, sizes_;
-    std::vector<Hinge> settled_;
+    std::vector<Hinge> settled_, settled_disk_;
     uint64_t confirmed_victims_ = 0;
 };
 

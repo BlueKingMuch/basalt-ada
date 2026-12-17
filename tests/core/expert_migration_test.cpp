@@ -1162,10 +1162,250 @@ void uniform_hinges() {
     std::printf("equally exposed layers 4096 x 400: 0 moves, then %d primary and %d peer admissions as at one price\n",
                 f.primary, f.peer);
 }
+
+void four_tier_noise() {
+    constexpr int layers = 64, width = 512, k = 10;
+    for (bool zipf : {false, true}) {
+        SessionDemand demand;
+        SessionDemand::Profile slot;
+        demand.reset(layers, width, k);
+        Migration m;
+        m.reset(std::vector<size_t>(layers, 1000), width);
+        Migration::Window w{1, 24, 0.06, {{0, 50000, 0, 0, 0.005}, {1, 16000, 0, 0.01, 0.004}}};
+        w.disk_bytes_ms = 32000;
+        w.disk_per_hit_ms = 0.12;
+        std::vector<int> owners(demand.size()), order(width);
+        std::vector<uint32_t> row(demand.size());
+        std::vector<double> truth(width);
+        std::iota(order.begin(), order.end(), 0);
+        const int tiers[] = {0, 1, Migration::host, Migration::disk};
+        for (size_t i = 0; i < owners.size(); ++i) owners[i] = tiers[(i % width) / (width / 4)];
+        for (int i : order) truth[i] = zipf ? std::pow(i + 1, -0.85) : 1;
+        const double scale = k / std::accumulate(truth.begin(), truth.end(), 0.0);
+        for (double& p : truth) p *= scale;
+        check(truth.front() <= 1, "invalid routing probability");
+
+        // All four tiers already own the right ranks. Draw exactly k
+        // distinct experts per layer and feed the full posterior to select.
+        std::minstd_rand rng(77);
+        for (int t = 0; t < 400; ++t) {
+            std::fill(row.begin(), row.end(), 0);
+            for (int l = 0; l < layers; ++l) {
+                std::shuffle(order.begin(), order.end(), rng);
+                double point = std::generate_canonical<double, 53>(rng);
+                for (int i : order) {
+                    point -= truth[i];
+                    if (point < 0) {
+                        row[l * width + i] = 1;
+                        point += 1;
+                    }
+                }
+            }
+            demand.observe(slot, row, 1, false);
+            demand.predict({{&slot, 1}}, m.forecast);
+            check(m.select(w, owners).empty(), zipf ? "four-tier Zipf churn" : "four-tier uniform churn");
+        }
+        // Positive control on the same budgets and the same noisy suffix.
+        for (int i : {width / 4, width / 2, 3 * width / 4}) {
+            m.forecast.hit[i] = 1;
+            m.forecast.variance[i] = m.forecast.sampling[i] = 0;
+        }
+        const auto moves = m.select(w, owners);
+        check(moves.size() == 3, "noise suppressed real arrivals or borrowed their evidence");
+        for (auto v : moves) check(m.forecast.hit[v.in] == 1, "noise followed a genuine arrival");
+        std::printf("four tiers %s: 32768 x 400, 0 false moves, 3/3 real arrivals\n", zipf ? "Zipf" : "uniform");
+    }
+}
+
+void four_tier_shift() {
+    constexpr int width = 128, layers = 4, k = 3, cohort = 16, observations = 4096;
+    const std::vector<size_t> sizes{1000, 2000, 2000, 1000};
+    Migration m;
+    m.reset(sizes, width);
+    Migration::Window w{1, 64, 0.4, {{0, 8000, 0, 0, 0.005}, {1, 8000, 0, 0.08, 0.005}}};
+    w.disk_bytes_ms = 16000;
+    w.disk_ms_per_byte = 0.001;
+    SessionDemand demand;
+    demand.reset(layers, width, k);
+    std::vector<SessionDemand::Profile> profiles(cohort);
+    std::vector<SessionDemand::Active> hot;
+    for (auto& profile : profiles) hot.push_back({&profile, 1});
+    std::vector<int> owners(demand.size(), Migration::disk);
+    for (int l = 0; l < layers; ++l) {
+        auto end = owners.begin() + (l + 1) * width;
+        std::fill(end - 48, end - 16, Migration::host);
+        std::fill(end - 16, end - 8, 1);
+        std::fill(end - 8, end, 0);
+    }
+    for (int start : {0, width / 2}) {
+        // Different Zipf slopes across sessions, flatter at the edges.
+        // Round cumulative counts so each layer retains k routes per row.
+        for (int s = 0; s < cohort; ++s) {
+            std::vector<uint32_t> counts(owners.size());
+            for (int l = 0; l < layers; ++l) {
+                double sum = 0, partial = 0;
+                const double slope = (l == 0 || l == layers - 1 ? 0.7 : 0.9) + 0.05 * s / cohort;
+                for (int e = 0; e < width; ++e) sum += std::pow(e + 1, -slope);
+                int64_t previous = 0;
+                for (int e = 0; e < width; ++e) {
+                    partial += std::pow(e + 1, -slope);
+                    const int64_t next = std::llround(partial / sum * observations * k);
+                    counts[l * width + (start + e) % width] = (uint32_t) (next - previous);
+                    previous = next;
+                }
+            }
+            demand.observe(profiles[s], counts, observations, false, observations, {}, cohort);
+        }
+        demand.predict(hot, m.forecast);
+        std::vector<int> path(owners.size());
+        int last = 0, total = 0;
+        for (int t = 0; t < 200; ++t) {
+            // The main link is initially occupied by foreground work.
+            w.lanes[0].occupied_bytes = t < 4 ? w.lanes[0].bytes_ms * w.cover_ms : 0;
+            const auto moves = m.select(w, owners);
+            if (!moves.empty()) last = t + 1;
+            total += (int) moves.size();
+            std::vector<bool> used(owners.size());
+            size_t read = 0;
+            for (auto v : moves) {
+                check(!used[v.in] && !used[v.out] && owners[v.in] == v.from && owners[v.out] == v.to &&
+                      sizes[v.in / width] == sizes[v.out / width] && v.net_ms > 0, "conflicting slot exchange");
+                used[v.in] = used[v.out] = true;
+                if (v.from == Migration::disk) {
+                    check(v.to == Migration::host, "read bypassed RAM");
+                    read += sizes[v.in / width];
+                    path[v.in] = 1;
+                } else if (v.from == Migration::host && v.to == 1 && path[v.in] == 1) path[v.in] = 2;
+                else if (v.from == 1 && v.to == 0 && path[v.in] == 2) path[v.in] = 3;
+                std::swap(owners[v.in], owners[v.out]);
+            }
+            check(read <= w.cover_ms * w.disk_bytes_ms, "size classes overspent the disk");
+            for (size_t bytes : {1000, 2000}) {
+                int main = 0, peer = 0, host = 0, disk = 0;
+                for (size_t i = 0; i < owners.size(); ++i) if (sizes[i / width] == bytes) {
+                    main += owners[i] == 0;
+                    peer += owners[i] == 1;
+                    host += owners[i] == Migration::host;
+                    disk += owners[i] == Migration::disk;
+                }
+                check(main == 16 && peer == 16 && host == 64 && disk == 160, "class capacity drift");
+            }
+        }
+        int chains = std::count(path.begin(), path.end(), 3);
+        check(chains > 0 && last <= 100, "no complete promotion or no equilibrium");
+        for (int l = 0; l < layers; ++l)
+            for (int e = 0; e < 4; ++e) check(owners[l * width + start + e] == 0, "topic head missed primary");
+        std::printf("four tiers c16 topic %d: %d moves, %d complete paths, last round %d, %d quiet\n",
+                    start, total, chains, last, 200 - last);
+    }
+}
+
+void disk_accounts() {
+    constexpr int width = 16;
+    Layered f(2, width);
+    auto& w = f.window;
+    w.lanes.push_back({1, 10000});
+    w.layers.assign(4, {0, 1, 1, 0, 1, 1});
+    w.disk_per_hit_ms = 1;
+    w.disk_layers = {{1.5, 0.75, 0, 0.75, 0}, {0, 0.25, 0.25, 0, 1, 0.25}};
+    std::fill(f.owners.begin(), f.owners.end(), Migration::host);
+    f.demand(0, 0, 1, 150.f / 200, Migration::disk);
+    f.demand(1, 0, 1, 50.f / 200, Migration::disk);
+    check(f.step().empty(), "disk enabled without a rate");
+    w.disk_bytes_ms = 10000;
+    w.disk_launch_ms = 0.01;
+    w.disk_interference_ms_per_byte = 0.00002;
+    w.disk_occupied_bytes = 9001;
+    check(f.step().empty(), "partial read budget");
+    w.disk_occupied_bytes = 9000;
+    const auto moves = f.step();
+    check(moves.size() == 1 && moves[0].in == width && moves[0].from == Migration::disk &&
+          moves[0].to == Migration::host && std::abs(moves[0].net_ms - (0.25 * 24 - 0.13)) < 1e-10,
+          "covered disk leader beat exposed layer or read fee missing");
+    const auto& left = f.planner.settled_disk();
+    check(left[0].slack_ms == 0.75 && left[1].exposed_ms == 0 && f.planner.settled().size() == 4 &&
+          f.planner.settled()[0].exposed_ms == 1, "disk changed host/peer stride or exposure");
+
+    w.disk_layers = left;
+    f.demand(1, 1, 1, 0, 0);
+    f.demand(1, 2, 1, 0.5f, Migration::host);
+    const auto host = f.step();
+    check(host.size() == 1 && host[0].from == Migration::host && host[0].to == 0 &&
+          f.planner.settled()[2].exposed_ms == 0.5 && f.planner.settled()[1].exposed_ms == 1 &&
+          f.planner.settled_disk()[1].exposed_ms == 0, "host producer stride changed alongside disk");
+
+    Layered edge(2, width);
+    auto& d = edge.window;
+    d.disk_bytes_ms = 10000;
+    d.disk_ms_per_byte = 0.001;
+    d.disk_layers = {{3, 1, 0, 2, 0}, {0.5, 10.5, 10, 0, 1}};
+    edge.demand(0, 0, width, 0.9f, Migration::host);
+    edge.demand(1, 0, 6, 1, Migration::host);
+    edge.demand(1, 6, 10, 0.5f, Migration::disk);
+    check(edge.step().size() == 2, "disk evictions crossed cover");
+    d.disk_layers = edge.planner.settled_disk();
+    check(std::abs(d.disk_layers[0].slack_ms - 0.2) < 1e-6 && d.disk_layers[1].exposed_ms == 9, "disk slack");
+    for (int i = 0; i < 100; ++i) check(edge.step().empty(), "disk ping-pong");
+
+    // One protected return, one unprotected slot and one in flight.
+    Migration m;
+    m.reset({1000}, 5);
+    m.forecast.hit = {0, 0, 0, 0.5f, 0.5f};
+    m.forecast.variance.resize(5);
+    m.parked = {1, 0, 0, 0, 0};
+    const std::vector<int> owners{Migration::host, Migration::host, Migration::busy, Migration::disk, Migration::disk};
+    Migration::Window flat;
+    flat.cover_ms = 1;
+    flat.useful_windows = 3;
+    flat.disk_bytes_ms = 4000;
+    auto select = [&] { return m.select(flat, owners); };
+    const auto unprotected = select();
+    check(unprotected.size() == 1 && unprotected[0].out == 1, "parked host or in-flight victim");
+    m.parked.clear();
+    check(select().size() == 2, "default incremental disk price");
+    flat.disk_limit = 1;
+    check(select().size() == 1, "disk admission limit");
+    flat.disk_interference_ms_per_byte = 0.001;
+    check(select().empty(), "ignored host memory interference");
+    std::puts("disk: covered 150/200 skipped, exposed 50/200 chosen, 100 quiet cliff rounds, wake protected");
+}
+
+void direct_peer() {
+    Migration m;
+    m.reset({1000}, 16);
+    m.forecast.hit.assign(16, 0);
+    std::fill_n(m.forecast.hit.begin(), 8, 1);
+    m.forecast.variance.resize(16);
+    std::vector<int> owners(16);
+    std::fill_n(owners.begin(), 8, 1);
+    Migration::Window w{1, 8, 0, {{0, 4000}, {0, 4000, 0, 0.1}}};
+    for (auto& lane : w.lanes) lane.refill.fraction = 1;
+    auto select = [&] { return m.select(w, owners); };
+    const auto bounce = select();
+    check(bounce.size() == 2 && std::abs(bounce.front().net_ms - 0.3) < 1e-10, "host bounce cost or root budget");
+    for (auto& lane : w.lanes) lane.occupied_bytes = lane.bytes_ms;
+    check(select().empty(), "busy root allowed bounce");
+    w.lanes[1].p2p_bytes_ms = 8000;
+    const auto direct = select();
+    check(direct.size() == 8 && std::abs(direct.front().net_ms - 0.675) < 1e-10, "P2P price or host debit");
+    w.lanes[1].p2p_bytes_ms = 3500;
+    check(select().size() == 3, "P2P over budget");
+    w.lanes[0].limit = 2;
+    check(select().size() == 2, "primary limit bypassed");
+    w.lanes[1].limit = 1;
+    check(select().size() == 1, "peer limit bypassed");
+    for (auto v : direct) {
+        check(v.from == 1 && v.to == 0 && owners[v.in] == 1 && owners[v.out] == 0, "wrong P2P endpoints");
+        std::swap(owners[v.in], owners[v.out]);
+    }
+    check(select().empty(), "P2P churn");
+    std::puts("primary/peer: bounce 2 at 0.300 ms net, direct 8 at 0.675 ms net, both limits respected");
+}
 }  // namespace
 
 int main() {
     try {
+        direct_peer(); disk_accounts(); four_tier_shift(); four_tier_noise();
         seed_order(); spans(); prediction(); zipf(); periodic(); noise(); resident_noise();
         shift(); prefixes(); opportunity(); restore(); victims(); reuse(); budgets(); refill_price();
         attribution(); cliff(); lead(); equilibrium(); shrinkage(); uniform_hinges();

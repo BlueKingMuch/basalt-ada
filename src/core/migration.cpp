@@ -407,7 +407,12 @@ struct Budget {
     std::map<size_t, double> shared;
     const std::vector<Migration::Lane>& lanes;
 
-    explicit Budget(const Migration::Window& w) : lanes(w.lanes) {
+    double disk_free;
+    int disk_limit;
+    std::vector<double> direct_free;
+
+    explicit Budget(const Migration::Window& w)
+        : lanes(w.lanes), disk_free(w.disk_bytes_ms * w.cover_ms - w.disk_occupied_bytes), disk_limit(w.disk_limit) {
         for (const auto& lane : lanes) {
             const double bytes = lane.bytes_ms * (lane.cycle_ms > 0 ? lane.cycle_ms : w.cover_ms);
             free.push_back(bytes - lane.occupied_bytes);
@@ -415,11 +420,32 @@ struct Budget {
             shared[lane.root] = std::max(shared[lane.root], bytes);
         }
         for (const auto& lane : lanes) shared[lane.root] -= lane.occupied_bytes;
+        for (size_t i = 1; i < lanes.size(); ++i) {
+            if (lanes[i].p2p_bytes_ms <= 0) continue;
+            if (direct_free.empty()) direct_free.resize(lanes.size());
+            direct_free[i] = lanes[i].p2p_bytes_ms * w.cover_ms;
+        }
+    }
+
+    // One exchange places both the incoming weight and its victim.
+    // The pair shares slot limits with refills but uses no host budget.
+    int direct_peer(int from, int to) const {
+        const int peer = to == 0 ? from : from == 0 ? to : 0;
+        return peer > 0 && lanes[peer].p2p_bytes_ms > 0 ? peer : 0;
     }
 
     // Peer promotions also need the peer link for the displaced primary
     // expert. The two directions of an exclusive eviction run serially.
     double room(int from, int to, size_t bytes) const {
+        if (from == Migration::disk) {
+            const double n = std::max(0.0, disk_free / bytes);
+            return disk_limit < 0 ? n : std::min(n, (double) disk_limit);
+        }
+        if (const int peer = direct_peer(from, to)) {
+            double n = direct_free[peer] / bytes;
+            for (int i : {0, peer}) if (limit[i] >= 0) n = std::min(n, (double) limit[i]);
+            return n;
+        }
         const auto available = [&](int i) {
             double n = std::min(free[i], shared.at(lanes[i].root)) / bytes;
             if (i && lanes[i].exclusive) n /= 2;
@@ -434,11 +460,23 @@ struct Budget {
         return std::max(0.0, n);
     }
 
-    void spend(int i, size_t bytes) {
-        const double traffic = i && lanes[i].exclusive ? 2.0 * bytes : bytes;
-        free[i] -= traffic;
-        shared[lanes[i].root] -= traffic;
-        if (limit[i] > 0) --limit[i];
+    void spend(int from, int to, size_t bytes) {
+        if (from == Migration::disk) {
+            disk_free -= bytes;
+            if (disk_limit > 0) --disk_limit;
+            return;
+        }
+        const int peer = direct_peer(from, to);
+        if (peer) direct_free[peer] -= bytes;
+        for (int i : {to, from}) {
+            if (i < 0) continue;
+            if (!peer) {
+                const double traffic = i && lanes[i].exclusive ? 2.0 * bytes : bytes;
+                free[i] -= traffic;
+                shared[lanes[i].root] -= traffic;
+            }
+            if (limit[i] > 0) --limit[i];
+        }
     }
 };
 
@@ -486,11 +524,11 @@ double exchange(std::vector<Hinge>& hinges, const std::vector<double>& lead, siz
             if (changes[i].index == index) { changes[i].ms += ms; return; }
         changes[n++] = {index, ms, hit_ms};
     };
-    const size_t source = r.from == Migration::host ? 0 : (size_t) r.from;
+    const size_t source = r.from < 0 ? 0 : (size_t) r.from;
     if (p) add(a * stride + source, -p * r.rise, r.rise);
     if (q) add(b * stride + source, q * r.rise, r.rise);
-    if (r.to && p) add(a * stride + r.to, p * r.fall, r.fall);
-    if (r.to && q) add(b * stride + r.to, -q * r.fall, r.fall);
+    if (r.to > 0 && p) add(a * stride + r.to, p * r.fall, r.fall);
+    if (r.to > 0 && q) add(b * stride + r.to, -q * r.fall, r.fall);
     double saved = 0;
     for (int i = 0; i < n; ++i) {
         auto& hinge = hinges[changes[i].index];
@@ -519,16 +557,19 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
                                                const std::vector<int32_t>& primary_slots) {
     std::vector<Move> moves;
     settled_ = w.layers;
+    settled_disk_ = w.disk_layers;
     if (location.empty() || location.size() != classes_.size() || forecast.hit.size() != location.size() ||
         forecast.variance.size() != location.size() || w.cover_ms <= 0 || w.useful_windows <= 0) return moves;
-    const size_t stride = w.lanes.size();
-    const bool layered = !settled_.empty() && settled_.size() == location.size() / experts_ * stride;
+    const size_t layers = location.size() / experts_;
+    const bool card_layers = !settled_.empty() && settled_.size() == layers * w.lanes.size();
+    const bool disk_layers = settled_disk_.size() == layers;
     bool evicted = false;
+    std::vector<uint8_t> disk_class;
     if ((!forecast.sampling.empty() && forecast.sampling.size() != location.size()) ||
         (!forecast.common.empty() && forecast.common.size() != location.size())) return moves;
     const auto& noise = forecast.sampling.empty() ? forecast.variance : forecast.sampling;
     Background population;
-    std::vector<double> mean(location.size() / experts_);
+    std::vector<double> mean(layers);
     for (size_t layer = 0; layer < mean.size(); ++layer) {
         const size_t start = layer * experts_;
         for (size_t i = start; i < start + experts_; ++i) {
@@ -537,13 +578,22 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
             if (location[i] >= 0) evicted_[i] = false;
             evicted |= evicted_[i];
+            if (location[i] == disk && w.disk_bytes_ms > 0) {
+                if (disk_class.empty()) disk_class.resize(sizes_.size());
+                disk_class[classes_[i]] = 1;
+            }
         }
         mean[layer] /= experts_;
     }
     // Mean lead of each producer in the windows that waited for it.
-    std::vector<double> lead(layered ? settled_.size() : 0, INFINITY);
-    for (size_t i = 0; i < lead.size(); ++i)
-        if (settled_[i].waited > 0) lead[i] = settled_[i].exposed_ms / settled_[i].waited;
+    const auto leads = [](const std::vector<Hinge>& hinges, bool layered) {
+        std::vector<double> result(layered ? hinges.size() : 0, INFINITY);
+        for (size_t i = 0; i < result.size(); ++i)
+            if (hinges[i].waited > 0) result[i] = hinges[i].exposed_ms / hinges[i].waited;
+        return result;
+    };
+    const auto card_lead = leads(settled_, card_layers);
+    const auto disk_lead = leads(settled_disk_, disk_layers);
     Budget budget(w);
     std::vector<Route> routes;
     for (size_t c = 0; c < sizes_.size(); ++c) {
@@ -557,23 +607,34 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
                 return lane.launch_ms + lane.interference_ms_per_byte * sizes_[c] +
                        lane.refill.cost(lane.exclusive ? 2 * copy : copy);
             };
-            const double fee = cost(to) + (from == host ? 0 : cost(from));
+            double fee;
+            if (from == disk)
+                fee = w.disk_launch_ms + sizes_[c] / w.disk_bytes_ms + sizes_[c] * w.disk_interference_ms_per_byte;
+            else if (const int peer = budget.direct_peer(from, to))
+                fee = w.lanes[peer].launch_ms + sizes_[c] / w.lanes[peer].p2p_bytes_ms;
+            else
+                fee = cost(to) + (from == host ? 0 : cost(from));
             const double gain = price * w.useful_windows;
             if (gain <= fee) return;
             // A displaced expert cannot return until eviction and refill
             // have both published. Charge at most the remaining lifetime.
             const double exposure = (std::min(2.0, w.useful_windows) * price + fee) / gain;
-            if (to && evicted) routes.push_back({c, from, to, gain, fee, exposure, true, rise, fall});
+            if (to > 0 && evicted) routes.push_back({c, from, to, gain, fee, exposure, true, rise, fall});
             routes.push_back({c, from, to, gain, fee, exposure, false, rise, fall});
         };
         // With layers a hit costs its tier's service for these bytes, and
         // the primary's own cover grows by each expert it takes over.
         const double bytes = (double) sizes_[c];
-        const double missed = layered ? w.host_ms_per_byte * bytes : w.host_per_hit_ms;
-        const double own = layered ? w.lanes.front().service_ms_per_byte * bytes : 0;
+        if (!disk_class.empty() && disk_class[c]) {
+            const double read = w.disk_ms_per_byte > 0 ? bytes * w.disk_ms_per_byte :
+                                w.disk_per_hit_ms > 0 ? w.disk_per_hit_ms : bytes / w.disk_bytes_ms;
+            add(disk, host, read, 0);
+        }
+        const double missed = card_layers ? w.host_ms_per_byte * bytes : w.host_per_hit_ms;
+        const double own = card_layers ? w.lanes.front().service_ms_per_byte * bytes : 0;
         for (int i = 0; i < (int) w.lanes.size(); ++i) {
-            const double served = layered ? w.lanes[i].service_ms_per_byte * bytes : w.lanes[i].tail_per_hit_ms;
-            if (!i) { add(host, 0, missed + own, layered ? 0 : served); continue; }
+            const double served = card_layers ? w.lanes[i].service_ms_per_byte * bytes : w.lanes[i].tail_per_hit_ms;
+            if (!i) { add(host, 0, missed + own, card_layers ? 0 : served); continue; }
             add(host, i, missed, served);
             add(i, 0, served + own, 0);
         }
@@ -600,10 +661,14 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     std::vector<Hinge> trial;
     std::vector<double> value, cost;
     std::vector<uint8_t> stale_value, stale_cost;
-    const size_t layers = location.size() / experts_;
     hot.reserve(location.size());
     cold.reserve(location.size());
     for (const auto& path : routes) {
+        const bool read = path.from == disk;
+        auto& settled = read ? settled_disk_ : settled_;
+        const auto& lead = read ? disk_lead : card_lead;
+        const size_t stride = read ? 1 : w.lanes.size();
+        const bool layered = read ? disk_layers : card_layers;
         const size_t bytes = sizes_[path.format];
         const double room = budget.room(path.from, path.to, bytes);
         if (room < 1) continue;
@@ -620,20 +685,26 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         if (cold.empty()) continue;
         Background background;
         size_t sources = 0;
-        const size_t source = path.from == host ? 0 : (size_t) path.from;
+        const size_t source = path.from < 0 ? 0 : (size_t) path.from;
         for (size_t i = 0; i < location.size(); ++i) {
             if (location[i] != path.from || taken[i] || classes_[i] != path.format) continue;
             ++sources;
             const double p = forecast.hit[i];
             // Only above-average working-set victims get first claim.
-            if (path.to && path.victim != (evicted_[i] && p > mean[i / experts_])) continue;
+            if (path.to > 0 && path.victim != (evicted_[i] && p > mean[i / experts_])) continue;
             // Keep the unranked tail in the noise estimate. Truncating
             // it at the lowest resident biases the background itself.
             background.update(p, noise[i]);
             // At one price a source must beat a resident. A layer's hinge
             // can gain from any source, but only while that layer waits.
-            if (layered ? settled_[i / experts_ * stride + source].exposed_ms > 0 : p > lowest) hot.push_back({p, i});
+            if (layered ? settled[i / experts_ * stride + source].exposed_ms > 0 : p > lowest) hot.push_back({p, i});
         }
+        // With a disk tier the source is itself a ranked subset. A wide
+        // spread among the destination's residents cannot justify pooling
+        // the search errors of a flat source. Keep testing its unselected
+        // tail as each real arrival leaves the pool.
+        const bool ranked_source = !disk_class.empty() && disk_class[path.format];
+        Background source_pool = background;
         const size_t n = (size_t) std::min(room, (double) std::min(hot.size(), cold.size()));
         if (!n) continue;
         const auto hotter = [](const Entry& a, const Entry& b) {
@@ -705,7 +776,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         const auto premium = [&](const Entry& e) { return (e.probability - forecast.hit[e.id]) * per_window; };
         pairs.clear();
         if (layered) {
-            trial = settled_;
+            trial = settled;
             value.assign(warm.next.size(), 0);
             cost.assign(cool.next.size(), 0);
             stale_value.assign(warm.next.size(), 1);
@@ -807,7 +878,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
                 if (rank[k] >= j) background.update(forecast.hit[cold[k].id], noise[cold[k].id], -1);
                 bounds.pop_back();
             }
-            pool = pool && background.dispersed();
+            pool = pool && background.dispersed() && (!ranked_source || source_pool.dispersed());
             // Ranking selects positive errors. Sharing the search penalty
             // requires positive excess signal power in each pair even
             // before correcting for the number of choices.
@@ -818,6 +889,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
                 if (j != count || pair.gain <= unit * margin) break;
             }
             background.update(in.probability, noise[in.id], -1);
+            if (ranked_source) source_pool.update(in.probability, noise[in.id], -1);
             const double p = forecast.hit[out.id], v = forecast.variance[out.id];
             if (p - std::sqrt(v) <= reach) background.update(p, noise[out.id], -1);
 
@@ -837,11 +909,10 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             const Entry& out = cold[pairs[j].out];
             moves.push_back({in.id, out.id, path.from, path.to, pairs[j].gain});
             taken[in.id] = taken[out.id] = 1;
-            budget.spend(path.to, bytes);
-            if (path.from != host) budget.spend(path.from, bytes);
+            budget.spend(path.from, path.to, bytes);
             // The next route and the next decision see what is left.
             if (layered)
-                exchange(settled_, lead, stride, path, in.id / experts_, in.probability, out.id / experts_,
+                exchange(settled, lead, stride, path, in.id / experts_, in.probability, out.id / experts_,
                          forecast.hit[out.id], true);
         }
     }

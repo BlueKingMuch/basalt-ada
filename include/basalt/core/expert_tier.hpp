@@ -445,6 +445,12 @@ public:
         const uint8_t* pinned = nullptr;
     };
     Source locate(int layer, int e) const;
+    /// Strided copies must stay in one RAM allocation. A peer swap can
+    /// return an expert to another layer's spare of the same stride.
+    bool same_ram_span(int layer, int a, int b) const {
+        const auto* places = ram_idx_.data() + (size_t) layer * n_expert_;
+        return places[a] >= 0 && places[b] >= 0 && places[a] / (cover_ + 1) == places[b] / (cover_ + 1);
+    }
     /// Prices and observed demand used to plan a prompt after settling the tier.
     const prefill::ShareRates& share_rates(int layer) const { return rates_[layer]; }
     double file_bytes_per_second() const {

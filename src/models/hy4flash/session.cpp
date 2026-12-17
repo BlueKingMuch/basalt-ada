@@ -2736,9 +2736,9 @@ private:
                               ring_cap_, g_.n_expert, (double) expert_ring_bytes(ring_cap_) / 1073741824.0);
         return true;
     }
-    void ring_worker(int dev) {
-        int cur_dev = dev;
-        cudaSetDevice(cur_dev);
+    void ring_worker() {
+        int cur_dev = -1;
+        int max_pitch = 0;
         for (;;) {
             int tl = -1, job_dev = cur_dev;
             {
@@ -2753,10 +2753,14 @@ private:
             if (job_dev != cur_dev) {
                 cudaSetDevice(job_dev);
                 cur_dev = job_dev;
+                if (cudaDeviceGetAttribute(&max_pitch, cudaDevAttrMaxPitch, cur_dev) != cudaSuccess) {
+                    cudaGetLastError();
+                    max_pitch = 0;   // issue individual copies
+                }
             }
             const int slot = tl & 1;
             const double t0 = now_ms();
-            const bool ok = ring_copy(tl);
+            const bool ok = ring_copy(tl, (size_t) max_pitch);
             t_ring_ms_ += now_ms() - t0;
             {
                 std::lock_guard<std::mutex> lk(ring_m_);
@@ -2812,7 +2816,7 @@ private:
     }
     // All the experts of tier layer `tl` into its slot: the ones in RAM on the copy stream once the layer that used the slot is
     // done, the ones on the card on the main stream (see stage_from_card).
-    bool ring_copy(int tl) {
+    bool ring_copy(int tl, size_t max_pitch) {
         const int slot = tl & 1;
         const ExpertLayer& el = m_.pack().experts[(size_t) (tl + tier_lo_c_)];
         uint8_t* base = ring_ + (size_t) slot * (size_t) ring_cap_ * stride_;
@@ -2850,21 +2854,24 @@ private:
             uint8_t* dst = base + stride_ * (size_t) p;
             if (src.pinned) {
                 int n = 1;
-                ptrdiff_t gap = 0;
-                while (e + n < g_.n_expert && p + n < ring_cap_) {
-                    if (gone(e + n)) break;
-                    const core::ExpertTier::Source nx = tier_->locate(tl, e + n);
-                    if (!nx.pinned) break;
-                    const ptrdiff_t d = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned - (ptrdiff_t) (n - 1) * gap;
-                    if (n == 1) gap = (const uint8_t*) nx.pinned - (const uint8_t*) src.pinned;
-                    else if (d != gap) break;
-                    if (gap < (ptrdiff_t) el.blob_bytes) break;
+                size_t gap = 0;
+                const uint8_t* last = src.pinned;
+                while (stride_ <= max_pitch && e + n < g_.n_expert && p + n < ring_cap_) {
+                    if (gone(e + n) || !tier_->same_ram_span(tl, e, e + n)) break;
+                    const auto* next = tier_->locate(tl, e + n).pinned;
+                    if (!next || next <= last) break;
+                    const size_t step = (size_t) (next - last);
+                    if (step < el.blob_bytes || step > max_pitch || (n > 1 && step != gap)) break;
+                    gap = step;
+                    last = next;
                     ++n;
                 }
-                if (n > 1) {
-                    cudaMemcpy2DAsync(dst, stride_, src.pinned, (size_t) gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_);
-                } else {
-                    cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+                const cudaError_t ce = n > 1
+                    ? cudaMemcpy2DAsync(dst, stride_, src.pinned, gap, el.blob_bytes, (size_t) n, cudaMemcpyHostToDevice, copy_)
+                    : cudaMemcpyAsync(dst, src.pinned, el.blob_bytes, cudaMemcpyHostToDevice, copy_);
+                if (ce != cudaSuccess) {
+                    basalt::log::error("basalt hy4flash", "expert ring copy failed: %s", cudaGetErrorString(ce));
+                    return false;
                 }
                 for (int j = 0; j < n; ++j) pos[(size_t) (e + j)] = p + j;
                 e += n;
@@ -2996,7 +3003,7 @@ private:
         const int dev = m_.card_device(card_);   // bound to the card whose tier this ring copies onto
         if (!ring_thr_.joinable()) {
             ring_stop_ = false;
-            ring_thr_ = std::thread([this, dev] { ring_worker(dev); });
+            ring_thr_ = std::thread([this] { ring_worker(); });
         }
         {
             std::unique_lock<std::mutex> lk(ring_m_);

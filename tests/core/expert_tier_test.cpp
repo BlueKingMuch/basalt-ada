@@ -1265,6 +1265,15 @@ int main() {
         };
         const auto before = verify();
         for (int l = 0; l < kLayers; ++l) {
+            int first = -1;
+            for (int e = 0; e < kExperts; ++e) {
+                const auto src = tier.locate(l, e);
+                if (src.peer) CHECK(!tier.same_ram_span(l, e, e));
+                if (!src.pinned) continue;
+                if (first < 0) first = e;
+                CHECK(tier.same_ram_span(l, first, e));
+            }
+            CHECK(first >= 0);
             std::vector<int32_t> prompt;
             for (int i = 0; i < 256; ++i) {
                 prompt.push_back(l == 2 ? kExperts - 2 : 0);

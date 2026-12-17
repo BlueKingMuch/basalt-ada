@@ -409,6 +409,7 @@ public:
     }
     void end_window() override {
         gpu_planned_layer_ = -1;
+        routed_layer_ = -1;
         if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
     }
 
@@ -882,6 +883,8 @@ public:
     void pre_layer(int il, int T) override {
         (void) T;
         gpu_planned_layer_ = -1;
+        const int before = routed_layer_;
+        routed_layer_ = -1;
         if (!tier_) return;
         if (can_gpu_vram_plan(il)) {
             const int tl = il - tier_lo_;
@@ -893,6 +896,10 @@ public:
             if (peer && !peer->prepare_for_copy_pump(peer_err)) return;
             tier_->pre_layer(tl, 0);
             gpu_planned_layer_ = il;
+            // The layer's places are settled and the pool is parked until its experts are known: while the head runs
+            // on the card, the pool predicts them from the layer before's rows (still in the mapped activations; the
+            // head overwrites them only behind its attention) and reads the likeliest RAM ones into the caches.
+            if (before == il - 1 && il > tier_lo_) tier_->warm_start(tl, h_x_, routed_rows_);
         }
     }
 
@@ -1098,6 +1105,8 @@ public:
         tier_->pump(-1, 2 + T);
         for (int r = 0; r < T * K; ++r) h_ids_[r] = kIdPending;
         sc_->ids_read = false;
+        routed_layer_ = il;
+        routed_rows_ = T;
         return true;
     }
 
@@ -1288,6 +1297,8 @@ public:
         tier_->pump(-1, 3);
         for (int k = 0; k < K; ++k) h_ids_[k] = kIdPending;
         sc_->ids_read = false;
+        routed_layer_ = il;
+        routed_rows_ = 1;
         if (profile_t1_) {
             ++t1_calls_;
             t1_add(t1_routed_ms_, started);
@@ -1406,6 +1417,7 @@ private:
         return !v || std::strcmp(v, "0") != 0;
     }();
     int gpu_planned_layer_ = -1;
+    int routed_layer_ = -1, routed_rows_ = 0;   // the layer whose experts ran last in this window, and its rows
     int64_t t1_calls_ = 0;
     double t1_routed_ms_ = 0, t1_ids_ms_ = 0, t1_resident_ms_ = 0, t1_reads_ms_ = 0, t1_file_ms_ = 0;
     int64_t t1_cpu_n_[5] = {}, t1_fetch_layers_ = 0, t1_fetched_ = 0;   // CPU shares by their expert count (4: four or more)

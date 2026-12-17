@@ -96,6 +96,8 @@ public:
     /// Asks the OS file cache for the whole token embedding: a window reads a row per token, the drafter's anchor
     /// first, and a row the cache lacks waits for the disk.
     void warm_token_table() const;
+    /// Gives `card`'s tier the routers for its warm-up between two layers' CPU shares, once they are on the card.
+    bool open_warm(int card, std::string& err) const;
     EngramReader& engram_reader() const { return *engram_; }
     int experts_fd() const { return experts_fd_; }
     const std::string& path() const { return path_; }

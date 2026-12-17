@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "basalt/core/cpu_warm.hpp"
 #include "basalt/core/expert_cache.hpp"
 #include "basalt/core/expert_map.hpp"
 #include "basalt/core/model_file.hpp"
@@ -310,6 +311,27 @@ public:
     void begin_token(int n_tokens = 1);
     /// A prompt starts. Decay the file cache's history, clear it for a fully resident tier.
     void forget_use();
+    /// What a model gives the warm-up between two layers' CPU shares (core::CpuWarm): each layer's router rows
+    /// [n_expert][n_embd] (the tier's n_embd) copied into host memory, F32 or BF16, how its scores rank, and where
+    /// its routing adds one the per-expert bias (null: none).
+    struct WarmSpec {
+        std::function<bool(int layer, void* rows, std::string& err)> router;
+        bool f32 = true;
+        CpuWarm::Gate gate = CpuWarm::Gate::Softmax;
+        std::function<const float*(int layer)> bias;
+    };
+    /// Builds the warm-up's predictor, once the experts are placed. A tier without a pool of its own (the split's
+    /// two cards share one, driven from two threads), without RAM experts or with a width that is not whole 32-value
+    /// blocks has none; false only when a router could not be read.
+    bool open_warm(const WarmSpec& spec, std::string& err);
+    /// The gap before `layer`'s lookup, while its head runs on the card: the pool's parked workers score its router on
+    /// `rows` rows of n_embd floats at `x` (the layer before's FFN input; they stay as they are until the workers have
+    /// copied them, the first thing they do) and read the likeliest experts only RAM holds into the caches. `layer`'s
+    /// queued copies have landed (pre_layer) and no share is running. The layer's lookup, or anything else that moves
+    /// its experts, ends it.
+    void warm_start(int layer, const float* x, int rows);
+    void warm_stop();
+
     /// Looks up `ids[0..k)` of `layer` and stamps them as used; `layer`'s queued copies land first. The file experts
     /// among them start reading into the RAM tier (`reading`). An id of -1 (route_tail_skip dropped it) is `dropped`: no
     /// source, no stamp, and fetch, promote and the CPU's share pass it by.
@@ -784,6 +806,19 @@ private:
     int64_t split_layers_ = 0, split_main_ = 0, split_peer_ = 0, split_cpu_ = 0;
     void note_wave(bool alone);
     void count_wave(int layer);
+    /// The warm-up: its predictor, the places it asks (a card's experts; the pinned ones no transfer holds), the layer
+    /// a job is armed for, and what became of the jobs.
+    struct WarmPlaces final : CpuWarm::Source {
+        const ExpertTier* tier = nullptr;
+        bool on_gpu(int layer, int e) const override { return tier->held(layer, e); }
+        const uint8_t* host_blob(int layer, int e) const override;
+    };
+    std::unique_ptr<CpuWarm> warm_;
+    WarmPlaces warm_places_;
+    bool warm_live_ = false;
+    int warm_layer_ = -1;
+    int64_t warm_jobs_ = 0, warm_ranked_ = 0, warm_read_ = 0, warm_used_ = 0, warm_cpu_ = 0, warm_covered_ = 0;
+    void note_warm(int layer, const Lookup& lk);
     /// The experts of a lookup still being read (finish_cpu_reads): the lookup indices left, taken as their blobs land.
     struct ReadFeed {
         int layer = 0;

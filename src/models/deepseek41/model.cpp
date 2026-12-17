@@ -4,6 +4,7 @@
 #include "basalt/core/load_progress.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/core/loader.hpp"
+#include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/model.hpp"
@@ -903,6 +904,7 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
         if (!shared_tier_[c].tier) continue;
         core::OnDevice here(card_device((int) c));
         if (!shared_tier_[c].tier->attach(err)) return {model::Status::Error, err};
+        if (!open_warm((int) c, err)) return {model::Status::Error, err};
     }
     if (engram_ && engram_->ram_bytes() > 0) {
         const auto t0 = std::chrono::steady_clock::now();
@@ -913,6 +915,40 @@ model::Result DsModel::attach(const model::LoadRequest&, std::vector<std::unique
                           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return {};
+}
+
+// The tier's warm-up scores a layer's router on the host: its rows [n_expert][n_embd] in F32 and the bias its top-k
+// adds, copied from the card once. A pack whose routers are not such tables runs without the warm-up.
+bool DsModel::open_warm(int card, std::string& err) const {
+    const Geometry& g = pack_.geo;
+    const int lo = tier_lo(card), n = tier_layers(card);
+    const uint64_t rows_bytes = (uint64_t) g.n_expert * (uint64_t) g.n_embd * sizeof(float);
+    for (int l = 0; l < n; ++l) {
+        if (!pack_.experts[(size_t) (lo + l)].blob_bytes) continue;
+        const DevTensor* w = tensor(lo + l, "ffn_gate_inp.weight");
+        if (!w || w->bytes != rows_bytes) return true;
+    }
+    core::ExpertTier::WarmSpec spec;
+    spec.f32 = true;
+    spec.gate = core::CpuWarm::Gate::SqrtSoftplus;
+    spec.router = [this, lo](int l, void* rows, std::string& e) {
+        const DevTensor* w = tensor(lo + l, "ffn_gate_inp.weight");
+        core::OnDevice here(w->device);
+        if (core::device_copy(rows, w->ptr, (size_t) w->bytes, cudaMemcpyDeviceToHost) == cudaSuccess) return true;
+        cudaGetLastError();
+        e = "deepseek41: cannot read layer " + std::to_string(lo + l) + "'s router for the CPU warm-up";
+        return false;
+    };
+    const auto bias = std::make_shared<std::vector<float>>((size_t) g.n_expert);
+    spec.bias = [this, lo, bias](int l) -> const float* {
+        const DevTensor* b = tensor(lo + l, "exp_probs_b.bias");
+        if (!b || b->bytes != bias->size() * sizeof(float)) return nullptr;
+        core::OnDevice here(b->device);
+        if (core::device_copy(bias->data(), b->ptr, (size_t) b->bytes, cudaMemcpyDeviceToHost) == cudaSuccess) return bias->data();
+        cudaGetLastError();
+        return nullptr;
+    };
+    return shared_tier_[(size_t) card].tier->open_warm(spec, err);
 }
 
 model::PeerHooks* DsModel::peer() const { return cut_ > 0 ? nullptr : shared_tier_[0].tier.get(); }

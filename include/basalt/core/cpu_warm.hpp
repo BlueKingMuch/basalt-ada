@@ -48,6 +48,9 @@ struct CpuWarm {
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;           ///< q8_1 rows, back to back
+    const float* xf = nullptr;             ///< the rows as floats (arm_rows): the job's workers quantize them first
+    std::vector<uint8_t> xq_own;           ///< [max_rows] ... into these blocks
+    alignas(64) std::atomic<int> rows_left{0};
     std::vector<float> dx;                 ///< [workers][max_rows][n_embd / 32] each worker's copy of the rows' block scales
     int dx_workers = 0;
     std::vector<float> logits;             ///< [max_rows][n_expert]
@@ -71,6 +74,9 @@ struct CpuWarm {
     /// The next job: `rows` q8_1 rows at `xq` (the layer before `layer`'s FFN input) scored on `layer`'s router. The
     /// last job has been stopped. Then ExpertPool::idle_start(&CpuWarm::job, this).
     void arm(int layer, const uint8_t* xq, int rows);
+    /// The same from `rows` rows of n_embd floats at `x`, which stay as they are until the job's workers have turned
+    /// them into blocks, a row each (the first thing they do): for an owner whose rows a later launch overwrites.
+    void arm_rows(int layer, const float* x, int rows);
     /// The pool's idle function (ExpertPool::IdleFn).
     static void job(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
 
@@ -78,6 +84,8 @@ struct CpuWarm {
     static void quantize_router(const void* rows, bool f32, int n_expert, int n_embd, uint8_t* q4, float* s4);
     /// `rows` rows of `n_embd` floats as q8_1 blocks (36 bytes per 32 values: fp16 scale, fp16 sum, 32 codes).
     static void quantize_rows(const float* x, int rows, int n_embd, uint8_t* xq);
+    /// The portable loop quantize_rows must match bit for bit (tests).
+    static void quantize_rows_reference(const float* x, int rows, int n_embd, uint8_t* xq);
     static size_t row_bytes(int n_embd) { return (size_t) (n_embd / 32) * 36; }
     /// Router rows [e0, e1) of the armed layer on the job's rows, into `logits`; `scales`: [rows][n_embd / 32] scratch.
     void score_rows(int e0, int e1, float* scales, const std::atomic<bool>& stop);

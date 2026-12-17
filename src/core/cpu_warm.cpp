@@ -95,6 +95,37 @@ BASALT_TARGET_AVX2_FMA_F16C inline void row_dot(const uint8_t* row, const float*
     }
 }
 
+// One 32-value block as q8_1: the reference's arithmetic (nearest-even codes against the half's value), eight values
+// a step.
+BASALT_TARGET_AVX2_FMA_F16C void quantize_block(const float* v, uint8_t* blk) {
+    const __m256 sign = _mm256_set1_ps(-0.0f);
+    const __m256 v0 = _mm256_loadu_ps(v), v1 = _mm256_loadu_ps(v + 8), v2 = _mm256_loadu_ps(v + 16), v3 = _mm256_loadu_ps(v + 24);
+    __m256 m = _mm256_max_ps(_mm256_max_ps(_mm256_andnot_ps(sign, v0), _mm256_andnot_ps(sign, v1)),
+                             _mm256_max_ps(_mm256_andnot_ps(sign, v2), _mm256_andnot_ps(sign, v3)));
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m), _mm256_extractf128_ps(m, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    const uint16_t dh = to_half(_mm_cvtss_f32(m4) / 127.0f);
+    const float d = from_half(dh), id = d > 0.0f ? 1.0f / d : 0.0f;
+    const __m256 scale = _mm256_set1_ps(id);
+    const __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, scale)), q1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, scale));
+    const __m256i q2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, scale)), q3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, scale));
+    // the packs interleave the 128-bit lanes: the permute puts the eight groups of four back in order
+    __m256i codes = _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+    codes = _mm256_permutevar8x32_epi32(codes, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    codes = _mm256_max_epi8(codes, _mm256_set1_epi8(-127));
+    _mm256_storeu_si256((__m256i*) (blk + 4), codes);
+    // the codes' sum for the block's second half
+    const __m256i lo = _mm256_cvtepi8_epi16(_mm256_castsi256_si128(codes)), hi = _mm256_cvtepi8_epi16(_mm256_extracti128_si256(codes, 1));
+    const __m256i pairs = _mm256_madd_epi16(_mm256_add_epi16(lo, hi), _mm256_set1_epi16(1));
+    __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0x4e));
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, 0xb1));
+    const uint16_t sh = to_half(d * (float) _mm_cvtsi128_si32(s4));
+    std::memcpy(blk, &dh, 2);
+    std::memcpy(blk + 2, &sh, 2);
+}
+
 BASALT_TARGET_AVX2_FMA_F16C void block_scales(const uint8_t* xq, int rows, int NB, float* dx) {
     for (int t = 0; t < rows; ++t)
         for (int b = 0; b < NB; ++b) {
@@ -123,6 +154,7 @@ bool CpuWarm::open(int layers, int experts, int embd, int top_k, int rows, int b
     down_off.assign((size_t) layers, 0);
     dx_workers = workers;
     dx.assign((size_t) workers * rows * NB, 0.0f);
+    xq_own.assign((size_t) rows * row_bytes(embd), 0);
     logits.assign((size_t) rows * experts, 0.0f);
     score.assign((size_t) experts, 0.0f);
     blobs.assign((size_t) blobs_most, nullptr);
@@ -168,7 +200,18 @@ void CpuWarm::set_layer(int l, size_t blob_bytes, size_t blob_down_off) {
     down_off[(size_t) l] = blob_down_off;
 }
 
-void CpuWarm::quantize_rows(const float* x, int rows, int embd, uint8_t* xq) {
+#if defined(BASALT_ARCH_X86)
+BASALT_TARGET_AVX2_FMA_F16C void CpuWarm::quantize_rows(const float* x, int rows, int embd, uint8_t* xq) {
+    const int NB = embd / 32;
+    for (int t = 0; t < rows; ++t)
+        for (int b = 0; b < NB; ++b)
+            quantize_block(x + (size_t) t * embd + (size_t) b * 32, xq + ((size_t) t * NB + b) * 36);
+}
+#else
+void CpuWarm::quantize_rows(const float* x, int rows, int embd, uint8_t* xq) { quantize_rows_reference(x, rows, embd, xq); }
+#endif
+
+void CpuWarm::quantize_rows_reference(const float* x, int rows, int embd, uint8_t* xq) {
     const int NB = embd / 32;
     for (int t = 0; t < rows; ++t)
         for (int b = 0; b < NB; ++b) {
@@ -195,9 +238,16 @@ void CpuWarm::arm(int l, const uint8_t* rows_q8, int rows) {
     layer = l;
     n_tok = std::min(rows, max_rows);
     xq = rows_q8;
+    xf = nullptr;
     arrive.store(0, std::memory_order_relaxed);
     ready.store(0, std::memory_order_relaxed);
     n_blobs = 0;
+}
+
+void CpuWarm::arm_rows(int l, const float* x, int rows) {
+    arm(l, xq_own.data(), rows);
+    xf = x;
+    rows_left.store(n_tok, std::memory_order_relaxed);
 }
 
 void CpuWarm::score_rows_reference(int e0, int e1, float* out) const {
@@ -343,6 +393,16 @@ void CpuWarm::job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     if (w >= c.dx_workers) return;   // (a pool wider than the one it was opened for: its further workers stay out)
     const int width = std::min(W, c.dx_workers);
     const size_t NB = (size_t) c.n_embd / 32;
+    if (c.xf != nullptr) {   // this worker's rows into blocks, then every worker's are in
+        int mine = 0;
+        for (int t = w; t < c.n_tok; t += width, ++mine)
+            quantize_rows(c.xf + (size_t) t * c.n_embd, 1, c.n_embd, c.xq_own.data() + (size_t) t * row_bytes(c.n_embd));
+        if (mine) c.rows_left.fetch_sub(mine, std::memory_order_acq_rel);
+        while (c.rows_left.load(std::memory_order_acquire) > 0) {
+            if (stop.load(std::memory_order_relaxed)) return;
+            basalt::platform::cpu_relax();
+        }
+    }
     c.score_rows(c.n_expert * w / width, c.n_expert * (w + 1) / width, c.dx.data() + (size_t) w * c.max_rows * NB, stop);
     if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == width) {
         if (!stop.load(std::memory_order_relaxed)) c.select();

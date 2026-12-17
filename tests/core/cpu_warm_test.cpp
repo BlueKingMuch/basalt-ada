@@ -119,6 +119,15 @@ int main() {
         for (float& v : x) v = nd(rng);
         std::vector<uint8_t> xq((size_t) cs.rows * CpuWarm::row_bytes(cs.n_embd));
         CpuWarm::quantize_rows(x.data(), cs.rows, cs.n_embd, xq.data());
+        {   // the vector quantizer against the portable loop, bit for bit (a zero block and tiny values among them)
+            std::vector<float> edge = x;
+            std::fill_n(edge.begin(), 32, 0.0f);
+            for (int i = 32; i < 64; ++i) edge[(size_t) i] *= 1e-30f;
+            std::vector<uint8_t> a((size_t) cs.rows * CpuWarm::row_bytes(cs.n_embd), 0xee), b = a;
+            CpuWarm::quantize_rows(edge.data(), cs.rows, cs.n_embd, a.data());
+            CpuWarm::quantize_rows_reference(edge.data(), cs.rows, cs.n_embd, b.data());
+            CHECK(a == b);
+        }
 
         for (int layer = 0; layer < kLayers; ++layer) {
             w.arm(layer, xq.data(), cs.rows);
@@ -230,8 +239,10 @@ int main() {
             w.score_rows(0, kExperts, w.dx.data(), go);
             w.select();
             want.assign(w.picked.begin(), w.picked.begin() + w.n_blobs);
-            // the same job on the pool, stopped at some point
-            w.arm(0, xq.data(), kRows);
+            // the same job on the pool, stopped at some point; every other one from the float rows, which its workers
+            // quantize first
+            if (it % 2) w.arm_rows(0, x.data(), kRows);
+            else w.arm(0, xq.data(), kRows);
             pool.idle_start(&CpuWarm::job, &w);
             const int mode = it % 4;
             if (mode == 1) std::this_thread::sleep_for(std::chrono::microseconds(it % 97));

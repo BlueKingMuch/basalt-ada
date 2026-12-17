@@ -47,6 +47,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {
 }
 
 ExpertTier::~ExpertTier() {
+    warm_stop();
     std::string read_err;
     await_reads(read_err);   // the reads write into the RAM tier freed below
     if (file_.data() != nullptr) platform::ram_guard_reclaim_view(nullptr, 0);   // before the view is unmapped
@@ -871,6 +872,7 @@ void ExpertTier::apply(const PeerMove& m) {
 // A layer's copies were claimed after its last lookup and before anything else reads its places: they land together,
 // in the order they were claimed, before its next lookup.
 void ExpertTier::land(int layer) {
+    warm_stop();   // the copies that land move the places a warm-up reads
     issue(layer, 0);
     size_t keep = 0;
     for (size_t i = 0; i < pending_.size(); ++i) {
@@ -924,6 +926,7 @@ void ExpertTier::land_all() {
 }
 
 void ExpertTier::settle() {
+    warm_stop();
     std::string err;
     if (!await_reads(err)) basalt::log::error(s_.area.c_str(), "%s", err.c_str());
     land_all();
@@ -978,6 +981,7 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
 }
 
 bool ExpertTier::lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
+    warm_stop();   // the lookup reads files into RAM places and its fetch claims slots
     const uint64_t now = ++tick_;
     lk.k = k;
     wave_staged_ = 0;   // the lookup's fetch notes what it stages beside the CPU's share
@@ -1022,7 +1026,83 @@ bool ExpertTier::lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk,
             ++cpu_;
         }
     }
+    if (warm_layer_ >= 0) note_warm(layer, lk);
     return true;
+}
+
+const uint8_t* ExpertTier::WarmPlaces::host_blob(int layer, int e) const {
+    // A pinned place no file read is filling: never the mapped pack, whose pages a read would pull into the file cache.
+    const int32_t place = tier->ram_idx_[(size_t) layer * tier->n_expert_ + e];
+    return place >= 0 && !(tier->ram_busy_[(size_t) place] & Reading) ? tier->ram_place(layer, place, e) : nullptr;
+}
+
+bool ExpertTier::open_warm(const WarmSpec& spec, std::string& err) {
+    if (warm_ || !spec.router || s_.shared_pool || !pool_ || pool_->workers() < 2 || cover_ <= 0) return true;
+    if (const char* v = std::getenv("BASALT_TIER_WARM"); v && std::strcmp(v, "0") == 0) return true;
+    auto w = std::make_unique<CpuWarm>();
+    // a job scores a window's rows and reads at most the experts one row routes: more cannot be the layer's next ones
+    // before the gap ends, and the ranking reads the likeliest first
+    if (!w->open(n_layers_, n_expert_, s_.n_embd, s_.top_k, kMaxRows, s_.top_k, pool_->workers())) return true;
+    std::vector<uint8_t> rows((size_t) n_expert_ * (size_t) s_.n_embd * (spec.f32 ? 4 : 2));
+    if (spec.bias) w->bias.assign((size_t) n_layers_ * n_expert_, 0.0f);
+    for (int l = 0; l < n_layers_; ++l) {
+        if (!s_.layers[(size_t) l].blob_bytes) continue;
+        if (!spec.router(l, rows.data(), err)) return false;
+        w->set_router(l, rows.data(), spec.f32);
+        w->set_layer(l, s_.layers[(size_t) l].blob_bytes, fmt_[(size_t) l].down_off);
+        if (const float* b = spec.bias ? spec.bias(l) : nullptr) std::copy_n(b, n_expert_, w->bias.begin() + (size_t) l * n_expert_);
+    }
+    w->gate = spec.gate;
+    warm_places_.tier = this;
+    w->src = &warm_places_;
+    warm_ = std::move(w);
+    basalt::log::info(s_.area.c_str(), "the CPU pool warms up to %d likeliest next-layer experts between layers (%.1f MiB of router codes)",
+                      warm_->max_blobs, (double) (warm_->rq.size() + warm_->rs.size() * sizeof(float)) / 1048576.0);
+    return true;
+}
+
+void ExpertTier::warm_start(int layer, const float* x, int rows) {
+    if (!warm_ || cpu_batch_active_ || rows <= 0 || layer < 0 || layer >= n_layers_ || !s_.layers[(size_t) layer].blob_bytes) return;
+    warm_stop();
+    warm_->arm_rows(layer, x, rows);
+    pool_->idle_start(&CpuWarm::job, warm_.get());
+    warm_live_ = true;
+    warm_layer_ = layer;
+}
+
+void ExpertTier::warm_stop() {
+    if (!warm_live_) return;
+    warm_live_ = false;
+    pool_->idle_stop();
+}
+
+// A layer's lookup behind its warm-up (stopped): how far the job got and which of the experts it read the lookup
+// left to the CPU, for the report.
+void ExpertTier::note_warm(int layer, const Lookup& lk) {
+    const bool mine = warm_layer_ == layer;
+    warm_layer_ = -1;
+    if (!mine) return;
+    ++warm_jobs_;
+    int misses = 0;
+    for (int i = 0; i < lk.k; ++i) misses += lk.host[i] != nullptr && !lk.reading[i] && !lk.dropped[i];
+    warm_cpu_ += misses;
+    if (warm_->ready.load(std::memory_order_acquire) == 0) return;   // stopped before it ranked
+    ++warm_ranked_;
+    warm_read_ += warm_->n_blobs;
+    for (int b = 0; b < warm_->n_blobs; ++b)
+        for (int i = 0; i < lk.k; ++i)
+            if (lk.experts[i] == warm_->picked[(size_t) b] && lk.host[i] != nullptr && !lk.reading[i] && !lk.dropped[i]) {
+                ++warm_used_;
+                break;
+            }
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.host[i] == nullptr || lk.reading[i] || lk.dropped[i]) continue;
+        for (int b = 0; b < warm_->n_blobs; ++b)
+            if (lk.experts[i] == warm_->picked[(size_t) b]) {
+                ++warm_covered_;
+                break;
+            }
+    }
 }
 
 std::vector<ExpertTier::CardSlots> ExpertTier::slots_by_card() const {
@@ -2619,6 +2699,12 @@ void ExpertTier::report(const char* tag) const {
                           "second card's, %lld to the CPU", tag, price.bytes_per_ms() / 1e6, price.rows_per_pass(), 100.0 * price.displaced(),
                           price.staged.windows, (long long) split_layers_, (long long) split_main_, (long long) split_peer_,
                           (long long) split_cpu_);
+    if (warm_jobs_)
+        basalt::log::info(s_.area.c_str(), "TIER %s: warm-up: %lld layers, %lld ranked before their lookup, %lld experts read "
+                          "ahead, %lld of them routed to the CPU (%.0f%%); %lld of the %lld CPU experts of those layers (%.0f%%)",
+                          tag, (long long) warm_jobs_, (long long) warm_ranked_, (long long) warm_read_, (long long) warm_used_,
+                          warm_read_ ? 100.0 * (double) warm_used_ / (double) warm_read_ : 0.0, (long long) warm_covered_,
+                          (long long) warm_cpu_, warm_cpu_ ? 100.0 * (double) warm_covered_ / (double) warm_cpu_ : 0.0);
     if (reads_.is_open()) {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");

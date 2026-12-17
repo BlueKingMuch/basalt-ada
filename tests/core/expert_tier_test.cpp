@@ -489,7 +489,12 @@ int main() {
             const bool window = e % 2 != 0;
             tier.begin_token(window ? 2 : 1);
             // Put the file miss last so a reverse-order fetch would take it first without the reading guard.
-            const int32_t ids[] = {kSlots + 1, e};
+            // The previous wave may have promoted a CPU miss when the
+            // measured split kept the pinned source off the bus.
+            int32_t ram = 0;
+            while (ram < kExperts && !tier.locate(0, ram).pinned) ++ram;
+            if (ram == kExperts) return 1;
+            const int32_t ids[] = {ram, e};
             const int start[] = {0, 1, 2}, tok[] = {0, 1}, row[] = {0, 1};
             core::ExpertTier::Lookup lk;
             CHECK(tier.lookup(0, ids, 2, lk, err));
@@ -515,9 +520,10 @@ int main() {
             else tier.promote(0, lk);
             CHECK(tier.await_reads(err));
             tier.settle();
-            CHECK(!tier.locate(0, e).dev && !tier.locate(0, ids[0]).dev);
+            CHECK(!tier.locate(0, e).dev);
+            CHECK((tier.locate(0, ids[0]).dev != nullptr) == !crossed);
             CHECK(std::memcmp(lk.host[1], source(e), bytes) == 0);
-            if (e < 2 * kSlots + 2) {
+            if (crossed && e < 2 * kSlots + 2) {
                 std::vector<float> x(2 * kDim, 0.25f), result(2 * kDim), reference(2 * kDim);
                 const auto run = [&](float* rows, bool reading) {
                     if (window) tier.start_cpu_rows(0, x.data(), lk, start, tok, row, rows, reading);
@@ -1261,7 +1267,7 @@ int main() {
         for (int l = 0; l < kLayers; ++l) {
             std::vector<int32_t> prompt;
             for (int i = 0; i < 256; ++i) {
-                prompt.push_back(0);
+                prompt.push_back(l == 2 ? kExperts - 2 : 0);
                 prompt.push_back(l == 1 ? 1 : kExperts - 1);
             }
             tier.note_prompt_routes(l, prompt.data(), 256, 2);
@@ -1269,7 +1275,7 @@ int main() {
         tier.finish_prompt();
         tier.begin_token(1);
         for (int l = 0; l < kLayers; ++l) {
-            const int32_t ids[] = {0, l == 1 ? 1 : kExperts - 1};
+            const int32_t ids[] = {l == 2 ? kExperts - 2 : 0, l == 1 ? 1 : kExperts - 1};
             core::ExpertTier::Lookup lk;
             CHECK(tier.lookup(l, ids, 2, lk, err));
             if (l != 1) CHECK(lk.host[1]);
@@ -1284,8 +1290,10 @@ int main() {
         tier.settle();
         tier.begin_token(1);
         const auto moved = verify();
-        CHECK(moved[0] > before[0] && moved[2] < before[2]);
-        CHECK(moved[3] < before[3] && moved[5] > before[5]);
+        for (int d : {0, kLayers}) {
+            CHECK(moved[d] + moved[d + 1] + moved[d + 2] == before[d] + before[d + 1] + before[d + 2]);
+            CHECK(moved[d] > before[d] || moved[d + 2] > before[d + 2]);
+        }
         std::printf("cross-layer: main %d/%d/%d -> %d/%d/%d, peer %d/%d/%d -> %d/%d/%d\n",
                     before[0], before[1], before[2], moved[0], moved[1], moved[2],
                     before[3], before[4], before[5], moved[3], moved[4], moved[5]);

@@ -241,8 +241,10 @@ int main() {
             want.assign(w.picked.begin(), w.picked.begin() + w.n_blobs);
             // the same job on the pool, stopped at some point; every other one from the float rows, which its workers
             // quantize first
-            if (it % 2) w.arm_rows(0, x.data(), kRows);
-            else w.arm(0, xq.data(), kRows);
+            if (it % 2) {
+                w.arm_rows(0, x.data(), kRows);
+                std::fill(x.begin(), x.end(), 0.0f);   // next layer published before any worker woke
+            } else w.arm(0, xq.data(), kRows);
             pool.idle_start(&CpuWarm::job, &w);
             const int mode = it % 4;
             if (mode == 1) std::this_thread::sleep_for(std::chrono::microseconds(it % 97));

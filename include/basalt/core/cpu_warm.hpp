@@ -48,7 +48,7 @@ struct CpuWarm {
     // the job in flight
     int layer = 0, n_tok = 0;
     const uint8_t* xq = nullptr;           ///< q8_1 rows, back to back
-    const float* xf = nullptr;             ///< the rows as floats (arm_rows): the job's workers quantize them first
+    std::vector<float> xf;                 ///< the previous rows while the GPU publishes the next ones
     std::vector<uint8_t> xq_own;           ///< [max_rows] ... into these blocks
     alignas(64) std::atomic<int> rows_left{0};
     std::vector<float> dx;                 ///< [workers][max_rows][n_embd / 32] each worker's copy of the rows' block scales
@@ -76,8 +76,8 @@ struct CpuWarm {
     /// The next job: `rows` q8_1 rows at `xq` (the layer before `layer`'s FFN input) scored on `layer`'s router. The
     /// last job has been stopped. Then ExpertPool::idle_start(&CpuWarm::job, this).
     void arm(int layer, const uint8_t* xq, int rows);
-    /// The same from `rows` rows of n_embd floats at `x`, which stay as they are until the job's workers have turned
-    /// them into blocks, a row each (the first thing they do): for an owner whose rows a later launch overwrites.
+    /// Snapshot the float rows before the owner can overwrite the mapped activations.
+    /// The workers quantize them in parallel once scheduled.
     void arm_rows(int layer, const float* x, int rows);
     /// The pool's idle function (ExpertPool::IdleFn).
     static void job(void* ctx, int worker, int workers, const std::atomic<bool>& stop);

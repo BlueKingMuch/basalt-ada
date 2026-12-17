@@ -159,6 +159,7 @@ bool CpuWarm::open(int layers, int experts, int embd, int top_k, int rows, int b
     down_off.assign((size_t) layers, 0);
     dx_workers = workers;
     dx.assign((size_t) workers * rows * NB, 0.0f);
+    xf.reserve((size_t) rows * embd);
     xq_own.assign((size_t) rows * row_bytes(embd), 0);
     logits.assign((size_t) rows * experts, 0.0f);
     score.assign((size_t) experts, 0.0f);
@@ -243,7 +244,7 @@ void CpuWarm::arm(int l, const uint8_t* rows_q8, int rows) {
     layer = l;
     n_tok = std::min(rows, max_rows);
     xq = rows_q8;
-    xf = nullptr;
+    xf.clear();
     arrive.store(0, std::memory_order_relaxed);
     ready.store(0, std::memory_order_relaxed);
     ranked_ns.store(0, std::memory_order_relaxed);
@@ -253,7 +254,7 @@ void CpuWarm::arm(int l, const uint8_t* rows_q8, int rows) {
 
 void CpuWarm::arm_rows(int l, const float* x, int rows) {
     arm(l, xq_own.data(), rows);
-    xf = x;
+    xf.assign(x, x + (size_t) n_tok * n_embd);
     rows_left.store(n_tok, std::memory_order_relaxed);
 }
 
@@ -400,10 +401,10 @@ void CpuWarm::job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     if (w >= c.dx_workers) return;   // (a pool wider than the one it was opened for: its further workers stay out)
     const int width = std::min(W, c.dx_workers);
     const size_t NB = (size_t) c.n_embd / 32;
-    if (c.xf != nullptr) {   // this worker's rows into blocks, then every worker's are in
+    if (!c.xf.empty()) {   // this worker's rows into blocks, then every worker's are in
         int mine = 0;
         for (int t = w; t < c.n_tok; t += width, ++mine)
-            quantize_rows(c.xf + (size_t) t * c.n_embd, 1, c.n_embd, c.xq_own.data() + (size_t) t * row_bytes(c.n_embd));
+            quantize_rows(c.xf.data() + (size_t) t * c.n_embd, 1, c.n_embd, c.xq_own.data() + (size_t) t * row_bytes(c.n_embd));
         if (mine) c.rows_left.fetch_sub(mine, std::memory_order_acq_rel);
         while (c.rows_left.load(std::memory_order_acquire) > 0) {
             if (stop.load(std::memory_order_relaxed)) return;

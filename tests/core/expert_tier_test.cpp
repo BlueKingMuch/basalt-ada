@@ -161,7 +161,12 @@ int main() {
         tier.settle();
         CHECK(tier.locate(0, hot).dev);
         const int uses = tier.recent_uses(0, hot);
+        CHECK(tier.closed_wanted(0) == 0);
+        CHECK(tier.closed_wanted(tier.free_floor(), blob) == blob);
         CHECK(uses > 0 && tier.release_decode());
+        const auto closed = tier.closed_wanted(0);
+        CHECK(closed > tier.free_floor() && tier.closed_wanted(closed) == 0);
+        CHECK(tier.closed_wanted(closed, blob) == blob);
         CHECK(tier.slots() == base && !tier.locate(0, hot).dev);
         tier.note_prompt_routes(0, &fresh, 1, 1);
         CHECK(tier.prompt_routes(0) && tier.prompt_routes(0)[fresh] == 1);
@@ -187,6 +192,10 @@ int main() {
         CHECK(tier.locate(0, hot).dev);
         tier.forget_use();
         CHECK(tier.recent_uses(0, hot) == 0);
+        CHECK(tier.release_row());
+        CHECK(tier.closed_wanted(0) > tier.free_floor());
+        tier.grow_decode(/*room_returned=*/true);
+        CHECK(tier.closed_wanted(0) == 0 && tier.slots() == kLayers * kExperts);
         cudaFreeHost(host);
     }
 

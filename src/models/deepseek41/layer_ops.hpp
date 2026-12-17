@@ -134,7 +134,7 @@ public:
     /// True when attention, the staging and shared_expert only enqueue work on the stream (graph capturable).
     virtual bool graph_capable() const { return false; }
     /// Settles/pumps tier copies for `layer` before launching its graph-captured head.
-    virtual void pre_layer(int layer, int n_tokens) { (void) layer; (void) n_tokens; }
+    virtual bool pre_layer(int layer, int n_tokens) { (void) layer; (void) n_tokens; return false; }
     /// True when resident VRAM experts for `layer` can be planned & launched inside the head graph.
     virtual bool can_gpu_vram_plan(int layer) const { (void) layer; return false; }
     /// Capturable GPU plan construction from router `ids_dev` into device `WindowPlan` (must run before `stage_ids`).

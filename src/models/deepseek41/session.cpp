@@ -679,9 +679,16 @@ public:
                 return {model::Status::Error, err};
         }
         fast_accept_req_ = false;
+        grow_after_window(0, nc_);
+        return {};
+    }
+
+    // Once a complete window has loaded its kernels the remaining space belongs to elastic copies.
+    // In a split pipeline only the thread running a card's stage may change its tier.
+    void grow_after_window(int lo, int hi) {
         const auto grow0 = std::chrono::steady_clock::now();
         bool grew_decode = false;
-        for (int c = 0; c < nc_; ++c)
+        for (int c = lo; c < hi; ++c)
             if (const auto& t = m_.shared_tier(c).tier) {
                 core::OnDevice here(cs_[(size_t) c].dev);
                 const int64_t before = t->slots();
@@ -692,7 +699,6 @@ public:
             capture_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - grow0).count();
             window_cold_ = true;
         }
-        return {};
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
@@ -1568,6 +1574,7 @@ protected:
     // where the engine is served.
     bool batch_end(std::optional<cudaError_t> synced) override {
         const bool ok = synced == cudaSuccess;
+        if (ok) grow_after_window(head_, head_ + 1);
         set_card(0);
         return ok;
     }
@@ -2467,6 +2474,8 @@ private:
     bool batch_layers_range(const model::BatchView& v, int il_lo, int il_hi, bool allow_cross_stage) {
         const size_t n = (size_t) g_.n_embd;
         const int R = v.w.rows;
+        if (R <= 0 || R > kBatchRows || g_.n_used <= 0 || R > kWindowRowPtrs / g_.n_used)
+            return fail("invalid routed batch window");
         void* st = stream_;
         const auto seg = [&](int i) { return static_cast<Session*>(v.ss[i]); };
         const auto row0 = [&](int i) { return (size_t) v.w.segs[(size_t) i].row0; };
@@ -2498,6 +2507,9 @@ private:
                     for (int i = 0; i < v.n; ++i)
                         if (!carry_feature_slots(*seg(i), rows(i), 0, head_)) return false;
             }
+            // Each card starts its own cohort. Settle promotions and warm the previous rows before stage_rows replaces them.
+            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
+            const bool gpu_plan = ops_->pre_layer(il, R);
             const size_t card = m_.card_of(il);   // the follower sessions' rows on the card that runs this layer
             if (expand) hc_post(ffn_sum_, x2_, coef_f_[(il - 1) & 1], kHcCoef, R, (int) n, x_, st);
             for (size_t k = 0; k < en.layers.size(); ++k) {
@@ -2576,10 +2588,11 @@ private:
                 kernels::route_tail_skip(ids_, rw_, ra.held, R * g_.n_used, g_.n_used, lossy_->route_tail_skip(), g_.n_expert,
                                          lossy_->route_counts(), st);
             DS_CUDA(cudaStreamWaitEvent(stream_, row_ev_[1], 0));
+            if (gpu_plan) ops_->plan_vram_experts(il, R, ids_, st);
             ops_->stage_ids(R, ids_, st);
             DS_CUDA(cudaStreamWaitEvent(stream_, mix_ev_[3], 0));
             if (!ops_->shared_expert_window(il, R, normed_, sh_out_, st, err_)) return false;
-            if (il == 0 || (split_ && il == xcut_)) ops_->begin_token(v.reqs[0].pos, R);
+            if (gpu_plan && !ops_->run_vram_experts(il, R, st, err_)) return false;
             if (drafter_ && il == feat_last_) {
                 // every target row is in the sessions' feature rows: the drafter stages one session's beside the window (it
                 // holds one staging); the others' go in when they next draft (inject), as a window that could not stage
@@ -2619,6 +2632,7 @@ private:
         rms_norm(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, R, (int) n, g_.rms_eps, normed_, st);
         dense_f32(*m_.tensor("output.weight"), normed_, q8_, blogits_, (int) n, g_.n_vocab, R, st);
         for (int c = 0; c < nc_; ++c) { ToCard there(*this, c); op_[(size_t) c]->end_window(); }
+        if (split_) grow_after_window(0, head_);
         return true;   // the leader stays on the head card, where its take and draw are served from
     }
 
@@ -2631,6 +2645,7 @@ private:
         hc_post(ffn_sum_, x2_, coef_f_[(xcut_ - 1) & 1], kHcCoef, R, (int) n, x_, stream_);
         if (!hand_off_out(R)) return false;
         op_[0]->end_window();
+        grow_after_window(0, 1);
         return true;
     }
 

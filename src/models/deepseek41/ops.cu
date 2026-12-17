@@ -270,56 +270,56 @@ __global__ void k_vram_window_plan(const int32_t* __restrict__ ids, const uint64
                                    int n_expert, unsigned long long* __restrict__ grp_ptr,
                                    int32_t* __restrict__ grp_start, int32_t* __restrict__ n_groups,
                                    int32_t* __restrict__ ent_dst, int32_t* __restrict__ ent_tok) {
-    constexpr int kCap = 48;
-    __shared__ int32_t s_id[kCap];
-    __shared__ uint64_t s_ptr[kCap];
-    const int tid = threadIdx.x;
-    if (tid < n_ids && tid < kCap) {
-        const int32_t e = ids[tid];
-        s_id[tid] = e;
-        s_ptr[tid] = (e >= 0 && e < n_expert) ? res_ptr[e] : 0ull;
+    // One lane per route. Within each warp matching lanes share a leader and a count.
+    // Compare with the other warps only, keeping groups and their rows in first-seen order.
+    extern __shared__ int routes[];
+    __shared__ unsigned totals[1024 / 32];   // at most one CTA
+    const int r = threadIdx.x, lane = r % 32, warp = r / 32;
+    const int id = r < n_ids ? ids[r] : -1;
+    const uint64_t ptr = id >= 0 && id < n_expert ? res_ptr[id] : 0;
+    const int e = ptr ? id : -1;
+    const unsigned same = __match_any_sync(0xffffffffu, e);
+    int first = r - lane + __ffs(same) - 1;
+    int rank = __popc(same & ((1u << lane) - 1));
+    int count = __popc(same);
+    routes[r] = e;
+    __syncthreads();
+    if (ptr) {
+        for (int i = 0; i < warp * 32; ++i) {
+            if (routes[i] == e) {
+                first = min(first, i);
+                ++rank;
+            }
+        }
+        if (rank == 0)
+            for (int i = (warp + 1) * 32; i < n_ids; ++i) count += routes[i] == e;
+    }
+
+    // Scan two counters together. Neither the group count nor the entry count can exceed blockDim.x.
+    const bool leader = ptr && rank == 0;
+    unsigned sum = leader ? (1u << 16) + count : 0;
+    #pragma unroll
+    for (int d = 1; d < 32; d *= 2) {
+        const unsigned prev = __shfl_up_sync(0xffffffffu, sum, d);
+        if (lane >= d) sum += prev;
+    }
+    if (lane == 31) totals[warp] = sum;
+    __syncthreads();   // the id array is now free to hold the group offsets
+    for (int i = 0; i < warp; ++i) sum += totals[i];
+    const int groups = sum >> 16;
+    const int end = sum & 0xffff;
+    if (leader) {
+        grp_ptr[groups - 1] = ptr;
+        grp_start[groups - 1] = end - count;
+        routes[r] = end - count;
+    }
+    if (r == n_ids - 1) {
+        *n_groups = groups;
+        grp_start[groups] = end;
     }
     __syncthreads();
-    if (tid != 0) return;
-
-    const int n = n_ids < kCap ? n_ids : kCap;
-    int ng = 0;
-    int32_t uniq_id[kCap];
-    unsigned long long uniq_ptr[kCap];
-    int32_t grp_cnt[kCap];
-    int16_t grp_of[kCap];
-    for (int r = 0; r < n; ++r) {
-        const uint64_t p = s_ptr[r];
-        if (p == 0ull) {
-            grp_of[r] = -1;
-            continue;
-        }
-        const int32_t e = s_id[r];
-        int g = 0;
-        while (g < ng && uniq_id[g] != e) ++g;
-        if (g == ng) {
-            uniq_id[ng] = e;
-            uniq_ptr[ng] = p;
-            grp_cnt[ng] = 0;
-            ++ng;
-        }
-        grp_of[r] = (int16_t) g;
-        ++grp_cnt[g];
-    }
-    int32_t write_pos[kCap];
-    int offset = 0;
-    for (int g = 0; g < ng; ++g) {
-        grp_ptr[g] = uniq_ptr[g];
-        grp_start[g] = offset;
-        write_pos[g] = offset;
-        offset += grp_cnt[g];
-    }
-    grp_start[ng] = offset;
-    n_groups[0] = ng;
-    for (int r = 0; r < n; ++r) {
-        const int g = grp_of[r];
-        if (g < 0) continue;
-        const int pos = write_pos[g]++;
+    if (ptr) {
+        const int pos = routes[first] + rank;
         ent_dst[pos] = r;
         ent_tok[pos] = r / K;
     }
@@ -329,8 +329,10 @@ void vram_window_plan(const int32_t* ids, const uint64_t* res_ptr, int n_ids, in
                       unsigned long long* grp_ptr, int32_t* grp_start, int32_t* n_groups, int32_t* ent_dst,
                       int32_t* ent_tok, void* stream) {
     if (n_ids <= 0 || K <= 0) return;
-    k_vram_window_plan<<<1, 64, 0, (cudaStream_t) stream>>>(ids, res_ptr, n_ids, K, n_expert, grp_ptr, grp_start, n_groups,
-                                                             ent_dst, ent_tok);
+    static_assert(kWindowRowPtrs <= 1024, "a window of router entries must fit one CTA");
+    const int threads = (n_ids + 31) / 32 * 32;
+    k_vram_window_plan<<<1, threads, threads * sizeof(int), (cudaStream_t) stream>>>(
+        ids, res_ptr, n_ids, K, n_expert, grp_ptr, grp_start, n_groups, ent_dst, ent_tok);
 }
 
 }  // namespace basalt::models::deepseek41

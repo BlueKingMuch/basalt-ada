@@ -48,6 +48,7 @@ struct ExpertPlan {
 
 // Entries of a window's lookup: a batch window's rows, at most kMaxK routed experts each.
 constexpr int kLookupK = kMaxRows * 8;
+static_assert(kLookupK <= core::ExpertTier::kMaxK, "the tier must hold a full window of distinct routes");
 static_assert(kLookupK <= kWindowRowPtrs, "a window's entries fit its row pointers");
 static_assert(kAttnMaxRows == kMaxRows, "the projections take a batch window's rows");
 /// A mapped id not written yet (-1 is an entry --route-tail-skip dropped).
@@ -822,6 +823,10 @@ public:
     bool ensure_tier(std::string& err) {
         if (tier_) return true;
         core::OnDevice here(dev_);
+        if (g_.n_used <= 0 || g_.n_used > kLookupK / kMaxRows) {
+            err = "deepseek41: router width exceeds the window lookup layout";
+            return false;
+        }
         const int kRows = kMaxRows * g_.n_used;   // routed outputs of a batch window: rows x routed experts
         constexpr unsigned kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
         if (!sc_->experts) {   // the card's expert staging, once for every session
@@ -913,12 +918,10 @@ public:
         kernels::quantize_q8_1_rows(x, T, g_.n_embd, ex_xq_, stream);
     }
 
-    void pre_layer(int il, int T) override {
-        (void) T;
+    bool pre_layer(int il, int T) override {
         gpu_planned_layer_ = -1;
         const int before = routed_layer_;
         routed_layer_ = -1;
-        if (!tier_) return;
         if (can_gpu_vram_plan(il)) {
             const int tl = il - tier_lo_;
             // The second card's last share has read its slots before this layer's exchanges go out, as ahead of a
@@ -926,14 +929,16 @@ public:
             // meets the same wait and reports it, and its own plan repeats what the head queued.
             std::string peer_err;
             core::PeerExperts* peer = tier_->peer_for(tl);
-            if (peer && !peer->prepare_for_copy_pump(peer_err)) return;
+            if (peer && !peer->prepare_for_copy_pump(peer_err)) return false;
             tier_->pre_layer(tl, 0);
             gpu_planned_layer_ = il;
             // The layer's places are settled and the pool is parked until its experts are known: while the head runs
             // on the card, the pool predicts them from the layer before's rows (still in the mapped activations; the
             // head overwrites them only behind its attention) and reads the likeliest RAM ones into the caches.
-            if (before == il - 1 && il > tier_lo_) tier_->warm_start(tl, h_x_, routed_rows_);
+            if (before == il - 1 && il > tier_lo_ && routed_rows_ == T) tier_->warm_start(tl, h_x_, routed_rows_);
+            return true;
         }
+        return false;
     }
 
     // The main card's table names only its own slots, so the head plans and runs them with or without a second card:

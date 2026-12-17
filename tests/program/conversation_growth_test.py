@@ -3,6 +3,7 @@
 from pathlib import Path
 import os
 import re
+import struct
 import sys
 import tempfile
 
@@ -133,16 +134,33 @@ def test(engine, model, extra):
 
 
 def preemption(engine):
-    # On a single 64-cell pool, force both orders of admission and
-    # a collision only after both slots have begun decoding.
-    eng = Engine([engine], Path.cwd() / "kv_preemption.log")
+    with tempfile.TemporaryDirectory(prefix="kv-ssd-preemption-") as tmp:
+        image = Path(tmp) / "row.bin"
+        image.write_bytes(struct.pack("<5if", 0x31455653, 1, 1, 1, 1, 37.0))
+        for tier in range(4):
+            preempt_pairs(engine, tier, image)
+
+
+def preempt_pairs(engine, tier, image):
+    # The small pool exercises replay and both admission orders. The larger one holds a
+    # single full-context request. A snapshot of its longer prompts exceeds the RAM cache.
+    cmd = [engine] + ([str(tier)] if tier else [])
+    if tier == 3:
+        cmd.append(str(image.parent / "arena"))
+    eng = Engine(cmd, Path.cwd() / f"kv_preemption_{tier}.log")
     try:
-        for i in range(16):
+        for i in range(12 if tier else 16):
             first, second = [(23, 44), (44, 23), (25, 26)][i % 3]
             jobs = {0: ([i + 1] * first, 10), 1: ([i + 2] * second, 10)}
+            if tier:
+                jobs = {0: ([i + 1] * (550 + i), 14), 1: ([i + 31] * 1002, 14)}
+                if i % 2 == 0:
+                    jobs[0][0][2] = 200
+                jobs[1][0][2] = 200
             def command(b):
                 ids, n = jobs[b]
-                return f"BGEN {b} {n} {','.join(map(str, ids))}"
+                prefix = f"BGENI {b} {n} {image}" if 200 in ids else f"BGEN {b} {n}"
+                return f"{prefix} {','.join(map(str, ids))}"
             eng.send(command(0) + "\n" + command(1))
             replies = {0: [], 1: []}
             done, active, wait = set(), set(), []
@@ -166,6 +184,7 @@ def preemption(engine):
                     if wait:
                         eng.send(command(wait.pop()))
             for b, (ids, n) in jobs.items():
+                ids = [37 if t == 200 else t for t in ids]
                 expected = []
                 for _ in range(n):
                     expected.append(sum(ids + expected) % 127 + 1)
@@ -174,9 +193,16 @@ def preemption(engine):
         eng.stop()
     assert eng.p.returncode == 0
     trace = Path(eng.log.name).read_text(errors="replace")
-    assert "replay on return" in trace and "its cells in RAM" in trace and "waits for slot" in trace
-    assert trace.count("preempted at") == trace.count("resumes at")
-    print("32 complete replies with RAM swap, token replay and BWAIT")
+    assert trace.count("preempted at") == trace.count("resumes at") > 0
+    assert not re.search(r"the KV pool (had|has) no room", trace)
+    if tier:
+        assert "replay on return" not in trace
+        where = "its cells on SSD" if tier == 3 else "its cells in RAM"
+        assert trace.count(where) >= 12, trace[-2000:]
+        print(f"tier {tier}: 24 complete replies with text and image snapshots, {where}")
+    else:
+        assert "replay on return" in trace and "its cells in RAM" in trace and "waits for slot" in trace
+        print("32 complete replies with RAM swap, token replay and BWAIT")
 
 
 def pressure(engine, model, tiers, extra):

@@ -322,7 +322,7 @@ public:
             if (!disk.fits(snapshot)) return;   // no copy the writer drops
             if (disk.is_arena() && session().direct_arena_kv_capable()) {
                 std::string se;
-                if (!direct_park_active(ids, imgs, cks, cvec, se)) {
+                if (!direct_park_active(ids, imgs, cks, cvec, se, !at_exit)) {
                     basalt::log::warn("basalt serve", "conversation cache: direct spill to disk failed (%s)", se.c_str());
                     return;
                 }
@@ -427,7 +427,7 @@ public:
                     });
             }
             std::string de;
-            if (direct_park_active(ids, imgs, park_cks, cvec, de)) {
+            if (direct_park_active(ids, imgs, park_cks, cvec, de, true)) {
                 on_disk = true;
                 parked_direct = true;
             } else {
@@ -597,14 +597,19 @@ public:
         if (!out.empty()) out[0].kv_bytes = kv;
         return out;
     }
-    /// Zero-copy Tier-2 -> Tier-3 park directly from the active session's host KV buffers into KvSsdArena.
+    bool can_stage_state(size_t bytes) {
+        return basalt::core::CheckpointBytes::allocator_type::can_reuse(bytes) ||
+               capture_admit(bytes, basalt::platform::ram_reserve());
+    }
+    /// Stream cells directly from the active session. An optional yield leaves a busy writer alone.
     bool direct_park_active(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
+                            const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e, bool yield = false) {
         const int64_t positions = (int64_t) ids.size();
         if (positions <= 0) return false;
-        // The direct writer serializes with the async queue. A best-effort
-        // park must never drain that queue on the request thread.
-        if (o.kv_cache_tiers && disk.queued_bytes()) { e = "writer busy"; return false; }
+        if (o.kv_cache_tiers && disk.queued_bytes()) {
+            if (yield) { e = "writer busy"; return false; }
+            disk.flush();
+        }
         ConvCheckpoint live_ck;
         live_ck.ids = ids;
         live_ck.imgs = imgs;
@@ -617,7 +622,7 @@ public:
         const bool skip_live_state =
             deepest_kept >= 2 && deepest_kept <= ids.size() && (ids.size() - deepest_kept) <= 4096u;
         if (!skip_live_state) {
-            if (o.kv_cache_tiers && !capture_admit(session().running_bytes(), basalt::platform::ram_reserve())) {
+            if (o.kv_cache_tiers && !can_stage_state(session().running_bytes())) {
                 e = "no staging RAM above the reserve";
                 return false;
             }
@@ -750,12 +755,15 @@ public:
 
     /// The running state as it is now, into `to`: when this returns it has landed.
     basalt::model::Result save_running_now(basalt::core::CheckpointBytes& to, int64_t pos) {
+        return save_running_now(session(), to, pos);
+    }
+    basalt::model::Result save_running_now(basalt::model::ModelSession& s, basalt::core::CheckpointBytes& to, int64_t pos) {
         basalt::core::RunningState rs;
-        if (const basalt::model::Result r = session().running_state(pos, true, rs); !r.ok()) return r;
+        if (const auto r = s.running_state(pos, true, rs); !r.ok()) return r;
         to.resize(rs.bytes());
-        std::memcpy(to.data(), rs.head.data(), rs.head.size());
+        std::copy(rs.head.begin(), rs.head.end(), to.begin());
         std::string e;
-        if (!basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
+        if (rs.bytes() > rs.head.size() && !basalt::core::running_copy_out(rs, to.data(), e)) return {basalt::model::Status::Error, e};
         return {};
     }
     /// The bytes a running state saved at `pos` holds (0: the model keeps none there): a ring's cells up to the position,
@@ -771,7 +779,7 @@ public:
         if (from.size() != rs.bytes()) return {basalt::model::Status::Error, "a checkpoint's running state has the wrong size"};
         std::string e;
         const uint8_t* at = from.data() + rs.head.size();
-        if (!ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
+        if (!rs.regions.empty() && !ckd.restore({{at, rs.regions}}, (cudaStream_t) rs.stream, e)) return {basalt::model::Status::Error, e};
         if (!rs.peer_regions.empty()) {
             const basalt::core::OnDevice on(rs.peer_device);
             if (!ckd_peer.restore({{at + rs.regions_bytes(), rs.peer_regions}}, (cudaStream_t) rs.peer_stream, e))
@@ -972,7 +980,7 @@ public:
                     });
             }
             std::string de;
-            if (direct_park_active(ids, imgs, park_cks, cvec, de)) {
+            if (direct_park_active(ids, imgs, park_cks, cvec, de, yield)) {
                 on_disk = true;
                 parked_direct = true;
             } else {
@@ -1657,35 +1665,55 @@ Flow SessionRuntime::run_request() {
     return request.execute();
 }
 
-// Only text can be reconstructed from committed tokens. Image embeddings
-// are transient, so their slots reserve the complete reply at admission.
+// A live snapshot has no turn checkpoints: the arena must retain the exact position, including
+// the generated tail. The slot still owns its pending token, sampler, image keys and checkpoints.
 bool SessionRuntime::swap_out(int b) {
     BSlot& sl = bs[(size_t) b];
-    if (pipeline_slot_inflight(b) || !sl.replayable()) return false;
+    if (pipeline_slot_inflight(b) || sl.swapped) return false;
     auto& s = *sessions_[(size_t) b];
     const uint64_t need = s.running_bytes() + s.cells_bytes(sl.p);
     const auto floor = basalt::platform::ram_reserve();
-    if (sl.p > 0 && capture_admit_shedding(need, floor)) {
+    const bool direct = disk.is_arena() && s.direct_arena_kv_capable() && (int64_t) sl.ids.size() == sl.p;
+    const auto to_ram = [&] {
+        if (!capture_admit_shedding(need, floor)) return;
         try {
-            basalt::core::RunningState rs;
-            auto r = s.running_state(sl.p, true, rs);
-            if (r.ok()) r = s.save_cells(sl.swap, sl.p);
-            if (r.ok()) {
-                sl.swap_state.resize(rs.bytes());
-                std::copy(rs.head.begin(), rs.head.end(), sl.swap_state.begin());
-                if (std::string e; rs.bytes() > rs.head.size() && !basalt::core::running_copy_out(rs, sl.swap_state.data(), e))
-                    r = {basalt::model::Status::Error, e};
-            }
-            if (!r.ok() || !capture_admit(0, floor)) sl.free_swap();
+            if (!save_running_now(s, sl.swap_state, sl.p).ok() || !s.save_cells(sl.swap, sl.p).ok() ||
+                !capture_admit(0, floor)) sl.free_swap();
         } catch (const std::bad_alloc&) {
             sl.free_swap();
         }
+    };
+    if (sl.p > 0) {
+        const bool ram_first = !direct || conversations->admits_slot(need);
+        if (ram_first) to_ram();
+        if (!sl.has_snapshot() && direct && disk.fits(need)) {
+            disk.flush();
+            if (can_stage_state(s.running_bytes())) {
+                try {
+                    ConvCheckpoint live_ck;
+                    live_ck.ids = sl.ids;
+                    live_ck.imgs = sl.imgs;
+                    bool parked = false;
+                    auto r = save_running_now(s, live_ck.state_a, sl.p);
+                    if (r.ok()) r = s.park_direct_arena(disk, live_ck, {}, sl.cvec, parked);
+                    if (r.ok() && parked) sl.disk_hold = disk.hold_live(live_ck, sl.cvec, sl.disk_swap);
+                    if (!sl.disk_hold)
+                        basalt::log::warn("basalt serve", "KV pool: slot %d could not retain its snapshot (%s)", b, r.message.c_str());
+                } catch (const std::bad_alloc&) {
+                    sl.free_swap();
+                }
+            }
+        }
+        // A full arena must not strand an image slot when a transient RAM swap still fits.
+        if (!sl.has_snapshot() && !ram_first && !sl.replayable()) to_ram();
     }
+    if (!sl.has_snapshot() && !sl.replayable()) return false;
     s.kv_trim(0);
     sl.swapped = true;
     ++preempted_total_;
+    const char* where = sl.disk_hold ? "its cells on SSD" : sl.has_snapshot() ? "its cells in RAM" : "replay on return";
     basalt::log::info("basalt serve", "KV pool: slot %d preempted at %lld positions, %s (%s)", b, (long long) sl.p,
-                      sl.swap.empty() ? "replay on return" : "its cells in RAM", s.kv_pool_line().c_str());
+                      where, s.kv_pool_line().c_str());
     return true;
 }
 // A request longer than every running slot's conversation that the pool cannot back takes its room from the newest running
@@ -1698,8 +1726,10 @@ basalt::model::Result SessionRuntime::preempt_for(int b, int64_t positions, bool
             order.push_back(i);
             longest = std::max(longest, bs[(size_t) i].p);
         }
-    basalt::model::Result r{basalt::model::Status::Refused, "the KV pool has no room and no running slot to preempt"};
-    if (order.empty() || (!running && positions <= longest)) return r;
+    if (!running && positions <= longest)
+        return {basalt::model::Status::Refused, "a running request already owns a window this large"};
+    basalt::model::Result r{basalt::model::Status::Refused, "no running slot can be suspended safely"};
+    if (order.empty()) return r;
     std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return bs[(size_t) x].t0 > bs[(size_t) y].t0; });
     for (const int y : order) {
         if (!swap_out(y)) continue;
@@ -1718,15 +1748,24 @@ basalt::model::Result SessionRuntime::swap_in(int b) {
     const int64_t want = std::min<int64_t>(sl.p + s.max_window(), o.max_context);
     auto r = pool_back(b, want, true);
     if (!r.ok()) return r;
-    if (!sl.swap.empty()) {
-        prepare_resume(b, sl.swap_state.data(), sl.swap_state.size(), sl.max_new - sl.produced, true);
-        r = s.restore_cells(sl.swap, sl.p);
+    if (sl.has_snapshot()) {
+        ConvCheckpoint loaded;
+        const auto& state = sl.disk_hold ? loaded.state_a : sl.swap_state;
+        if (sl.disk_hold) {
+            std::vector<ConvCheckpoint> unused;
+            bool cvec = false;
+            r = s.restore_direct_arena(disk, sl.disk_swap, loaded, unused, cvec);
+            if (r.ok() && (loaded.ids != sl.ids || loaded.imgs != sl.imgs || cvec != sl.cvec))
+                r = {basalt::model::Status::Error, "suspended conversation identity changed"};
+        }
+        if (r.ok()) prepare_resume(b, state.data(), state.size(), sl.max_new - sl.produced, true);
+        if (r.ok() && !sl.disk_hold) r = s.restore_cells(sl.swap, sl.p);
         basalt::core::RunningState rs;
         if (r.ok()) r = s.running_state(sl.p, false, rs);
-        if (r.ok() && rs.bytes() != sl.swap_state.size()) r = {basalt::model::Status::Error, "the running state's size"};
-        if (std::string e; r.ok() && rs.bytes() > rs.head.size() && !basalt::core::running_copy_in(rs, sl.swap_state.data(), e))
+        if (r.ok() && rs.bytes() != state.size()) r = {basalt::model::Status::Error, "the running state's size"};
+        if (std::string e; r.ok() && rs.bytes() > rs.head.size() && !basalt::core::running_copy_in(rs, state.data(), e))
             r = {basalt::model::Status::Error, e};
-        if (r.ok()) r = s.running_restored(sl.p, sl.swap_state.data());
+        if (r.ok()) r = s.running_restored(sl.p, state.data());
     } else if (sl.p > 0) {
         basalt::model::PrefillRequest pr;
         pr.tokens = sl.ids.data();
@@ -1785,7 +1824,7 @@ bool SessionRuntime::next_batch_window() {
         }
         // A replay needs the shared prefill workspace. Do not nest it
         // inside a read or repeatedly replay beside a progressing owner.
-        if (sl.swap.empty() && (admit_slot >= 0 || std::any_of(bs.begin(), bs.end(),
+        if (!sl.has_snapshot() && (admit_slot >= 0 || std::any_of(bs.begin(), bs.end(),
                 [](const auto& other) { return other.active && !other.swapped; }))) break;
         const auto r = swap_in(b);
         if (r.status == basalt::model::Status::Refused) break;
@@ -1840,8 +1879,12 @@ bool SessionRuntime::next_batch_window() {
         if (admit_slot >= 0) return true;
         // Never poll a pool whose only owners are waiting. Leave one
         // working set and relinquish all other active and cached pages.
-        const auto first = std::find_if(order.begin(), order.end(), [&](int b) { return bs[b].active; });
-        const int owner = *first;
+        // An immovable media slot can progress once the surrounding text slots give way.
+        const auto media = std::find_if(order.begin(), order.end(), [&](int b) {
+            return bs[b].active && !bs[b].swapped && !bs[b].replayable();
+        });
+        const int owner = media != order.end() ? *media :
+            *std::find_if(order.begin(), order.end(), [&](int b) { return bs[b].active; });
         for (int b : order)
             if (b != owner && bs[b].active && !bs[b].swapped) swap_out(b);
         const auto& sl = bs[owner];
@@ -1865,7 +1908,11 @@ Flow SessionRequest::admit_room() {
     const int b = runtime_.solo_slot >= 0 ? runtime_.solo_slot : runtime_.admit_slot >= 0 ? runtime_.admit_slot : 0;
     const int cap = ppl != nullptr ? max_verify_window() : max_window();
     const bool batch = runtime_.admit_slot >= 0;
-    const auto extra = batch && geni ? runtime_.admit_max_new : 0;
+    // A snapshot can preserve image embeddings just like text. Only a model without
+    // checkpoint state needs to reserve its entire non-replayable reply up front.
+    const auto& session = rt_.slot_session(b);
+    const bool fixed = batch && geni && !session.running_bytes() && !session.direct_arena_kv_capable();
+    const int64_t extra = fixed ? std::max<int64_t>(0, runtime_.admit_max_new - 1) : 0;
     const int64_t want = std::min<int64_t>(n + cap + extra, runtime_.o.max_context);
     basalt::model::Result r;
     if (batch && rt_.pool_waiting() > 0) r = {basalt::model::Status::Refused, "running slots wait for room"};

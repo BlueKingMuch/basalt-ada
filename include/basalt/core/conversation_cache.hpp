@@ -176,6 +176,15 @@ struct PooledAlloc {
         }
         return n;
     }
+    /// A free, already committed block that allocate() can use without growing the heap.
+    static bool can_reuse(size_t bytes) {
+        if (bytes < kMinBytes) return false;
+        Pool& p = pool();
+        std::lock_guard<std::mutex> lk(p.mu);
+        for (const auto& b : p.blocks)
+            if (b.bytes == bytes || (b.bytes > bytes && in(p.reserved, b.ptr))) return true;
+        return false;
+    }
     /// The bytes of the blocks reserved for checkpoints, in the pool or held by checkpoints.
     static size_t reserved_bytes() {
         Pool& p = pool();

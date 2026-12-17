@@ -377,6 +377,7 @@ struct ConversationStore::Job {
 };
 
 struct ConversationStore::Entry {
+    std::weak_ptr<void> hold;
     uint64_t id = 0;                          ///< monotonic entry identity (stable across vector erasures)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
@@ -1107,6 +1108,20 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 }
 
 // ------------------------------------------------------------------------------------------------ matching
+
+std::shared_ptr<void> ConversationStore::hold_live(const ConversationCheckpoint& live, bool cvec, Match& match) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t i = 0; i < entries_.size(); ++i) {
+        Entry& e = *entries_[i];
+        if (!e.mine || e.job || e.cvec != cvec || e.ids != live.ids || e.imgs != live.imgs) continue;
+        auto hold = arena_.hold_record(e.arena_record_key);
+        if (!hold) return {};
+        e.hold = hold;
+        match = {i, (int64_t) e.ids.size(), e.id};
+        return hold;
+    }
+    return {};
+}
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
                                                  const std::vector<ConversationImageKey>& images, bool cvec) const {
@@ -1961,6 +1976,8 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
     if (backend_ == Backend::Arena) job->arena_record_key = arena_conv_key(identity_, job->key);
+    for (const auto& entry : entries_)
+        if (entry->key == job->key && !entry->hold.expired()) return false;
     // the same conversation a turn back: its deepest checkpoint is one this chain holds
     auto held = [&](const std::vector<int32_t>& eids, int64_t len) {
         if ((size_t) len > image.live.ids.size() ||
@@ -1974,7 +1991,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         int64_t entry_deepest = 0;
         for (int64_t c : e.checks) entry_deepest = std::max(entry_deepest, c);
         const bool same = e.mine && e.key == job->key;
-        const bool superseded = e.mine && e.cvec == image.cvec && entry_deepest > 0 && held(e.ids, entry_deepest) &&
+        const bool superseded = e.mine && e.hold.expired() && e.cvec == image.cvec && entry_deepest > 0 && held(e.ids, entry_deepest) &&
                                 imgs_below(e.imgs, entry_deepest) == imgs_below(image.live.imgs, entry_deepest);
         if (same || superseded) {
             if (!same) ++stats_.dropped;
@@ -2944,6 +2961,15 @@ bool ConversationStore::put_arena_direct(DirectArenaPark&& req, std::vector<uint
     const uint64_t conv_key = key_of(req.live.ids, req.live.imgs, req.cvec);
     const uint64_t arena_rec_key = arena_conv_key(identity_, conv_key);
 
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& entry : entries_)
+            if (entry->key == conv_key && !entry->hold.expired()) {
+                error = "live state belongs to a suspended request";
+                return false;
+            }
+    }
+
     // 1. Classify sealed extents: skip CLEAN / already-present extents with 0 D2H, 0 serialization, 0 NVMe writes.
     struct NewExt {
         int64_t idx = 0;
@@ -3360,7 +3386,7 @@ bool ConversationStore::put_arena_direct(DirectArenaPark&& req, std::vector<uint
             int64_t entry_deepest = 0;
             for (int64_t c : e.checks) entry_deepest = std::max(entry_deepest, c);
             const bool same = e.mine && e.key == conv_key;
-            const bool superseded = e.mine && e.cvec == req.cvec && entry_deepest > 0 && held(e.ids, entry_deepest) &&
+            const bool superseded = e.mine && e.hold.expired() && e.cvec == req.cvec && entry_deepest > 0 && held(e.ids, entry_deepest) &&
                                     imgs_below(e.imgs, entry_deepest) == imgs_below(req.live.imgs, entry_deepest);
             if (same || superseded) {
                 if (!same) ++stats_.dropped;

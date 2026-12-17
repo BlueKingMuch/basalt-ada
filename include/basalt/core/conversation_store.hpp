@@ -95,6 +95,9 @@ public:
     /// state), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
     Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, bool cvec) const;
 
+    /// Keep the exact live state of a suspended request. Release the handle on resume or cancellation.
+    std::shared_ptr<void> hold_live(const ConversationCheckpoint& live, bool cvec, Match& match);
+
     /// Visits stored prefixes (newest entries first: live tokens, then checkpoints) matching `cvec`; `is_root` marks a
     /// conversation's shortest (system-prompt) checkpoint when it also holds a deeper turn checkpoint.
     void visit_prefixes(

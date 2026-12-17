@@ -286,6 +286,9 @@ public:
     /// Advances a record's LRU clock (called by S3 on restore/match).
     bool touch_record(uint64_t key);
 
+    /// Exclude a conversation and its referenced extents from LRU eviction while the handle lives.
+    std::shared_ptr<void> hold_record(uint64_t key);
+
     /// In-memory index queries for S3 (`ConversationStore`).
     bool has_extent(uint64_t key) const;
     bool has_record(uint64_t key) const;

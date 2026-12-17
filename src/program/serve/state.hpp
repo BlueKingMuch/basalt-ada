@@ -427,17 +427,20 @@ public:
         Clock::time_point last_emit{};
         double idle0 = 0, between0 = 0;
         double work0 = 0, off0 = 0, emit0 = 0;   // gap_work_ms / gap_offload_ms / gap_emit_ms at the slot's previous emit
-        // Under pressure a text slot can keep just its committed tokens.
-        // Otherwise the slot's cells and running state went to RAM (`swap`, its `p` cells;
-        // `swap_state`, the state's head then its regions) and its pool pages back. It resumes, oldest first, once the pool
-        // backs it again.
+        // A suspended request keeps the exact live state in RAM or pins it on disk.
+        // Only a committed text prefix can fall back to replay.
         bool swapped = false;
         std::vector<basalt::core::ConversationKv> swap;
-        std::vector<uint8_t> swap_state;
+        basalt::core::CheckpointBytes swap_state;
+        basalt::core::ConversationStore::Match disk_swap;
+        std::shared_ptr<void> disk_hold;
+        bool has_snapshot() const { return disk_hold || !swap.empty() || !swap_state.empty(); }
         bool replayable() const { return imgs.empty() && (int64_t) ids.size() == p; }
         void free_swap() {
             std::vector<basalt::core::ConversationKv>().swap(swap);
-            std::vector<uint8_t>().swap(swap_state);
+            basalt::core::CheckpointBytes().swap(swap_state);
+            disk_hold.reset();
+            disk_swap = {};
         }
     };
     std::vector<BSlot> bs{};

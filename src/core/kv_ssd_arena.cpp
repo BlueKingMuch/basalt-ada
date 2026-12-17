@@ -603,6 +603,7 @@ struct ExtentEntry {
 };
 
 struct RecordEntry {
+    std::weak_ptr<void> hold;
     KvSsdRecordKind kind = KvSsdRecordKind::Conversation;
     uint64_t key = 0;
     uint64_t identity = 0;
@@ -1794,7 +1795,7 @@ struct KvSsdArena::Impl {
                 bool found_rec = false;
                 for (const auto& [k, r] : records) {
                     if (r.kind != KvSsdRecordKind::Conversation || r.refcount > 0) continue;
-                    if (protect_records.count(k) != 0) continue;
+                    if (protect_records.count(k) != 0 || !r.hold.expired()) continue;
                     if (has_pinned_unit_locked(r.units)) continue;
                     if (!found_rec || r.lru_clock < best_lru) {
                         found_rec = true;
@@ -3705,6 +3706,16 @@ bool KvSsdArena::drop_record(uint64_t key, std::string& err) {
     impl_->submit_writer_job_sync(job);
     err = std::move(job.error);
     return job.ok;
+}
+
+std::shared_ptr<void> KvSsdArena::hold_record(uint64_t key) {
+    std::lock_guard<std::mutex> lk(impl_->index_mu);
+    auto it = impl_->records.find(key);
+    if (it == impl_->records.end() || it->second.kind != KvSsdRecordKind::Conversation) return {};
+    if (auto held = it->second.hold.lock()) return held;
+    auto held = std::make_shared<uint64_t>(key);
+    it->second.hold = held;
+    return held;
 }
 
 bool KvSsdArena::touch_record(uint64_t key) {

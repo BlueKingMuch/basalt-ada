@@ -884,14 +884,23 @@ public:
         gpu_planned_layer_ = -1;
         if (!tier_) return;
         if (can_gpu_vram_plan(il)) {
-            tier_->pre_layer(il - tier_lo_, 0);
+            const int tl = il - tier_lo_;
+            // The second card's last share has read its slots before this layer's exchanges go out, as ahead of a
+            // host-planned lookup. A card that cannot be waited for leaves the layer host-planned: its routed call
+            // meets the same wait and reports it, and its own plan repeats what the head queued.
+            std::string peer_err;
+            core::PeerExperts* peer = tier_->peer_for(tl);
+            if (peer && !peer->prepare_for_copy_pump(peer_err)) return;
+            tier_->pre_layer(tl, 0);
             gpu_planned_layer_ = il;
         }
     }
 
+    // The main card's table names only its own slots, so the head plans and runs them with or without a second card:
+    // the host then looks up the rest (the second card's, the bus copies, the CPU's) while they run.
     bool can_gpu_vram_plan(int il) const override {
         const int tl = il - tier_lo_;
-        return gpu_plan_ && tier_ && tier_->dev_res_ptrs(tl) != nullptr && !tier_->peer_for(tl);
+        return gpu_plan_ && tier_ && tier_->dev_res_ptrs(tl) != nullptr;
     }
 
     void plan_vram_experts(int il, int T, const int32_t* ids_dev, void* stream) override {

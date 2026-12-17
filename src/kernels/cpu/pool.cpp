@@ -129,6 +129,7 @@ ExpertPool::ExpertPool(int n_workers, PoolAffinity affinity)
     basalt::core::diag_pool_fn().store(&diag_active_pool);
     split_multi_.resize((size_t) kMaxSplitMulti);
     fused_.reset(new FusedExpert[(size_t) kMaxSplitMulti]);
+    waves_.reset(new Wave[(size_t) kMaxSplitMulti]);
     threads_.reserve((size_t) n_);
     for (int i = 0; i < n_; ++i) {
         threads_.emplace_back([this, i] { worker(i); });
@@ -471,34 +472,38 @@ void ExpertPool::drain(int id, uint32_t epoch) {
         const uint32_t i = (uint32_t) ci;
         if (id >= 0) wstate_[(size_t) id].store(ci, std::memory_order_relaxed);
         else { hstate_.store(ci, std::memory_order_relaxed); hstate_ms_.store(now_ms(), std::memory_order_relaxed); }
-        if (mode_ == 7) {
-            idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
-        } else {
-            // a native layer in one batch: gate/up parts, then down parts, each down part after its expert's quantize
-            const int n = fused_n_, pg = fused_gu_parts_, pd = fused_d_parts_;
-            if ((int) i < n * pg) {
-                const int e = (int) i / pg, part = (int) i % pg;
-                native_gu_range(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
-                FusedExpert& fe = fused_[(size_t) e];
-                if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                    native_quantize(e);
-                    fe.ready.store(1, std::memory_order_release);
-                }
-            } else {
-                const int k = (int) i - n * pg, e = k / pd, part = k % pd;
-                const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
-                // every gate/up task is claimed before any down task, so this waits only for tasks already running;
-                // the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
-                if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
-                    prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
-                                         (size_t) (r1 - r0) * nfmt_->d_row);
-                    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
-                }
-                native_down_range(e, r0, r1);
-            }
-        }
+        if (mode_ == 7) idle_fn_(idle_ctx_, (int) i, active_.load(std::memory_order_relaxed), idle_halt_);
+        else run_native_task(i);
         done_.fetch_add(1, std::memory_order_release);
     }
+}
+
+void ExpertPool::run_native_task(uint32_t i) {
+    // a native layer in one batch: per wave its gate/up parts, then its down parts, each down part after its expert's
+    // quantize. The waves up to this part's were written before it could be claimed.
+    const Wave* w = waves_.get();
+    while (i >= w->t1) ++w;
+    const int k = (int) (i - w->t0), n = w->n, pg = w->gu_parts, pd = w->d_parts;
+    if (k < n * pg) {
+        const int e = w->e0 + k / pg, part = k % pg;
+        native_gu_range(e, part_row(part, pg, (int) nfmt_->n_ff), part_row(part + 1, pg, (int) nfmt_->n_ff));
+        FusedExpert& fe = fused_[(size_t) e];
+        if (fe.gu_left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            native_quantize(e);
+            fe.ready.store(1, std::memory_order_release);
+        }
+        return;
+    }
+    const int kd = k - n * pg, e = w->e0 + kd / pd, part = kd % pd;
+    const int r0 = part_row(part, pd, (int) nfmt_->n_embd), r1 = part_row(part + 1, pd, (int) nfmt_->n_embd);
+    // every gate/up part of a wave is claimed before any of its down parts, so this waits only for parts already
+    // running; the wait would leave the memory bus idle, so it first pulls this part's down rows into the cache
+    if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) {
+        prefetch_until_ready(e, mjobs_[e].blob + nfmt_->down_off + (size_t) r0 * nfmt_->d_row,
+                             (size_t) (r1 - r0) * nfmt_->d_row);
+        if (fused_[(size_t) e].ready.load(std::memory_order_acquire) == 0) wait_ready(e);
+    }
+    native_down_range(e, r0, r1);
 }
 
 int ExpertPool::part_row(int part, int parts, int rows) const {
@@ -635,28 +640,35 @@ void ExpertPool::run_phase(int mode, int n_tasks) {
     hstate_ms_.store(now_ms(), std::memory_order_relaxed);
 }
 
-int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
-    mjobs_ = jobs;
-    nfmt_ = &f;
+void ExpertPool::wave_parts(const NativeFmt& f, int nb, int& gu_parts, int& d_parts, double& gu_share) const {
     const int threads = active_.load(std::memory_order_relaxed) + 1;
     const int tpt = cpu_avx512_ok() ? kTasksPerThread : kTasksPerThreadAvx2;
     // One batch for the whole layer: an expert's down rows start once its own gate/up rows are done and quantized,
     // so there is no barrier between the three steps and the cores' speed differences cost one tail, not two.
     // The share of tasks follows the share of bytes of the two projections.
     gu_share = (double) f.down_off / (double) (f.down_off + f.d_row * (size_t) f.n_embd);
-    fused_n_ = nb;
-    fused_tail_ = threads;
-    fused_gu_parts_ = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
-    fused_d_parts_ = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
+    gu_parts = (std::min)((int) f.n_ff, (std::max)(1, (int) std::lround(tpt * threads * gu_share / nb)));
+    d_parts = (std::min)((int) f.n_embd, (std::max)(1, (int) std::lround(tpt * threads * (1.0 - gu_share) / nb)));
     if (exl3_supported(f.gu_type)) {
-        fused_gu_parts_ = (std::min)(fused_gu_parts_, (std::max)(1, (int) f.n_ff / 16));
-        fused_d_parts_ = (std::min)(fused_d_parts_, (std::max)(1, (int) f.n_embd / kExl3Had));
+        gu_parts = (std::min)(gu_parts, (std::max)(1, (int) f.n_ff / 16));
+        d_parts = (std::min)(d_parts, (std::max)(1, (int) f.n_embd / kExl3Had));
     }
+}
+
+int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int nb, double& gu_share) {
+    mjobs_ = jobs;
+    nfmt_ = &f;
+    wave_parts(f, nb, fused_gu_parts_, fused_d_parts_, gu_share);
+    fused_n_ = nb;
+    fused_tail_ = active_.load(std::memory_order_relaxed) + 1;
     for (int e = 0; e < nb; ++e) {
         fused_[(size_t) e].gu_left.store(fused_gu_parts_, std::memory_order_relaxed);
         fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
     }
-    return nb * (fused_gu_parts_ + fused_d_parts_);
+    const int tasks = nb * (fused_gu_parts_ + fused_d_parts_);
+    waves_[0] = {0, nb, fused_gu_parts_, fused_d_parts_, 0, (uint32_t) tasks};
+    n_waves_ = 1;
+    return tasks;
 }
 
 bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
@@ -707,13 +719,69 @@ bool ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jo
     return true;
 }
 
-void ExpertPool::finish_split_multi_native() {
+bool ExpertPool::append_split_multi_native(int first, int n) {
+    // The batch's driver, between start and finish: nobody else writes the batch's description.
+    if (n <= 0 || !batch_held_.load(std::memory_order_acquire) || pend_tasks_ <= 0 || mode_ != 8) return false;
+    if (first != pend_n_ || pend_n_ + n > kMaxSplitMulti) return false;
+    int gu_parts = 1, d_parts = 1;
+    double gu_share = 0;
+    wave_parts(*nfmt_, n, gu_parts, d_parts, gu_share);
+    const int tasks = n * (gu_parts + d_parts);
+    if (pend_tasks_ + tasks > 0xffff) return false;
+    for (int e = first; e < first + n; ++e) {
+        fused_[(size_t) e].gu_left.store(gu_parts, std::memory_order_relaxed);
+        fused_[(size_t) e].ready.store(0, std::memory_order_relaxed);
+    }
+    waves_[n_waves_] = {first, n, gu_parts, d_parts, (uint32_t) pend_tasks_, (uint32_t) (pend_tasks_ + tasks)};
+    ++n_waves_;
+    // The same batch under a new epoch: `done` keeps counting, a worker between two claims finds the old epoch gone
+    // and comes back through the park at once, and one that had found the batch exhausted wakes for it. A claim
+    // against the old head fails and is made again under the new epoch, so no part is taken twice and none is lost.
+    const uint32_t ep = epoch_.load(std::memory_order_relaxed) + 1;   // only the driver bumps the epoch
+    uint64_t h = head_.load(std::memory_order_acquire);
+    while (!head_.compare_exchange_weak(h, pack_head(ep, (uint32_t) (pend_tasks_ + tasks), (uint32_t) h & 0xffffu),
+                                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+    pend_tasks_ += tasks;
+    pend_n_ += n;
+    pend_epoch_ = ep;
+    publish();
+    return true;
+}
+
+void ExpertPool::finish_split_multi_native() { finish_split_multi_native(nullptr, nullptr); }
+
+void ExpertPool::finish_split_multi_native(FeedFn more, void* ctx) {
     // Only the driver whose start_split_multi_native returned true should call finish: pend_tasks_ is read under that
     // hold, and batch_held_ guards against a stray unshared finish releasing nothing.  The timer sits below that
     // check: a stray finish holds nothing and must time nothing.
     if (!batch_held_.load(std::memory_order_acquire)) return;
     core::window_clock::Timer t(core::window_clock::Part::cpu_offload);
     if (pend_tasks_ > 0) {
+        // With a source of further experts the driver takes its parts one at a time and asks between them, and while
+        // it has none, whether more have arrived, until the source says nothing further will come. Grouped workers
+        // take no appends: their batch drains as it was published.
+        bool open = more != nullptr && mode_ == 8;
+        StallClock clock;
+        while (open) {
+            open = more(ctx);
+            const int ci = claim(pend_epoch_);
+            if (ci >= 0) {
+                hstate_.store(ci, std::memory_order_relaxed);
+                hstate_ms_.store(now_ms(), std::memory_order_relaxed);
+                run_native_task((uint32_t) ci);
+                done_.fetch_add(1, std::memory_order_release);
+                continue;
+            }
+            if (!open) break;
+            basalt::platform::cpu_relax();
+            if (clock.expired(done_.load(std::memory_order_relaxed) + (uint32_t) pend_tasks_)) {
+                basalt::log::error("basalt", "the CPU expert pool stalled waiting for the experts a batch was promised "
+                                     "(%u of %d parts done) - stopping the engine so the server can start it again",
+                                   done_.load(), pend_tasks_);
+                stalled();
+            }
+        }
         drain(-1, pend_epoch_);
         wait_done(pend_tasks_);
         hstate_.store(kIdle, std::memory_order_relaxed);

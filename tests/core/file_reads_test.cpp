@@ -118,10 +118,53 @@ int main() {
         CHECK(!reads.busy());
         for (size_t i = 0; i < dst.size(); ++i) CHECK(std::memcmp(dst[i].data(), data.data() + offs[i], lens[i]) == 0);
     }
+    // Each blob is readable from the moment it is marked landed, while the others of its batch still arrive: its
+    // bytes are checked right then. Every blob is marked by the time the batch is done; a new batch starts unmarked.
+    for (const bool paired : {true, false}) {
+        constexpr size_t kCount = 23;
+        std::vector<std::vector<uint8_t>> dst(kCount);
+        std::vector<FileReads::Blob> blobs;
+        for (size_t i = 0; i < kCount; ++i) {
+            const size_t len = i == 5 ? 0 : (i % 3 + 1) * (1u << 19) + i * 37;   // one empty blob: it lands at once
+            const size_t off = (i * 262147 + 4093) % (kBytes - len - page);
+            dst[i].assign(len + 4 * page, guard);
+            uint8_t* base = dst[i].data() + page;
+            base -= (uintptr_t) base % page;
+            blobs.push_back({off, len, base + (off + !paired) % page, paired});
+        }
+        CHECK(!reads.landed(0) || !reads.busy());
+        reads.start(blobs);
+        CHECK(!reads.landed(kCount));   // not a blob of the batch
+        std::vector<uint8_t> seen(kCount, 0);
+        size_t early = 0, left = kCount;
+        while (left) {
+            const bool done = reads.ready();   // read first: a blob seen landed after it was done is not counted early
+            for (size_t i = 0; i < kCount; ++i) {
+                if (seen[i] || !reads.landed(i)) continue;
+                CHECK(std::memcmp(blobs[i].dst, data.data() + blobs[i].off, blobs[i].bytes) == 0);
+                seen[i] = 1;
+                --left;
+                early += !done;
+            }
+            if (done && left) {   // the batch is over: every blob must be marked now
+                for (size_t i = 0; i < kCount; ++i) CHECK(reads.landed(i));
+            }
+        }
+        CHECK(reads.wait(err));
+        for (size_t i = 0; i < kCount; ++i) CHECK(reads.landed(i));
+        std::printf("file_reads_test: %zu of %zu blobs read while their batch was still out (%s)\n", early, kCount,
+                    paired ? "in place" : "staged");
+        std::vector<uint8_t> one(page);
+        reads.start({{page, page, one.data()}});
+        CHECK(!reads.landed(1));   // the last batch's marks are gone
+        CHECK(reads.wait(err) && reads.landed(0));
+    }
+
     // a blob past the end of the file fails the batch, and the next batch works again
     std::vector<uint8_t> past(100);
     reads.start({{kBytes - 50, 100, past.data()}});
     CHECK(!reads.wait(err));
+    CHECK(reads.landed(0));   // marked all the same: a caller taking blobs one by one ends, and the wait reports it
     std::vector<uint8_t> again(5000);
     reads.start({{10, 5000, again.data()}});
     CHECK(reads.wait(err));

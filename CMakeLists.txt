@@ -3006,6 +3006,10 @@ if(BUILD_TESTING)
   add_executable(pool_shared_test tests/kernels/cpu/pool_shared_test.cpp)
   target_link_libraries(pool_shared_test PRIVATE kernels_cpu platform)
   basalt_cpu_test(NAME pool_shared_test COMMAND pool_shared_test)
+  # experts that join a native batch while it runs (a file read landing), bitwise against a lone batch; a hang fails it
+  add_executable(pool_append_test tests/kernels/cpu/pool_append_test.cpp)
+  target_link_libraries(pool_append_test PRIVATE kernels_cpu platform)
+  basalt_cpu_test(NAME pool_append_test COMMAND pool_append_test)
   # the multi-token native path against a serial reference, bitwise, at several worker counts
   add_executable(pool_native_test tests/kernels/cpu/pool_native_test.cpp)
   target_link_libraries(pool_native_test PRIVATE kernels_cpu platform)

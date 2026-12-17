@@ -15,6 +15,7 @@
 #include <optional>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
@@ -28,6 +29,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1090,6 +1092,7 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         cpu_jobs_[n].out[0] = rows + (size_t) i * (size_t) s_.n_embd;
         ++n;
     }
+    cpu_jobs_n_ = n;
     if (!n) {
         cpu_batch_active_ = false;
         return;
@@ -1100,6 +1103,9 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
         kernels::cpu::native_quant_act(f, x, act_);
         if (activation_ready != nullptr) *activation_ready = true;
     }
+    std::fill_n(act_done_, kMaxRows, false);
+    act_done_[0] = true;
+    act_tick_ = tick_;
     cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
 }
 
@@ -1121,7 +1127,9 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
                                 float* rows, bool reading) {
     const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
     const size_t n_embd = (size_t) s_.n_embd;
-    bool quantized[kMaxRows] = {};
+    bool* const quantized = act_done_;   // what this share leaves in act_, for the experts that join it as they land
+    std::fill_n(quantized, kMaxRows, false);
+    act_tick_ = tick_;
     int n = 0;
     for (int i = 0; i < lk.k; ++i) {
         if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || lk.reading[i] != reading) continue;
@@ -1143,7 +1151,106 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
             ++jb.nt;
         }
     }
+    cpu_jobs_n_ = n;
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
+}
+
+bool ExpertTier::add_feed_jobs(int i) {
+    const ReadFeed& fd = feed_;
+    const kernels::cpu::NativeFmt& f = fmt_[(size_t) fd.layer];
+    const size_t n_embd = (size_t) s_.n_embd;
+    const int j0 = fd.start ? fd.start[i] : 0, j1 = fd.start ? fd.start[i + 1] : 1;
+    const int jobs = (j1 - j0 + kernels::cpu::MAXT - 1) / kernels::cpu::MAXT;
+    if (cpu_jobs_n_ + jobs > kMaxJobs) return false;
+    for (int j = j0; j < j1; ++j) {
+        if ((j - j0) % kernels::cpu::MAXT == 0) {
+            cpu_jobs_[cpu_jobs_n_] = kernels::cpu::ExpertJobMulti{};
+            cpu_jobs_[cpu_jobs_n_].blob = fd.lk->host[i];
+            ++cpu_jobs_n_;
+        }
+        kernels::cpu::ExpertJobMulti& jb = cpu_jobs_[cpu_jobs_n_ - 1];
+        const int t = fd.start ? fd.tok[j] : 0;
+        // A row the running jobs read is in act_ already; one they do not read is written before its jobs are published.
+        if (!act_done_[t]) {
+            kernels::cpu::native_quant_act(f, fd.x + (size_t) t * n_embd, act_ + (size_t) t * act_stride_);
+            act_done_[t] = true;
+        }
+        jb.nact[jb.nt] = act_ + (size_t) t * act_stride_;
+        jb.out[jb.nt] = fd.rows + (size_t) (fd.start ? fd.row[j] : i) * n_embd;
+        ++jb.nt;
+    }
+    return true;
+}
+
+int ExpertTier::take_landed() {
+    ReadFeed& fd = feed_;
+    int keep = 0, taken = 0;
+    for (int p = 0; p < fd.n_pending; ++p) {
+        const int i = fd.pending[p];
+        if (reads_.landed((size_t) read_blob_[i]) && add_feed_jobs(i)) ++taken;
+        else fd.pending[keep++] = i;
+    }
+    fd.n_pending = keep;
+    return taken;
+}
+
+bool ExpertTier::feed_running() {
+    ReadFeed& fd = feed_;
+    if (!fd.appendable || fd.n_pending == 0) return false;
+    const int first = cpu_jobs_n_, left = fd.n_pending;
+    int held[kMaxK];
+    std::copy_n(fd.pending, left, held);
+    if (take_landed() == 0) return true;
+    if (pool_->append_split_multi_native(first, cpu_jobs_n_ - first)) return fd.n_pending > 0;
+    // The batch takes no more (its buffers are used up): they wait for a batch of their own.
+    cpu_jobs_n_ = first;
+    std::copy_n(held, left, fd.pending);
+    fd.n_pending = left;
+    fd.appendable = false;
+    return false;
+}
+
+bool ExpertTier::finish_cpu_reads(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                                  float* rows, std::string& err) {
+    ReadFeed& fd = feed_;
+    fd = ReadFeed{};
+    fd.layer = layer;
+    fd.x = x;
+    fd.lk = &lk;
+    fd.start = start;
+    fd.tok = tok;
+    fd.row = row;
+    fd.rows = rows;
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.dev[i] || lk.peer[i] || lk.dropped[i] || !lk.reading[i]) continue;
+        if (read_blob_[i] < 0) continue;   // (every reading entry has its blob; one without would never land)
+        fd.pending[fd.n_pending++] = i;
+    }
+    if (act_tick_ != tick_) {   // no share of this lookup is in act_
+        std::fill_n(act_done_, kMaxRows, false);
+        act_tick_ = tick_;
+    }
+    fetch_active_.store(false, std::memory_order_relaxed);   // a layer that waits for the file says nothing about the bus's share
+    if (cpu_batch_active_) {   // the others are running: the driver's turn, taking in what lands meanwhile
+        cpu_batch_active_ = false;
+        fd.appendable = fd.n_pending > 0;
+        pool_->finish_split_multi_native(fd.appendable ? &ExpertTier::feed_more : nullptr, this);
+    }
+    const kernels::cpu::NativeFmt& f = fmt_[(size_t) layer];
+    while (fd.n_pending > 0) {
+        // Nothing runs: the first of them to land starts a batch, which takes in the next ones as they land. (The
+        // reader marks every blob landed when its batch ends, whatever became of it, so the wait ends.)
+        cpu_jobs_n_ = 0;
+        for (uint32_t spins = 0; take_landed() == 0; ++spins) {
+            basalt::platform::cpu_relax();
+            if ((spins & 255u) == 255u) std::this_thread::yield();
+        }
+        if (pool_->start_split_multi_native(f, cpu_jobs_, cpu_jobs_n_)) {
+            fd.appendable = fd.n_pending > 0;
+            pool_->finish_split_multi_native(fd.appendable ? &ExpertTier::feed_more : nullptr, this);
+        }
+    }
+    return await_reads(err);
 }
 
 void ExpertTier::finish_cpu() {
@@ -2312,9 +2419,14 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         if (ids[i] >= 0 && ids[i] < n_expert_) stamp_[base + ids[i]] = tick_;
     for (int i = 0; i < k; ++i) {
         reading[i] = false;
+        read_blob_[i] = -1;
         const int e = ids[i];
         if (e < 0 || e >= n_expert_ || res_[base + e] >= 0 || pinned(layer, e) || (peer_for(layer) && peer_for(layer)->slot_ptr(layer, e))) {
-            for (int j = 0; j < i; ++j) reading[i] = reading[i] || (reading[j] && ids[j] == e);
+            for (int j = 0; j < i; ++j)
+                if (reading[j] && ids[j] == e) {
+                    reading[i] = true;
+                    read_blob_[i] = read_blob_[j];
+                }
             continue;
         }
         if (blobs_.empty()) retire_fetches();
@@ -2325,6 +2437,7 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
         ram_idx_[v] = -1;
         ram_busy_[place] |= Reading;
         reading_places_.push_back(place);
+        read_blob_[i] = (int32_t) blobs_.size();
         blobs_.push_back({file_offset(layer, e), el.blob_bytes, ram_place(layer, ram_idx_[base + e], e), /*padded=*/true});
         reading[i] = true;
     }

@@ -111,6 +111,18 @@ public:
     /// batch waits for finish.
     bool start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
     void finish_split_multi_native();
+    /// Adds experts `jobs[first .. first + n)` of the array given to start_split_multi_native to the batch it left running
+    /// (`first` is the batch's expert count so far): the workers go on into them with no barrier in between, and finish
+    /// joins them with the rest. The caller is the batch's driver; it has written those jobs, and nothing the running jobs
+    /// read, before the call. False, with nothing added, when no such batch is open (it ran whole in start, or the
+    /// workers are split by groups) or its buffers or task numbers are used up: the caller then runs them as a batch of
+    /// their own after finish.
+    bool append_split_multi_native(int first, int n);
+    /// finish_split_multi_native for a driver whose experts arrive while the batch runs (a file read landing): `more(ctx)`
+    /// is asked between the driver's own parts and while it has none, may call append_split_multi_native, and returns
+    /// false once nothing further will come. Returns when every part is done.
+    using FeedFn = bool (*)(void* ctx);
+    void finish_split_multi_native(FeedFn more, void* ctx);
 
     /// Pins worker i to the logical processors of `groups[i % groups.size()]` (one L3 cache each, platform::cpu_l3_groups)
     /// and from then on cuts each native batch's rows into one contiguous range per group (group_rows): a worker takes the
@@ -177,6 +189,8 @@ public:
 private:
     void worker(int id);
     void drain(int id, uint32_t epoch);
+    /// Part `i` of the native batch (mode 8).
+    void run_native_task(uint32_t i);
     void run_phase(int mode, int n_tasks);
     /// Rows [r0, r1) of expert `e` of the native batch: gate/up with SwiGLU into the split buffer, the intermediate's
     /// quantization, and the down projection into the job's outputs.
@@ -287,6 +301,18 @@ private:
     mutable std::atomic<uint64_t> warm_sink_{0};
     static void warm_work(void* ctx, int worker, int workers, const std::atomic<bool>& stop);
     int fused_n_ = 0, fused_gu_parts_ = 1, fused_d_parts_ = 1, fused_tail_ = 1;
+    /// The native batch's experts in the order they joined it: the ones start published, then each append's. A wave's
+    /// parts are numbered behind the earlier waves', its gate/up parts before its down parts. A wave is written before
+    /// the head that makes its parts claimable, and a part's wave is found walking from the first, so no thread reads
+    /// one being written. Each append holds at least one expert, so the batch's expert buffers bound the waves.
+    struct Wave {
+        int e0 = 0, n = 0, gu_parts = 1, d_parts = 1;
+        uint32_t t0 = 0, t1 = 0;   ///< its parts [t0, t1) of the batch
+    };
+    std::unique_ptr<Wave[]> waves_;
+    int n_waves_ = 0;
+    /// The parts a batch of `nb` experts of `f` cuts each expert into (split_multi_batch's rule).
+    void wave_parts(const NativeFmt& f, int nb, int& gu_parts, int& d_parts, double& gu_share) const;
     /// The first row of `part` of `parts` over `rows` rows (`part == parts` gives `rows`): equal parts, then
     /// `fused_tail_` quarter-size ones.
     int part_row(int part, int parts, int rows) const;

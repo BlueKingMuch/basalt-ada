@@ -6,8 +6,10 @@
 
 #include "basalt/platform/direct_file.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -52,6 +54,10 @@ public:
         std::lock_guard<std::mutex> g(mu_);
         return !started_ || done_;
     }
+    /// Blob `i` of the batch out is in its destination, for the thread that started the batch and before its `wait`:
+    /// it may read that blob while the others still arrive. A blob that could not be read counts as landed too, so a
+    /// caller that takes them one by one ends; `wait` then reports the failure.
+    bool landed(size_t i) const { return i < n_landed_ && landed_[i].load(std::memory_order_acquire) != 0; }
     /// The batch has landed; false (with `err`) when a blob could not be read.
     bool wait(std::string& err);
 
@@ -59,10 +65,13 @@ private:
     struct Piece {
         uint8_t* dst;         ///< destination of the wanted bytes
         uint32_t skip, copy;  ///< their offset and length in the aligned request
+        uint32_t blob;        ///< the batch's blob it belongs to
     };
     void run();
     bool read_direct(const std::vector<Blob>& blobs);
-    bool read_buffered(const std::vector<Blob>& blobs);
+    /// `rest`: only the blobs that have not landed (a direct read that gave up part way).
+    bool read_buffered(const std::vector<Blob>& blobs, bool rest = false);
+    void land(size_t blob) { landed_[blob].store(1, std::memory_order_release); }
     bool by_cache(uint64_t off, uint8_t* dst, uint64_t bytes);
 
     platform::DirectFile direct_;
@@ -73,6 +82,9 @@ private:
     std::vector<platform::ReadRequest> requests_;
     std::vector<platform::Completion> completed_;
     std::vector<Piece> pieces_;
+    std::vector<uint32_t> left_;                        ///< [blob] its pieces still out (reader thread)
+    std::unique_ptr<std::atomic<uint8_t>[]> landed_;    ///< [blob] of the batch out; written by the reader, set once
+    size_t n_landed_ = 0, landed_cap_ = 0;              ///< the batch's blobs; the flags allocated (caller side)
     std::thread thread_;
     std::mutex mu_;
     std::condition_variable cv_;

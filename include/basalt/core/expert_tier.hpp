@@ -330,6 +330,13 @@ public:
     void start_cpu_rows(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row, float* rows,
                         bool reading = false);
     void finish_cpu();
+    /// finish_cpu, await_reads and the experts of `lk` a file read is filling in one: each of those is computed as soon
+    /// as its own blob has landed, inside the batch the pool is still running for the others (no barrier, no wait for
+    /// the whole read batch), and the ones that land after it in batches of what has landed by then. `x`, `start`,
+    /// `tok`, `row` and `rows` as start_cpu_rows takes them; a null `start` is a single token's lookup, as start_cpu
+    /// (expert i's one row is row i). Returns once every such row is written; false when a read failed.
+    bool finish_cpu_reads(int layer, const float* x, const Lookup& lk, const int* start, const int* tok, const int* row,
+                          float* rows, std::string& err);
     /// The promotions' copies, and the second card's exchanges, wait for the bus to idle: mark_gap notes the point of
     /// `main` (a layer's sum) they start behind, and pump issues up to `pieces` promotion pieces there, scaled by the
     /// link rates for a second card, after the next launches went out (the next
@@ -739,7 +746,30 @@ private:
     size_t act_stride_ = 0;                 ///< bytes per token's activation (native_act_stride)
     static constexpr int kMaxJobs = kMaxK + kMaxRows * 8 / kernels::cpu::MAXT;   ///< a window's experts, split in jobs of MAXT rows
     kernels::cpu::ExpertJobMulti cpu_jobs_[kMaxJobs];   ///< the CPU share started and not yet joined
+    int cpu_jobs_n_ = 0;                    ///< its jobs
     bool cpu_batch_active_ = false;         ///< true iff this tier's start_cpu* holds pool_'s batch gate
+    bool act_done_[kMaxRows] = {};          ///< the rows of act_ the last start_cpu* quantized, of lookup act_tick_
+    uint64_t act_tick_ = 0;
+    int32_t read_blob_[kMaxK] = {};         ///< [lookup index] its blob in the lookup's file reads (reading), else -1
+    /// The experts of a lookup still being read (finish_cpu_reads): the lookup indices left, taken as their blobs land.
+    struct ReadFeed {
+        int layer = 0;
+        const float* x = nullptr;
+        const Lookup* lk = nullptr;
+        const int *start = nullptr, *tok = nullptr, *row = nullptr;
+        float* rows = nullptr;
+        int pending[kMaxK] = {};
+        int n_pending = 0;
+        bool appendable = false;            ///< the running batch takes more experts
+    } feed_;
+    /// Expert `i` of feed_'s lookup as jobs behind cpu_jobs_n_, its rows' activations quantized where they are not
+    /// yet. False, with nothing added, when the job slots are used up.
+    bool add_feed_jobs(int i);
+    /// The pending experts whose blobs have landed, as jobs from cpu_jobs_n_ on: how many experts it took.
+    int take_landed();
+    /// The pool's question between the driver's parts: appends what landed, true while more may come.
+    bool feed_running();
+    static bool feed_more(void* self) { return ((ExpertTier*) self)->feed_running(); }
 
     int route_tail_skip_ = 0;
     float route_prior_ = 0.0f;

@@ -1080,12 +1080,12 @@ public:
             kernels::wait_word(d_join_, jw.value, stream);
         }
         weighted_sum_window(rp, w, T, K, n, out, stream, shared_out);
-        // the CPU's share ran while the GPU works; its rows land in their rows
-        if (cpu) join.now();
+        // the CPU's share ran while the GPU works; its rows land in their rows. The experts still being read join it
+        // one by one as their blobs land, beside the ones the pool is still computing.
         if (reading) {
-            if (!tier_->await_reads(err)) return false;
-            tier_->start_cpu_rows(tl, h_x_, lk, start, tok, row, h_rows_, /*reading=*/true);
-            join.tier = tier_.get();
+            join.tier = nullptr;
+            if (!tier_->finish_cpu_reads(tl, h_x_, lk, start, tok, row, h_rows_, err)) return false;
+        } else if (cpu) {
             join.now();
         }
         if (cpu || reading) {
@@ -1265,8 +1265,14 @@ public:
             kernels::wait_word(d_join_, jw.value, stream);
         }
         weighted_sum_row_ptrs(rp, w, K, g_.n_embd, out, stream, shared_out);
-        // the CPU's share ran while the GPU works; its rows land in the router index's row
-        if (cpu) {
+        // the CPU's share ran while the GPU works; its rows land in the router index's row. The experts still being
+        // read join it one by one as their blobs land (the profile counts that whole join as its file time).
+        if (reading) {
+            const auto file_started = t1_stamp();
+            join.tier = nullptr;
+            if (!tier_->finish_cpu_reads(tl, h_x_, lk, nullptr, nullptr, nullptr, h_rows_, err)) return false;
+            t1_add(t1_file_ms_, file_started);
+        } else if (cpu) {
             const auto resident_started = t1_stamp();
             join.now();
             t1_add(t1_resident_ms_, resident_started);
@@ -1274,16 +1280,6 @@ public:
                 t1_add(t1_cpu_ms_[std::min(n_cpu, 4)], cpu_started);
                 ++t1_cpu_n_[std::min(n_cpu, 4)];
             }
-        }
-        if (reading) {
-            const auto reads_started = t1_stamp();
-            if (!tier_->await_reads(err)) return false;
-            t1_add(t1_reads_ms_, reads_started);
-            tier_->start_cpu(tl, h_x_, lk, h_rows_, /*reading=*/true, &activation_ready);
-            join.tier = tier_.get();
-            const auto file_started = t1_stamp();
-            join.now();
-            t1_add(t1_file_ms_, file_started);
         }
         if (cpu || reading) tier_->promote(tl, lk);
         if (peer && !peer->finish(nullptr, err)) return false;

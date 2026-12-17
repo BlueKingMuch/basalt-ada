@@ -53,6 +53,13 @@ bool FileReads::open(const std::string& path, int fd, std::string& err) {
 void FileReads::start(const std::vector<Blob>& blobs) {
     {
         std::lock_guard<std::mutex> g(mu_);
+        // the reader is between batches: it touches the flags again only once this batch is handed over below
+        if (blobs.size() > landed_cap_) {
+            landed_.reset(new std::atomic<uint8_t>[blobs.size()]);
+            landed_cap_ = blobs.size();
+        }
+        for (size_t i = 0; i < blobs.size(); ++i) landed_[i].store(0, std::memory_order_relaxed);
+        n_landed_ = blobs.size();
         batch_ = blobs;
         ready_ = true;
         done_ = false;
@@ -88,6 +95,7 @@ void FileReads::run() {
         current_ = {};
         const double t0 = platform::now_us();
         const bool ok = direct_.is_open() ? read_direct(batch_) : read_buffered(batch_);
+        for (size_t i = 0; i < batch_.size(); ++i) land(i);   // whatever the outcome: no caller waits on a flag for good
         current_.read_us = platform::now_us() - t0;
         lk.lock();
         ok_ = ok;
@@ -104,18 +112,25 @@ bool FileReads::by_cache(uint64_t off, uint8_t* dst, uint64_t bytes) {
     return ok;
 }
 
-bool FileReads::read_buffered(const std::vector<Blob>& blobs) {
+bool FileReads::read_buffered(const std::vector<Blob>& blobs, bool rest) {
     bool ok = true;
-    for (const Blob& b : blobs) ok = by_cache(b.off, b.dst, b.bytes) && ok;
+    for (size_t i = 0; i < blobs.size(); ++i) {
+        // a landed blob may already be read by the caller: its bytes stay as they are
+        if (rest && landed_[i].load(std::memory_order_relaxed) != 0) continue;
+        ok = by_cache(blobs[i].off, blobs[i].dst, blobs[i].bytes) && ok;
+        land(i);
+    }
     return ok;
 }
 
 bool FileReads::read_direct(const std::vector<Blob>& blobs) {
     requests_.clear();
     pieces_.clear();
+    left_.assign(blobs.size(), 0);
     size_t stage = 0;
     const uint64_t size = direct_.size();
-    for (const Blob& b : blobs) {
+    for (size_t bi = 0; bi < blobs.size(); ++bi) {
+        const Blob& b = blobs[bi];
         if (!b.bytes) continue;
         if (b.off > size || b.bytes > size - b.off) return false;
         const bool paired = b.off % kAlign == (uintptr_t) b.dst % kAlign;
@@ -134,7 +149,8 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             uint8_t* dst = lo < b.off ? b.dst - (b.off - lo) : b.dst + (lo - b.off);
             const bool in_place = paired && at == lo && hi - lo == len;
             requests_.push_back({at, in_place ? dst : nullptr, len, pieces_.size()});
-            pieces_.push_back({dst, (uint32_t) (lo - at), (uint32_t) (hi - lo)});
+            pieces_.push_back({dst, (uint32_t) (lo - at), (uint32_t) (hi - lo), (uint32_t) bi});
+            ++left_[bi];
             if (!in_place) stage += len;
             lo = hi;
         }
@@ -149,10 +165,22 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
         stage_ = p;
         stage_bytes_ = stage;
     }
+    for (size_t bi = 0; bi < blobs.size(); ++bi)
+        if (!left_[bi]) land(bi);   // nothing to read
     const bool cached = !direct_.bypasses_cache();
+    // A blob has landed once its last piece is in. One with a piece that could not be read stays out until the batch
+    // ends, so a second attempt reads all of it.
+    constexpr uint32_t kUnread = 1u << 31;
+    const auto piece_done = [&](size_t i, bool read) {
+        uint32_t& left = left_[pieces_[i].blob];
+        if (!read) left |= kUnread;
+        else if (--left == 0) land(pieces_[i].blob);
+    };
     const auto retry = [&](size_t i) {
         const Piece& p = pieces_[i];
-        return by_cache(requests_[i].offset + p.skip, p.dst, p.copy);
+        const bool ok = by_cache(requests_[i].offset + p.skip, p.dst, p.copy);
+        piece_done(i, ok);
+        return ok;
     };
     bool ok = true;
     std::string err;
@@ -173,7 +201,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
             const int n = direct_.wait(completed_.data(), (int) completed_.size(), -1);
             if (n <= 0) {
                 direct_.close();   // drain writes to the destinations before retrying
-                return read_buffered(blobs);
+                return read_buffered(blobs, /*rest=*/true);
             }
             for (int c = 0; c < n; ++c) {
                 const auto& done = completed_[(size_t) c];
@@ -195,6 +223,7 @@ bool FileReads::read_direct(const std::vector<Blob>& blobs) {
                     std::memcpy(p.dst, (uint8_t*) r.buffer + p.skip, p.copy);
                     current_.staged_bytes += p.copy;
                 }
+                piece_done(done.tag, true);
             }
         }
         first = next;

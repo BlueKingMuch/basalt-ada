@@ -263,7 +263,7 @@ bool Verifier::detach_peer(int dev, std::string& err) {
         return true;
     };
     if (d && d->pdev == dev) {
-        if (d->warm) { warm_pool_->idle_stop(); d->warm->res1 = nullptr; }
+        if (d->warm) { warm_pool_->idle_stop(); d->warm_places.res1 = nullptr; }
         if (!clear(d->res1, d->shadow1)) return false;
         if (hs_rows_ || gs_nk0_) drop_split_graphs(gs_nk0_ || !hs_two_);
         hs_free();
@@ -441,16 +441,16 @@ bool Verifier::dm_init(std::string& err) {
     }
     if (cpu_warm && codes_ok) {
         CpuWarm* w = new CpuWarm;
+        if (!w->open((int) g.n_layers, (int) g.n_expert, (int) N, (int) K, kVerifyDmMaxRows, kWarmBlobs, warm_pool_->workers())) {
+            delete w;
+            err = "verify: the CPU warm-up's buffers";
+            return false;
+        }
         w->rq = std::move(rq4_h);
         w->rs = std::move(rs4_h);
-        w->n_expert = (int) g.n_expert; w->n_embd = (int) N; w->k = (int) K; w->src = warm_src_;
-        w->bytes.resize((size_t) g.n_layers);
-        w->down_off.resize((size_t) g.n_layers);
-        for (int64_t l = 0; l < g.n_layers; ++l) {
-            w->bytes[(size_t) l] = lay.fmt[(size_t) l].bytes;
-            w->down_off[(size_t) l] = lay.fmt[(size_t) l].down_off;
-        }
-        w->logits.assign((size_t) kVerifyDmMaxRows * g.n_expert, 0.0f);
+        d->warm_places.src = warm_src_;
+        w->src = &d->warm_places;
+        for (int64_t l = 0; l < g.n_layers; ++l) w->set_layer((int) l, lay.fmt[(size_t) l].bytes, lay.fmt[(size_t) l].down_off);
         d->warm = w;
     }
     // The staged share: on one card, a batch window's layer with enough CPU misses sends some of them to CUDA0, copied
@@ -501,7 +501,7 @@ bool Verifier::dm_init(std::string& err) {
     basalt::log::info("basalt verify", "the MoE tail planned on the device%s", served.c_str());
     if (d->warm != nullptr)
         basalt::log::info("basalt verify", "the CPU pool warms up to %d likeliest next-layer experts between doorbells",
-                          CpuWarm::kMaxBlobs);
+                          kWarmBlobs);
     return true;
 }
 

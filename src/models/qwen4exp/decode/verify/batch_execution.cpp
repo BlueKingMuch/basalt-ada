@@ -466,15 +466,10 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         if (dm && dm_->warm != nullptr && l + 1 < le_) {   // the next layer's warm-up between batch doorbells
             CpuWarm& w = *dm_->warm;
             warm_pool_->idle_stop();
-            w.layer = (int) (l + 1);
-            w.n_tok = std::min(R, dm_rows_);
-            w.xq = dm_->h_xq + (size_t) k * dm_->xq_stride;
-            w.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
-            w.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
-            w.arrive.store(0, std::memory_order_relaxed);
-            w.ready.store(0, std::memory_order_relaxed);
-            w.n_blobs = 0;
-            warm_pool_->idle_start(&warm_job, &w);
+            dm_->warm_places.res0 = dm_->shadow0.data() + (size_t) (l + 1) * g.n_expert;
+            dm_->warm_places.res1 = dm_->pdev >= 0 ? dm_->shadow1.data() + (size_t) (l + 1) * g.n_expert : nullptr;
+            w.arm((int) (l + 1), dm_->h_xq + (size_t) k * dm_->xq_stride, std::min(R, dm_rows_));
+            warm_pool_->idle_start(&CpuWarm::job, &w);
         }
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         auto& sample = pool_times_[(size_t) k];

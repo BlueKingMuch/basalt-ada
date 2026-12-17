@@ -6,38 +6,29 @@
 #include "basalt/kernels/cpu/expert.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
+#include "basalt/core/cpu_warm.hpp"
+#include "basalt/core/expert_source.hpp"
 #include <atomic>
 #include <vector>
 
 namespace basalt::core {
 
-// The CPU tier's cache warm-up.  After layer l's doorbell the parked pool workers score layer l + 1's router on layer
-// l's FFN input (the ring's q8_1 rows; the router in 4-bit with one scale per 32 values, a prediction only: half the
-// bytes of an 8-bit copy, so the scoring leaves more of the gap to the read), take every token's top k, rank the
-// predicted experts only the CPU holds by their summed weight, and read the likeliest ones into their caches.  The next
-// batch stops the work; the experts are computed as before.
-struct CpuWarm {
-    std::vector<uint8_t> rq;  ///< [n_layers][n_expert][n_embd / 2]: per 32 values, value i in the low nibble of byte i
-                              ///< and value i + 16 in its high nibble, each the code plus 8
-    std::vector<float> rs;    ///< [n_layers][n_expert][n_embd / 32]
-    int n_expert = 0, n_embd = 0, k = 0;
-    std::vector<size_t> bytes, down_off;   ///< per layer: a blob's bytes, where its down rows start
+// The CPU tier's cache warm-up is core::CpuWarm (basalt/core/cpu_warm.hpp): after layer l's doorbell the parked pool
+// workers score layer l + 1's router on layer l's FFN input (the ring's q8_1 rows), rank the predicted experts only the
+// CPU holds and read the likeliest ones into their caches. The verifier gives it its places: the shadows of the device
+// residency tables and the expert source's RAM copies.
+struct WarmPlaces final : CpuWarm::Source {
+    const int32_t* res0 = nullptr;   ///< the armed layer's CUDA0 residency
+    const int32_t* res1 = nullptr;   ///< ... and the peer's (may be null)
     ExpertSource* src = nullptr;
-    // the job in flight
-    int layer = 0, n_tok = 0;
-    const uint8_t* xq = nullptr;                      ///< the ring's q8_1 rows, tokens back to back
-    const int32_t* res0 = nullptr, *res1 = nullptr;   ///< the layer's CUDA0 / peer residency (res1 may be null)
-    std::vector<float> logits;                        ///< [kVerifyDmMaxRows][n_expert]
-    static constexpr int kMaxBlobs = 4;
-    alignas(64) std::atomic<int> arrive{0};
-    alignas(64) std::atomic<int> ready{0};
-    int n_blobs = 0;
-    const uint8_t* blobs[kMaxBlobs] = {};             ///< ranked CPU-only experts to read into L3, or empty
-    std::atomic<uint64_t> sink{0};
+    bool on_gpu(int, int e) const override { return res0[e] >= 0 || (res1 != nullptr && res1[e] >= 0); }
+    const uint8_t* host_blob(int layer, int e) const override { return src->resident_blob(layer, e); }
 };
 
+/// The experts a warm-up reads between two doorbells.
+inline constexpr int kWarmBlobs = 4;
+
 namespace verify_detail {
-void warm_job(void* ctx, int w, int W, const std::atomic<bool>& stop);
 bool router_codes(const WeightTable& wt, const ModelGeometry& g, std::vector<int8_t>* q8, std::vector<float>* s8,
                   std::vector<uint8_t>* q4, std::vector<float>* s4);
 bool warm_router(const std::vector<int8_t>& q, const std::vector<float>& sc, int8_t** rq, float** rs, bool defer);

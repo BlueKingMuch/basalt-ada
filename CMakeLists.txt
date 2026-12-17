@@ -1003,7 +1003,7 @@ basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu src/models/qwen4exp
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/migration.cpp src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp)
+add_library(tiers STATIC src/core/migration.cpp src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp src/core/cpu_warm.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -2196,6 +2196,12 @@ target_include_directories(miss_split_test PRIVATE include)
 target_link_libraries(miss_split_test PRIVATE warnings)
 basalt_embed_manifest(miss_split_test)
 basalt_cpu_test(NAME miss_split_test COMMAND miss_split_test)
+# the CPU tier's cache warm-up: the router scoring against its portable loop at every width, the ranking, a pool stopped mid-job
+add_executable(cpu_warm_test tests/core/cpu_warm_test.cpp src/core/cpu_warm.cpp)
+target_include_directories(cpu_warm_test PRIVATE include)
+target_link_libraries(cpu_warm_test PRIVATE kernels_cpu platform warnings)
+basalt_embed_manifest(cpu_warm_test)
+basalt_cpu_test(NAME cpu_warm_test COMMAND cpu_warm_test)
 
 add_executable(pool_replay_test tests/core/pool_replay_test.cpp)
 target_include_directories(pool_replay_test PRIVATE include)

@@ -332,6 +332,7 @@ prefillp::Dims DsModel::prompt_dims() const {
         d.expert_blob_bytes = std::max<uint64_t>(d.expert_blob_bytes, staged_stride(e));
     }
     d.share_rows = prompt_host_.share_rows;
+    d.cpu_job_rows = kernels::cpu::MAXT;
     const auto& io = prompt_host_.reads.stats();
     for (int c = 0; c < cards(); ++c) {
         const auto& tier = shared_tier(c).tier;
@@ -358,7 +359,10 @@ prefillp::Dims DsModel::prompt_dims() const {
             a.gpu = tier->share_rates(l);
             a.memory = memory;
             a.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier->file_bytes_per_second();
-            a.cpu = tier->cpu_bytes_per_second(l, prefillp::kCpuRows);
+            const core::plan::PoolPrice pool = tier->cpu_price();
+            a.cpu = tier->cpu_bytes_per_second(l, 1);
+            a.cpu_pass_rows = pool.measured() ? pool.rows_per_pass() : 1;
+            a.cpu_lost = pool.displaced();
             const auto* hits = tier->prompt_routes(l);
             const uint32_t* obs = tier->observed_routes(l);
             const uint64_t obs_sum = tier->observed_total(l);

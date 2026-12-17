@@ -404,10 +404,15 @@ public:
         const double bus = bus_share_[policy::bus_regime(rows)].load(std::memory_order_relaxed);
         return (rates_[layer].link0 + rates_[layer].link1) * (1 - bus) / bus;
     }
-    /// What the pool's waves have shown a pass over a blob and a further row to cost (plan::PoolPrice).
+    /// What the pool's waves have shown a pass over a blob and a row's products to cost (plan::PoolPrice).
     plan::PoolPrice cpu_price() const {
         std::lock_guard<std::mutex> g(price_mu_);
         return cpu_price_;
+    }
+    /// A wave of the tier's pool that a model's prompt path ran itself (plan::PoolPrice::add's arguments).
+    void note_cpu_wave(double ms, double blob_bytes, std::span<const int> jobs_by_rows, double link_ms, double staged_blobs) {
+        std::lock_guard<std::mutex> g(price_mu_);
+        cpu_price_.add(ms, blob_bytes, jobs_by_rows, link_ms, staged_blobs);
     }
     /// Routes still live between prompt chunks, before finish_prompt seeds the copies.
     const uint16_t* prompt_routes(int layer) const {

@@ -2,6 +2,8 @@
 #include "models/deepseek41/prefill_plan.hpp"
 
 #include <cstdio>
+#include <numeric>
+#include <random>
 
 using namespace basalt::models::deepseek41::prefillp;
 
@@ -38,6 +40,7 @@ int main() {
     d.n_embd = 5120; d.n_used = 6; d.n_expert = 256; d.n_ff_exp = 2304; d.engram_cols = 8 * 256;
     d.expert_blob_bytes = 6ull << 20;
     d.share_rows = kShareRows;
+    d.cpu_job_rows = 12;
     Layer tier;
     tier.vram = 40;
     tier.peer = 16;
@@ -113,9 +116,11 @@ int main() {
             CHECK(prompt_times(active, n, W, 0, 0).prefer_step());
             CHECK(std::abs(step_window_seconds(active, W, n) - step_window_seconds(m, W, n)) < 1e-10);
         }
+        // Before the first timed window. The pool takes the RAM experts of a row or two off the bus as fast as it
+        // reads them, so a 114-token chunk now prices below the unmeasured estimate of its fifteen windows.
         const auto initial = prompt_times(m, 114, W, 0, restore);
         std::printf("initial steps %.3f s, chunk %.3f s\n", initial.step, initial.chunk);
-        CHECK(initial.prefer_step());
+        CHECK(!initial.prefer_step());
         Dims slower = m;
         for (auto& l : slower.layers) l.cpu = tier.cpu;
         CHECK(!prompt_times(slower, 114, W, 0, restore).prefer_step());
@@ -149,6 +154,148 @@ int main() {
         for (int il = 20; il < 40; ++il) split_2865[(size_t) il] = 197;
         CHECK(!prompt_cost(sk, split_2865.data(), 0, 40).stream());
         CHECK(prompt_cost(sk, 16384).stream());
+    }
+
+    // The routed RAM experts of a layer over the main link, a second card's slow link and the pool, at this host's
+    // kind of prices: 13.1 and 1.44 GB/s links, a pool that streams 36 GB/s of passes, a pass covering 3.5 rows, jobs of
+    // 12 rows. The pool's share follows what it costs, with no step at any row count.
+    {
+        Layer l;
+        l.blob = 12.45e6;
+        l.memory = 637e9;
+        l.disk = 3.5e9;
+        l.cpu = 36e9;
+        l.cpu_pass_rows = 3.5;
+        l.gpu = basalt::prefill::share_rates(13.1e9, 200e9, 1.44e9, 60e9, 5120, 2304);
+        const double in = 5120 * 36. / 32, out = 5120 * 4., link_blob = l.blob * 1e3 / l.gpu.link0;
+        using Owner = basalt::core::plan::MultiBusEqualizer::Owner;
+        RamShare share;
+        Fixed fx;
+        fx.main_blobs = 13;
+        fx.main_rows = 13 * 40;
+        fx.peer_rows = 14 * 12;
+        fx.cpu_rows = (int64_t) kShareRows * 6;
+        fx.peer = true;
+        const auto counts = [&](const auto& plan, const std::vector<int64_t>& rows, int64_t& cpu_rows, int64_t& cpu_most) {
+            int cpu = 0;
+            cpu_rows = cpu_most = 0;
+            for (size_t i = 0; i < rows.size(); ++i)
+                if (plan.assignment[i].owner == Owner::CpuPool) {
+                    ++cpu;
+                    cpu_rows += rows[i];
+                    cpu_most = std::max(cpu_most, rows[i]);
+                }
+            return cpu;
+        };
+        // what an expert costs the pool: flat while a pass covers its rows, then by its rows, a job more past twelve
+        const double pass = l.blob * 1e3 / l.cpu;
+        CHECK(std::abs(pool_expert_ms(l, 1, 12) - pass) < 1e-12 && std::abs(pool_expert_ms(l, 3, 12) - pass) < 1e-12);
+        CHECK(std::abs(pool_expert_ms(l, 7, 12) - 2 * pass) < 1e-12);
+        CHECK(std::abs(pool_expert_ms(l, 12, 12) - pass * 12 / 3.5) < 1e-12);
+        CHECK(std::abs(pool_expert_ms(l, 13, 12) - (pass * 12 / 3.5 + pass)) < 1e-12);
+        for (int c = 1; c < 64; ++c) CHECK(pool_expert_ms(l, c + 1, 12) >= pool_expert_ms(l, c, 12));
+        Layer unmeasured = l;
+        unmeasured.cpu_pass_rows = 1;   // a row a pass until the pool has shown more
+        CHECK(std::abs(pool_expert_ms(unmeasured, 9, 12) - 9 * pass) < 1e-12);
+
+        // a 568-token chunk: 190 RAM experts, a Zipf-like spread of 1 to 48 rows
+        std::vector<int64_t> rows;
+        for (int i = 0; i < 190; ++i) rows.push_back(std::max<int64_t>(1, std::llround(48.0 / (1.0 + 0.12 * i))));
+        const int64_t all_rows = std::accumulate(rows.begin(), rows.end(), (int64_t) 0);
+        const auto& plan = share.split(l, in, out, d.cpu_job_rows, rows, fx);
+        CHECK(plan.feasible());
+        int64_t cpu_rows = 0, cpu_most = 0;
+        const int cpu = counts(plan, rows, cpu_rows, cpu_most);
+        std::printf("RAM share of 190 experts, %lld rows: pool %d experts, %lld rows, up to %lld rows each; %.1f ms against "
+                    "%.1f ms over the links alone\n", (long long) all_rows, cpu, (long long) cpu_rows, (long long) cpu_most,
+                    plan.makespan_ms, 190 * link_blob);
+        // it takes more than half of them, and the layer ends in well under the time the links alone need
+        CHECK(cpu > 95 && plan.makespan_ms < 0.6 * 190 * link_blob);
+        // every expert it left to the cards has at least the rows of every one it took
+        int64_t least_card = INT64_MAX;
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (plan.assignment[i].owner != Owner::CpuPool) least_card = std::min(least_card, rows[i]);
+        CHECK(least_card >= cpu_most);
+        // a chunk of three times the rows: it takes experts well past the eight rows the old rule stopped at
+        {
+            std::vector<int64_t> wide;
+            for (int64_t r : rows) wide.push_back(3 * r);
+            int64_t wide_rows = 0, wide_most = 0;
+            const auto& wider = share.split(l, in, out, d.cpu_job_rows, wide, fx);
+            CHECK(wider.feasible() && counts(wider, wide, wide_rows, wide_most) > 60 && wide_most > 8);
+        }
+
+        // no step at any row count: with every expert at c rows the layer's time and the pool's share move smoothly
+        // from c to c + 1 (the old rule dropped the pool's share to nothing from 8 rows to 9)
+        double before = 0;
+        int cpu_before = 0;
+        for (int c = 1; c <= 24; ++c) {
+            const std::vector<int64_t> same(190, c);
+            const auto& even = share.split(l, in, out, d.cpu_job_rows, same, fx);
+            CHECK(even.feasible());
+            const int n_cpu = counts(even, same, cpu_rows, cpu_most);
+            if (c > 1) {
+                CHECK(even.makespan_ms >= before - 1e-9);                 // more rows never finish sooner
+                CHECK(even.makespan_ms <= before * 1.20 + 1e-9);          // nor much later for one row more
+                CHECK(n_cpu <= cpu_before && n_cpu >= cpu_before - 24);   // the pool gives way gradually
+            }
+            if (c == 9) CHECK(n_cpu > 40);
+            before = even.makespan_ms;
+            cpu_before = n_cpu;
+        }
+        // the pool's buffers bound its rows, and without them (a chunk longer than they hold) it takes none
+        fx.cpu_rows = 100;
+        const auto& capped = share.split(l, in, out, d.cpu_job_rows, rows, fx);
+        CHECK(capped.feasible());
+        counts(capped, rows, cpu_rows, cpu_most);
+        CHECK(cpu_rows <= 100 && cpu_rows > 0);
+        fx.cpu_rows = 0;
+        const auto& none = share.split(l, in, out, d.cpu_job_rows, rows, fx);
+        CHECK(none.feasible() && counts(none, rows, cpu_rows, cpu_most) == 0);
+        // file experts of the layer: read beside the others, staged behind them over the main link
+        fx.cpu_rows = (int64_t) kShareRows * 6;
+        fx.file_blobs = 40;
+        fx.main_blobs += 40;
+        const auto& filed = share.split(l, in, out, d.cpu_job_rows, rows, fx);
+        CHECK(filed.feasible());
+        CHECK(filed.makespan_ms >= 40 * l.blob * 1e3 / l.disk - 1e-9);   // never before the reads
+        CHECK(counts(filed, rows, cpu_rows, cpu_most) >= cpu);            // the link has the file's blobs too: the pool takes no less
+
+        // the forecast uses the same split: a chunk the pool's buffers hold prices lower with the pool than without,
+        // a longer one the same, and a mid-size turn's routed price falls well below the links' alone
+        Dims turn = d;
+        turn.n_expert = 384;
+        Layer warm = l;
+        warm.vram = 13;
+        warm.peer = 14;
+        warm.ram = 220;
+        warm.file = 137;
+        warm.peer_mass = 0.05;
+        warm.ram_mass = 0.45;
+        warm.file_mass = 0.03;
+        // (a session's file routes fall on a few of the file's experts: the others are the cold tail)
+        warm.file_p.assign(137, 0.0001);
+        for (int e = 0; e < 20; ++e) warm.file_p[(size_t) e] = 6.0 * 0.029 / 20.0;
+        turn.layers.assign(40, warm);
+        Dims no_pool = turn;
+        no_pool.share_rows = 0;
+        double last = 0;
+        for (int tokens : {64, 128, 313, 568, 921, 1500, 2048}) {
+            const double with = prompt_cost(turn, tokens).routed, without = prompt_cost(no_pool, tokens).routed;
+            std::printf("routed forecast %4d tokens: %.2f s with the pool, %.2f s without\n", tokens, with, without);
+            CHECK(with <= without + 1e-12 && with >= last);
+            if (tokens >= 313 && tokens <= 921) CHECK(with < 0.8 * without);
+            last = with;
+        }
+        CHECK(prompt_cost(turn, kShareRows + 1).routed == prompt_cost(no_pool, kShareRows + 1).routed);
+        // expected rows: the experts likely routed at their expected rows, the unlikely ones' expected number at one
+        std::vector<int64_t> expect;
+        expected_rows({}, 100, 0.5, 400, expect);
+        CHECK(expect.size() == 87 && expect.front() == 2);   // 100 (1 - 0.995^400) experts, 200 rows
+        expected_rows({0.5, 0.01, 0.001, 0.001, 0.0}, 5, 0, 100, expect);
+        CHECK(expect.size() == 2 && expect[0] == 50 && expect[1] == 1);
+        expected_rows({0.001, 0.001, 0.001, 0.001, 0.001, 0.001}, 6, 0, 100, expect);
+        CHECK(expect.size() == 1 && expect[0] == 1);   // six unlikely ones: 0.57 of an expert between them
     }
 
     CHECK(per_token_bytes(d) > 0 && fixed_bytes(d, 1024) > 0);

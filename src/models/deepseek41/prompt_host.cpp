@@ -55,6 +55,7 @@ bool PromptHost::open(const DsModel& m, int slots, bool vision, std::string& err
         device_stride = std::max<size_t>(device_stride, staged_stride(e));
     slot = (device_stride + kPage - 1) / kPage * kPage + 2 * kPage;
     share_rows = prefillp::kShareRows;
+    out_rows = share_rows * g.n_used;
     auto pin = [&](auto*& p, size_t bytes, unsigned flags) {
         if (bytes == 0) return true;
         void* v = nullptr;
@@ -64,7 +65,7 @@ bool PromptHost::open(const DsModel& m, int slots, bool vision, std::string& err
         return true;
     };
     constexpr unsigned kPortable = cudaHostAllocPortable, kMapped = cudaHostAllocPortable | cudaHostAllocMapped;
-    bool ok = pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) prefillp::kShareRows * n * 4, kMapped);
+    bool ok = pin(hx, (size_t) share_rows * n * 4, kPortable) && pin(hrows, (size_t) out_rows * n * 4, kMapped);
     act = ok ? (uint8_t*) platform::alloc_aligned(kernels::cpu::kNativeActBytes * (size_t) share_rows, 64) : nullptr;
     if (!ok || !act) {
         cudaGetLastError();

@@ -4,11 +4,13 @@
 
 #include "models/deepseek41/context_policy.hpp"
 
+#include "basalt/core/plan/multi_bus.hpp"
 #include "basalt/prefill/peer_share.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -33,11 +35,10 @@ constexpr int kStageExperts = 32;                  // experts staged per launch,
 constexpr int kEmbedRows = 512;                    // token embeddings a chunk stages in host RAM at a time
 constexpr int kEngramRows = 2048;                  // tokens of Engram rows a chunk dequantizes in host RAM at a time
 constexpr int kAheadSlots = 6;                     // staged groups of experts in flight in a long chunk
-constexpr int kShareRows = 2048;                   // rows a layer of a short read may compute on the CPU
+constexpr int kShareRows = 2048;                   // tokens of a chunk whose layers the CPU pool shares (its host buffers)
 constexpr int kShortPrompt = 2048;                 // a prompt this short takes no staged groups and reads beside a tier's copies
 constexpr int kShortChunk = 1024;                  // ... in chunks of this many tokens
 constexpr double kPreRouteCycles = 4.3e6;           // main card SM-cycles a token takes in a layer before its routing (measured)
-constexpr int kCpuRows = 8;                       // short native CPU products
 
 /// The first position that stops a read's rows short of the last layers. Each layer past `skip_layer` looks one window further
 /// back through its own window rows, and every row reaches the compressed rows of `skip_layer` anyway.
@@ -56,6 +57,10 @@ inline bool may_resume(int64_t pos, int64_t held, int64_t whole) { return pos ==
 struct Layer {
     int vram = 0, peer = 0, ram = 0, file = 0;
     double blob = 0, memory = 0, disk = 0, cpu = 0;
+    /// The pool beyond `cpu`, its bytes a second in passes over blobs: the rows a pass covers (a job takes the longer
+    /// of its pass and its rows' products; one row, each further one another pass, until the pool has shown more),
+    /// and the share of a pass each expert staged beside the pool costs it.
+    double cpu_pass_rows = 1, cpu_lost = 0;
     prefill::ShareRates gpu;
     double peer_mass = 0, ram_mass = 0, file_mass = 0;  // fractions of routes
     int reopening = 0;
@@ -91,7 +96,8 @@ struct PromptRoutes {
 /// The model sizes the prompt workspaces depend on.
 struct Dims {
     std::vector<Layer> layers;
-    int share_rows = 0;
+    int share_rows = 0;               // tokens of a chunk the CPU pool's buffers hold (0: no pool share)
+    int cpu_job_rows = 1;             // rows one CPU job takes over its blob; an expert of more rows is several jobs
     int64_t n_embd = 0, n_used = 0, n_expert = 0, n_ff_exp = 0;
     int64_t hc_coef = 24, hc_splits = 8, engram_cols = 0;
     uint64_t expert_blob_bytes = 0;   // the largest expert
@@ -121,8 +127,95 @@ struct Cost {
     bool stream() const { return ahead < routed; }
 };
 
+/// What a layer's other experts ask of the producers that share its RAM experts.
+struct Fixed {
+    double main_blobs = 0, main_rows = 0;   ///< the main card's own experts and the file's: blobs it reads, rows it computes
+    double file_blobs = 0;                  ///< of those, read from the file and staged over the main card's link
+    double peer_rows = 0;                   ///< rows of the second card's own experts
+    int64_t cpu_rows = 0;                   ///< rows the pool's buffers hold (0: the pool takes none)
+    bool peer = false;                      ///< a second card shares the layer
+};
+
+/// The pool's time for an expert of `rows` rows of a layer, alone: its jobs of at most `job_rows` rows, each the longer
+/// of a pass over the blob and its rows' products.
+inline double pool_expert_ms(const Layer& l, int64_t rows, int job_rows) {
+    if (l.cpu <= 0 || rows <= 0) return 0;
+    const double pass = l.blob * 1e3 / l.cpu, covers = std::max(1.0, l.cpu_pass_rows);
+    const auto job = [&](double r) { return pass * std::max(1.0, r / covers); };
+    if (job_rows <= 0 || rows <= job_rows) return job((double) rows);
+    return (double) (rows / job_rows) * job(job_rows) + (rows % job_rows ? job((double) (rows % job_rows)) : 0.0);
+}
+
+/// One layer's routed RAM experts over the main card's link, the second card's and the CPU pool, by what each takes
+/// for them (core::plan::MultiBusEqualizer): a link by an expert's blob whatever its rows, the cards by the rows, the
+/// pool by pool_expert_ms. The file experts of the layer are read while the others run, cross the main link behind them
+/// and are computed there. The experts with the most rows go to the cards. The same split prices a chunk before it is
+/// read (expected rows) and shares out a layer once it is routed (its rows).
+struct RamShare {
+    core::plan::MultiBusEqualizer solver;
+    core::plan::MultiBusEqualizer::Peer peer;
+    std::vector<double> pool_ms;
+
+    const core::plan::MultiBusEqualizer::Plan& split(const Layer& l, double in_row, double out_row, int job_rows,
+                                                     std::span<const int64_t> rows, const Fixed& f) {
+        core::plan::MultiBusEqualizer::Window w;
+        w.whole = true;
+        w.blob_bytes = l.blob;
+        w.link0_bytes_ms = l.gpu.link0 / 1e3;
+        w.other_link0_ms = l.gpu.link0 > 0 ? f.file_blobs * l.blob * 1e3 / l.gpu.link0 : 0.0;
+        w.vram0_bytes_ms = l.memory / 1e3;
+        w.gpu0_rows_ms = l.gpu.rows0 / 1e3;
+        w.resident_blobs = std::llround(f.main_blobs);
+        w.resident_rows = std::llround(f.main_rows);
+        w.in_row_bytes = in_row;
+        w.out_row_bytes = out_row;
+        if (f.peer && l.gpu.link1 > 0 && l.gpu.rows1 > 0) {
+            peer = {};
+            peer.link_bytes_ms = l.gpu.link1 / 1e3;
+            peer.rows_ms = l.gpu.rows1 / 1e3;
+            peer.resident_rows = std::llround(f.peer_rows);
+            w.peers = std::span<const core::plan::MultiBusEqualizer::Peer>(&peer, 1);
+        }
+        pool_ms.clear();
+        if (f.cpu_rows > 0 && l.cpu > 0) {
+            w.cpu_blob_ms = l.blob * 1e3 / l.cpu;
+            for (const int64_t r : rows) pool_ms.push_back(pool_expert_ms(l, r, job_rows));
+            w.cpu_ms = pool_ms;
+            w.max_cpu_rows = f.cpu_rows;
+            w.displaced_share = l.cpu_lost;
+        }
+        if (f.file_blobs > 0 && l.disk > 0) {
+            w.nvme_bytes = f.file_blobs * l.blob;
+            w.nvme_bytes_ms = l.disk / 1e3;
+        }
+        return solver.solve(w, rows);
+    }
+};
+
+/// The rows each RAM expert a chunk routes is expected to take, for the forecast's split: an expert more likely routed
+/// than not at its expected rows, the unlikely ones' expected number at one row each.
+inline void expected_rows(const std::vector<double>& probs, int n, double routes, int tokens, std::vector<int64_t>& rows) {
+    rows.clear();
+    if (tokens <= 0 || n <= 0) return;
+    if (probs.empty()) {
+        const int64_t count = std::llround(distinct(n, routes, tokens));
+        if (count > 0) rows.assign((size_t) count, std::max<int64_t>(1, std::llround(tokens * routes / count)));
+        return;
+    }
+    double rare = 0;
+    for (double p : probs) {
+        if (p <= 0) continue;
+        const double q = std::min(1.0, p), routed = 1.0 - std::pow(1.0 - q, tokens);
+        if (routed >= 0.5) rows.push_back(std::max<int64_t>(1, std::llround(tokens * q)));
+        else rare += routed;
+    }
+    rows.insert(rows.end(), (size_t) std::llround(rare), 1);
+}
+
 inline Cost prompt_cost(const Dims& d, const int* layer_tokens, int layer_lo, int n_layers, int fallback_tokens = 0) {
     Cost cost;
+    RamShare share;
+    std::vector<int64_t> rows;
     const int end = std::min<int>((int) d.layers.size(), layer_lo + std::max(0, n_layers));
     for (int il = std::max(0, layer_lo); il < end; ++il) {
         const Layer& l = d.layers[(size_t) il];
@@ -132,45 +225,42 @@ inline Cost prompt_cost(const Dims& d, const int* layer_tokens, int layer_lo, in
         const double k = (double) d.n_used, pairs = tokens * k;
         const double lead = seconds(tokens * kPreRouteCycles, g.sm_hz0);
         const double file = expected_distinct(l.file_p, l.file, k * l.file_mass, tokens);
-        const double ram = expected_distinct(l.ram_p, l.ram, k * l.ram_mass, tokens);
         const double local = expected_distinct(l.vram_p, l.vram, k * std::max(0., 1 - l.ram_mass - l.file_mass - l.peer_mass), tokens);
-        // Same order and row budget as plan_share. Binomial probability of c rows for a RAM expert.
-        double jobs = 0, cpu_rows = 0;
-        if (tokens <= d.share_rows && l.ram && l.cpu > 0) {
-            const double p = std::min(1., k * l.ram_mass / l.ram);
-            double prob = std::pow(1 - p, tokens);
-            for (int c = 1; c <= std::min(tokens, kCpuRows); ++c) {
-                prob = p == 1 ? double(c == tokens) : prob * (tokens - c + 1) / c * p / (1 - p);
-                const double room = std::min((ram - jobs - cpu_rows) / (c + 1), (kShareRows - cpu_rows) / c);
-                const double take = std::max(0., std::min(l.ram * prob, room));
-                jobs += take;
-                cpu_rows += take * c;
-            }
-        }
         const double in = d.n_embd * 36. / 32, out = d.n_embd * 4.;
-        const auto price = [&](bool ahead) {
-            const double files = ahead ? l.file : file, host = ahead ? l.ram : ram - jobs;
-            const double cpu = ahead ? 0 : cpu_rows;
+        // A routed batch shares the RAM experts it routes between the links and the pool as plan_share will (the same
+        // split over the rows they are expected to take), reads its file experts meanwhile and stages each launch of
+        // them as it lands: one launch's H2D is left behind the last read.
+        {
+            expected_rows(l.ram_p, l.ram, k * l.ram_mass, tokens, rows);
+            Fixed f;
+            f.main_blobs = local + file;
+            f.main_rows = std::max(0., pairs * (1 - l.ram_mass - l.peer_mass));
+            f.file_blobs = file;
+            f.peer_rows = pairs * l.peer_mass;
+            f.cpu_rows = tokens <= d.share_rows ? (int64_t) d.share_rows * d.n_used : 0;
+            f.peer = true;
+            const auto* plan = &share.split(l, in, out, d.cpu_job_rows, rows, f);
+            if (!plan->feasible()) plan = &share.split(l, in, out, d.cpu_job_rows, {}, f);   // no priced path for them: unbounded
+            const double tail_h2d = seconds(std::min<double>(file, kStageExperts) * l.blob, g.link0);
+            cost.routed += lead + std::max(plan->makespan_ms / 1e3, seconds(file * l.blob, l.disk) + tail_h2d);
+        }
+        // A stream stages every expert of the layer before its routing is known (the next layer's reads start under
+        // this one's products), so the pool, which is shared out by rows, takes none of them.
+        {
+            const double files = l.file, host = l.ram;
             const double peer = pairs * l.peer_mass;
-            const double rows = std::max(0., pairs * l.ram_mass - cpu);
-            const double each = host > 0 ? rows / host : 0;
+            const double ram_rows = std::max(0., pairs * l.ram_mass);
+            const double each = host > 0 ? ram_rows / host : 0;
             const int taken = prefill::peer_take(g, std::vector<int64_t>((size_t) host, std::llround(each)),
-                std::llround(pairs - peer - cpu - rows), files * l.blob, std::llround(peer),
-                l.blob, in, out, ahead ? lead : 0.);
+                std::llround(pairs - peer - ram_rows), files * l.blob, std::llround(peer), l.blob, in, out, lead);
             const double far = peer + taken * each;
             const double peer_s = std::max(seconds(taken * l.blob + far * (in + out), g.link1), seconds(far, g.rows1));
             const double ram_s = seconds((host - taken) * l.blob + far * out, g.link0);
             const double h2d = seconds(files * l.blob, g.link0), disk = seconds(files * l.blob, l.disk);
-            const double tail_h2d = seconds(std::min<double>(files, kStageExperts) * l.blob, g.link0);
-            const double mmq = std::max(seconds(pairs - far - cpu, g.rows0),
+            const double mmq = std::max(seconds(pairs - far, g.rows0),
                                         seconds((local + host - taken + files) * l.blob, l.memory));
-            // A stream covers the next layer's reads even before its router. A routed
-            // batch overlaps wave reads with resident H2D/MMQ, leaving at most one staging wave's H2D tail.
-            if (ahead) return std::max({lead + std::max(peer_s, mmq), disk, ram_s + h2d});
-            return lead + std::max({peer_s, mmq, ram_s + h2d, disk + tail_h2d, seconds(jobs * l.blob, l.cpu)});
-        };
-        cost.routed += price(false);
-        cost.ahead += price(true);
+            cost.ahead += std::max({lead + std::max(peer_s, mmq), disk, ram_s + h2d});
+        }
     }
     return cost;
 }

@@ -4,9 +4,11 @@
 // Routed: the (token, slot) pairs of the chunk are grouped by expert; each expert's blob is staged once (copied from the
 // VRAM tier or the pinned RAM tier, else read from the file) and runs over all its tokens on the MMQ products (gate/up,
 // clamped SwiGLU, down). Staging of one launch overlaps the products of the previous one. A second card computes its own
-// experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare); in a short chunk
-// the CPU also takes RAM experts with few rows. Their rows join the main card's before the weighted sum. Shared: the dense
-// matvec over columns of up to eight tokens.
+// experts and a share of the RAM ones, read over its own link, beside the main card (prefill::PeerShare), and in a chunk
+// the host buffers hold the CPU pool computes a share of them straight from RAM, on a thread of its own: the three are
+// shared out by what each takes (prefillp::RamShare), the experts with the fewest rows to the pool. The file experts are
+// read meanwhile and staged launch by launch as they land. All rows join the main card's before the weighted sum.
+// Shared: the dense matvec over columns of up to eight tokens.
 #include "basalt/core/device_copy.hpp"
 #include "basalt/log.hpp"
 #include "models/deepseek41/prefill_ffn.hpp"
@@ -18,6 +20,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/core/device.hpp"
+#include "basalt/platform/compiler.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/peer_share.hpp"
 #include "models/deepseek41/model.hpp"
@@ -29,8 +32,12 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <cstdio>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 namespace basalt::models::deepseek41 {
@@ -64,6 +71,76 @@ ExpertTails tails_of(const ExpertLayer& el, const uint8_t* blobs, const int32_t*
     t.n = n;
     return t;
 }
+
+// The CPU pool's share of a layer runs on a thread of its own: it is more experts than one pool batch holds, so the
+// pool takes it batch after batch, and the prompt's thread goes on staging the cards' experts meanwhile.
+class PoolDriver {
+public:
+    ~PoolDriver() {
+        if (!thread_.joinable()) return;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_.wait(lk, [&] { return !busy_; });
+            quit_ = true;
+        }
+        cv_.notify_all();
+        thread_.join();
+    }
+    /// `jobs` and what they point at stay as they are until join.
+    void start(kernels::cpu::ExpertPool* pool, const kernels::cpu::NativeFmt& f, kernels::cpu::ExpertJobMulti* jobs, int n) {
+        if (!thread_.joinable()) {
+            try {
+                thread_ = std::thread([this] { run(); });
+            } catch (const std::exception&) {   // no thread to be had: the share runs here, as one batch after another
+                const auto t0 = std::chrono::steady_clock::now();
+                pool->run_split_multi_native(f, jobs, n);
+                ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                return;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pool_ = pool;
+            fmt_ = &f;
+            jobs_ = jobs;
+            n_ = n;
+            busy_ = true;
+        }
+        cv_.notify_all();
+    }
+    /// The share is done: its wall time in ms.
+    double join() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] { return !busy_; });
+        return ms_;
+    }
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lk(mu_);
+        for (;;) {
+            cv_.wait(lk, [&] { return quit_ || busy_; });
+            if (quit_) return;
+            lk.unlock();
+            const auto t0 = std::chrono::steady_clock::now();
+            pool_->run_split_multi_native(*fmt_, jobs_, n_);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            lk.lock();
+            ms_ = ms;
+            busy_ = false;
+            cv_.notify_all();
+        }
+    }
+    std::thread thread_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    kernels::cpu::ExpertPool* pool_ = nullptr;
+    const kernels::cpu::NativeFmt* fmt_ = nullptr;
+    kernels::cpu::ExpertJobMulti* jobs_ = nullptr;
+    int n_ = 0;
+    double ms_ = 0;
+    bool busy_ = false, quit_ = false;
+};
 
 class Impl final : public PrefillFfn {
 public:
@@ -144,6 +221,7 @@ public:
         }
         mmq::iota(ident_, (int64_t) E, nullptr);
         cudaDeviceSynchronize();
+        memory_ = core::device_rates(device_).mem_bytes;
         // every tile the products may pick, on each card that runs them: a tile's first launch in a long chunk would wait
         // for the expert copies queued on the card
         std::vector<std::pair<int, int64_t>> routed, all;
@@ -326,8 +404,18 @@ public:
             wave_inflight = false;
             return ok;
         };
+        // The blobs [first, first + count) of the wave out are in (the reader marks each as it lands): their launch
+        // goes on while the rest of the wave still arrives.
+        const auto wait_landed = [&](size_t first, size_t count) {
+            for (size_t i = first; i < first + count; ++i)
+                for (uint32_t spins = 0; !host_.reads.landed(i); ++spins) {
+                    basalt::platform::cpu_relax();
+                    if ((spins & 255u) == 255u) std::this_thread::yield();
+                }
+        };
         const auto submit = [&]() {
             if (end == used.size()) return true;
+            if (!wait_wave()) return false;   // the wave before it is read and its admissions are published
             if (!host_.ring_pieces) {
                 err = "deepseek41: no host ring for file experts";
                 return false;
@@ -370,10 +458,7 @@ public:
             // experts of this launch: up to kStageExperts, up to max_rows_ rows
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
-            if (b0 >= resident) {
-                if (b0 == end && !submit()) return false;
-                if (b0 == wave && !wait_wave()) return false;
-            }
+            if (b0 >= resident && b0 == end && !submit()) return false;
             const size_t stop = b0 < resident ? resident : end;
             while (b0 + (size_t) nb < stop && nb < kStageExperts) {
                 const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
@@ -382,6 +467,7 @@ public:
                 max_rows = std::max(max_rows, c);
                 ++nb;
             }
+            if (b0 >= resident) wait_landed(b0 - wave, (size_t) nb);
             Stage& B = stage_[launch_++ & 1];
             cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
             cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer
@@ -466,6 +552,7 @@ public:
             b0 += (size_t) nb;
             pos += rows;
         }
+        if (!wait_wave()) return false;   // the last wave's admissions are published before the next layer locates them
         if (m_.cards() > 1 && il == tier_lo_ + run_layers_ - 1)   // the pinned staging is shared: the card's DMA out
             cudaStreamSynchronize(copy_);                         // of it must end before the other card stages into it
         if (!finish_share(share, stream, err)) return false;
@@ -549,10 +636,13 @@ private:
         int layer = -1;                          // whose (the tier's layer): the share of that card joins it
         prefill::PeerShare* peer_share = nullptr;
         void* peer_stream = nullptr;
-        kernels::cpu::ExpertPool* pool = nullptr;
+        PoolDriver* driver = nullptr;            // runs the jobs
+        double pool_ms = 0;                      // their wall time, once joined
+        double blob = 0, link_ms = 0;            // the layer's blob; the main link's time for what it stages beside the pool
+        int staged = 0;                          // ... and those experts
         void join() {
-            if (pool) pool->finish_split_multi_native();
-            pool = nullptr;
+            if (driver) pool_ms = driver->join();
+            driver = nullptr;
         }
         ~Share() {
             join();
@@ -657,72 +747,91 @@ private:
                                   out_row, lead);
     }
 
-    // Takes out of `used` what the second card and the CPU compute, and starts them; the main card's bus carries the rest.
+    // The layer's prices as the forecast reads them (DsModel::prompt_dims), for the split of its routed RAM experts.
+    prefillp::Layer layer_prices(int il) const {
+        const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
+        prefillp::Layer l;
+        l.blob = (double) m_.pack().experts[(size_t) il].blob_bytes;
+        l.gpu = tier_->share_for(tl) || !split_share_ ? tier_->share_rates(tl) : split_rates_;
+        l.memory = memory_;
+        const auto& io = host_.reads.stats();
+        l.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier_->file_bytes_per_second();
+        const core::plan::PoolPrice price = tier_->cpu_price();
+        l.cpu = tier_->cpu_bytes_per_second(tl, 1);
+        l.cpu_pass_rows = price.measured() ? price.rows_per_pass() : 1;
+        l.cpu_lost = price.displaced();
+        return l;
+    }
+
+    // Takes out of `used` what the second card and the CPU pool compute, and starts them; the main card's bus carries
+    // the rest. The second card keeps its own experts; the pinned ones are shared out by what each producer takes for
+    // them (prefillp::RamShare): the experts with the most rows to the cards, the pool the others, as many as finish
+    // with the links. An expert of more rows than a pool job holds is several jobs over its blob.
     bool plan_share(int il, int T, const float* x, const std::vector<std::vector<int32_t>>& by, std::vector<int>& used, Share& s,
                     int32_t* map_h, void* stream, std::string& err) {
         const int K = g_.n_used;
         const int tl = il - tier_lo_;   // the card's tier knows its layers from 0
-        int pinned = 0;
-        for (int e : used) pinned += tier_->locate(tl, e).pinned != nullptr;
-        if (pinned == 0 && !tier_->peer()) return true;
+        const bool has_peer = active_share(tl) != nullptr;
+        std::vector<int> ram, peer;
+        std::vector<int64_t> ram_rows;
+        prefillp::Fixed fx;
+        for (int e : used) {
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            const int64_t c = (int64_t) by[(size_t) e].size();
+            if (src.peer && has_peer) {
+                peer.push_back(e);
+                fx.peer_rows += (double) c;
+            } else if (src.pinned) {
+                ram.push_back(e);
+                ram_rows.push_back(c);
+            } else {
+                fx.main_rows += (double) c;
+                fx.main_blobs += 1;
+                if (!src.dev) fx.file_blobs += 1;
+            }
+        }
+        if (ram.empty() && peer.empty()) return true;
         const size_t n = (size_t) g_.n_embd;
+        const bool pool = T <= host_.share_rows && tier_->pool() != nullptr;
+        fx.cpu_rows = pool ? host_.out_rows : 0;
+        fx.peer = has_peer;
+        const prefillp::Layer prices = layer_prices(il);
+        const double in_row =
+            (double) (basalt::prefill::mmq::q8_bytes(2, g_.n_embd) - basalt::prefill::mmq::q8_bytes(1, g_.n_embd));
+        const auto& plan = share_.split(prices, in_row, 4.0 * (double) g_.n_embd, kernels::cpu::MAXT, ram_rows, fx);
         std::vector<uint8_t> stays((size_t) g_.n_expert, 0);
         int rows = 0;
-        // the CPU's: one-row experts, then two-row ones, while the bus would still carry as many experts as it has rows.
-        const bool cpu = T <= host_.share_rows && tier_->pool();
-        std::vector<int32_t> tok_row(cpu ? (size_t) T : 0, -1);
-        for (int c = 1; cpu && c <= prefillp::kCpuRows; ++c) {
-            for (int e : used) {
-                const core::ExpertTier::Source src = tier_->locate(tl, e);
-                if (!src.pinned || (int) by[(size_t) e].size() != c || stays[(size_t) e]) continue;
-                if (s.cpu_rows + c > pinned - (int) s.jobs.size() - 1 || rows + c > prefillp::kShareRows) break;
-                kernels::cpu::ExpertJobMulti j;
-                j.blob = src.pinned;
-                j.nt = c;
-                for (int i = 0; i < c; ++i) {
-                    const int32_t p = by[(size_t) e][(size_t) i], t = p / K;
-                    if (tok_row[(size_t) t] < 0) {
-                        tok_row[(size_t) t] = (int32_t) s.act_tokens.size();
-                        s.act_tokens.push_back(t);
-                    }
-                    j.nact[i] = host_.act + (size_t) tok_row[(size_t) t] * kernels::cpu::kNativeActBytes;
-                    j.out[i] = host_.hrows + (size_t) rows * n;
-                    s.pair.push_back(p);
-                    ++rows;
+        std::vector<int32_t> tok_row(pool ? (size_t) T : 0, -1);
+        // (without a priced path for them, an unmeasured link and no pool, they stay on the main card's bus)
+        for (size_t i = 0; plan.feasible() && i < ram.size(); ++i) {
+            using Owner = core::plan::MultiBusEqualizer::Owner;
+            const int e = ram[i];
+            const Owner owner = plan.assignment[i].owner;
+            if (owner == Owner::PeerFetch) peer.push_back(e);
+            if (owner != Owner::CpuPool) continue;
+            const core::ExpertTier::Source src = tier_->locate(tl, e);
+            const std::vector<int32_t>& pairs = by[(size_t) e];
+            for (size_t j = 0; j < pairs.size(); ++j) {
+                if (j % kernels::cpu::MAXT == 0) {   // a job holds MAXT rows: the expert's next rows start another
+                    s.jobs.emplace_back();
+                    s.jobs.back().blob = src.pinned;
                 }
-                s.jobs.push_back(j);
-                stays[(size_t) e] = 1;
-                s.cpu_rows += c;
-            }
-        }
-        // the second card's: its own experts, and the RAM ones it reads over its own link where that prices lower
-        std::vector<int> peer;
-        if (active_share(tl)) {
-            const ExpertLayer& el = m_.pack().experts[(size_t) il];
-            std::vector<int> ram;
-            int64_t main_rows = 0, peer_rows = 0;
-            double main_bytes = 0;
-            for (int e : used) {
-                if (stays[(size_t) e]) continue;
-                const core::ExpertTier::Source src = tier_->locate(tl, e);
-                const int64_t c = (int64_t) by[(size_t) e].size();
-                if (src.peer) {
-                    peer.push_back(e);
-                    peer_rows += c;
-                } else if (src.pinned) {
-                    ram.push_back(e);
-                } else {
-                    main_rows += c;
-                    if (!src.dev) main_bytes += (double) el.blob_bytes;
+                kernels::cpu::ExpertJobMulti& job = s.jobs.back();
+                const int32_t p = pairs[j], t = p / K;
+                if (tok_row[(size_t) t] < 0) {
+                    tok_row[(size_t) t] = (int32_t) s.act_tokens.size();
+                    s.act_tokens.push_back(t);
                 }
+                job.nact[job.nt] = host_.act + (size_t) tok_row[(size_t) t] * kernels::cpu::kNativeActBytes;
+                job.out[job.nt] = host_.hrows + (size_t) rows * n;
+                ++job.nt;
+                s.pair.push_back(p);
+                ++rows;
             }
-            std::reverse(ram.begin(), ram.end());   // the main card walks ids upward, the second card takes from the top
-            std::vector<int64_t> ram_rows;
-            for (int e : ram) ram_rows.push_back((int64_t) by[(size_t) e].size());
-            const int take = peer_count(tl, ram_rows, main_rows, main_bytes, peer_rows);
-            peer.insert(peer.end(), ram.begin(), ram.begin() + take);
-            for (int e : peer) stays[(size_t) e] = 1;
+            stays[(size_t) e] = 1;
+            s.cpu_rows += (int) pairs.size();
         }
+        for (int e : peer) stays[(size_t) e] = 1;
         if (rows == 0 && peer.empty()) return true;
         used.erase(std::remove_if(used.begin(), used.end(), [&](int e) { return stays[(size_t) e] != 0; }), used.end());
         int64_t at = 0;
@@ -745,13 +854,23 @@ private:
         const auto& f = tier_->fmt(tl);
         for (size_t i = 0; i < s.act_tokens.size(); ++i)
             kernels::cpu::native_quant_act(f, host_.hx + (size_t) s.act_tokens[i] * g_.n_embd, host_.act + i * kernels::cpu::kNativeActBytes);
-        if (tier_->pool()->start_split_multi_native(f, s.jobs.data(), (int) s.jobs.size())) s.pool = tier_->pool();
+        // what the pool runs beside: the main link's copies of the experts left to it (the card's own need none)
+        s.blob = prices.blob;
+        for (int e : used) s.staged += tier_->locate(tl, e).dev == nullptr;
+        s.link_ms = prices.gpu.link0 > 0 ? (double) s.staged * prices.blob * 1e3 / prices.gpu.link0 : 0.0;
+        driver_.start(tier_->pool(), f, s.jobs.data(), (int) s.jobs.size());
+        s.driver = &driver_;
         return true;
     }
 
     // The rows of the CPU and the second card join the others'.
     bool finish_share(Share& s, void* stream, std::string& err) {
         s.join();
+        if (!s.jobs.empty()) {   // the pool's wave, for its price: its jobs by their rows, and the copies beside it
+            int by_rows[kernels::cpu::MAXT + 1] = {};
+            for (const kernels::cpu::ExpertJobMulti& j : s.jobs) ++by_rows[j.nt];
+            tier_->note_cpu_wave(s.pool_ms, s.blob, by_rows, s.link_ms, s.staged);
+        }
         if (s.peer) {
             s.peer = false;
             if (!active_share(s.layer)->join(stream, err)) return false;
@@ -1171,6 +1290,9 @@ private:
     core::ExpertTier* tier_ = nullptr;
     prefill::PeerShare* split_share_ = nullptr;
     prefill::ShareRates split_rates_{};
+    prefillp::RamShare share_;           // a layer's RAM experts over the links and the pool
+    PoolDriver driver_;                  // the thread that runs the pool's share
+    double memory_ = 0;                  // the card's memory bytes per second
     struct Stage {
         uint8_t* blobs = nullptr;
         int32_t* tok = nullptr;

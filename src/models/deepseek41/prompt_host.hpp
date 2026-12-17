@@ -40,10 +40,11 @@ public:
     int ring_pieces = 0;
     core::FileReads reads;
     core::FileReads::Blob blob(int64_t seq, uint64_t off, uint64_t bytes) const;
-    float* hx = nullptr;                ///< [share_rows][n_embd] a short read's activations, pinned
-    float* hrows = nullptr;             ///< [kShareRows][n_embd] rows the CPU returns, pinned and mapped
+    float* hx = nullptr;                ///< [share_rows][n_embd] a chunk's activations for the CPU's share, pinned
+    float* hrows = nullptr;             ///< [out_rows][n_embd] rows the CPU returns, pinned and mapped
     uint8_t* act = nullptr;             ///< [share_rows][kNativeActBytes] the CPU's quantized activations
-    int share_rows = 0;                 ///< most tokens of a short read
+    int share_rows = 0;                 ///< most tokens of a chunk the CPU pool shares
+    int out_rows = 0;                   ///< every routed row of such a chunk: the pool's share is never cut by its buffer
     std::vector<float> embed;           ///< [kEmbedRows][4 streams][n_embd]
     float* engram_rows = nullptr;       ///< [kEngramRows * n_cols][row_values] dequantized, pinned: two staging pieces
     std::vector<uint8_t> engram_raw[2]; ///< a chunk's Engram reads and the next one's: [layer][kMaxChunk * n_cols][row_bytes]

@@ -2186,6 +2186,11 @@ target_include_directories(expert_migration_test PRIVATE include)
 basalt_embed_manifest(expert_migration_test)
 basalt_cpu_test(NAME expert_migration_test COMMAND expert_migration_test)
 
+add_executable(expert_tier_planner_test tests/core/expert_tier_planner_test.cpp src/core/migration.cpp)
+target_include_directories(expert_tier_planner_test PRIVATE include)
+basalt_embed_manifest(expert_tier_planner_test)
+basalt_cpu_test(NAME expert_tier_planner_test COMMAND expert_tier_planner_test)
+
 add_executable(multi_bus_equalizer_test tests/core/multi_bus_equalizer_test.cpp)
 target_include_directories(multi_bus_equalizer_test PRIVATE include)
 target_link_libraries(multi_bus_equalizer_test PRIVATE warnings)

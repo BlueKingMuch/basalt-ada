@@ -32,25 +32,6 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;   // ggml's BF16
 constexpr std::string_view kRouterSuffix = "ffn_gate_inp.weight";
-// CPU uses of a missed expert that earn it a slot on the card
-constexpr int kAdmitUses = 2;
-// copies a decode window may claim per row (a window's rows route to mostly different experts)
-constexpr int kClaimsPerRow = 128;
-// tokens after which the lookup counts that choose the main card's victims halve: the experts that recur over hundreds of
-// tokens keep their slots through runs of experts that come once (core::ExpertTierSpec::victim_half_life; a prompt clears
-// the counts, session.cpp)
-constexpr int kVictimHalfLife = 256;
-// how many more lookups an admitted miss needs over its victim before promoting (core::ExpertTierSpec::admit_margin)
-constexpr int kAdmitMargin = 2;
-// The main card's copies by layer (core::ExpertTierSpec::layer_weights) for the 41 layers of 512 experts: the early layers
-// route more widely and miss far more often than layers 15, 27 and 31-33. Derived from plain decode routing traces of prose
-// and code prompts: per layer, the misses an LRU of each size leaves, priced at what that layer's CPU share costs against the
-// MoE's GPU share, and the copies given four at a time where they save the most. The table keeps half of that move
-// (0.5 + 0.5 x copies over their mean): the whole of it favours short windows of repeated keys less than the half does.
-constexpr float kLayerSlotWeights[41] = {1.380f, 1.420f, 1.410f, 1.310f, 1.195f, 1.155f, 1.080f, 1.195f, 1.065f, 1.195f, 1.295f,
-                                         1.025f, 1.165f, 1.240f, 1.065f, 0.725f, 0.940f, 0.785f, 1.040f, 0.925f, 1.265f, 1.010f,
-                                         0.910f, 0.800f, 0.995f, 0.925f, 0.840f, 0.725f, 0.770f, 0.925f, 0.870f, 0.725f, 0.725f,
-                                         0.725f, 0.870f, 0.785f, 1.010f, 0.825f, 0.925f, 0.810f, 0.940f};
 }  // namespace
 
 Hy4Model::Hy4Model() = default;
@@ -180,14 +161,7 @@ core::ExpertTierSpec Hy4Model::tier_spec(int card) const {
         s.profile_layers = g.n_layers - g.n_dense;
         s.profile_layer_lo = lo - g.n_dense;
     }
-    s.admit_uses = kAdmitUses;
-    s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
-    if (n == 41 && s.n_expert == 512)
-        s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
-    else if (s.n_expert == 512 && g.n_layers - g.n_dense == 41 && n > 0 && n < 41)   // a split card: its slice of the weights
-        s.layer_weights.assign(kLayerSlotWeights + (lo - g.n_dense), kLayerSlotWeights + (lo - g.n_dense) + n);
+    s.fetch_scratch = s.top_k;
     s.share_max_tokens = kMaxChunk;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;
@@ -283,19 +257,12 @@ model::SplitSpec Hy4Model::split_spec(const model::GpuCards& c) const {
     }
     s.room = split_room_;
     split_spec_ = s;   // mandatory non-expert bytes: split_place validates moved cuts against these, not optional experts
-    // Weight each routed-expert layer by its share of both cards' leftover expert VRAM for automatic cuts, scaled by
-    // each layer's undamped routing-miss weight (the inverse of kLayerSlotWeights's half-damped table) so early layers
-    // with wider routing receive proportionally more expert VRAM per layer across any GPU VRAM pairing.
+    // The automatic cut distributes free expert bytes across the two cards.
     uint64_t base_total = s.fixed[0] + s.fixed[1];
     double wsum = 0.0;
-    const bool use_weights = (g.n_layers - g.n_dense) == 41 && g.n_expert == 512;
     auto moe_weight = [&](int l) -> double {
         if (l < g.n_dense || (size_t) l >= pack_.experts.size() || !pack_.experts[(size_t) l].present) return 0.0;
-        const double base_w =
-            use_weights ? std::max(0.1, 2.0 * (double) kLayerSlotWeights[(size_t) (l - g.n_dense)] - 1.0) : 1.0;
-        // Weight by real per-expert bytes so mixed-quant packs (e.g. Q6_K + NVFP4) balance VRAM bytes across cards;
-        // for homogeneous packs blob_bytes is constant and cancels out identically in wl / wsum.
-        return base_w * (double) pack_.experts[(size_t) l].blob_bytes;
+        return (double) pack_.experts[(size_t) l].blob_bytes;
     };
     for (int l = 0; l < g.n_layers; ++l) {
         base_total += s.layer[(size_t) l];

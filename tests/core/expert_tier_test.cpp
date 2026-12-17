@@ -669,30 +669,40 @@ int main() {
             check_places();
         }
 
-        // A temporary bus copy still earns a home after the same uses as a CPU miss.
+        // A fetched miss contributes evidence. The lookup itself cannot
+        // change its residency, even with overwhelming prompt demand.
         spec.admit_uses = 0;
+        spec.reproducible = true;
         core::ExpertTier counted(spec);
         core::LoadPlan second;
         if (!counted.open({}, nullptr, second, err) || !loader.run(second, err) || !counted.attach(err)) return 1;
-        // Warm one home. A moderate candidate takes an unused one on its third look.
-        const int32_t hot = 0;
-        for (int i = 0; i < 10; ++i) {
-            core::ExpertTier::Lookup lk;
-            CHECK(counted.lookup(0, &hot, 1, lk, err));
-        }
-        for (int i = 1; i <= 3; ++i) {
-            const int32_t ids[] = {kSlots + 1, 2 * kSlots + i};
-            counted.begin_token(1);
-            core::ExpertTier::Lookup lk;
-            CHECK(counted.lookup(0, ids, 2, lk, err));
-            CHECK(counted.fetch(0, lk) == 1 && lk.fetched[0]);
-            counted.await_fetch(nullptr);
-            counted.release_fetch(nullptr);
-            CHECK(counted.await_reads(err));
-            counted.promote(0, lk);
-            counted.settle();
-            CHECK((counted.locate(0, ids[0]).dev != nullptr) == (i == 3));
-            CHECK(counted.locate(0, hot).dev);
+        const int32_t ids[] = {kSlots + 1, kSlots + 2};
+        std::vector<int32_t> prompt;
+        for (int i = 0; i < 256; ++i) prompt.insert(prompt.end(), ids, ids + 2);
+        counted.note_prompt_routes(0, prompt.data(), 256, 2);
+        counted.finish_prompt();
+        counted.begin_token(1);
+        core::ExpertTier::Lookup lk;
+        CHECK(counted.lookup(0, ids, 2, lk, err));
+        CHECK(counted.fetch(0, lk) == 1);
+        counted.await_fetch(nullptr);
+        counted.release_fetch(nullptr);
+        counted.promote(0, lk);
+        counted.settle();
+        for (int e : ids) CHECK(!counted.locate(0, e).dev);
+        // A window with no staged traffic leaves room for the exchange.
+        counted.begin_token(1);
+        CHECK(counted.lookup(0, ids, 2, lk, err));
+        counted.begin_token(1);
+        counted.settle();
+        CHECK(counted.locate(0, ids[0]).dev || counted.locate(0, ids[1]).dev);
+        for (int e = 0; e < kExperts; ++e) {
+            const auto s = counted.locate(0, e);
+            if (s.pinned) CHECK(std::memcmp(s.pinned, source(e), bytes) == 0);
+            if (!s.dev) continue;
+            std::vector<uint8_t> back(bytes);
+            CHECK(cudaMemcpy(back.data(), s.dev, bytes, cudaMemcpyDefault) == cudaSuccess);
+            CHECK(std::memcmp(back.data(), source(e), bytes) == 0);
         }
     }
     // Two layers share a stride. The third has a different page span and must never donate.
@@ -786,6 +796,7 @@ int main() {
         spec.diag_tier_ram = kExperts;
         spec.diag_tier_vram = kSlots;   // the slots start with experts 0..kSlots-1
         spec.cpu_first = 1;
+        spec.fetch_scratch = spec.top_k;
         spec.fetch_by_rows = 1u << 5;
         core::ExpertTier tier(spec);
         float* h_rows = nullptr;
@@ -1183,6 +1194,124 @@ int main() {
             for (size_t i = 0; i + 2 < ram_slots.size(); ++i) CHECK(multi.locate(0, ram_slots[i]).pinned != nullptr);
         }
         std::printf("expert_tier_test: prompt file-miss zero-copy RAM admission and multi-use victim protection hold\n");
+    }
+    if (n_dev >= 2) {
+        // Copies in a segmented main arena, exclusive peer homes. Drive
+        // actual slot exchanges with a sharp change in routed demand.
+        core::ExpertTierSpec spec;
+        spec.area = "basalt test";
+        spec.name = "cross-layer";
+        spec.fetch_scratch = 1;
+        spec.n_layers = kLayers;
+        spec.n_expert = kExperts;
+        spec.top_k = 2;
+        spec.n_embd = spec.n_ff = kDim;
+        for (int l = 0; l < kLayers; ++l) spec.layers.push_back({kQ4K, kQ4K, (uint64_t) l * kExperts * blob, blob, 0.f});
+        spec.path = path;
+        spec.fd = fd;
+        spec.range = core::FileRange(path, 0, data.size());
+        spec.diag_tier_ram = kExperts;
+        spec.lend_segment = 2ull << 20;
+        spec.decode_rows = true;
+        spec.reproducible = true;
+        spec.gpus.mode = basalt::program::GpuMode::Peer;
+        spec.gpus.cards.resize(2);
+        spec.gpus.cards[0].device = 0;
+        spec.gpus.cards[0].h2d = 1e9;
+        spec.gpus.cards[1].device = 1;
+        spec.gpus.cards[1].h2d = 1.44e9;
+        size_t free = 0, total = 0;
+        cudaSetDevice(1);
+        CHECK(core::gpu_mem_info(&free, &total) == cudaSuccess);
+        spec.peer_reserve_mib = (int) (free >> 20) - 8;
+        cudaSetDevice(0);
+        float* rows = nullptr;
+        CHECK(cudaHostAlloc((void**) &rows, 128 * kDim * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess);
+        core::ExpertTier tier(spec);
+        core::ExpertTier::Reserve r;
+        core::LoadPlan plan;
+        core::Loader loader;
+        std::string err;
+        CHECK(core::gpu_mem_info(&free, &total) == cudaSuccess);
+        r.copies = r.homes = free - (16 * kLayers + 1) * ((blob + 255) / 256 * 256);
+        r.beside_homes = free;
+        if (!tier.open(r, rows, plan, err) || !loader.run(plan, err) || !tier.attach(err)) {
+            std::fprintf(stderr, "cross-layer: %s\n", err.c_str());
+            return 1;
+        }
+        const int64_t base = tier.slots();
+        const auto verify = [&]() {
+            tier.settle();
+            std::vector<int> counts(2 * kLayers);
+            std::vector<uint8_t> back(blob);
+            for (int l = 0; l < kLayers; ++l)
+                for (int e = 0; e < kExperts; ++e) {
+                    const auto src = tier.locate(l, e);
+                    const auto* ptr = src.dev ? src.dev : src.peer;
+                    const auto* bytes = data.data() + (l * kExperts + e) * blob;
+                    if (ptr) {
+                        ++counts[l + (src.dev ? 0 : kLayers)];
+                        CHECK(cudaMemcpy(back.data(), ptr, blob, cudaMemcpyDefault) == cudaSuccess);
+                        CHECK(std::memcmp(back.data(), bytes, blob) == 0);
+                    } else if (src.pinned) CHECK(std::memcmp(src.pinned, bytes, blob) == 0);
+                }
+            return counts;
+        };
+        const auto before = verify();
+        for (int l = 0; l < kLayers; ++l) {
+            std::vector<int32_t> prompt;
+            for (int i = 0; i < 256; ++i) {
+                prompt.push_back(0);
+                prompt.push_back(l == 1 ? 1 : kExperts - 1);
+            }
+            tier.note_prompt_routes(l, prompt.data(), 256, 2);
+        }
+        tier.finish_prompt();
+        tier.begin_token(1);
+        for (int l = 0; l < kLayers; ++l) {
+            const int32_t ids[] = {0, l == 1 ? 1 : kExperts - 1};
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(l, ids, 2, lk, err));
+            if (l != 1) CHECK(lk.host[1]);
+            if (l == 2) {
+                // Charge a scratch fetch on the main link, leaving the
+                // second admission to the independent peer link.
+                CHECK(tier.fetch(l, lk) == 1);
+                tier.await_fetch(nullptr);
+                tier.release_fetch(nullptr);
+            }
+        }
+        tier.settle();
+        tier.begin_token(1);
+        const auto moved = verify();
+        CHECK(moved[0] > before[0] && moved[2] < before[2]);
+        CHECK(moved[3] < before[3] && moved[5] > before[5]);
+        std::printf("cross-layer: main %d/%d/%d -> %d/%d/%d, peer %d/%d/%d -> %d/%d/%d\n",
+                    before[0], before[1], before[2], moved[0], moved[1], moved[2],
+                    before[3], before[4], before[5], moved[3], moved[4], moved[5]);
+        CHECK(core::gpu_mem_info(&free, &total) == cudaSuccess);
+        CHECK(tier.lend(free - tier.free_floor() + base * blob / 2));
+        CHECK(tier.slots() > 0 && tier.slots() < base);
+        verify();
+        CHECK(tier.reclaim(err, true) && tier.slots() == base);
+        verify();
+        tier.grow_decode();
+        CHECK(tier.slots() > base);
+        tier.finish_prompt();
+        verify();
+        CHECK(tier.release_row());
+        verify();
+        CHECK(tier.change_peer(1, false, -1).ok() && !tier.peer());
+        verify();
+        CHECK(tier.change_peer(1, true, -1).ok());
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (tier.refill_peers() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        const auto state = tier.peer_state().at(0);
+        CHECK(state.active && state.resident && !state.filling);
+        const auto final = verify();
+        CHECK((size_t) (final[3] + final[4] + final[5]) == state.resident);
+        CHECK(tier.change_peer(1, false, -1).ok());
+        cudaFreeHost(rows);
     }
     platform::close_fd(fd);
     std::printf("expert_tier_test: %s\n", g_fail ? "FAILED" : "ok");

@@ -104,19 +104,15 @@ ExpertRoom Gemma4Model::expert_room() const {
     return r;
 }
 
-// The homes a layer, h, leave the room of a prompt's staging of the other n_expert - h experts in two layers' buffers:
-// h one_each + 2 (n_expert - h) slot <= what the context leaves. The tier sizes its homes from the same room, so it holds
-// at least h a layer and the staging fits once its copies beside the homes give way (shrink).
+// Homes can move away from a whole layer. Its double-buffered prompt
+// staging must then fit the complete routed set, unless all layers fit.
 bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64_t free_b, core::LoadPlan& reads, std::string& err) {
     const Geometry& g = pack_.geo;
     const ExpertRoom room = expert_room();
-    const uint64_t left = free_b > need ? free_b - need : 0, all = 2 * (uint64_t) g.n_expert * room.slot;
-    int64_t h = left > all && room.one_each > 2 * room.slot ? (int64_t) ((left - all) / (room.one_each - 2 * room.slot)) : 0;
-    h = std::min<int64_t>(h, g.n_expert);
-    // an exact --expert-cache or the diagnostic's homes cap them as the tier does
-    if (req.expert_cache > 0) h = std::min<int64_t>(h, req.expert_cache / g.n_layers);
-    if (req.diag_tier_vram >= 0) h = std::min<int64_t>(h, req.diag_tier_vram);
-    stage_experts_ = (int) (g.n_expert - h);
+    const bool full = free_b >= need && free_b - need >= room.one_each * g.n_expert &&
+                      (req.expert_cache <= 0 || req.expert_cache / g.n_layers >= g.n_expert) &&
+                      (req.diag_tier_vram < 0 || req.diag_tier_vram >= g.n_expert);
+    stage_experts_ = full ? 0 : g.n_expert;
     stage_slot_ = room.slot;
     core::ExpertTierSpec s;
     s.area = "basalt gemma4";

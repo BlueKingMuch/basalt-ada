@@ -682,16 +682,14 @@ private:
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup).
     int32_t oldest_slot(int layer, bool homes_too, uint64_t& best) const;
-    bool priced() const { return s_.admit_uses == 0 && (reads_.is_open() || !peers_.empty()); }
-    double main_gain(int layer, int e, int32_t slot) const;
-    bool move_to_peer(int layer, int e, const uint8_t* src, double main_gain);
+    void plan_window(int64_t remaining = 0, bool idle = false);
+    void fill_empty(plan::Migration::Window& w, std::vector<int>& location);
     bool queue_peer(int in, int out, int slot);
     int spare_index(int layer) const;
     void return_spare(int place);
     int slot_layer(int32_t slot) const;
     bool mapped(int32_t slot, int layer) const;
     double demand_score(int idx) const;
-    bool defer_admission() const { return priced() && fetch_scratch_; }
     void promote_entry(int layer, const Lookup& lk, int i);
 
     const ExpertTierSpec s_;
@@ -756,8 +754,7 @@ private:
     std::vector<int> free_events_;
     int claims_ = 0;                        ///< copies claimed since the last begin_token (at most claim_cap_)
     int64_t claim_cap_ = 0;
-    std::chrono::steady_clock::time_point window_start_{};
-    double window_seconds_ = 0, load_bytes_s_ = 0;
+    double load_bytes_s_ = 0;
     int64_t peer_promoted_ = 0;
     std::atomic<int> window_tokens_{1};     ///< the rows of the window being fetched (begin_token), at least one
     /// [bus_regime] the bus's share of the misses (core::policy::kBusShare*): where the PCIe bus(es) and the CPU experts
@@ -802,7 +799,6 @@ private:
     int ram_floor_ = 0;
     uint64_t windows_ = 0;
     std::vector<int32_t> spare_;            ///< free places by physical stride, -1 while borrowed
-    std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section
     core::FileReads reads_;                       ///< open when the file holds experts and the RAM tier caches them
@@ -855,7 +851,7 @@ private:
     size_t profile_offset_ = 0;
     std::map<uint64_t, plan::SessionDemand::Profile> parked_;
     plan::SessionDemand::Profile wake_;
-    int64_t wake_remaining_ = 0;
+    int main_device_ = -1;
     int64_t resumes_ = 0, restored_ = 0;
     plan::LayerLedger ledger_;
     plan::Migration::Window prices_;

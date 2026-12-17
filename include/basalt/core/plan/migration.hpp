@@ -94,6 +94,10 @@ struct Migration {
         // On a peer, effective bytes of primary/peer exchanges per ms,
         // including the return of the victim. Zero uses the host links.
         double p2p_bytes_ms = 0;
+        // A block-local card may only accept weights of its own layers.
+        // Some backends refill each device independently from host RAM.
+        size_t first_layer = 0, end_layer = SIZE_MAX;
+        bool host_only = false;
     };
     // One producer at one layer, averaged over recent windows. The layer
     // ends max(0, service - cover) late. exposed_ms is the mean of what

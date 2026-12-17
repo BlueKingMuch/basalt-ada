@@ -274,12 +274,18 @@ void SessionDemand::save(const Profile& slot, uint8_t* dst) const {
     // units per layer, including across repeated checkpoint restores.
     for (size_t l = 0; l < size(); l += experts_) {
         double sum = 0;
-        for (size_t i = l; i < l + experts_; ++i)
-            sum += slot.p.empty() ? population_[i] / votes_ : slot.p[i];
-        const double scale = units * k_ / sum;
+        const auto probability = [&](size_t i) {
+            return std::clamp(slot.p.empty() ? population_[i] / votes_ : slot.p[i], 0., 1.);
+        };
+        for (size_t i = l; i < l + experts_; ++i) sum += probability(i);
+        // A skipped route leaves missing probability. Distribute that
+        // mass among the remaining choices without exceeding one per id.
+        const double missing = sum < k_ && sum < experts_ ? (k_ - sum) / (experts_ - sum) : 0;
+        const double scale = sum > k_ ? units * k_ / sum : units;
         double carry = 0;
         for (size_t i = l; i < l + experts_; ++i) {
-            carry += scale * (slot.p.empty() ? population_[i] / votes_ : slot.p[i]);
+            const double p = probability(i);
+            carry += scale * (p + (1 - p) * missing);
             const auto v = (uint16_t) std::clamp(std::round(carry), 0.0, units);
             std::memcpy(dst + i * sizeof(v), &v, sizeof(v));
             carry -= v;
@@ -668,7 +674,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             const double served = card_layers ? w.lanes[i].service_ms_per_byte * bytes : w.lanes[i].tail_per_hit_ms;
             if (!i) { add(host, 0, missed + own, card_layers ? 0 : served); continue; }
             add(host, i, missed, served);
-            add(i, 0, served + own, 0);
+            if (!w.lanes[i].host_only) add(i, 0, served + own, 0);
         }
     }
     if (routes.empty()) return moves;
@@ -707,7 +713,10 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         hot.clear();
         cold.clear();
         double lowest = 1;
-        for (size_t i = 0; i < location.size(); ++i) {
+        const int peer = std::max(path.from, path.to);
+        const size_t first = peer > 0 ? std::min(w.lanes[peer].first_layer, layers) * experts_ : 0;
+        const size_t end = peer > 0 ? std::min(w.lanes[peer].end_layer, layers) * experts_ : location.size();
+        for (size_t i = first; i < end; ++i) {
             if (location[i] != path.to || taken[i] || classes_[i] != path.format) continue;
             const double p = forecast.hit[i], protection = parked.empty() ? 0 : parked[i];
             const double hold = p + (1 - p) * protection * path.exposure;
@@ -718,7 +727,7 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         Background background;
         size_t sources = 0;
         const size_t source = path.from < 0 ? 0 : (size_t) path.from;
-        for (size_t i = 0; i < location.size(); ++i) {
+        for (size_t i = first; i < end; ++i) {
             if (location[i] != path.from || taken[i] || classes_[i] != path.format) continue;
             ++sources;
             const double p = forecast.hit[i];

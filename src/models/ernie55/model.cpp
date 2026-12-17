@@ -27,23 +27,6 @@ constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeF32 = 0;
 constexpr std::string_view kRouterSuffix = "ffn_gate_inp.weight";
-constexpr int kAdmitUses = 2;
-constexpr int kClaimsPerRow = 128;
-constexpr int kVictimHalfLife = 256;
-constexpr int kAdmitMargin = 2;
-
-// The 42 MoE slots' decode routing demand measured on the deployed build (this wave's `split` + `1gpu` miss profiles):
-// the mean absolute gap to the target acceptance rate per layer, damped 0.5 + 0.5 * ratio and mean-normalized to 1.000.
-// The hot early layers and the hot last layer (L42) earn more of the main card's expert VRAM than a linear ramp gives.
-constexpr float kLayerSlotWeights[42] = {
-    1.282f, 1.164f, 1.174f, 1.096f, 1.296f, 1.169f, 1.105f,
-    1.098f, 1.078f, 0.953f, 1.201f, 0.980f, 0.942f, 0.807f,
-    0.918f, 0.968f, 1.222f, 0.972f, 1.016f, 0.885f, 0.990f,
-    0.930f, 1.121f, 0.999f, 1.104f, 0.971f, 1.064f, 0.892f,
-    1.095f, 0.888f, 0.880f, 0.815f, 0.845f, 0.795f, 0.851f,
-    0.749f, 0.909f, 0.754f, 0.934f, 0.780f, 0.985f, 1.321f,
-};
-
 // ---- gpu-mode split: the layer split's hooks (model/split_hooks.hpp)
 
 // what a card holds for the forward's row buffers and state whatever its layers (the prompt path halves its chunk until
@@ -181,14 +164,6 @@ core::ExpertTierSpec ErnieModel::tier_spec(int card) const {
         s.profile_layers = g.n_layers - g.n_dense;
         s.profile_layer_lo = lo - g.n_dense;
     }
-    s.admit_uses = kAdmitUses;
-    s.claims_per_row = kClaimsPerRow;
-    s.victim_half_life = kVictimHalfLife;
-    s.admit_margin = kAdmitMargin;
-    if (n == 42 && s.n_expert == 512)   // the measured per-layer demand spreads the card's expert VRAM (kLayerSlotWeights)
-        s.layer_weights.assign(std::begin(kLayerSlotWeights), std::end(kLayerSlotWeights));
-    else if (s.n_expert == 512 && g.n_layers - g.n_dense == 42 && n > 0 && n < 42)   // a split card: its slice of the weights
-        s.layer_weights.assign(kLayerSlotWeights + (lo - g.n_dense), kLayerSlotWeights + (lo - g.n_dense) + n);
     s.share_max_tokens = 32768;
     s.share_stride = expert_stride();
     s.lend_segment = kExpertLendSegment;

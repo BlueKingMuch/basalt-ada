@@ -27,6 +27,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/plan/miss_split.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -37,6 +38,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -395,9 +397,17 @@ public:
         const auto& io = reads_.stats();
         return io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : load_bytes_s_;
     }
+    /// The expert bytes the CPU pool reads a second: from its measured waves (cpu_price), and until one has run from the
+    /// share the bus and the pool settled at.
     double cpu_bytes_per_second(int layer, int rows) const {
+        if (const plan::PoolPrice price = cpu_price(); price.measured()) return price.bytes_per_ms() * 1e3;
         const double bus = bus_share_[policy::bus_regime(rows)].load(std::memory_order_relaxed);
         return (rates_[layer].link0 + rates_[layer].link1) * (1 - bus) / bus;
+    }
+    /// What the pool's waves have shown a pass over a blob and a further row to cost (plan::PoolPrice).
+    plan::PoolPrice cpu_price() const {
+        std::lock_guard<std::mutex> g(price_mu_);
+        return cpu_price_;
     }
     /// Routes still live between prompt chunks, before finish_prompt seeds the copies.
     const uint16_t* prompt_routes(int layer) const {
@@ -751,6 +761,24 @@ private:
     bool act_done_[kMaxRows] = {};          ///< the rows of act_ the last start_cpu* quantized, of lookup act_tick_
     uint64_t act_tick_ = 0;
     int32_t read_blob_[kMaxK] = {};         ///< [lookup index] its blob in the lookup's file reads (reading), else -1
+    /// The pool's price, from the shares finish_cpu joined (the joiner's thread writes it, the lookups' reads it).
+    mutable std::mutex price_mu_;
+    plan::PoolPrice cpu_price_;
+    std::chrono::steady_clock::time_point cpu_t0_{};   ///< when the running share was published
+    int wave_jobs_[kernels::cpu::MAXT + 1] = {};   ///< its jobs by their rows
+    double wave_blob_bytes_ = 0;            ///< its layer's blob
+    int wave_staged_ = 0;                   ///< the bus copies the lookup's fetch started beside it ...
+    double wave_link_ms_ = 0;               ///< ... and the time their link needs for them
+    /// A layer's pinned misses over the links and the pool (plan::MultiBusEqualizer), where the bus stages into scratch
+    /// and no explicit CPU floor is set; BASALT_TIER_EQUALIZER=0 keeps the learned share of the count.
+    plan::MultiBusEqualizer split_;
+    std::vector<int64_t> split_rows_;
+    std::vector<double> split_pool_ms_;
+    bool equalize_ = true;
+    double memory0_ = 0;                    ///< the main card's memory bytes per second
+    int64_t split_layers_ = 0, split_main_ = 0, split_peer_ = 0, split_cpu_ = 0;
+    void note_wave(bool alone);
+    void count_wave(int layer);
     /// The experts of a lookup still being read (finish_cpu_reads): the lookup indices left, taken as their blobs land.
     struct ReadFeed {
         int layer = 0;

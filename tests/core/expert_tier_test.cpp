@@ -494,16 +494,21 @@ int main() {
             CHECK(tier.lookup(0, ids, 2, lk, err));
             CHECK(!lk.reading[0] && lk.reading[1] && lk.host[1]);
             const int64_t before = tier.offloaded();
-            CHECK((window ? tier.fetch_rows(0, lk, start, 2, tok) : tier.fetch(0, lk)) == 1);
-            CHECK(tier.offloaded() == before + 1);
-            CHECK(lk.fetched[0] && lk.dev[0]);
+            // The pinned miss crosses the bus by the learned share until the pool has shown a wave, then where the
+            // pool's price and the link's say it finishes first: either way the miss being read never does.
+            const int crossed = window ? tier.fetch_rows(0, lk, start, 2, tok) : tier.fetch(0, lk);
+            CHECK(crossed == 1 || (crossed == 0 && tier.cpu_price().measured()));
+            CHECK(tier.offloaded() == before + crossed);
+            CHECK(lk.fetched[0] == (crossed == 1) && (lk.dev[0] != nullptr) == (crossed == 1));
             CHECK(!lk.fetched[1] && !lk.dev[1] && !lk.peer[1]);
-            if (!lk.dev[0] || !lk.host[1]) return 1;
-            tier.await_fetch(nullptr);
-            std::vector<uint8_t> back(bytes);
-            CHECK(cudaMemcpy(back.data(), lk.dev[0], bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
-            tier.release_fetch(nullptr);
-            CHECK(std::memcmp(back.data(), source(ids[0]), bytes) == 0);
+            if ((crossed && !lk.dev[0]) || !lk.host[1]) return 1;
+            if (crossed) {
+                tier.await_fetch(nullptr);
+                std::vector<uint8_t> back(bytes);
+                CHECK(cudaMemcpy(back.data(), lk.dev[0], bytes, cudaMemcpyDeviceToHost) == cudaSuccess);
+                tier.release_fetch(nullptr);
+                CHECK(std::memcmp(back.data(), source(ids[0]), bytes) == 0);
+            }
             // Even a premature promotion must leave the file slot alone until the caller has joined the read.
             if (window) tier.promote_rows(0, lk, start, tok);
             else tier.promote(0, lk);
@@ -531,6 +536,66 @@ int main() {
             tier.promote(0, lk);
             tier.settle();
             CHECK(tier.locate(0, e).dev);
+            check_places();
+        }
+
+        // The experts a lookup is still reading join the CPU's share as their blobs land (finish_cpu_reads): beside a
+        // running share, as a share of their own, for a window's rows and for a single token. Their rows are the ones
+        // the same experts give from RAM in the two steps a second lookup takes.
+        CHECK(tier.cpu_price().measured());
+        for (int round = 0; round < 6; ++round) {
+            const bool window = round % 2 == 0, beside = round < 4;
+            int32_t pinned = -1;
+            std::vector<int32_t> file_only;
+            for (int e = 0; e < kExperts; ++e) {
+                const auto src = tier.locate(0, e);
+                if (src.pinned && pinned < 0) pinned = e;
+                if (!src.dev && !src.peer && !src.pinned && file_only.size() < 2) file_only.push_back(e);
+            }
+            CHECK(pinned >= 0 && file_only.size() == 2);
+            if (pinned < 0 || file_only.size() != 2) return 1;
+            // (a single token routes each expert once; a window gives the pinned expert and the last file expert two rows)
+            std::vector<int32_t> ids;
+            if (beside) ids.push_back(pinned);
+            ids.insert(ids.end(), file_only.begin(), file_only.end());
+            const int k = (int) ids.size();
+            std::vector<int> start{0}, tok, row;
+            for (int i = 0; i < k; ++i) {
+                const int n = window && (i == 0 || i == k - 1) ? 2 : 1;
+                for (int j = 0; j < n; ++j) {
+                    tok.push_back(window ? (i + j) % 2 : 0);
+                    row.push_back((int) row.size());
+                }
+                start.push_back((int) row.size());
+            }
+            const size_t n_rows = window ? row.size() : (size_t) k;
+            std::vector<float> x(2 * kDim), result(n_rows * kDim, -7.f), reference(n_rows * kDim, 7.f);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = 0.01f * (float) ((int) ((i * 37 + round * 11) % 61) - 30);
+            const auto share = [&](core::ExpertTier::Lookup& lk, float* rows, bool reads) {
+                bool ready = false;
+                if (window) tier.start_cpu_rows(0, x.data(), lk, start.data(), tok.data(), row.data(), rows);
+                else tier.start_cpu(0, x.data(), lk, rows, false, &ready);
+                if (!reads) {
+                    tier.finish_cpu();
+                    return true;
+                }
+                return tier.finish_cpu_reads(0, x.data(), lk, window ? start.data() : nullptr, window ? tok.data() : nullptr,
+                                             window ? row.data() : nullptr, rows, err);
+            };
+            tier.begin_token(window ? 2 : 1);
+            core::ExpertTier::Lookup lk;
+            CHECK(tier.lookup(0, ids.data(), k, lk, err));
+            for (int i = 0; i < k; ++i) CHECK(lk.reading[i] == (i >= k - 2) && lk.host[i]);
+            CHECK(share(lk, result.data(), true));
+            for (int i = k - 2; i < k; ++i) CHECK(std::memcmp(lk.host[i], source(ids[(size_t) i]), bytes) == 0);
+            tier.begin_token(window ? 2 : 1);
+            core::ExpertTier::Lookup again;
+            CHECK(tier.lookup(0, ids.data(), k, again, err));
+            for (int i = 0; i < k; ++i) CHECK(!again.reading[i] && again.host[i]);
+            CHECK(share(again, reference.data(), false));
+            CHECK(tier.await_reads(err));
+            CHECK(std::isfinite(result[(n_rows - 1) * kDim]) && result[(n_rows - 1) * kDim] != -7.f);
+            CHECK(std::memcmp(result.data(), reference.data(), result.size() * sizeof(float)) == 0);
             check_places();
         }
 

@@ -43,6 +43,7 @@ ExpertTier::ExpertTier(ExpertTierSpec spec) : s_(std::move(spec)) {
     home_guard_ = std::max(0, s_.home_guard);
     if (const char* v = std::getenv("BASALT_TIER_HOME_GUARD"); v && *v)
         home_guard_ = std::max(0, std::atoi(v));
+    if (const char* v = std::getenv("BASALT_TIER_EQUALIZER"); v && std::strcmp(v, "0") == 0) equalize_ = false;
 }
 
 ExpertTier::~ExpertTier() {
@@ -459,6 +460,7 @@ void ExpertTier::fill_share_rates() {
         return r;
     };
     const auto r0 = rates(main_dev);
+    memory0_ = r0.mem_bytes;
     rates_.assign((size_t) n_layers_, prefill::share_rates(r0.link_bytes, r0.sm_hz, 0, 0, s_.n_embd, s_.n_ff));
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
         if (!peers_[card]) continue;
@@ -978,6 +980,8 @@ bool ExpertTier::lookup(int layer, const int32_t* ids, int k, Lookup& lk, std::s
 bool ExpertTier::lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk, std::string& err) {
     const uint64_t now = ++tick_;
     lk.k = k;
+    wave_staged_ = 0;   // the lookup's fetch notes what it stages beside the CPU's share
+    wave_link_ms_ = 0;
     if (reads_.is_open() && !read_misses(layer, ids, k, lk.reading, err)) return false;
     for (int i = 0; i < k; ++i) {
         const int e = ids[i];
@@ -1106,7 +1110,9 @@ void ExpertTier::start_cpu(int layer, const float* x, const Lookup& lk, float* r
     std::fill_n(act_done_, kMaxRows, false);
     act_done_[0] = true;
     act_tick_ = tick_;
+    count_wave(layer);
     cpu_batch_active_ = pool_->start_split_multi_native(f, cpu_jobs_, n);
+    if (cpu_batch_active_) cpu_t0_ = std::chrono::steady_clock::now();
 }
 
 void ExpertTier::start_cpu_window(int layer, const float* x, const Lookup& lk, const Use* use, float* rows, bool reading) {
@@ -1152,7 +1158,9 @@ void ExpertTier::start_cpu_rows(int layer, const float* x, const Lookup& lk, con
         }
     }
     cpu_jobs_n_ = n;
+    count_wave(layer);
     cpu_batch_active_ = n > 0 && pool_->start_split_multi_native(f, cpu_jobs_, n);
+    if (cpu_batch_active_) cpu_t0_ = std::chrono::steady_clock::now();
 }
 
 bool ExpertTier::add_feed_jobs(int i) {
@@ -1253,10 +1261,27 @@ bool ExpertTier::finish_cpu_reads(int layer, const float* x, const Lookup& lk, c
     return await_reads(err);
 }
 
+// The share about to be published: its jobs by their rows and its layer's blob, for the pool's price.
+void ExpertTier::count_wave(int layer) {
+    std::fill(std::begin(wave_jobs_), std::end(wave_jobs_), 0);
+    for (int j = 0; j < cpu_jobs_n_; ++j) ++wave_jobs_[cpu_jobs_[j].nt];
+    wave_blob_bytes_ = (double) s_.layers[(size_t) layer].blob_bytes;
+}
+
+// The share just joined, from its publication to its last part: one wave for the pool's price. A file read that was
+// writing host memory beside it would be charged to the pool, so such a share is not counted.
+void ExpertTier::note_wave(bool alone) {
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0_).count();
+    if (!alone) return;
+    std::lock_guard<std::mutex> g(price_mu_);
+    cpu_price_.add(ms, wave_blob_bytes_, wave_jobs_, wave_link_ms_, wave_staged_);
+}
+
 void ExpertTier::finish_cpu() {
     if (cpu_batch_active_) {
         cpu_batch_active_ = false;
         pool_->finish_split_multi_native();
+        note_wave(!reads_.busy());
     }
     if (!fetch_active_.exchange(false, std::memory_order_acquire)) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
@@ -1656,16 +1681,66 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         }
         return true;
     };
+    // Where the bus stages into scratch every pinned miss can cross a link, so the layer's misses are shared out by
+    // what each producer takes for them: the main card's link and the second card's by the blobs they carry and the
+    // rows that come back, the pool by its measured passes and rows, the file reads still out as a stream beside them.
+    // The experts with the most rows go to the cards (one copy, many rows), the split is the one whose last producer
+    // finishes first. Until the pool has shown a wave, and with an explicit CPU floor, the learned share of the count
+    // above decides.
+    bool equalized = equalize_ && use_scratch && s_.cpu_first == 0 && n_ord > 0 && link0 > 0;
+    uint8_t to[kMaxK];   // [index in order] 0 the pool, 1 the main card's link, 2 the second card's
+    if (equalized) {
+        const plan::PoolPrice price = cpu_price();
+        equalized = price.measured();
+        if (equalized) {
+            const auto rows_of = [&](int i) { return use ? use[i].nt : start ? start[i + 1] - start[i] : 1; };
+            plan::DecodeMisses m;
+            for (int i = 0; i < lk.k; ++i) {
+                if (lk.dropped[i]) continue;
+                if (lk.dev[i]) {
+                    ++m.hit_blobs;
+                    m.hit_rows += rows_of(i);
+                } else if (lk.peer[i]) {
+                    m.peer_rows += rows_of(i);
+                } else if (lk.reading[i]) {
+                    m.reading_bytes += (double) bytes;
+                }
+            }
+            m.blob_bytes = (double) bytes;
+            m.link0 = link0;
+            m.link1 = pc ? link1 : 0.0;
+            m.memory0 = memory0_;
+            m.main_room = fetch_scratch_cap_;
+            m.peer_room = pc ? pc->scratch_free() : 0;
+            m.row_bytes = 4.0 * (double) s_.n_embd;
+            m.disk = reads_.is_open() ? file_bytes_per_second() : 0.0;
+            m.job_rows = kernels::cpu::MAXT;
+            split_rows_.resize((size_t) n_ord);
+            for (int idx = 0; idx < n_ord; ++idx) split_rows_[(size_t) idx] = std::max(1, rows_of(order[idx]));
+            plan::MultiBusEqualizer::Peer peer_in;
+            const auto& split = split_.solve(plan::decode_window(m, price, split_rows_, split_pool_ms_, peer_in), split_rows_);
+            equalized = split.feasible();
+            for (int idx = 0; equalized && idx < n_ord; ++idx) {
+                const auto owner = split.assignment[(size_t) idx].owner;
+                to[idx] = owner == plan::MultiBusEqualizer::Owner::MainFetch ? 1
+                          : owner == plan::MultiBusEqualizer::Owner::PeerFetch ? 2 : 0;
+                ++(to[idx] == 1 ? split_main_ : to[idx] == 2 ? split_peer_ : split_cpu_);
+            }
+            split_layers_ += equalized;
+        }
+    }
     int started = 0;
     int far_started = 0;
     int scratch_used = 0;
     bool waited_scratch = false;
-    for (int idx = 0; idx < n_ord && left > 0; ++idx) {
+    for (int idx = 0; idx < n_ord && (equalized || left > 0); ++idx) {
         const int i = order[idx];
+        if (equalized && to[idx] == 0) continue;
         --left;
+        const bool to_peer = equalized ? to[idx] == 2 : far > 0;
         const bool admit = (!use_scratch && !priced()) || earns_slot(i);
         if (!admit && !use_scratch) continue;
-        if (far > 0) {
+        if (to_peer) {
             if (admit) {
                 const int32_t slot = claim(layer, lk.experts[i], lk.host[i], copy_stream_, false, false, /*later=*/true);
                 if (slot < 0 && !use_scratch) continue;
@@ -1713,6 +1788,10 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         (void) cudaStreamQuery(fetch_stream_);   // submit the copies now: the driver can hold queued work until a query
         cudaStreamWaitEvent(copy_stream_, fetch_ev_, 0);   // keep background promotions behind this layer's critical-path fetch
     }
+    // What the pool's share runs beside: the main link's copies, else the second card's.
+    wave_staged_ = started > 0 ? started : far_started;
+    const double wave_link = started > 0 ? link0 : link1;
+    wave_link_ms_ = wave_staged_ > 0 && wave_link > 0 ? (double) wave_staged_ * (double) bytes * 1e3 / wave_link : 0.0;
     if (started > 0 || far_started > 0) {
         window_fetched_ = true;
         fetch_main_ = started > 0;
@@ -2534,6 +2613,12 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: bus copies by row count: %s layer selections", tag, by_rows.c_str());
     if (reused_activations_)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld T1 CPU activation reuses", tag, (long long) reused_activations_);
+    if (const plan::PoolPrice price = cpu_price(); price.measured())
+        basalt::log::info(s_.area.c_str(), "TIER %s: CPU pool %.2f GB/s of expert passes, a pass covers %.1f rows, %.0f%% of one lost "
+                          "per staged expert (%d waves); %lld layers split by price: %lld experts to the main link, %lld to the "
+                          "second card's, %lld to the CPU", tag, price.bytes_per_ms() / 1e6, price.rows_per_pass(), 100.0 * price.displaced(),
+                          price.staged.windows, (long long) split_layers_, (long long) split_main_, (long long) split_peer_,
+                          (long long) split_cpu_);
     if (reads_.is_open()) {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");

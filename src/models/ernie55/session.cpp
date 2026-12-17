@@ -220,10 +220,10 @@ struct PromptBufs {
 };
 
 class ErnieSession final : public core::ExpertTierSession<model::ModelSession> {
-    core::ExpertTier* live_tier() const override { return m_.shared_tier().tier.get(); }
+    core::ExpertTier* live_tier(int c = 0) const override { return m_.shared_tier(c).tier.get(); }
 
 public:
-    explicit ErnieSession(ErnieModel& m) : m_(m), g_(m.geo()) {}
+    explicit ErnieSession(ErnieModel& m) : ExpertTierSession(m.cards()), m_(m), g_(m.geo()) {}
 
     ~ErnieSession() override { release(); }
 
@@ -779,6 +779,7 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        tier_decode(r);
         EndCall end_call{*this};
         set_card(0);
         if (big_.ready || (split_ && cs_[(size_t) 1].big.ready)) release_prompt();
@@ -897,6 +898,7 @@ public:
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        tier_prompt(r.pos);
         if (r.n_tokens <= 0) return {};
         if (r.pos < 0 || r.pos + r.n_tokens > m_.context())
             return {model::Status::Refused, "ernie55: prefill exceeds context"};
@@ -1037,10 +1039,10 @@ public:
                 tot += s.win_bytes + 2 * s.state_bytes;
             }
         }
-        return tot;
+        return tot + profile_bytes();
     }
 
-    model::Result running_state(int64_t, bool, core::RunningState& rs) override {
+    model::Result running_state(int64_t, bool save, core::RunningState& rs) override {
         const EndCall end_call{*this};
         set_card(0);   // the first part's card stands in the members: its stream copies rs.regions out
         rs.stream = stream_;
@@ -1061,12 +1063,13 @@ public:
             rs.peer_stream = cs_[(size_t) 1].stream;
             rs.peer_device = m_.card_device(1);
         }
+        profile_state(save, rs.head);
         return {};
     }
 
-    model::Result running_restored(int64_t pos, const uint8_t*) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
         if (drafter_) drafter_->forget_from(dwin_, pos);
-        return {};
+        return profile_restored(head);
     }
 
     // ---- conversations: DSA latent/indexer rows (k/v) and HCA compressed rows (pooled) by position
@@ -2896,6 +2899,7 @@ private:
                             stream_);
             if (!ck(core::window_sync::host_sync(stream_), "moe sync", err)) return false;
 
+            tier->note_prompt_routes(moe_l, h_ids_.data(), tw, K);
             tier->begin_token(tw);
             std::vector<int32_t> uniq;
             std::vector<core::ExpertTier::Use> uses;

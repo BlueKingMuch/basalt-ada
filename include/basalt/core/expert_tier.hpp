@@ -310,6 +310,23 @@ public:
     /// Called before each token or window. The copies queued during the previous one (promotions, second card exchanges)
     /// land layer by layer: each before its layer's next lookup (`pump`), so what a lookup finds depends only on the
     /// routing history, as if every copy had landed at the window's start.
+    struct Slot {
+        plan::SessionDemand::Profile profile;
+        plan::SessionDemand::Prompt prompt;
+        std::vector<uint32_t> counts;
+    };
+    struct Segment {
+        std::shared_ptr<Slot> slot;
+        int rows;
+        int64_t remaining;
+    };
+    void select_sessions(std::vector<Segment> next, bool prompt = false);
+    size_t profile_bytes() const { return demand_.bytes(); }
+    void save_profile(Slot& slot, uint8_t* dst);
+    bool restore_profile(Slot& slot, const uint8_t* src, size_t bytes);
+    void bind_conversations(ConversationCache* cache, size_t offset);
+    void prepare_resume(const uint8_t* data, size_t bytes, int64_t remaining, size_t active);
+    void log_routes(int layer, const int32_t* ids, int rows);
     void begin_token(int n_tokens = 1);
     /// A prompt starts. Decay the file cache's history, clear it for a fully resident tier.
     void forget_use();
@@ -820,6 +837,20 @@ private:
     double memory0_ = 0;                    ///< the main card's memory bytes per second
     int64_t split_layers_ = 0, split_main_ = 0, split_peer_ = 0, split_cpu_ = 0;
     void observe_layers();
+    void observe_demand();
+    void predict_demand();
+    void protect_parked(int rows);
+    void count_routes(int layer, const Lookup& lk, const Use* use, const int* start, const int* tok);
+    plan::SessionDemand demand_;
+    std::vector<Segment> next_, active_;
+    std::vector<plan::SessionDemand::Active> hot_;
+    bool prompting_ = false, routed_ = false;
+    ConversationCache* conversations_ = nullptr;
+    size_t profile_offset_ = 0;
+    std::map<uint64_t, plan::SessionDemand::Profile> parked_;
+    plan::SessionDemand::Profile wake_;
+    int64_t wake_remaining_ = 0;
+    int64_t resumes_ = 0, restored_ = 0;
     plan::LayerLedger ledger_;
     plan::Migration::Window prices_;
     plan::Migration migration_;
@@ -912,9 +943,85 @@ inline int ExpertTier::bus_by_rows(const int* rows, const uint8_t* copyable, int
 /// Bridge the shared model tier to the scheduler's window-boundary hooks.
 template<class Base>
 class ExpertTierSession : public Base {
-    virtual ExpertTier* live_tier() const = 0;
+    virtual ExpertTier* live_tier(int card = 0) const = 0;
+    std::vector<std::shared_ptr<ExpertTier::Slot>> slots_;
+    size_t head_offset_ = 0;
+
+protected:
+    explicit ExpertTierSession(int cards = 1) : slots_(cards) {
+        for (auto& s : slots_) s = std::make_shared<ExpertTier::Slot>();
+    }
+    void tier_prompt(int64_t pos) {
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c)) {
+                t->select_sessions({{slots_[c], 1, 0}}, true);
+                if (!pos) *slots_[c] = {};
+            }
+    }
+    void tier_decode(const model::DecodeRequest& r) {
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c)) t->select_sessions({{slots_[c], r.n_tokens, r.rem_tokens}});
+    }
+    template<class View>
+    void tier_batch(const View& v, int card = -1) {
+        for (size_t c = 0; c < slots_.size(); ++c) {
+            if (card >= 0 && (int) c != card) continue;
+            auto* t = live_tier((int) c);
+            if (!t) continue;
+            std::vector<ExpertTier::Segment> rows;
+            for (int i = 0; i < v.n; ++i) {
+                auto* s = static_cast<ExpertTierSession*>(v.ss[i]);
+                rows.push_back({s->slots_[c], v.reqs[i].n_tokens, v.reqs[i].rem_tokens});
+            }
+            t->select_sessions(std::move(rows));
+        }
+    }
+    size_t profile_bytes() const {
+        size_t bytes = 0;
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c)) bytes += t->profile_bytes();
+        return bytes;
+    }
+    void profile_state(bool save, std::vector<uint8_t>& head) {
+        head_offset_ = head.size();
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c); t && t->profile_bytes()) {
+                const size_t off = head.size();
+                head.resize(off + t->profile_bytes());
+                if (save) t->save_profile(*slots_[c], head.data() + off);
+            }
+    }
+    model::Result profile_restored(const uint8_t* head) {
+        size_t off = head_offset_;
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c); t && t->profile_bytes()) {
+                if (!head || !t->restore_profile(*slots_[c], head + off, t->profile_bytes()))
+                    return {model::Status::Error, "invalid expert demand checkpoint"};
+                off += t->profile_bytes();
+            }
+        return {};
+    }
 
 public:
+    void bind_conversations(ConversationCache* cache) override {
+        size_t off = head_offset_;
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c)) {
+                t->bind_conversations(cache, off);
+                off += t->profile_bytes();
+            }
+    }
+    void prepare_resume(const uint8_t* data, size_t bytes, int64_t remaining,
+                        const std::vector<int>& active, bool) override {
+        size_t off = head_offset_;
+        if (!data || bytes < off || bytes - off < profile_bytes()) return;
+        for (size_t c = 0; c < slots_.size(); ++c)
+            if (auto* t = live_tier((int) c)) {
+                t->prepare_resume(data + off, t->profile_bytes(), remaining, active.size());
+                off += t->profile_bytes();
+            }
+    }
+
     std::vector<model::ModelSession::PeerState> peer_state() const override {
         if (auto* tier = live_tier()) return tier->peer_state();
         return {};

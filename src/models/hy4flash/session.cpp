@@ -180,10 +180,10 @@ struct Scratch {
 };
 
 class Session final : public core::ExpertTierSession<model::BatchSession> {
-    core::ExpertTier* live_tier() const override { return m_.shared_tier().tier.get(); }
+    core::ExpertTier* live_tier(int c = 0) const override { return m_.shared_tier(c).tier.get(); }
 
 public:
-    explicit Session(Hy4Model& m) : m_(m), g_(m.geo()) {}
+    explicit Session(Hy4Model& m) : ExpertTierSession(m.cards()), m_(m), g_(m.geo()) {}
     ~Session() override {
         const core::OnDevice on(m_.device());
         settle_early();
@@ -937,6 +937,7 @@ public:
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        tier_decode(r);
         const core::OnDevice on(m_.device());
         if (r.n_tokens < 1) return {model::Status::Error, "hy4flash: an empty window"};
         std::string err;
@@ -1064,6 +1065,7 @@ protected:
         return true;
     }
     bool batch_forward(const model::BatchView& v, std::string& err) override {
+        tier_batch(v);
         const core::OnDevice on(m_.device());
         if (!use_wide(v.w.rows, err)) return false;
         bsegs_.clear();
@@ -1099,6 +1101,7 @@ protected:
         return ok;
     }
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
+        tier_batch(v, 0);
         const core::OnDevice on(m_.card_device(0));
         set_card(0);
         if (!use_wide(v.w.rows, err)) return false;
@@ -1129,6 +1132,7 @@ protected:
         return ok;
     }
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
+        tier_batch(v, 1);
         const core::OnDevice on(m_.card_device(m_.head_card()));
         set_card(m_.head_card());
         for (int i = 0; i < v.n; ++i) {
@@ -1273,6 +1277,7 @@ protected:
 public:
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        tier_prompt(r.pos);
         const core::OnDevice on(m_.device());
         std::string err;
         struct EndCall { Session& s; ~EndCall() { s.set_card(0); } } end_call{*this};   // the engine is served from card 0
@@ -1390,6 +1395,7 @@ public:
     }
     // The rows of a picture block (newline rows included) at positions pos..: chunks of the row pass with the rows as the embeddings.
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid grid) override {
+        tier_prompt(pos);
         const core::OnDevice on(m_.device());
         if (pos < 0 || n_rows <= 0 || rows == nullptr || grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != n_rows)
             return {model::Status::Error, "hy4flash: an image block needs its grid"};
@@ -1714,7 +1720,7 @@ public:
     size_t running_bytes() const override {
         size_t n = 0;
         for (int l = 0; l < g_.n_layers; ++l) n += g_.swa[(size_t) l] ? ring_bytes() : 2 * raw_bytes();
-        return n;
+        return n + profile_bytes();
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
@@ -1744,10 +1750,11 @@ public:
         set_card(0);
         st.stream = stream_;
         if (split_) { st.peer_stream = cs_[1].stream; st.peer_device = m_.card_device(1); }
+        profile_state(save, st.head);
         return {};
     }
 
-    model::Result running_restored(int64_t pos, const uint8_t*) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
         if (pos < 0) return {model::Status::Error, "hy4flash: negative restored position"};
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         rope_.rewind(pos);
@@ -1755,7 +1762,7 @@ public:
         rope_uploaded_ = rope_on_ ? std::min(rope_uploaded_, pos) : 0;
         gpu_pen_pending_ = false;
         dfly_.invalidate();   // DFLY HOOK
-        return {};
+        return profile_restored(head);
     }
 
     size_t cells_bytes(int64_t positions) const override {
@@ -3901,6 +3908,7 @@ private:
             else basalt::core::device_copy(hid_.data(), ids_, n_pairs * 4, cudaMemcpyDeviceToHost);
         }
         const int32_t* const hids = hid_pin_ ? hid_pin_ : hid_.data();
+        if (tier_) tier_->note_prompt_routes(tl, hids, R, g_.n_used);
         const double t1 = now_ms();
         t_pre_ms_ += t1 - t0;
         const int NE = g_.n_expert;
@@ -4472,7 +4480,7 @@ private:
         }
         core::ExpertTier::Lookup& lk = pd.lk;
         if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
-        const int n_fetched = G > kMaxWindow ? tier_->fetch_rows(tl, lk, start) : tier_->fetch(tl, lk);
+        const int n_fetched = tier_->fetch_rows(tl, lk, start, -1, pd.tok);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
         if (peer) {
             int32_t kind[kLookupK] = {};

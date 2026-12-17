@@ -5,6 +5,7 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/exact_slots.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -773,7 +774,13 @@ int ExpertTier::ranked(int layer, int r) const {
 // its own layers - the same slice core::build_expert_rank applies in the CPU unit tests.
 bool ExpertTier::load_rank(std::string& err) {
     const std::string& path = s_.expert_profile;
-    if (path.empty()) return true;
+    std::vector<size_t> sizes;
+    for (const auto& layer : s_.layers) sizes.push_back(layer.blob_bytes);
+    migration_.reset(sizes, n_expert_);
+    if (path.empty()) {
+        demand_.reset(n_layers_, n_expert_, s_.top_k);
+        return true;
+    }
     const int total_layers = s_.profile_layers > 0 ? s_.profile_layers : n_layers_;
     uint64_t bytes = 0;
     if (!platform::file_size(path, bytes)) {
@@ -783,7 +790,10 @@ bool ExpertTier::load_rank(std::string& err) {
     std::vector<std::pair<int32_t, int32_t>> pairs;
     int64_t slots = 0;
     if (!core::read_expert_profile(core::FileRange{path, 0, bytes}, total_layers, n_expert_, pairs, slots, err)) return false;
-    return core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err);
+    if (!core::build_expert_rank(pairs, total_layers, s_.profile_layer_lo, n_layers_, n_expert_, rank_, err)) return false;
+    for (auto& pair : pairs) pair.first -= s_.profile_layer_lo;
+    demand_.reset(n_layers_, n_expert_, s_.top_k, pairs);
+    return true;
 }
 
 // The base arena's layout: per_layer slots in every layer, or, for copies with layer weights, the same total spread by them.
@@ -808,6 +818,8 @@ void ExpertTier::note_observed(int layer, int e) {
 }
 
 void ExpertTier::note_prompt_routes(int layer, const int32_t* ids, int tokens, int used) {
+    if (next_.empty()) next_.push_back({std::make_shared<Slot>(), 1, 0});
+    demand_.route(next_.front().slot->prompt, layer, ids, tokens, used);
     for (int i = 0; i < tokens * used; ++i)
         if (ids[i] >= 0 && ids[i] < n_expert_) note_observed(layer, ids[i]);
     if (!s_.prompt_seed || (ext_n_ < 1 && !s_.decode_rows)) return;
@@ -942,6 +954,144 @@ void ExpertTier::settle() {
     }
 }
 
+void ExpertTier::select_sessions(std::vector<Segment> next, bool prompt) {
+    observe_demand();
+    next_ = std::move(next);
+    prompting_ = prompt;
+    if (!prompt)
+        for (auto& s : next_) demand_.finish_prompt(s.slot->profile, s.slot->prompt);
+}
+
+void ExpertTier::save_profile(Slot& slot, uint8_t* dst) {
+    observe_demand();
+    demand_.finish_prompt(slot.profile, slot.prompt);
+    demand_.save(slot.profile, dst);
+}
+
+bool ExpertTier::restore_profile(Slot& slot, const uint8_t* src, size_t bytes) {
+    if (bytes != profile_bytes() || !src) return false;
+    observe_demand();
+    if (!demand_.load(slot.profile, src, bytes)) return false;
+    slot.prompt = {};
+    ++restored_;
+    return true;
+}
+
+void ExpertTier::bind_conversations(ConversationCache* cache, size_t offset) {
+    conversations_ = cache;
+    profile_offset_ = offset;
+    parked_.clear();
+}
+
+void ExpertTier::prepare_resume(const uint8_t* data, size_t bytes, int64_t remaining, size_t active) {
+    wake_remaining_ = 0;
+    if (!data || bytes != profile_bytes() || !demand_.load(wake_, data, bytes) || !wake_.mass) return;
+    ++resumes_;
+    if (remaining <= 0 || !prices_.cover_ms) return;
+    observe_demand();
+    std::vector<plan::SessionDemand::Active> hot{{&wake_, 1}};
+    for (const auto& s : active_) {
+        if (hot.size() > active) break;
+        hot.push_back({&s.slot->profile, 1});
+    }
+    demand_.predict(hot, migration_.forecast);
+    protect_parked((int) hot.size());
+    wake_remaining_ = remaining;
+}
+
+void ExpertTier::protect_parked(int rows) {
+    auto& score = migration_.parked;
+    const double link = prices_.lanes.empty() ? 0 : prices_.lanes.front().bytes_ms;
+    const double refill = plan::LayerLedger::duration(cache_.mapped_bytes() + ext_.mapped_bytes() + row_bytes_, link);
+    if (!conversations_ || !conversations_->size() || !refill) {
+        parked_.clear();
+        score.clear();
+        return;
+    }
+    const auto now = s_.reproducible ? 0 : conversation_monotonic_ns();
+    const double row_ms = plan::LayerLedger::duration(one_each_ * s_.top_k, memory_ms_.front());
+    double total = 0, peak = 0;
+    score.assign(demand_.size(), 0);
+    auto it = parked_.begin();
+    for (const auto& entry : conversations_->entries()) {
+        while (it != parked_.end() && it->first < entry.park_id) it = parked_.erase(it);
+        if (it == parked_.end() || it->first != entry.park_id) {
+            it = parked_.try_emplace(it, entry.park_id);
+            const auto& buf = entry.live.state_a;
+            if (buf.size() >= profile_offset_ + profile_bytes())
+                demand_.load(it->second, buf.data() + profile_offset_, profile_bytes());
+        }
+        const auto& p = (it++)->second;
+        if (!p.mass) continue;
+        const double idle = s_.reproducible ? (conversations_->epoch() - entry.parked_epoch) * row_ms
+                                           : (now - entry.parked_at) / 1e6;
+        const double weight = refill / (idle + refill);
+        total += weight;
+        peak = std::max(peak, weight);
+        for (size_t i = 0; i < score.size(); ++i) score[i] += (float) weight * p.p[i];
+    }
+    parked_.erase(it, parked_.end());
+    migration_.finish_parked(total, peak, rows, {});
+}
+
+void ExpertTier::observe_demand() {
+    if (!routed_) return;
+    routed_ = false;
+    int rows = 0;
+    for (const auto& s : active_) rows += s.rows;
+    for (auto& s : active_) {
+        auto& slot = *s.slot;
+        demand_.observe(slot.profile, slot.counts, s.rows, prompting_, s.remaining, {}, (double) rows / s.rows);
+        std::fill(slot.counts.begin(), slot.counts.end(), 0);
+    }
+}
+
+void ExpertTier::predict_demand() {
+    hot_.clear();
+    int rows = 0;
+    for (const auto& s : active_) {
+        hot_.push_back({&s.slot->profile, s.rows});
+        rows += s.rows;
+    }
+    demand_.predict(hot_, migration_.forecast, hot_.size());
+    protect_parked(rows);
+}
+
+void ExpertTier::log_routes(int layer, const int32_t* ids, int rows) {
+    if (!routed_) return;
+    const size_t base = (size_t) layer * n_expert_;
+    int row = 0;
+    for (auto& s : active_) {
+        auto* counts = s.slot->counts.data() + base;
+        std::fill_n(counts, n_expert_, 0);
+        const int stop = std::min(rows, row + s.rows);
+        for (; row < stop; ++row)
+            for (int j = 0; j < s_.top_k; ++j) {
+                const int e = ids[row * s_.top_k + j];
+                if (e >= 0 && e < n_expert_) ++counts[e];
+            }
+    }
+}
+
+// The lookup initially credits one hit per distinct id to row zero.
+// Replace it by the actual CSR entries, including hits shared by slots.
+void ExpertTier::count_routes(int layer, const Lookup& lk, const Use* use, const int* start, const int* tok) {
+    if (!routed_ || (!use && !start) || active_.empty()) return;
+    for (int i = 0; i < lk.k; ++i) {
+        if (lk.dropped[i]) continue;
+        const size_t idx = (size_t) layer * n_expert_ + lk.experts[i];
+        --active_.front().slot->counts[idx];
+        const int n = use ? use[i].nt : start[i + 1] - start[i];
+        for (int j = 0; j < n; ++j) {
+            int row = use ? use[i].tok[j] : tok ? tok[start[i] + j] : 0;
+            for (auto& s : active_) {
+                if (row < s.rows) { ++s.slot->counts[idx]; break; }
+                row -= s.rows;
+            }
+        }
+    }
+}
+
 void ExpertTier::observe_layers() {
     if (ledger_.routed.empty() || !ledger_.seen.rows) return;
     auto& w = prices_;
@@ -964,8 +1114,14 @@ void ExpertTier::observe_layers() {
 }
 
 void ExpertTier::begin_token(int n_tokens) {
+    observe_demand();
     observe_layers();
     ledger_.seen.rows = std::max(1, n_tokens);
+    if (next_.empty()) next_.push_back({std::make_shared<Slot>(), 1, 0});
+    active_ = next_;
+    if (active_.size() == 1) active_[0].rows = (int) ledger_.seen.rows;
+    for (auto& s : active_) s.slot->counts.resize(demand_.size());
+    if (!s_.diag_tier_frozen && !s_.admit_uses && !all_on_main()) predict_demand();
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     if (!looks_.empty()) {
@@ -1032,6 +1188,10 @@ bool ExpertTier::lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk,
         const size_t idx = (size_t) layer * n_expert_ + e;
         stamp_[idx] = now;
         map_.note(layer, e);
+        if (!active_.empty() && demand_.size()) {
+            ++active_.front().slot->counts[idx];
+            routed_ = true;
+        }
         if (!looks_.empty()) core::policy::count_look(looks_[idx]);
         note_observed(layer, e);
         const int32_t s = res_[idx];
@@ -1726,6 +1886,7 @@ int ExpertTier::fetch_rows(int layer, Lookup& lk, const int* start, int width, c
 }
 
 int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* start, int width, const int* tok) {
+    count_routes(layer, lk, use, start, tok);
     fetch_active_.store(false, std::memory_order_relaxed);   // an early return leaves no stale fetch for finish_cpu to observe
     fetch_scratch_used_ = false;
     retire_fetches();
@@ -2489,6 +2650,12 @@ void ExpertTier::grow() {
 }
 
 void ExpertTier::finish_prompt(bool completed) {
+    if (!next_.empty()) {
+        auto& slot = *next_.front().slot;
+        if (completed) demand_.finish_prompt(slot.profile, slot.prompt);
+        else slot.prompt = {};
+        if (completed && slot.profile.mass) demand_.predict({{&slot.profile, 1}}, migration_.forecast);
+    }
     if (!completed) prompt_hits_.clear();
     const bool extended = open_extension();
     const bool borrowed = decode_rows_calibrated_ && rows_borrowed_;
@@ -2746,6 +2913,9 @@ uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
 void ExpertTier::set_free_floor(int64_t mib) { free_floor_ = mib < 0 ? start_floor_ : (uint64_t) mib << 20; }
 
 void ExpertTier::report(const char* tag) const {
+    if (lookups() && demand_.size())
+        basalt::log::info(s_.area.c_str(), "%s demand: profile_bytes=%zu resumes=%lld restored=%lld",
+                          tag, profile_bytes(), (long long) resumes_, (long long) restored_);
     const int64_t n = hits_ + cpu_ + fetched_ + peer_hits_;
     if (n == 0) return;
     basalt::log::info(s_.area.c_str(), "TIER %s: %lld lookups: %.1f%% VRAM, %.1f%% second card, %.1f%% bus copy, %.1f%% CPU (file %.1f%%); promoted %lld, dropped %lld, bus %.0f%%/%.0f%%", tag,

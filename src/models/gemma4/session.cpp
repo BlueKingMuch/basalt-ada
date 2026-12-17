@@ -164,7 +164,8 @@ struct Drafts {
     int pending = 0;
 };
 
-class Session final : public model::BatchSession {
+class Session final : public core::ExpertTierSession<model::BatchSession> {
+    core::ExpertTier* live_tier(int = 0) const override { return m_.tier(); }
 public:
     explicit Session(Gemma4Model& m) : m_(m), g_(m.geo()) {}
     ~Session() override {
@@ -297,6 +298,7 @@ public:
             const bool want = r.row_tokens || (last && (r.next_token || r.logits));
             const int head = !want ? 0 : r.row_tokens ? n : 1;
             if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "gemma4: " + err};
+            tier_decode(r);
             for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
             head_rows_ = head;
             win_pos_ = r.pos + t0;
@@ -351,6 +353,7 @@ protected:
     void batch_take(const model::BatchView& v, int i) override {
         if (TierExperts* ex = m_.experts(); ex && i == 0) {   // once a window, after its launch
             ex->issue_copies();
+            tier_batch(v);
             ex->end_window(v.w.rows, v.stream);
         }
         const model::DecodeRequest& r = v.reqs[i];
@@ -380,6 +383,7 @@ public:
     // runs on the prompt path's stream, paced, or (a decode window's rows) on the side scratch launched direct: it shares
     // no scratch, stream or graph with the windows.
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        tier_prompt(r.pos);
         std::optional<core::OnDevice> on;
         if (r.beside) on.emplace(m_.device());
         if (stale_ && r.pos > 0) return stale();
@@ -450,6 +454,7 @@ public:
     }
     void images_done() override { m_.encoder().release(); }
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
+        tier_prompt(pos);
         if (stale_ && pos > 0) return stale();
         if (n_rows < 1 || n_rows > kChunk) return {model::Status::Error, "gemma4: a picture of more rows than a prompt chunk"};
         if (pos + n_rows > m_.context()) return {model::Status::Refused, "gemma4: the prompt runs past the context"};
@@ -602,10 +607,10 @@ public:
         for (int l = 0; l < g_.n_layers; ++l)
             if (g_.swa[(size_t) l]) {
                 const SegKv c = (size_t) l < caches_.size() ? caches_[(size_t) l] : SegKv{};
-                if (c.cs != 0) return (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
+                if (c.cs != 0) return profile_bytes() + (size_t) g_.shape(l).window * (size_t) c.cs;   // every ring in one range (running_state)
                 n += 2 * (size_t) g_.shape(l).window * cell_bytes(l);
             }
-        return n;
+        return n + profile_bytes();
     }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
         if (save && stale_) return stale();
@@ -643,12 +648,13 @@ public:
                 }
             }
         st.stream = stream_;
+        profile_state(save, st.head);
         return {};
     }
-    model::Result running_restored(int64_t pos, const uint8_t*) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
         if ((int64_t) hist_.size() > pos) hist_.resize((size_t) pos);
         stale_ = false;
-        return {};
+        return profile_restored(head);
     }
 
     int cell_format() const { return m_.kv_type() == KvType::F8 ? 1 : 3; }   // 3: fp16, 1: E4M3

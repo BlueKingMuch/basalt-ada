@@ -110,10 +110,10 @@ struct WindowRows {
 };
 
 class Session final : public core::ExpertTierSession<model::BatchSession> {
-    core::ExpertTier* live_tier() const override { return m_.shared_tier().tier.get(); }
+    core::ExpertTier* live_tier(int c = 0) const override { return m_.shared_tier(c).tier.get(); }
 
 public:
-    explicit Session(DsModel& m) : m_(m), g_(m.geo()) {}
+    explicit Session(DsModel& m) : ExpertTierSession(m.cards()), m_(m), g_(m.geo()) {}
     ~Session() override {
         for (int c = 0; c < nc_; ++c) {
             set_card(c);
@@ -644,6 +644,7 @@ public:
     };
 
     model::Result decode_window(const model::DecodeRequest& r) override {
+        tier_decode(r);
         LossyWindow lossy(*this);
         in_prompt_ = false;
         window_cold_ = false;
@@ -691,6 +692,7 @@ public:
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
+        tier_prompt(r.pos);
         if (!prefillp::may_resume(r.pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(r.pos);
         settle_tier();
@@ -770,7 +772,7 @@ public:
         size_t n = 0;
         for (int c = 0; c < nc_; ++c)
             if (op_[(size_t) c]) n += op_[(size_t) c]->turn_bytes();
-        return n;
+        return n + profile_bytes();
     }
 
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override {
@@ -786,10 +788,11 @@ public:
             s.peer_stream = stream_on(head_);
             s.peer_device = cs_[(size_t) head_].dev;
         }
+        profile_state(save, s.head);
         return {};
     }
 
-    model::Result running_restored(int64_t pos, const uint8_t*) override {
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
         if (!ops_) return {model::Status::Error, "no state yet"};
         if (pos > kv_valid_) return {model::Status::Error, "deepseek41: cannot restore running state past valid KV cells"};
         for (int c = 0; c < nc_; ++c) op_[(size_t) c]->turn_restored();
@@ -799,7 +802,7 @@ public:
         staged_ = false;
         last_drawn_.drawn = false;
         if (drafter_) drafter_->forget_from(dwin_, pos);
-        return {};
+        return profile_restored(head);
     }
 
     model::Result set_low_memory(bool low, int64_t& expert_slots) override {
@@ -1188,6 +1191,7 @@ public:
     }
 
     model::Result prefill_embeddings(const float* rows, int n_rows, int64_t pos, model::ImageGrid) override {
+        tier_prompt(pos);
         if (!prefillp::may_resume(pos, (int64_t) hist_.size(), whole_from_)) return {model::Status::Error, kSkippedRows};
         sync_rewind(pos);
         settle_tier();
@@ -1383,6 +1387,7 @@ protected:
         return true;
     }
     bool batch_forward(const model::BatchView& v, std::string& err) override {
+        tier_batch(v);
         err_.clear();
         LossyWindow lossy(*this);
         if (batch_layers(v)) return true;
@@ -1390,6 +1395,7 @@ protected:
         return false;
     }
     bool batch_forward_stage0(const model::BatchView& v, std::string& err) override {
+        tier_batch(v, 0);
         err_.clear();
         LossyWindow lossy(*this, 0, 1);
         if (batch_layers_stage0(v)) return true;
@@ -1397,6 +1403,7 @@ protected:
         return false;
     }
     bool batch_forward_stage1(const model::BatchView& v, std::string& err) override {
+        tier_batch(v, 1);
         err_.clear();
         LossyWindow lossy(*this, head_, head_ + 1);
         if (batch_layers_stage1(v)) return true;

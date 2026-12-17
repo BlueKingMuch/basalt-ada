@@ -63,6 +63,13 @@ void spans() {
     split.finish_prompt(b, pieces);
     check(a.p == b.p && a.mass == b.mass && !pieces.rows, "physical spans changed the logical prompt");
     check(a.p[1] > a.p[0], "the prompt suffix lost its weight");
+    const int32_t ids[] = {0, 0, 0, 0, 0, 0, 1, 1, 2, 3};
+    demand.route(whole, 0, ids, 10, 1);
+    split.route(pieces, 0, ids, 8, 1);
+    split.route(pieces, 0, ids + 8, 2, 1);
+    demand.finish_prompt(a, whole);
+    split.finish_prompt(b, pieces);
+    check(a.p == b.p && a.p[3] > a.p[2], "streamed suffix must survive the chunk boundary");
     SessionDemand::Forecast one, many;
     demand.predict({{nullptr, 1}}, one);
     split.predict({{nullptr, 1}}, many);

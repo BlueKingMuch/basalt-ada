@@ -19,10 +19,15 @@ public:
     // A checkpoint part may span several text and picture reads.
     struct Prompt {
         std::vector<uint32_t> counts, suffix;
+        // A streamed prompt has no known last chunk. Track its exponential
+        // suffix independently for each layer, including skipped layers.
+        std::vector<double> weighted;
+        std::vector<int64_t> layer_rows;
         int64_t stop = 0, rows = 0, recent = 0;
         void add(const std::vector<uint32_t>& all, const std::vector<uint32_t>& last,
                  int64_t n, int64_t tail);
     };
+    void route(Prompt& part, int layer, const int32_t* ids, int rows, int used) const;
     void finish_prompt(Profile& slot, Prompt& part);
     struct Active { const Profile* profile; int rows; };
     struct Forecast {

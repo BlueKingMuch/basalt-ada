@@ -100,6 +100,29 @@ void SessionDemand::Prompt::add(const std::vector<uint32_t>& all, const std::vec
     recent += tail;
 }
 
+void SessionDemand::route(Prompt& part, int layer, const int32_t* ids, int rows, int used) const {
+    if (!size() || (size_t) layer >= size() / experts_ || rows <= 0 || used <= 0 || !ids) return;
+    if (part.weighted.empty()) {
+        part.counts.resize(size());
+        part.weighted.resize(size());
+        part.layer_rows.resize(size() / experts_);
+    }
+    const size_t base = layer * experts_;
+    const double keep = std::exp(-rows / recurrence_), step = std::exp(-1 / recurrence_);
+    for (size_t e = 0; e < experts_; ++e) part.weighted[base + e] *= keep;
+    double weight = 1 - step;
+    for (int t = rows; t-- > 0; weight *= step) {
+        for (int j = 0; j < used; ++j) {
+            const size_t e = (size_t) ids[(size_t) t * used + j];
+            if (e >= experts_) continue;
+            ++part.counts[base + e];
+            part.weighted[base + e] += weight;
+        }
+    }
+    part.layer_rows[layer] += rows;
+    part.rows = std::max(part.rows, part.layer_rows[layer]);
+}
+
 void SessionDemand::finish_prompt(Profile& slot, Prompt& part) {
     if (!part.rows) return;
     // Integrate over two intervals of the whole part. Rounding or
@@ -107,7 +130,16 @@ void SessionDemand::finish_prompt(Profile& slot, Prompt& part) {
     // the number of prefill calls change an otherwise identical prefix.
     std::vector<float> weighted;
     const auto rows = part.rows, recent = part.recent;
-    if (recent && recent < rows) {
+    if (!part.weighted.empty()) {
+        weighted.resize(size());
+        for (size_t l = 0; l < part.layer_rows.size(); ++l) {
+            const double mass = -std::expm1(-part.layer_rows[l] / recurrence_);
+            for (size_t i = l * experts_; i < (l + 1) * experts_; ++i) {
+                const double prior = slot.p.empty() ? population_[i] / votes_ : slot.p[i];
+                weighted[i] = (float) (rows * (mass ? part.weighted[i] / mass : prior));
+            }
+        }
+    } else if (recent && recent < rows) {
         const double share = std::expm1(-recent / recurrence_) / std::expm1(-rows / recurrence_);
         weighted.resize(size());
         for (size_t i = 0; i < size(); ++i)

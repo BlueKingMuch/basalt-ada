@@ -195,11 +195,11 @@ struct TierExperts::Impl {
     // The pending window's choices through the tier's lookups and promotions, after the copies the window before carried
     // landed and the tables took them.
     bool learn(cudaStream_t stream, std::string& err) {
+        if (log_rows > 0) tier->begin_token(log_rows);
         tier->settle();
         if (!place(stream, err)) return false;
         if (log_rows <= 0) return true;
         const int n = log_rows * k;
-        tier->begin_token(log_rows);
         int32_t uniq[kMoePairs];
         for (int l = 0; l < n_layers; ++l) {
             const int32_t* ids = h_log + (size_t) l * kMoePairs;
@@ -214,6 +214,7 @@ struct TierExperts::Impl {
             if (nu == 0) continue;
             core::ExpertTier::Lookup lk;
             if (!tier->lookup(l, uniq, nu, lk, err)) return false;
+            tier->log_routes(l, ids, log_rows);
             tier->promote(l, lk);
         }
         log_rows = 0;

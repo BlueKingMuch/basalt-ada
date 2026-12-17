@@ -253,8 +253,9 @@ int main() {
             pool.idle_stop();
             worst_ms = std::max(worst_ms, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
             CHECK(w.n_blobs >= 0 && w.n_blobs <= kBlobs);
-            if (done) {   // ranked before the stop: the complete job's picks
+            if (done) {   // ranked before the stop: the complete job's picks, and the time its ranking took
                 ++finished;
+                CHECK(w.ranked_ns.load() >= w.armed_ns && w.armed_ns > 0);
                 CHECK(w.n_blobs == (int) want.size());
                 for (int i = 0; i < w.n_blobs && i < (int) want.size(); ++i) CHECK(w.picked[(size_t) i] == want[(size_t) i]);
             } else {

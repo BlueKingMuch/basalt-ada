@@ -328,7 +328,9 @@ public:
     /// `rows` rows of n_embd floats at `x` (the layer before's FFN input; they stay as they are until the workers have
     /// copied them, the first thing they do) and read the likeliest experts only RAM holds into the caches. `layer`'s
     /// queued copies have landed (pre_layer) and no share is running. The layer's lookup, or anything else that moves
-    /// its experts, ends it.
+    /// its experts, ends it. A job reads as many experts as the gap holds: the gaps of windows of this many rows have
+    /// been so long, the ranking took so long of them, and a pass over an expert takes what the pool's waves have
+    /// shown. Where not even one fits behind the ranking the workers stay parked; the gaps are timed all the same.
     void warm_start(int layer, const float* x, int rows);
     void warm_stop();
 
@@ -815,9 +817,14 @@ private:
     };
     std::unique_ptr<CpuWarm> warm_;
     WarmPlaces warm_places_;
-    bool warm_live_ = false;
-    int warm_layer_ = -1;
-    int64_t warm_jobs_ = 0, warm_ranked_ = 0, warm_read_ = 0, warm_used_ = 0, warm_cpu_ = 0, warm_covered_ = 0;
+    bool warm_live_ = false, warm_ran_ = false;
+    int warm_layer_ = -1, warm_rows_ = 0;
+    int warm_forced_ = 0;                   ///< BASALT_TIER_WARM=<n>: every job reads n experts, whatever the gap (diagnosis)
+    std::chrono::steady_clock::time_point warm_t0_{};
+    /// [rows] the gap from a layer's settled places to its lookup and the part of it a job's ranking took, ms, the
+    /// latest as much as all before
+    float warm_gap_ms_[kMaxRows + 1] = {}, warm_rank_ms_[kMaxRows + 1] = {};
+    int64_t warm_gaps_ = 0, warm_jobs_ = 0, warm_ranked_ = 0, warm_read_ = 0, warm_used_ = 0, warm_cpu_ = 0, warm_covered_ = 0;
     void note_warm(int layer, const Lookup& lk);
     /// The experts of a lookup still being read (finish_cpu_reads): the lookup indices left, taken as their blobs land.
     struct ReadFeed {

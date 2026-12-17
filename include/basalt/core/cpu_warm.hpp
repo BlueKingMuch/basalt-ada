@@ -59,6 +59,8 @@ struct CpuWarm {
     std::vector<float> val_;               ///< ... and their scores
     alignas(64) std::atomic<int> arrive{0};
     alignas(64) std::atomic<int> ready{0};
+    int64_t armed_ns = 0;                  ///< when the job was armed (steady clock) ...
+    std::atomic<int64_t> ranked_ns{0};     ///< ... and when its ranking was done: what of a gap is left for the reads
     int n_blobs = 0;
     std::vector<const uint8_t*> blobs;     ///< [max_blobs] ranked experts only host memory holds, to read
     std::vector<int32_t> picked;           ///< [max_blobs] their ids, for the owner's count of how many were then routed

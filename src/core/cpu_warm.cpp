@@ -6,6 +6,7 @@
 #include "basalt/platform/compiler.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -59,6 +60,10 @@ float from_half(uint16_t h) {
     float f;
     std::memcpy(&f, &x, 4);
     return f;
+}
+
+int64_t now_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 
 float sqrt_softplus(float logit) {
@@ -241,6 +246,8 @@ void CpuWarm::arm(int l, const uint8_t* rows_q8, int rows) {
     xf = nullptr;
     arrive.store(0, std::memory_order_relaxed);
     ready.store(0, std::memory_order_relaxed);
+    ranked_ns.store(0, std::memory_order_relaxed);
+    armed_ns = now_ns();
     n_blobs = 0;
 }
 
@@ -406,6 +413,7 @@ void CpuWarm::job(void* ctx, int w, int W, const std::atomic<bool>& stop) {
     c.score_rows(c.n_expert * w / width, c.n_expert * (w + 1) / width, c.dx.data() + (size_t) w * c.max_rows * NB, stop);
     if (c.arrive.fetch_add(1, std::memory_order_acq_rel) + 1 == width) {
         if (!stop.load(std::memory_order_relaxed)) c.select();
+        c.ranked_ns.store(now_ns(), std::memory_order_relaxed);
         c.ready.store(1, std::memory_order_release);
     } else {
         while (c.ready.load(std::memory_order_acquire) == 0) {

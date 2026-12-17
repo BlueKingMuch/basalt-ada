@@ -1038,7 +1038,10 @@ const uint8_t* ExpertTier::WarmPlaces::host_blob(int layer, int e) const {
 
 bool ExpertTier::open_warm(const WarmSpec& spec, std::string& err) {
     if (warm_ || !spec.router || s_.shared_pool || !pool_ || pool_->workers() < 2 || cover_ <= 0) return true;
-    if (const char* v = std::getenv("BASALT_TIER_WARM"); v && std::strcmp(v, "0") == 0) return true;
+    if (const char* v = std::getenv("BASALT_TIER_WARM"); v && *v) {
+        warm_forced_ = std::clamp(std::atoi(v), 0, s_.top_k);
+        if (warm_forced_ == 0) return true;
+    }
     auto w = std::make_unique<CpuWarm>();
     // a job scores a window's rows and reads at most the experts one row routes: more cannot be the layer's next ones
     // before the gap ends, and the ranking reads the likeliest first
@@ -1064,10 +1067,24 @@ bool ExpertTier::open_warm(const WarmSpec& spec, std::string& err) {
 void ExpertTier::warm_start(int layer, const float* x, int rows) {
     if (!warm_ || cpu_batch_active_ || rows <= 0 || layer < 0 || layer >= n_layers_ || !s_.layers[(size_t) layer].blob_bytes) return;
     warm_stop();
+    warm_layer_ = layer;
+    warm_rows_ = std::min(rows, kMaxRows);
+    warm_ran_ = false;
+    warm_t0_ = std::chrono::steady_clock::now();
+    // The experts the gap holds behind the ranking. A window width that has shown no ranking yet runs one job with one
+    // expert to show it; the gap is timed at the lookup whether a job runs or not.
+    int blobs = warm_forced_ > 0 ? warm_forced_ : 1;
+    if (warm_forced_ == 0 && warm_rank_ms_[warm_rows_] > 0.0f) {
+        const plan::PoolPrice price = cpu_price();
+        const double pass = price.measured() ? price.pass_ms((double) s_.layers[(size_t) layer].blob_bytes) : 0.0;
+        const double left = (double) warm_gap_ms_[warm_rows_] - (double) warm_rank_ms_[warm_rows_];
+        blobs = pass > 0.0 && left > 0.0 ? (int) std::min<double>(s_.top_k, std::floor(left / pass)) : 0;
+    }
+    if (blobs <= 0) return;
+    warm_->max_blobs = blobs;
     warm_->arm_rows(layer, x, rows);
     pool_->idle_start(&CpuWarm::job, warm_.get());
-    warm_live_ = true;
-    warm_layer_ = layer;
+    warm_live_ = warm_ran_ = true;
 }
 
 void ExpertTier::warm_stop() {
@@ -1082,12 +1099,17 @@ void ExpertTier::note_warm(int layer, const Lookup& lk) {
     const bool mine = warm_layer_ == layer;
     warm_layer_ = -1;
     if (!mine) return;
+    const auto ew = [](float& mean, double ms) { mean = mean > 0.0f ? 0.5f * (mean + (float) ms) : (float) ms; };
+    ew(warm_gap_ms_[warm_rows_], std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - warm_t0_).count());
+    ++warm_gaps_;
+    if (!warm_ran_) return;
     ++warm_jobs_;
     int misses = 0;
     for (int i = 0; i < lk.k; ++i) misses += lk.host[i] != nullptr && !lk.reading[i] && !lk.dropped[i];
     warm_cpu_ += misses;
     if (warm_->ready.load(std::memory_order_acquire) == 0) return;   // stopped before it ranked
     ++warm_ranked_;
+    ew(warm_rank_ms_[warm_rows_], (double) (warm_->ranked_ns.load(std::memory_order_relaxed) - warm_->armed_ns) / 1e6);
     warm_read_ += warm_->n_blobs;
     for (int b = 0; b < warm_->n_blobs; ++b)
         for (int i = 0; i < lk.k; ++i)
@@ -2699,12 +2721,21 @@ void ExpertTier::report(const char* tag) const {
                           "second card's, %lld to the CPU", tag, price.bytes_per_ms() / 1e6, price.rows_per_pass(), 100.0 * price.displaced(),
                           price.staged.windows, (long long) split_layers_, (long long) split_main_, (long long) split_peer_,
                           (long long) split_cpu_);
-    if (warm_jobs_)
-        basalt::log::info(s_.area.c_str(), "TIER %s: warm-up: %lld layers, %lld ranked before their lookup, %lld experts read "
-                          "ahead, %lld of them routed to the CPU (%.0f%%); %lld of the %lld CPU experts of those layers (%.0f%%)",
-                          tag, (long long) warm_jobs_, (long long) warm_ranked_, (long long) warm_read_, (long long) warm_used_,
+    if (warm_gaps_) {
+        std::string gaps;
+        for (int r = 1; r <= kMaxRows; ++r)
+            if (warm_gap_ms_[r] > 0.0f) {
+                char b[64];
+                std::snprintf(b, sizeof b, "%s%d: %.2f/%.2f", gaps.empty() ? "" : ", ", r, (double) warm_gap_ms_[r], (double) warm_rank_ms_[r]);
+                gaps += b;
+            }
+        basalt::log::info(s_.area.c_str(), "TIER %s: warm-up: %lld gaps, %lld jobs, %lld ranked before their lookup, %lld experts "
+                          "read ahead, %lld of them routed to the CPU (%.0f%%); %lld of the %lld CPU experts of those layers "
+                          "(%.0f%%); gap/ranking ms by rows %s", tag, (long long) warm_gaps_, (long long) warm_jobs_,
+                          (long long) warm_ranked_, (long long) warm_read_, (long long) warm_used_,
                           warm_read_ ? 100.0 * (double) warm_used_ / (double) warm_read_ : 0.0, (long long) warm_covered_,
-                          (long long) warm_cpu_, warm_cpu_ ? 100.0 * (double) warm_covered_ / (double) warm_cpu_ : 0.0);
+                          (long long) warm_cpu_, warm_cpu_ ? 100.0 * (double) warm_covered_ / (double) warm_cpu_ : 0.0, gaps.c_str());
+    }
     if (reads_.is_open()) {
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld experts read into the RAM tier (%s)", tag, (long long) read_,
                           reads_.unbuffered() ? "unbuffered" : "through the file cache");

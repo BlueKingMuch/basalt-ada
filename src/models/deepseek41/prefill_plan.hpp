@@ -228,8 +228,9 @@ inline Cost prompt_cost(const Dims& d, const int* layer_tokens, int layer_lo, in
         const double local = expected_distinct(l.vram_p, l.vram, k * std::max(0., 1 - l.ram_mass - l.file_mass - l.peer_mass), tokens);
         const double in = d.n_embd * 36. / 32, out = d.n_embd * 4.;
         // A routed batch shares the RAM experts it routes between the links and the pool as plan_share will (the same
-        // split over the rows they are expected to take), reads its file experts meanwhile and stages each launch of
-        // them as it lands: one launch's H2D is left behind the last read.
+        // split over the rows they are expected to take), reads its file experts meanwhile and stages them as they
+        // land: behind the last read stands the copy of what landed with it, one expert where the link outruns the
+        // file and a whole launch where it does not.
         {
             expected_rows(l.ram_p, l.ram, k * l.ram_mass, tokens, rows);
             Fixed f;
@@ -241,7 +242,8 @@ inline Cost prompt_cost(const Dims& d, const int* layer_tokens, int layer_lo, in
             f.peer = true;
             const auto* plan = &share.split(l, in, out, d.cpu_job_rows, rows, f);
             if (!plan->feasible()) plan = &share.split(l, in, out, d.cpu_job_rows, {}, f);   // no priced path for them: unbounded
-            const double tail_h2d = seconds(std::min<double>(file, kStageExperts) * l.blob, g.link0);
+            const double tail = g.link0 > l.disk && l.disk > 0 ? 1 : kStageExperts;
+            const double tail_h2d = seconds(std::min<double>(file, tail) * l.blob, g.link0);
             cost.routed += lead + std::max(plan->makespan_ms / 1e3, seconds(file * l.blob, l.disk) + tail_h2d);
         }
         // A stream stages every expert of the layer before its routing is known (the next layer's reads start under

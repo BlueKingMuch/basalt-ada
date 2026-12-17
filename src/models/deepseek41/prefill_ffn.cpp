@@ -404,8 +404,7 @@ public:
             wave_inflight = false;
             return ok;
         };
-        // The blobs [first, first + count) of the wave out are in (the reader marks each as it lands): their launch
-        // goes on while the rest of the wave still arrives.
+        // The blobs [first, first + count) of the wave out are in (the reader marks each as it lands).
         const auto wait_landed = [&](size_t first, size_t count) {
             for (size_t i = first; i < first + count; ++i)
                 for (uint32_t spins = 0; !host_.reads.landed(i); ++spins) {
@@ -459,7 +458,16 @@ public:
             int nb = 0;
             int64_t rows = 0, max_rows = 0;
             if (b0 >= resident && b0 == end && !submit()) return false;
-            const size_t stop = b0 < resident ? resident : end;
+            size_t stop = b0 < resident ? resident : end;
+            if (b0 >= resident) {
+                // A launch of file experts is the ones that have landed by now, at least one: the link and the
+                // products follow the reads blob by blob, and behind the layer's last read stands the copy of the few
+                // experts that landed with it, not of a whole launch that waited for it.
+                wait_landed(b0 - wave, 1);
+                size_t in = b0 + 1;
+                while (in < stop && in - b0 < (size_t) kStageExperts && host_.reads.landed(in - wave)) ++in;
+                stop = in;
+            }
             while (b0 + (size_t) nb < stop && nb < kStageExperts) {
                 const int64_t c = (int64_t) by[(size_t) used[b0 + (size_t) nb]].size();
                 if (nb > 0 && rows + c > max_rows_) break;
@@ -467,7 +475,6 @@ public:
                 max_rows = std::max(max_rows, c);
                 ++nb;
             }
-            if (b0 >= resident) wait_landed(b0 - wave, (size_t) nb);
             Stage& B = stage_[launch_++ & 1];
             cudaEventSynchronize(B.copied);                  // the pinned staging of the launch before last is free
             cudaStreamWaitEvent(copy_, B.done, 0);           // so is its device buffer

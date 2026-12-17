@@ -594,7 +594,9 @@ int main() {
             for (int i = 0; i < k; ++i) CHECK(!again.reading[i] && again.host[i]);
             CHECK(share(again, reference.data(), false));
             CHECK(tier.await_reads(err));
-            CHECK(std::isfinite(result[(n_rows - 1) * kDim]) && result[(n_rows - 1) * kDim] != -7.f);
+            // every row was written (the pack is random bytes: a row may hold anything but the fill), and as from RAM
+            for (size_t r = 0; r < n_rows; ++r)
+                CHECK(!std::all_of(result.begin() + r * kDim, result.begin() + (r + 1) * kDim, [](float v) { return v == -7.f; }));
             CHECK(std::memcmp(result.data(), reference.data(), result.size() * sizeof(float)) == 0);
             check_places();
         }

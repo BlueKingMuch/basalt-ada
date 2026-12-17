@@ -692,6 +692,14 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     if ((!forecast.sampling.empty() && forecast.sampling.size() != location.size()) ||
         (!forecast.common.empty() && forecast.common.size() != location.size())) return moves;
     const auto& noise = forecast.sampling.empty() ? forecast.variance : forecast.sampling;
+    // Build the size-class lists in the population pass. Every route
+    // can then visit only its own endpoints, in the original ID order.
+    const size_t bucket_count = w.lanes.size() + 2;
+    by_location_.resize(sizes_.size() * bucket_count);
+    for (auto& list : by_location_) list.clear();
+    const auto bucket = [&](size_t format, int tier) -> auto& {
+        return by_location_[format * bucket_count + (tier == disk ? 0 : tier == host ? 1 : 2 + tier)];
+    };
     Background population;
     std::vector<double> mean(layers);
     for (size_t layer = 0; layer < mean.size(); ++layer) {
@@ -702,6 +710,8 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
             if (location[i] >= 0) evicted_[i] = false;
             evicted |= evicted_[i];
+            if (location[i] == host || (size_t) location[i] < w.lanes.size() ||
+                (location[i] == disk && w.disk_bytes_ms > 0)) bucket(classes_[i], location[i]).push_back(i);
             if (location[i] == disk && w.disk_bytes_ms > 0) {
                 if (disk_class.empty()) disk_class.resize(sizes_.size());
                 disk_class[classes_[i]] = 1;
@@ -802,8 +812,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         const int peer = std::max(path.from, path.to);
         const size_t first = peer > 0 ? std::min(w.lanes[peer].first_layer, layers) * experts_ : 0;
         const size_t end = peer > 0 ? std::min(w.lanes[peer].end_layer, layers) * experts_ : location.size();
-        for (size_t i = first; i < end; ++i) {
-            if (location[i] != path.to || taken[i] || classes_[i] != path.format) continue;
+        for (size_t i : bucket(path.format, path.to)) {
+            if (i >= end) break;
+            if (i < first || taken[i]) continue;
             const double p = forecast.hit[i], protection = parked.empty() ? 0 : parked[i];
             double hold = p + (1 - p) * protection * path.exposure;
             if (path.to == 0 && i < w.disk_fallback.size() && w.disk_fallback[i])
@@ -815,8 +826,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         Background background;
         size_t sources = 0;
         const size_t source = path.from < 0 ? 0 : (size_t) path.from;
-        for (size_t i = first; i < end; ++i) {
-            if (location[i] != path.from || taken[i] || classes_[i] != path.format) continue;
+        for (size_t i : bucket(path.format, path.from)) {
+            if (i >= end) break;
+            if (i < first || taken[i]) continue;
             ++sources;
             const double p = forecast.hit[i];
             // Only above-average working-set victims get first claim.

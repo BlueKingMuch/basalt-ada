@@ -169,6 +169,7 @@ private:
     size_t experts_ = 0;
     std::vector<uint8_t> evicted_;
     std::vector<size_t> classes_, sizes_;
+    std::vector<std::vector<size_t>> by_location_;
     std::vector<Hinge> settled_, settled_disk_;
     uint64_t confirmed_victims_ = 0;
 };

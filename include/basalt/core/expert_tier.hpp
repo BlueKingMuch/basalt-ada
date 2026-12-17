@@ -469,7 +469,7 @@ public:
     /// A wave of the tier's pool that a model's prompt path ran itself (plan::PoolPrice::add's arguments).
     void note_cpu_wave(double ms, double blob_bytes, std::span<const int> jobs_by_rows, double link_ms, double staged_blobs) {
         std::lock_guard<std::mutex> g(price_mu_);
-        cpu_price_.add(ms, blob_bytes, jobs_by_rows, link_ms, staged_blobs, pool_ ? pool_->workers() : 1);
+        cpu_price_.add(ms, blob_bytes, jobs_by_rows, link_ms, staged_blobs, pool_ ? pool_->active_workers() : 1);
     }
     /// Routes still live between prompt chunks, before finish_prompt seeds the copies.
     const uint16_t* prompt_routes(int layer) const {
@@ -777,6 +777,11 @@ private:
     bool fetch_scratch_used_ = false;
     bool fetch_scratch_released_ = false;
     cudaEvent_t gap_ev_ = nullptr;          ///< the main stream's point the pumped pieces start behind
+    cudaEvent_t head_ev_ = nullptr;
+    cudaStream_t gap_stream_ = nullptr;
+    bool gap_started_ = false, head_recorded_ = false, first_reported_ = false;
+    double head_ms_ = 0, previous_head_ms_ = 0, total_head_ms_ = 0, total_cover_ms_ = 0;
+    uint64_t covered_windows_ = 0;
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
     uint64_t tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
@@ -866,6 +871,8 @@ private:
     std::vector<double> memory_ms_;
     int wave_layer_ = -1, read_layer_ = -1;
     void note_wave();
+    void calibrate_pass();
+    bool background_busy() const;
     void count_wave(int layer);
     /// The warm-up: its predictor, the places it asks (a card's experts; the pinned ones no transfer holds), the layer
     /// a job is armed for, and what became of the jobs.

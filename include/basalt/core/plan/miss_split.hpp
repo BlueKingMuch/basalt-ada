@@ -23,6 +23,9 @@ struct PoolPrice {
     WindowRate row;      // ms per byte and row of the products
     WindowRate bound;    // ms per byte and row, every row a pass: until a wave of one-row jobs has run alone
     StagedLoss staged;
+    int pass_waves = 0;
+
+    static int min_pass_jobs(int workers) { return std::max(2, (workers + 1) / 2); }
 
     bool measured() const { return pass.units > 0.0 || bound.units > 0.0; }
     double pass_byte_ms() const { return pass.units > 0.0 ? pass.per_unit() : bound.per_unit(); }
@@ -57,7 +60,7 @@ struct PoolPrice {
     void add(double ms, double blob_bytes, std::span<const int> jobs_by_rows, double link_ms = 0.0, double staged_blobs = 0.0,
              int workers = 1, bool background = false) {
         if (background || ms <= 0.0 || blob_bytes <= 0.0) return;
-        const bool alone = link_ms <= 0.0 || staged_blobs <= 0.0;
+        const bool alone = staged_blobs <= 0.0;
         const double p = pass_byte_ms(), r = row_byte_ms();
         double jobs = 0, units = 0, covered = 0, row_units = 0;   // all jobs, all rows; jobs a pass covers, rows of the others
         for (size_t rows = 1; rows < jobs_by_rows.size(); ++rows) {
@@ -70,9 +73,17 @@ struct PoolPrice {
         }
         // Wake latency can dominate a short wave. Keep it out of the
         // bootstrap estimate as well as the steady-state memory price.
-        if (jobs < std::max(2, (workers + 1) / 2)) return;
-        if (alone && units == jobs) {   // one-row jobs alone
-            pass.add(ms, jobs * blob_bytes);
+        if (jobs < min_pass_jobs(workers)) {
+            // Smaller waves can still price rows or staging once calibrated.
+            // Neither the pass nor its provisional bound learns from them.
+            if ((alone && units == jobs) || !pass.units || jobs < 2) return;
+        }
+        if (alone && units == jobs) {
+            // Clean waves are sparse. Pool their bytes and time so one
+            // preemption cannot outweigh the full history on this pool.
+            pass.ms += ms;
+            pass.units += jobs * blob_bytes;
+            ++pass_waves;
             return;
         }
         if (pass.units <= 0.0) {

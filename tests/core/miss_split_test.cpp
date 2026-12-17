@@ -113,6 +113,9 @@ int main() {
         CHECK(near(p.pass_ms(kBlob), pass_true, 1e-9));
         contaminated();
         CHECK(before == p.pass_byte_ms() && p.displaced() == 0.0);
+        const int staged[] = {0, 3};
+        p.add(4 * pass_true, kBlob, staged, pass_true, 1, 12);
+        CHECK(p.staged.windows == 1 && p.pass_waves == 1 && p.pass_byte_ms() == before);
     }
 
     // 2. A machine whose first waves hold several rows and run beside transfers (a prompt before any decode): every

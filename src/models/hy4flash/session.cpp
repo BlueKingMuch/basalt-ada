@@ -4437,9 +4437,8 @@ private:
         pd.tier = tier_.get();   // the joiner reads these as they are here, not as a later set_card leaves them
         pd.stream = stream_;
         pd.words = h_words_;
-        // Drain and land this layer's own pending promotions before arming the peer's wait kernel and looking up the
-        // router's ids; background promotion pieces for other layers are pumped behind mark_gap() after the sum so
-        // copy_stream_ uses the inter-layer attention/head gap instead of contending with this layer's fetch_stream_.
+        // Publish completed copies once, before arming the peer. The
+        // remaining pieces advance after the sum in the next head gap.
         tier_->pump(tl, 0);
         // the second card's share goes out while the head runs: its kernels wait on the card for the plan
         core::PeerExperts* peer = tier_->peer_for(tl);
@@ -4488,7 +4487,7 @@ private:
             }
         }
         core::ExpertTier::Lookup& lk = pd.lk;
-        if (!tier_->lookup(tl, uniq, nu, lk, err)) return false;
+        if (!tier_->lookup_landed(tl, uniq, nu, lk, err)) return false;
         const int n_fetched = tier_->fetch_rows(tl, lk, start, -1, pd.tok);
         // the second card's plan first: its share waits for it, and its rows are the last of the two cards' to land
         if (peer) {
@@ -4676,7 +4675,11 @@ private:
         return run_body(tokens, R, pos0, head_rows, err);
     }
     bool run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
-        if (tier_) tier_->begin_token(bsegs_.empty() ? std::min(R, kMaxWindow) : R);
+        // The dense prefix has no routed reads. On the ordinary decode
+        // path, submit it first so it can overlap the next placement plan.
+        const bool defer = tier_ && !split_ && !lossy_ && !big_.rows && g_.n_dense > 0 && g_.n_dense < g_.n_layers;
+        const int routed_rows = bsegs_.empty() ? std::min(R, kMaxWindow) : R;
+        if (tier_ && !defer) tier_->begin_token(routed_rows);
         if (lossy_) lossy_->publish_held(stream_);   // ahead of the rows' first router
         struct Drain {
             Session* s;
@@ -4711,6 +4714,7 @@ private:
                 core::progress_at("hy4flash prefill: layer", l, pos0);
                 core::progress_beat();
             }
+            if (defer && l == g_.n_dense) tier_->begin_token(routed_rows);
             if (split_ && l == cut_ && !hand_off(R, pos0, err)) return false;   // the layers from here run on card 1
             ring_ahead(l, R);
             if (!engram(l, pos0, R, tokens, err)) return false;

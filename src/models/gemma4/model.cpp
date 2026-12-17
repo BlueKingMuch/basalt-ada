@@ -141,6 +141,7 @@ bool Gemma4Model::open_tier(const model::LoadRequest& req, uint64_t need, uint64
     s.gpus = req.gpus;
     s.diag_tier_ram = req.diag_tier_ram;
     s.diag_tier_vram = req.diag_tier_vram;
+    s.reproducible = req.reproducible;
     s.diag_tier_frozen = req.diag_tier_frozen;
     s.vram_reserve_mib = 0;   // the card's spare is in `need`
     s.expert_cache = req.expert_cache;

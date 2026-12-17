@@ -462,10 +462,15 @@ void ExpertTier::fill_share_rates() {
     };
     const auto r0 = rates(main_dev);
     memory0_ = r0.mem_bytes;
+    memory_ms_.assign(1 + peers_.size(), 0);
+    memory_ms_[0] = memory0_ / 1e3;
+    prices_.lanes.resize(memory_ms_.size());
+    ledger_.routed.resize(n_layers_);
     rates_.assign((size_t) n_layers_, prefill::share_rates(r0.link_bytes, r0.sm_hz, 0, 0, s_.n_embd, s_.n_ff));
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
         if (!peers_[card]) continue;
         auto r1 = rates(peers_[card]->device());
+        memory_ms_[card + 1] = r1.mem_bytes / 1e3;
         if (live_peers_[card].refill_h2d > 0) r1.link_bytes = live_peers_[card].refill_h2d;
         basalt::log::info(s_.area.c_str(), "tier links: main %.2f GB/s, peer %d %.2f GB/s",
                           r0.link_bytes / 1e9, peers_[card]->device(), r1.link_bytes / 1e9);
@@ -937,7 +942,30 @@ void ExpertTier::settle() {
     }
 }
 
+void ExpertTier::observe_layers() {
+    if (ledger_.routed.empty() || !ledger_.seen.rows) return;
+    auto& w = prices_;
+    auto& main = w.lanes.front();
+    main.bytes_ms = rates_.front().link0 / 1e3;
+    main.exclusive = homes_.main > 0;
+    for (size_t i = 0; i < w.lanes.size(); ++i) {
+        auto& lane = w.lanes[i];
+        lane.root = i;
+        lane.service_ms_per_byte = plan::LayerLedger::duration(1, memory_ms_[i]);
+        if (i) lane.bytes_ms = peers_[i - 1] ? rates_[blocks_.lo[i - 1]].link1 / 1e3 : 0;
+    }
+    const auto price = s_.reproducible ? plan::PoolPrice{} : cpu_price();
+    w.host_ms_per_byte = price.measured() ? price.pass_byte_ms() : plan::LayerLedger::duration(1, main.bytes_ms);
+    const double disk = s_.reproducible ? main.bytes_ms : file_bytes_per_second() / 1e3;
+    w.disk_ms_per_byte = plan::LayerLedger::duration(1, disk);
+    const double keep = std::exp(-(double) s_.top_k / n_expert_);
+    ledger_.observe(w, keep);
+    ledger_.seen.rows = 0;
+}
+
 void ExpertTier::begin_token(int n_tokens) {
+    observe_layers();
+    ledger_.seen.rows = std::max(1, n_tokens);
     if (!uses_.empty() && core::policy::use_half_life(token_, (uint64_t) n_tokens))
         for (uint16_t& u : uses_) u >>= 1;
     if (!looks_.empty()) {
@@ -1024,6 +1052,15 @@ bool ExpertTier::lookup_landed(int layer, const int32_t* ids, int k, Lookup& lk,
             ++(pinned(layer, e) && !lk.reading[i] ? ram_hits_ : file_hits_);
             last_miss_[idx] = token_ + 1;
             ++cpu_;
+        }
+    }
+    if (ledger_.seen.rows) {
+        auto& r = ledger_.routed[layer];
+        const uint64_t bytes = s_.layers[layer].blob_bytes;
+        if (peer_for(layer)) r.lane = layer_card_[layer] + 1;
+        for (int i = 0; i < k; ++i) {
+            if (lk.dropped[i]) continue;
+            (lk.dev[i] ? r.main : lk.peer[i] ? r.peer : r.host) += bytes;
         }
     }
     if (warm_layer_ >= 0) note_warm(layer, lk);
@@ -1371,6 +1408,7 @@ bool ExpertTier::finish_cpu_reads(int layer, const float* x, const Lookup& lk, c
 void ExpertTier::count_wave(int layer) {
     std::fill(std::begin(wave_jobs_), std::end(wave_jobs_), 0);
     for (int j = 0; j < cpu_jobs_n_; ++j) ++wave_jobs_[cpu_jobs_[j].nt];
+    wave_layer_ = layer;
     wave_blob_bytes_ = (double) s_.layers[(size_t) layer].blob_bytes;
 }
 
@@ -1379,6 +1417,8 @@ void ExpertTier::count_wave(int layer) {
 void ExpertTier::note_wave(bool alone) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cpu_t0_).count();
     if (!alone) return;
+    if (!s_.reproducible && wave_layer_ >= 0 && ledger_.seen.rows)
+        ledger_.routed[wave_layer_].pool_ms += ms;
     std::lock_guard<std::mutex> g(price_mu_);
     cpu_price_.add(ms, wave_blob_bytes_, wave_jobs_, wave_link_ms_, wave_staged_);
 }
@@ -1887,6 +1927,12 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
         lk.fetched[i] = true;
         --cpu_;
         ++fetched_;
+    }
+    if (ledger_.seen.rows) {
+        auto& r = ledger_.routed[layer];
+        r.host -= (started + far_started) * bytes;
+        r.staged += started * bytes;
+        r.peer_fetch += far_started * bytes;
     }
     fetch_scratch_used_ = scratch_used > 0;
     if (started) {
@@ -2628,12 +2674,18 @@ bool ExpertTier::read_misses(int layer, const int32_t* ids, int k, bool* reading
     }
     if (blobs_.empty()) return true;
     read_ += (int64_t) blobs_.size();
+    read_layer_ = layer;
+    if (ledger_.seen.rows) ledger_.routed[layer].disk += blobs_.size() * el.blob_bytes;
     reads_.start(blobs_);
     return true;
 }
 
 bool ExpertTier::await_reads(std::string& err) {
+    const double before = reads_.stats().read_us;
     const bool ok = reads_.wait(err);
+    if (!s_.reproducible && read_layer_ >= 0 && ledger_.seen.rows)
+        ledger_.routed[read_layer_].read_ms += (reads_.stats().read_us - before) / 1e3;
+    read_layer_ = -1;
     for (int place : reading_places_) ram_busy_[place] &= ~Reading;
     reading_places_.clear();
     return ok;

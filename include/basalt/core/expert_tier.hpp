@@ -29,6 +29,7 @@
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
 #include "basalt/core/plan/miss_split.hpp"
+#include "basalt/core/plan/layer_ledger.hpp"
 #include "basalt/core/tier_policy.hpp"
 
 #include <cuda_runtime.h>
@@ -70,6 +71,7 @@ struct ExpertTierSpec {
     /// block of layers, dealt by model::PeerHooks.
     model::GpuCards gpus;
     int diag_tier_ram = -1, diag_tier_vram = -1;   ///< fixed experts per layer (-1: sized from free memory)
+    bool reproducible = false;
     bool diag_tier_frozen = false;
     int vram_reserve_mib = 0, peer_reserve_mib = 600;
     bool peer_drained = false;
@@ -817,6 +819,12 @@ private:
     bool equalize_ = true;
     double memory0_ = 0;                    ///< the main card's memory bytes per second
     int64_t split_layers_ = 0, split_main_ = 0, split_peer_ = 0, split_cpu_ = 0;
+    void observe_layers();
+    plan::LayerLedger ledger_;
+    plan::Migration::Window prices_;
+    plan::Migration migration_;
+    std::vector<double> memory_ms_;
+    int wave_layer_ = -1, read_layer_ = -1;
     void note_wave(bool alone);
     void count_wave(int layer);
     /// The warm-up: its predictor, the places it asks (a card's experts; the pinned ones no transfer holds), the layer

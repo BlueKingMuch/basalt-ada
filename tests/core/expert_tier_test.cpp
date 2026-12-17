@@ -6,6 +6,7 @@
 #include "basalt/core/loader.hpp"
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 
 #include <cuda_runtime.h>
 
@@ -598,6 +599,73 @@ int main() {
             for (size_t r = 0; r < n_rows; ++r)
                 CHECK(!std::all_of(result.begin() + r * kDim, result.begin() + (r + 1) * kDim, [](float v) { return v == -7.f; }));
             CHECK(std::memcmp(result.data(), reference.data(), result.size() * sizeof(float)) == 0);
+            check_places();
+        }
+
+        // The warm-up between two lookups is off unless BASALT_TIER_WARM asks for it. Asked for, the pool's parked
+        // workers rank the layer's router on the rows before and read the likeliest RAM experts (here the router points
+        // at two of them); the lookup behind a job ends it and finds its places as they were, and the share gives the
+        // rows it gives without one.
+        {
+            int32_t pinned[2] = {-1, -1};
+            int found = 0;
+            for (int e = 0; e < kExperts && found < 2; ++e)
+                if (tier.locate(0, e).pinned) pinned[found++] = e;
+            CHECK(found == 2);
+            if (found != 2) return 1;
+            std::vector<float> x(kDim), plain(2 * kDim, 7.f), warmed(2 * kDim, -7.f);
+            for (size_t i = 0; i < x.size(); ++i) x[i] = 0.01f * (float) ((int) ((i * 37) % 61) - 30);
+            std::vector<float> router((size_t) kExperts * kDim);
+            for (int e = 0; e < kExperts; ++e)
+                for (int i = 0; i < kDim; ++i)
+                    router[(size_t) e * kDim + i] = (e == pinned[0] || e == pinned[1] ? 4.0f : -0.5f) * x[(size_t) i];
+            core::ExpertTier::WarmSpec ws;
+            ws.router = [&](int, void* rows, std::string&) {
+                std::memcpy(rows, router.data(), router.size() * sizeof(float));
+                return true;
+            };
+            platform::set_env("BASALT_TIER_WARM", "");
+            CHECK(tier.open_warm(ws, err) && !tier.warms());
+            platform::set_env("BASALT_TIER_WARM", "2");
+            CHECK(tier.open_warm(ws, err) && tier.warms());
+            platform::set_env("BASALT_TIER_WARM", "");
+            if (!tier.warms()) return 1;
+            const auto step = [&](float* rows, int wait_ms) {
+                tier.begin_token(1);
+                if (wait_ms >= 0) tier.warm_start(0, x.data(), 1);
+                if (wait_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(wait_ms));   // the job ranks and reads
+                core::ExpertTier::Lookup lk;
+                CHECK(tier.lookup(0, pinned, 2, lk, err));
+                CHECK(lk.host[0] && lk.host[1] && !lk.reading[0] && !lk.reading[1]);
+                if (!lk.host[0] || !lk.host[1]) return;
+                tier.start_cpu(0, x.data(), lk, rows, false);
+                tier.finish_cpu();
+            };
+            step(plain.data(), -1);
+            const auto before = tier.warm_count();
+            constexpr int kJobs = 20;
+            for (int i = 0; i < kJobs; ++i) {
+                std::fill(warmed.begin(), warmed.end(), -7.f);
+                step(warmed.data(), 2);
+                CHECK(std::memcmp(warmed.data(), plain.data(), warmed.size() * sizeof(float)) == 0);
+            }
+            const auto ranked = tier.warm_count();
+            CHECK(ranked.gaps - before.gaps == kJobs && ranked.jobs - before.jobs == kJobs);
+            // a job that ranked read the two experts the router points at, and the lookup left both to the CPU
+            CHECK(ranked.ranked - before.ranked >= 1);
+            CHECK(ranked.read - before.read == 2 * (ranked.ranked - before.ranked) && ranked.used - before.used == ranked.read - before.read);
+            // a job the next lookup cuts short at once leaves the same rows too
+            for (int i = 0; i < kJobs; ++i) {
+                std::fill(warmed.begin(), warmed.end(), -7.f);
+                step(warmed.data(), 0);
+                CHECK(std::memcmp(warmed.data(), plain.data(), warmed.size() * sizeof(float)) == 0);
+            }
+            tier.warm_stop();
+            const auto all = tier.warm_count();
+            CHECK(all.jobs - before.jobs == 2 * kJobs && all.used <= all.read);
+            std::printf("expert_tier_test: warm-up asked for: %lld jobs, %lld ranked before their lookup, %lld experts read, %lld of them used\n",
+                        (long long) (all.jobs - before.jobs), (long long) (all.ranked - before.ranked),
+                        (long long) (all.read - before.read), (long long) (all.used - before.used));
             check_places();
         }
 

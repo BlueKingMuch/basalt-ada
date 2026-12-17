@@ -320,17 +320,28 @@ public:
         CpuWarm::Gate gate = CpuWarm::Gate::Softmax;
         std::function<const float*(int layer)> bias;
     };
-    /// Builds the warm-up's predictor, once the experts are placed. A tier without a pool of its own (the split's
-    /// two cards share one, driven from two threads), without RAM experts or with a width that is not whole 32-value
-    /// blocks has none; false only when a router could not be read.
+    /// Builds the warm-up's predictor, once the experts are placed. Off unless BASALT_TIER_WARM asks for it ("gap": a
+    /// job reads the experts its gap holds; a number: that many in every job): on the decodes measured so far the
+    /// gap before a lookup is about as long as one pass over an expert, and the jobs cost more than they saved. A
+    /// tier without a pool of its own (the split's two cards share one, driven from two threads), without RAM
+    /// experts or with a width that is not whole 32-value blocks has none either; false only when a router could not
+    /// be read.
     bool open_warm(const WarmSpec& spec, std::string& err);
+    bool warms() const { return warm_ != nullptr; }
+    /// What the warm-up has done: the gaps it timed, the jobs it ran in them, the jobs that ranked before their lookup,
+    /// the experts those read and how many of them the lookup then left to the CPU.
+    struct WarmCount {
+        int64_t gaps = 0, jobs = 0, ranked = 0, read = 0, used = 0;
+    };
+    WarmCount warm_count() const { return {warm_gaps_, warm_jobs_, warm_ranked_, warm_read_, warm_used_}; }
     /// The gap before `layer`'s lookup, while its head runs on the card: the pool's parked workers score its router on
     /// `rows` rows of n_embd floats at `x` (the layer before's FFN input; they stay as they are until the workers have
     /// copied them, the first thing they do) and read the likeliest experts only RAM holds into the caches. `layer`'s
     /// queued copies have landed (pre_layer) and no share is running. The layer's lookup, or anything else that moves
-    /// its experts, ends it. A job reads as many experts as the gap holds: the gaps of windows of this many rows have
-    /// been so long, the ranking took so long of them, and a pass over an expert takes what the pool's waves have
-    /// shown. Where not even one fits behind the ranking the workers stay parked; the gaps are timed all the same.
+    /// its experts, ends it. A job reads as many experts as the gap holds (or the number asked for): the gaps of
+    /// windows of this many rows have been so long, the ranking took so long of them, and a pass over an expert takes
+    /// what the pool's waves have shown. Where not even one fits behind the ranking the workers stay parked; the gaps
+    /// are timed all the same.
     void warm_start(int layer, const float* x, int rows);
     void warm_stop();
 
@@ -819,7 +830,7 @@ private:
     WarmPlaces warm_places_;
     bool warm_live_ = false, warm_ran_ = false;
     int warm_layer_ = -1, warm_rows_ = 0;
-    int warm_forced_ = 0;                   ///< BASALT_TIER_WARM=<n>: every job reads n experts, whatever the gap (diagnosis)
+    int warm_forced_ = 0;                   ///< BASALT_TIER_WARM=<n>: every job reads n experts, whatever the gap
     std::chrono::steady_clock::time_point warm_t0_{};
     /// [rows] the gap from a layer's settled places to its lookup and the part of it a job's ranking took, ms, the
     /// latest as much as all before

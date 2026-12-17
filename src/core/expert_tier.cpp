@@ -1038,14 +1038,17 @@ const uint8_t* ExpertTier::WarmPlaces::host_blob(int layer, int e) const {
 
 bool ExpertTier::open_warm(const WarmSpec& spec, std::string& err) {
     if (warm_ || !spec.router || s_.shared_pool || !pool_ || pool_->workers() < 2 || cover_ <= 0) return true;
-    if (const char* v = std::getenv("BASALT_TIER_WARM"); v && *v) {
-        warm_forced_ = std::clamp(std::atoi(v), 0, s_.top_k);
+    // Off unless asked for (see the header): "gap" reads what a gap holds, a number that many experts in every job.
+    const char* v = std::getenv("BASALT_TIER_WARM");
+    if (!v || !*v) return true;
+    // a job scores a window's rows and reads the likeliest first, at most the experts the widest window can route
+    const int most = std::min(n_expert_, s_.top_k * kMaxRows);
+    if (std::strcmp(v, "gap") != 0) {
+        warm_forced_ = std::clamp(std::atoi(v), 0, most);
         if (warm_forced_ == 0) return true;
     }
     auto w = std::make_unique<CpuWarm>();
-    // a job scores a window's rows and reads at most the experts one row routes: more cannot be the layer's next ones
-    // before the gap ends, and the ranking reads the likeliest first
-    if (!w->open(n_layers_, n_expert_, s_.n_embd, s_.top_k, kMaxRows, s_.top_k, pool_->workers())) return true;
+    if (!w->open(n_layers_, n_expert_, s_.n_embd, s_.top_k, kMaxRows, most, pool_->workers())) return true;
     std::vector<uint8_t> rows((size_t) n_expert_ * (size_t) s_.n_embd * (spec.f32 ? 4 : 2));
     if (spec.bias) w->bias.assign((size_t) n_layers_ * n_expert_, 0.0f);
     for (int l = 0; l < n_layers_; ++l) {
@@ -1059,8 +1062,9 @@ bool ExpertTier::open_warm(const WarmSpec& spec, std::string& err) {
     warm_places_.tier = this;
     w->src = &warm_places_;
     warm_ = std::move(w);
-    basalt::log::info(s_.area.c_str(), "the CPU pool warms up to %d likeliest next-layer experts between layers (%.1f MiB of router codes)",
-                      warm_->max_blobs, (double) (warm_->rq.size() + warm_->rs.size() * sizeof(float)) / 1048576.0);
+    const std::string each = warm_forced_ > 0 ? std::to_string(warm_forced_) + " in every gap" : "as many as a gap holds";
+    basalt::log::info(s_.area.c_str(), "the CPU pool warms the likeliest next-layer experts between layers, %s (%.1f MiB of router codes)",
+                      each.c_str(), (double) (warm_->rq.size() + warm_->rs.size() * sizeof(float)) / 1048576.0);
     return true;
 }
 
@@ -1078,7 +1082,7 @@ void ExpertTier::warm_start(int layer, const float* x, int rows) {
         const plan::PoolPrice price = cpu_price();
         const double pass = price.measured() ? price.pass_ms((double) s_.layers[(size_t) layer].blob_bytes) : 0.0;
         const double left = (double) warm_gap_ms_[warm_rows_] - (double) warm_rank_ms_[warm_rows_];
-        blobs = pass > 0.0 && left > 0.0 ? (int) std::min<double>(s_.top_k, std::floor(left / pass)) : 0;
+        blobs = pass > 0.0 && left > 0.0 ? (int) std::min<double>((double) warm_->blobs.size(), std::floor(left / pass)) : 0;
     }
     if (blobs <= 0) return;
     warm_->max_blobs = blobs;

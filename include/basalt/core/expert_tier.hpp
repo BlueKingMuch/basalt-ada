@@ -645,9 +645,9 @@ private:
     bool load_rank(std::string& err);
     bool open_extension();
     /// [layer] the experts a shrink, lend or lend_all took off the card that no restore has put back, the most recently used
-    /// first; `recall` adds the owners of slots [lo, lo + n) of `layer` (call before they are cleared).
+    /// first. A displaced id belongs to its logical layer regardless of the physical slot.
     std::vector<std::vector<int32_t>> recall_;
-    void recall(int layer, int64_t lo, int64_t n);
+    void recall(int idx);
     /// Fills empty copies from fresh routes and recall, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
     void restore(bool ranked_too);
@@ -677,7 +677,7 @@ private:
     /// that slot may be a home's, when the layer has a free RAM place for it. `whole`: one copy, for a layer that waits
     /// on it; else pieces, which let a waited copy pass. With `later` the pieces wait in the queue for pump.
     int32_t claim(int layer, int e, const uint8_t* src, cudaStream_t stream, bool homes_too = false, bool whole = false,
-                  bool later = false);
+                  bool later = false, int32_t target = -1);
     /// The free slot of the layer's main card share that gives way first (the least recently used; with victim_half_life the
     /// least looked up, skipping experts this very lookup uses), or -1; `best` gets its last use (the current tick when
     /// every slot is in use by this lookup).
@@ -685,6 +685,12 @@ private:
     bool priced() const { return s_.admit_uses == 0 && (reads_.is_open() || !peers_.empty()); }
     double main_gain(int layer, int e, int32_t slot) const;
     bool move_to_peer(int layer, int e, const uint8_t* src, double main_gain);
+    bool queue_peer(int in, int out, int slot);
+    int spare_index(int layer) const;
+    void return_spare(int place);
+    int slot_layer(int32_t slot) const;
+    bool mapped(int32_t slot, int layer) const;
+    double demand_score(int idx) const;
     bool defer_admission() const { return priced() && fetch_scratch_; }
     void promote_entry(int layer, const Lookup& lk, int i);
 
@@ -709,7 +715,7 @@ private:
     int64_t live_base() const;
     void count_live();
     /// Moves the most recently used experts of each layer into its first keep[layer] base slots and clears the rest.
-    void keep_hottest(const std::vector<int64_t>& keep);
+    void keep_hottest(const std::vector<int64_t>& keep, int64_t first_closed);
     core::ExpertCache ext_;                 ///< slots beside the base arena, open only while no prompt workspace is
     int64_t ext_per_layer_ = 0;             ///< slots each layer owns in `ext_`
     /// Decode copies in the spare VRAM (ExpertTierSpec::decode_rows): one slot of each of layers [0, layers), a full row
@@ -739,12 +745,12 @@ private:
     std::vector<int32_t> res_;              ///< [layer * n_expert + e] VRAM slot or -1
     std::vector<uint64_t> stamp_;           ///< [layer * n_expert + e] last use
     std::vector<uint16_t> looks_;           ///< [layer * n_expert + e] decaying lookup counts
-    std::vector<int32_t> owner_;            ///< [slot] expert it holds or is receiving, or -1
+    std::vector<int32_t> owner_;            ///< [slot] global expert id held or incoming, or -1
     std::vector<uint8_t> busy_;             ///< [slot] a promotion is copying into it
     std::vector<Pending> pending_;          ///< issued copies not landed yet
     std::vector<Queued> queue_;             ///< promotions not yet fully issued, oldest first
     std::vector<PeerMove> peer_moves_;      ///< second card exchanges not landed yet, oldest first
-    std::vector<std::vector<int32_t>> peer_owner_;   ///< [layer][slot within layer], -1 until published
+    std::vector<std::vector<int32_t>> peer_owner_;   ///< [physical layer][offset] global expert id
     std::vector<cudaEvent_t> events_;       ///< [event] behind a copy's last piece in
     std::vector<cudaEvent_t> out_events_;   ///< [event] behind the last piece out of the home a promotion replaces
     std::vector<int> free_events_;
@@ -795,7 +801,7 @@ private:
     std::vector<FetchSource> fetching_;
     int ram_floor_ = 0;
     uint64_t windows_ = 0;
-    std::vector<int32_t> spare_;            ///< [layer] pinned slot free for a home leaving the main card, or -1
+    std::vector<int32_t> spare_;            ///< free places by physical stride, -1 while borrowed
     std::vector<uint64_t> last_miss_;       ///< [layer * n_expert + e] token + 1 of the last miss
     uint64_t token_ = 0;
     platform::MappedFile file_;             ///< the experts section

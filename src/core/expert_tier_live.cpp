@@ -74,11 +74,12 @@ bool ExpertTier::drain_peer(size_t c, std::string& err) {
     // In particular, do not issue the remaining pieces of a queued swap.
     std::erase_if(peer_moves_, [&](const PeerMove& m) {
         if ((size_t) layer_card_[m.layer] != c) return false;
-        const size_t base = (size_t) m.layer * n_expert_;
-        if (m.retired && !m.copy) ram_idx_[base + m.out] = -1;
-        ram_busy_[ram_idx_[base + m.in]] &= ~Moving;
-        ram_busy_[m.place] &= ~Moving;
-        spare_[m.layer] = m.place;
+        ram_busy_[ram_idx_[m.in]] &= ~Moving;
+        if (!m.copy) {
+            if (m.retired) ram_idx_[m.out] = -1;
+            ram_busy_[m.place] &= ~Moving;
+            return_spare(m.place);
+        }
         return true;
     });
     if (fetch_peer_ == p.get()) fetch_peer_ = nullptr;
@@ -115,13 +116,17 @@ model::Result ExpertTier::change_peer(int device, bool attach, int64_t reserve_m
         const uint64_t keep = (uint64_t) reserve << 20;
         // Only this block changes. Size it after the actual execution and prompt buffers.
         uint64_t unit = 0;
-        int64_t most = n_expert_;
+        std::map<uint64_t, int> counts, room;
         for (int l = blocks_.lo[c]; l < blocks_.hi[c]; ++l) {
-            unit += (s_.layers[l].blob_bytes + 255) / 256 * 256;
-            int64_t main = live_n(l) + ext_per_layer_;
-            for (const auto& row : rows_) main += l < row->layers;
-            most = std::min(most, n_expert_ - main);
+            const auto bytes = s_.layers[l].blob_bytes;
+            unit += (bytes + 255) / 256 * 256;
+            ++counts[bytes];
+            room[bytes] += n_expert_;
         }
+        for (int idx : owner_)
+            if (idx >= 0 && layer_card_[idx / n_expert_] == (int) c) --room[s_.layers[idx / n_expert_].blob_bytes];
+        int64_t most = n_expert_;
+        for (auto [bytes, n] : counts) most = std::min<int64_t>(most, room[bytes] / n);
         const bool opened = peer_card(c + 1, device, err);
         const int n = opened ? (int) policy::slots_beside(peer_room(c + 1), keep, unit, most) : 0;
         if (!n || !open_peer_slots(c, n, keep, err)) {
@@ -156,8 +161,9 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
             basalt::log::info("basalt peer", "CUDA%d refill link %.2f GB/s", p.device(), link / 1e9);
         }
         for (const Seed& seed : live.pending) {
-            p.admit(seed.layer, seed.expert, peer_local(seed.layer, seed.slot));
-            peer_owner_[seed.layer][seed.slot] = seed.expert;
+            p.admit(seed.layer, seed.expert, seed.slot);
+            const int width = (int) peer_owner_[lo].size();
+            peer_owner_[lo + seed.slot / width][seed.slot % width] = seed.layer * n_expert_ + seed.expert;
             release_seed(seed);
             ++live.resident;
         }
@@ -171,14 +177,34 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
     // One outstanding slice per link. The latency budget bounds the DMA a
     // drain can encounter. A single blob is the minimum useful transaction.
     const double slice = std::chrono::duration<double>(std::chrono::milliseconds(40)).count();
-    const double budget = rates_[lo].link1 * (window_seconds_ > 0 ? std::min(slice, window_seconds_) : slice);
+    const double budget = rates_[lo].link1 * slice;
+    std::map<uint64_t, std::vector<int>> vacancies;
+    for (int l = lo; l < lo + layers; ++l)
+        for (int s = 0; s < (int) peer_owner_[l].size(); ++s)
+            if (peer_owner_[l][s] < 0) vacancies[s_.layers[l].blob_bytes].push_back(peer_local(l, s));
+
+    // Re-evaluate the live cohort and returning prefixes at each slice.
+    std::vector<uint8_t> eligible(res_.size());
+    if (!live.reader || !live.reader->busy()) {
+        for (int l = lo; l < lo + layers; ++l)
+            for (int e = 0; e < n_expert_; ++e) {
+                const int idx = l * n_expert_ + e, place = ram_idx_[idx];
+                eligible[idx] = !seeding_[idx] && !held(l, e) && (place < 0 || !ram_busy_[place]);
+            }
+    } else if (!live.reader->ready()) return true;
+    std::vector<plan::SessionDemand::Active> hot;
+    for (const auto& s : active_) hot.push_back({&s.slot->profile, s.rows});
+    protect_parked(std::max(1, (int) ledger_.seen.rows));
+    auto order = demand_.peer_order(hot, migration_.parked, eligible, {});
+    if (hot.empty()) std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return observed_[a] > observed_[b];
+    });
+    std::stable_partition(order.begin(), order.end(), [&](int idx) { return ram_idx_[idx] >= 0; });
+    auto it = order.begin();
     uint64_t sent = 0;
     while (live.resident + live.pending.size() < slots) {
-        const size_t next = live.resident + live.pending.size();
-        const int l = lo + (int) (next % layers);
-        const uint64_t bytes = s_.layers[l].blob_bytes;
-        if (sent && sent + bytes > budget) break;
-        Seed seed{l, -1, (int) (next / layers), -1};
+        Seed seed{};
+        uint64_t bytes;
         const uint8_t* src = nullptr;
         if (live.reader && live.reader->busy()) {
             if (!live.reader->ready()) break;
@@ -187,25 +213,18 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
                 return false;
             }
             seed = live.cold;
+            bytes = s_.layers[seed.layer].blob_bytes;
             src = live.stage;
         } else {
-            // Re-evaluate the order at issue. A preceding window can claim or
-            // evict a candidate. Profile order breaks ties within each layer.
+            while (it != order.end() && vacancies[s_.layers[*it / n_expert_].blob_bytes].empty()) ++it;
+            if (it == order.end()) break;
+            const int idx = *it++, l = idx / n_expert_;
             const size_t base = (size_t) l * n_expert_;
-            for (int rank = 0; rank < n_expert_; ++rank) {
-                const int e = ranked(l, rank);
-                const int place = ram_idx_[base + e];
-                if (seeding_[base + e] || held(l, e) || (place >= 0 && ram_busy_[place])) continue;
-                if (seed.expert >= 0) {
-                    if ((place < 0) != (seed.place < 0)) {
-                        if (place < 0) continue;
-                    } else if (!policy::yields_before(looks_[base + seed.expert], stamp_[base + seed.expert],
-                                                      looks_[base + e], stamp_[base + e])) continue;
-                }
-                seed.expert = e;
-                seed.place = place;
-            }
-            if (seed.expert < 0) break;
+            bytes = s_.layers[l].blob_bytes;
+            if (sent && sent + bytes > budget) break;
+            auto& free = vacancies[bytes];
+            seed = {l, idx % n_expert_, free.back(), ram_idx_[idx]};
+            free.pop_back();
             if (seed.place < 0) {
                 // A RAM-starved block can still make progress without a file
                 // fault on the serving thread or an eviction from the RAM pool.
@@ -231,7 +250,7 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
         }
         // The drained start deliberately skipped the startup H2D probe. Its first
         // real blob calibrates the remaining slices without any extra traffic.
-        const int slot = peer_local(l, seed.slot);
+        const int slot = seed.slot;
         if (link <= 0) p.sample_slot_in(slot, src, bytes);
         else p.slot_in(slot, src, 0, bytes);
         live.pending.push_back(seed);

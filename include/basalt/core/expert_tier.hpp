@@ -249,7 +249,7 @@ public:
     /// window, in rows of one slot per layer down to the free floor, the last of the memory as one slot of each of the
     /// first layers it holds. The regular bus copies and promotions fill them. Call after a decode window; it plans once
     /// until a row goes back.
-    void grow_decode();
+    void grow_decode(bool room_returned = false);
     /// Return borrowed prompt memory before decode, retaining the first window's capture headroom.
     void finish_prompt(bool completed = true);
     /// Returns every decode row; the slots planned at the start stay. False when none was open.
@@ -300,9 +300,8 @@ public:
     /// Main card bytes the tier, the caches and the prompt path leave free: --vram-reserve-mib, or `mib` once set
     /// (`mib` < 0: back to the start's). The arena is not resized here.
     void set_free_floor(int64_t mib);
-    /// The bytes beyond `free_bytes` (the card's free memory) that the slots a shrink, a lend or a cache's grow closed
-    /// need to open again (reclaim, then grow) above the floor; 0 when every planned slot is open.
-    uint64_t closed_wanted(uint64_t free_bytes) const;
+    /// Shortfall above the reserve to map the next window and recover the slots previously backed on this card.
+    uint64_t closed_wanted(uint64_t free_bytes, uint64_t growth = 0) const;
     uint64_t free_floor() const { return free_floor_; }
     /// --diag-tier-frozen: the start's placement holds, so a cache that grows never takes the tier's slots.
     bool frozen() const { return s_.diag_tier_frozen; }
@@ -727,6 +726,7 @@ private:
     std::vector<std::unique_ptr<Row>> rows_; ///< opened after a decode window, closed last first
     std::vector<int64_t> row_first_;        ///< [row] its first slot; slot row_first_[r] + l is layer l's
     int64_t row_slots_ = 0;                 ///< the rows' slots
+    uint64_t peak_row_bytes_ = 0;           ///< decode copies that have actually fit since the last replan
     uint64_t row_bytes_ = 0;                ///< the rows' bytes
     bool decode_rows_calibrated_ = false, rows_borrowed_ = false;
     bool decode_plan_pending_ = true;       ///< grow_decode has rows to plan (the start, or a row went back)

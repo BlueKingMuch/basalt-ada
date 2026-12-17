@@ -523,6 +523,14 @@ public:
     }
     bool graph_capable() const override { return true; }
 
+    uint64_t kv_growth(int64_t positions) const override {
+        if (positions <= backed_positions_) return 0;
+        uint64_t need = fixed_.growth(1);
+        for (int il = 0; il < g_.n_layers; ++il)
+            if (!pk_[(size_t) il].empty()) need += pk_[(size_t) il].growth(rows_of(il, positions));
+        return need;
+    }
+
     // Backs the compressed caches up to `positions` from the model's KV pool: refused, with nothing changed, when the pool
     // is short (kv_pool_short). When the card is full the expert tier gives back its loan of spare slots and the mapping is
     // tried again; when that is not enough (a step maps a granule on every layer at once) it lends all its slots, as a long
@@ -537,9 +545,7 @@ public:
         core::OnDevice here(dev_);   // the mappings and the tier's slots are the card's own
         core::SharedKvPool& pool = m_.kv_pool(card_);
         {
-            uint64_t need = fixed_.growth(1);
-            for (int il = 0; il < g_.n_layers; ++il)
-                if (!pk_[(size_t) il].empty()) need += pk_[(size_t) il].growth(rows_of(il, positions));
+            const uint64_t need = kv_growth(positions);
             const std::lock_guard<std::mutex> lk(pool.mu);
             if (need > pool.pool.free()) {
                 pool_short_ = true;

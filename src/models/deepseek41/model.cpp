@@ -15,6 +15,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
+#include "basalt/platform/system.hpp"
 #include "models/deepseek41/attn_batch.hpp"
 #include "models/deepseek41/context_policy.hpp"
 #include "models/deepseek41/dspark_kernels.hpp"
@@ -881,6 +882,7 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         kv_pool_[(size_t) c].pool.set_budget(free_b > keep ? free_b - keep : 0);
     }
     if (r.ok()) r = sessions.front()->prepare();
+    const auto rss = req.sessions > 1 ? platform::process_memory().rss_mib : 0;
     std::array<uint64_t, 2> before{};
     for (int c = 0; r.ok() && c < cards(); ++c) card_free(c, before[(size_t) c]);
     for (int i = 1; r.ok() && i < std::max(req.sessions, 1); ++i) {
@@ -894,6 +896,9 @@ model::Result DsModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         core::KvPool& p = kv_pool_[(size_t) c].pool;
         const uint64_t took = before[(size_t) c] > after ? before[(size_t) c] - after : 0;
         p.set_budget(p.budget() > took ? p.budget() - took : 0);
+        basalt::log::info("basalt deepseek41", "%zu extra sessions: card %d buffers %llu bytes, KV budget %llu bytes, RSS delta %lld MiB",
+                          sessions.size() - 1, c, (unsigned long long) took, (unsigned long long) p.budget(),
+                          (long long) platform::process_memory().rss_mib - (long long) rss);
     }
     planning_ = nullptr;
     return r;

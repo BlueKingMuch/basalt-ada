@@ -76,6 +76,7 @@ public:
     /// Gives the KV pool back the caches past `positions` (0: every row).
     virtual void trim_to(int64_t positions) { (void) positions; }
     /// The device bytes the caches map now.
+    virtual uint64_t kv_growth(int64_t) const { return 0; }
     virtual uint64_t kv_backing() const { return 0; }
     /// The compressed caches below `positions`, to and from the host; ensure_positions backs them first.
     virtual size_t cache_bytes(int64_t positions) const { (void) positions; return 0; }

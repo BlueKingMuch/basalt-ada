@@ -2901,6 +2901,7 @@ bool ExpertTier::plan_ext(std::string& err) {
 bool ExpertTier::replan(int64_t mib, std::string& err) {
     set_free_floor(mib);
     lend_all();
+    peak_row_bytes_ = 0;
     uint64_t free_b = 0, total_b = 0;
     std::string why;
     if (!core::device_memory(-1, free_b, total_b, why)) {
@@ -2971,8 +2972,10 @@ void ExpertTier::finish_prompt(bool completed) {
     recall_.clear();
 }
 
-void ExpertTier::grow_decode() {
-    if (!s_.decode_rows || !decode_plan_pending_) return;
+void ExpertTier::grow_decode(bool room_returned) {
+    // A previous attempt can have consumed the last partial row. Retry on returned pages only,
+    // leaving subsequent windows free of allocation attempts until the next actual release.
+    if (!s_.decode_rows || (!decode_plan_pending_ && !(room_returned && row_bytes_ < peak_row_bytes_))) return;
     decode_plan_pending_ = false;
     decode_rows_calibrated_ = true;
     rows_borrowed_ = false;
@@ -3034,6 +3037,7 @@ bool ExpertTier::open_row(int layers, uint64_t keep) {
     row_first_.push_back((int64_t) slot_total());
     row_slots_ += row->layers;
     row_bytes_ += bytes;
+    peak_row_bytes_ = std::max(peak_row_bytes_, row_bytes_);
     rows_.push_back(std::move(row));
     owner_.resize((size_t) slot_total(), -1);
     busy_.resize((size_t) slot_total(), 0);
@@ -3200,8 +3204,9 @@ void ExpertTier::finish_prompt_admit(PromptAdmit* admitted, size_t n, bool ok) {
     }
 }
 
-uint64_t ExpertTier::closed_wanted(uint64_t free_bytes) const {
-    uint64_t closed = 0;
+uint64_t ExpertTier::closed_wanted(uint64_t free_bytes, uint64_t growth) const {
+    uint64_t closed = growth;
+    if (!low_memory_) closed += peak_row_bytes_ - row_bytes_;
     if (lent_per_layer_ > 0) closed += (uint64_t) std::max(lent_per_layer_, planned_per_layer_) * one_each_;
     else if (partial_lend() && cache_.mapped_bytes() < cache_.full_bytes()) closed += (uint64_t) (cache_.full_bytes() - cache_.mapped_bytes());
     else if (per_layer_ < planned_per_layer_) closed += (uint64_t) (planned_per_layer_ - per_layer_) * one_each_;

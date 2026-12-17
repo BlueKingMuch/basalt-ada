@@ -1569,7 +1569,7 @@ public:
         return line;
     }
     // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
-    uint64_t kv_room_wanted(int64_t) override {
+    uint64_t kv_room_wanted(int64_t positions) override {
         const core::OnDevice on(m_.device());
         uint64_t want = 0;
         for (int c = 0; c < (split_ ? 2 : 1); ++c) {
@@ -1579,7 +1579,8 @@ public:
             cudaGetDevice(&was);
             cudaSetDevice(m_.card_device(c));
             size_t free_b = 0, total_b = 0;
-            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+            if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess)
+                want += t->closed_wanted(free_b, positions > backed_ ? pk_[(size_t) c].growth(positions) : 0);
             cudaSetDevice(was);
         }
         return want;
@@ -1875,9 +1876,14 @@ public:
         return true;
     }
 
+    void restoring_live_slot(bool active) override { restoring_live_ = active; }
+    bool restoring_live_ = false;
     void cells_restored(int64_t) override {
-        rope_.clear();
-        rope_on_ = false;
+        // The suspended slot still owns its per-image rotary coordinates on the host.
+        if (!restoring_live_) {
+            rope_.clear();
+            rope_on_ = false;
+        }
         rope_uploaded_ = 0;
         gpu_pen_pending_ = false;
         dfly_.invalidate();   // DFLY HOOK

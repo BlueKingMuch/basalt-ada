@@ -423,6 +423,8 @@ public:
     /// out of VRAM takes along; a store cuts it at any position, so restore takes what a cut left.
     virtual size_t cells_bytes(int64_t positions) const { (void) positions; return 0; }
     virtual Result save_cells(std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
+    /// Bracket restoring the same active slot. Its host-only media metadata remains valid across preemption.
+    virtual void restoring_live_slot(bool) {}
     virtual Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) { (void) kv; (void) positions; return {Status::NotImplemented, "this model keeps no cells"}; }
     /// Whether this session supports zero-copy Tier-2 (host KV) <-> Tier-3 (KvSsdArena) direct park and resume.
     virtual bool direct_arena_kv_capable() const { return false; }

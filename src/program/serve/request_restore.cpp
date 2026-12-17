@@ -308,10 +308,8 @@ Flow Request::restore() {
             basalt::core::progress_at("request");
         }
     }
-    // The direct reader waits for queued writes. During a spill burst the
-    // regular loader can copy a queued image immediately, subject to RAM admission.
-    direct_disk = from_disk && runtime_.disk.is_arena() && can_direct_arena_restore() &&
-                  (!runtime_.o.kv_cache_tiers || !runtime_.disk.queued_bytes());
+    // A queued spill can finish in the direct reader. Never require space for a second full image.
+    direct_disk = from_disk && runtime_.disk.is_arena() && can_direct_arena_restore();
     if (from_disk && !direct_disk) {
         const uint64_t need = runtime_.disk.load_bytes(on_disk);
         const uint64_t floor = std::max<uint64_t>((uint64_t) runtime_.o.conversation_cache_min_free_mib << 20, runtime_.disk_floor);

@@ -295,13 +295,15 @@ public:
         // the drafter's feature rows on every card whose target layers tap them
         const uint64_t logits_b = card == head_ ? ((uint64_t) g_.n_vocab * W * sizeof(float) + 255) & ~(uint64_t) 255 : 0;
         const uint64_t dfeat_b = drafter_ ? (uint64_t) drafter_->feature_floats() * kDsparkWindow * sizeof(float) : 0;
-        op_[card] = make_kernel_ops(m_, err, card, logits_b + dfeat_b);
+        const EngramInfo& en = m_.pack().engram;
+        const size_t cols = (size_t) en.hash.n_cols() * 256;
+        // A dormant slot only reserves addresses. The first window backs its Engram rows with the logits.
+        const uint64_t rows_b = gpu_engram_ ? en.layers.size() * cols * W * sizeof(float) : 0;
+        op_[card] = make_kernel_ops(m_, err, card, logits_b + dfeat_b + rows_b);
         ops_ = op_[card].get();
         if (!ops_) return false;
         if (logits_b) logits_ = (float*) ops_->fixed_extra();
         if (dfeat_b) dfeat_ = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b);
-        const EngramInfo& en = m_.pack().engram;
-        const size_t cols = (size_t) en.hash.n_cols() * 256;
         // the card's window rows, made by the first session on it
         std::shared_ptr<void>& shared = m_.window_rows(card);
         if (!shared) {
@@ -375,7 +377,8 @@ public:
             float* d = nullptr;
             if (gpu_engram_) {
                 uint8_t* rd = nullptr;
-                ok = cudaHostGetDevicePointer((void**) &rd, eraw_h_[k], 0) == cudaSuccess && buf(d, cols * W);
+                ok = cudaHostGetDevicePointer((void**) &rd, eraw_h_[k], 0) == cudaSuccess;
+                d = (float*) ((uint8_t*) ops_->fixed_extra() + logits_b + dfeat_b) + k * cols * W;
                 eraw_d_.push_back(rd);
             } else {
                 ok = cudaHostGetDevicePointer((void**) &d, erow_h_[k], 0) == cudaSuccess;
@@ -1263,14 +1266,15 @@ public:
         return line;
     }
     // Each card's expert tier wants the slots that caches closed back (core::ExpertTier::closed_wanted).
-    uint64_t kv_room_wanted(int64_t) override {
+    uint64_t kv_room_wanted(int64_t positions) override {
         uint64_t want = 0;
         std::string e;
         for (int c = 0; c < nc_; ++c) {
             core::OnDevice here(cs_[(size_t) c].dev);
             core::ExpertTier* t = op_[(size_t) c]->expert_tier(e);
             size_t free_b = 0, total_b = 0;
-            if (t && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) want += t->closed_wanted(free_b);
+            if (t && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
+                want += t->closed_wanted(free_b, op_[(size_t) c]->kv_growth(positions));
         }
         return want;
     }
@@ -1285,6 +1289,7 @@ public:
             cudaDeviceSynchronize();
             if (!t->reclaim(e)) basalt::log::warn("basalt deepseek41", "VRAM expert tier stays closed: %s", e.c_str());
             t->grow();
+            t->grow_decode(/*room_returned=*/true);
         }
     }
     int64_t kv_bytes() const override {

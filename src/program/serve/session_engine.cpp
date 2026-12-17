@@ -539,7 +539,7 @@ public:
         }
         // Pool-backed elastic KV: if the expert cache is below full capacity while multiple
         // conversations sit idle, proactively park finished secondary slots (keeping the newest main slot hot)
-        // once they have been idle >= 0.9 s so all 10,240 experts return to VRAM before the next turn arrives.
+        // after their reuse grace period. Return those pages to the shared expert cache.
         if (!sessions_.empty() && sessions_[0]->kv_room_wanted(0) > 0) {
             const auto idle = pool_idle(-1, true);
             if (idle.size() > 1) {
@@ -1048,8 +1048,9 @@ public:
                 basalt::log::info("basalt serve", "KV pool short: slot %d needs %lld positions; idle conversations leave VRAM (%s)", b,
                                   (long long) positions, s.kv_pool_line().c_str());
             noted = true;
-            pool_park(idle.second, false);
+            const bool parked = pool_park(idle.second, false);
             r = back();
+            if (r.ok() && parked) s.kv_room_take();
             if (r.status != basalt::model::Status::Refused) return r;
         }
         // BYIELD retained a prefix as an optimization. Its owner still
@@ -1495,7 +1496,6 @@ private:
     bool can_grow_prompt(int64_t grown) override {
         const int cap = ppl != nullptr ? max_verify_window() : max_window();
         const int64_t want = std::min<int64_t>(grown + cap, runtime_.o.max_context);
-        if (rt_.session().kv_back(want).ok()) return true;
         const int b = rt_.active_slot();
         return rt_.pool_back(b, want, b != 0).ok();
     }
@@ -1749,6 +1749,7 @@ basalt::model::Result SessionRuntime::swap_in(int b) {
     auto r = pool_back(b, want, true);
     if (!r.ok()) return r;
     if (sl.has_snapshot()) {
+        s.restoring_live_slot(true);
         ConvCheckpoint loaded;
         const auto& state = sl.disk_hold ? loaded.state_a : sl.swap_state;
         if (sl.disk_hold) {
@@ -1760,6 +1761,7 @@ basalt::model::Result SessionRuntime::swap_in(int b) {
         }
         if (r.ok()) prepare_resume(b, state.data(), state.size(), sl.max_new - sl.produced, true);
         if (r.ok() && !sl.disk_hold) r = s.restore_cells(sl.swap, sl.p);
+        s.restoring_live_slot(false);
         basalt::core::RunningState rs;
         if (r.ok()) r = s.running_state(sl.p, false, rs);
         if (r.ok() && rs.bytes() != state.size()) r = {basalt::model::Status::Error, "the running state's size"};

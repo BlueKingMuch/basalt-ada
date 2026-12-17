@@ -24,7 +24,7 @@ struct LayerLedger {
     static double duration(double n, double bytes_ms) { return bytes_ms > 0 ? n / bytes_ms : 0; }
 
     // Lanes are indexed by the planner, independent of CUDA ordinals.
-    void observe(Migration::Window& w, double keep) {
+    void observe(Migration::Window& w, double keep, double head_ms = 0) {
         const size_t stride = w.lanes.size(), layers = routed.size();
         if (!stride || !layers) return;
         if (sums.size() != layers * stride) {
@@ -38,16 +38,17 @@ struct LayerLedger {
         squares = squares * keep * keep + 1;
         w.layers.resize(sums.size());
         w.disk_layers.resize(layers);
-        w.cover_ms = 0;
+        w.cover_ms = head_ms;
         for (auto& lane : w.lanes) {
             lane.occupied_bytes = 0;
             lane.refill.age(keep);
         }
         seen.begin(Phase::Decode, seen.slots, seen.rows);
+        seen.wall_ms = head_ms;
+        auto& main = w.lanes.front();
         for (size_t l = 0; l < layers; ++l) {
             auto& m = seen.layer(l);
             const auto& r = routed[l];
-            const auto& main = w.lanes.front();
             const double local = r.main * main.service_ms_per_byte;
             const double stage = duration(r.staged, main.bytes_ms);
             m.staged(r.staged, stage, stage - local);
@@ -65,9 +66,12 @@ struct LayerLedger {
             }
             const auto join = m.join();
             m.wait_ms = join.first_ms;
-            // Staging occupies the link. A late producer extends the
-            // critical path without opening a fresh transfer gap.
-            w.cover_ms += m.cover_ms - stage;
+            // Charge covered staging as occupied bytes. The exposed tail
+            // is outside the core interval and cannot fund more copies.
+            main.occupied_bytes += std::min(local, stage) * main.bytes_ms;
+            seen.host.record(r.staged, stage, m.staged_exposed_ms);
+            seen.wall_ms += m.cover_ms + m.wait_ms;
+            w.cover_ms += m.cover_ms - m.staged_exposed_ms;
             const auto record = [&](int id, double n, double service, double price, Migration::Hinge& sum,
                                     double& volume, Migration::Hinge& h) {
                 const bool last = id == join.last;
@@ -103,6 +107,7 @@ struct LayerLedger {
                        sums[base + d], bytes[base + d], w.layers[base + d]);
             }
         }
+        main.interference_ms_per_byte = duration(duration(seen.host.exposed.ms, seen.wall_ms), main.bytes_ms);
         for (auto& lane : w.lanes) lane.refill.fraction = duration(lane.refill.fraction, w.cover_ms);
         Migration::regularize(w.layers, stride, windows * windows / squares);
         Migration::regularize(w.disk_layers, 1, windows * windows / squares);

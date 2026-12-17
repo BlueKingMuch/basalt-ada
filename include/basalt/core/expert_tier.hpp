@@ -308,16 +308,8 @@ public:
     bool frozen() const { return s_.diag_tier_frozen; }
 
     /// Routing evidence belongs to a conversation, independent of the physical GPU slot.
-    struct Slot {
-        plan::SessionDemand::Profile profile;
-        plan::SessionDemand::Prompt prompt;
-        std::vector<uint32_t> counts;
-    };
-    struct Segment {
-        std::shared_ptr<Slot> slot;
-        int rows;
-        int64_t remaining;
-    };
+    using Slot = plan::SessionDemand::Slot;
+    using Segment = plan::SessionDemand::Segment;
     void select_sessions(std::vector<Segment> next, bool prompt = false);
     size_t profile_bytes() const { return demand_.bytes(); }
     void save_profile(Slot& slot, uint8_t* dst);
@@ -581,6 +573,8 @@ private:
     struct Pending {
         int layer, expert, slot, event;
         int out = -1, place = -1;
+        int old = -1;   ///< a backed copy, readable until the first write
+        bool fetch = false;
     };
     /// A promotion whose copies wait for an idle bus: the home's bytes out to `home_to` (on the out stream), then `src`
     /// into `dst` once they are out.
@@ -590,6 +584,10 @@ private:
         const uint8_t* src;
         uint8_t* home_to;
         uint64_t bytes, off = 0, home_off = 0;
+        // A replayed window fences in layer order. Wait for the old reader too.
+        int fence_layer(int experts) const {
+            return p.old < 0 ? p.layer : std::max(p.layer, p.old / experts);
+        }
     };
     /// `in` on its way into the second card's `slot`, its pieces waiting for an idle bus; `out`, which held it, on its
     /// way to RAM place `place`: the slot's bytes out to `to` first, then `from` in.
@@ -607,7 +605,7 @@ private:
     void issue_peer(int layer, int pieces, bool settle = false);
     /// The copies queued for `layer` (or every layer) land: the experts take their places.
     void land(int layer);
-    void land_all();
+    void land_all(bool settle = false);
     void apply(const Pending& p);
     void apply(const PeerMove& m);
     bool load_ram(core::LoadPlan& reads, std::string& err);
@@ -652,7 +650,7 @@ private:
     void recall(int idx);
     /// Fills empty copies from fresh routes and recall, then with `ranked_too` the profile's order, and waits for
     /// the copies (a placement the next lookup sees whatever the timing).
-    void restore(bool ranked_too);
+    void restore(bool ranked_too, bool after_prompt = false);
     bool pinned(int layer, int e) const { return ram_idx_[(size_t) layer * n_expert_ + e] >= 0; }
     /// Reserves same-stride RAM places outside the lookup and starts the file reads.
     int ram_victim(int layer, bool prompt = false) const;
@@ -692,6 +690,7 @@ private:
     int slot_layer(int32_t slot) const;
     bool mapped(int32_t slot, int layer) const;
     double demand_score(int idx) const;
+    std::vector<double> demand_scores() const;
     void promote_entry(int layer, const Lookup& lk, int i);
 
     const ExpertTierSpec s_;
@@ -783,7 +782,7 @@ private:
     double head_ms_ = 0, previous_head_ms_ = 0, total_head_ms_ = 0, total_cover_ms_ = 0;
     uint64_t covered_windows_ = 0;
     bool gap_marked_ = false;               ///< gap_ev_ was recorded for the next pump
-    uint64_t tick_ = 0;
+    uint64_t tick_ = 0, window_tick_ = 0;
     uint64_t one_each_ = 0, reserve_ = 0, modules_ = 0;
     uint64_t start_floor_ = 0, free_floor_ = 0;
     int64_t cap_per_layer_ = -1;            ///< --expert-cache or the diagnostic's slots per layer, -1 when neither
@@ -851,6 +850,7 @@ private:
     double memory0_ = 0;                    ///< the main card's memory bytes per second
     int64_t split_layers_ = 0, split_main_ = 0, split_peer_ = 0, split_cpu_ = 0;
     void observe_layers();
+    void end_routes();
     void observe_demand();
     void predict_demand();
     void protect_parked(int rows);
@@ -868,6 +868,9 @@ private:
     plan::LayerLedger ledger_;
     plan::Migration::Window prices_;
     plan::Migration migration_;
+    plan::Migration::Cadence cadence_;
+    uint64_t plan_rounds_ = 0, refill_moves_ = 0, retained_fetches_ = 0;
+    double submit_ms_ = 0;
     std::vector<double> memory_ms_;
     int wave_layer_ = -1, read_layer_ = -1;
     void note_wave();

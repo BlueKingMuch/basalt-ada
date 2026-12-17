@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,22 @@ public:
     };
     void route(Prompt& part, int layer, const int32_t* ids, int rows, int used) const;
     void finish_prompt(Profile& slot, Prompt& part);
+    // A dispatch credits distinct IDs to the first slot. A row log
+    // replaces just those credits, preserving earlier dispatches.
+    struct Slot {
+        Profile profile;
+        Prompt prompt;
+        std::vector<uint32_t> counts;
+        int64_t unflushed_rows = 0, cohort_rows = 0, last_remaining = 0;
+        void accumulate(int rows, int64_t cohort, int64_t remaining);
+        void flush(SessionDemand& demand, bool prompting);
+    };
+    struct Segment {
+        std::shared_ptr<Slot> slot;
+        int rows;
+        int64_t remaining;
+    };
+    void log_routes(const std::vector<Segment>& active, int layer, const int32_t* ids, int rows);
     struct Active { const Profile* profile; int rows; };
     struct Forecast {
         std::vector<float> hit, variance;
@@ -75,6 +92,7 @@ private:
     size_t experts_ = 0, k_ = 0;
     double recurrence_ = 0, votes_ = 0;
     std::vector<double> population_;
+    std::vector<uint8_t> logged_;
 };
 
 // Index 0 is the primary card. Each peer has a separate service price,
@@ -140,6 +158,18 @@ struct Migration {
         int disk_limit = -1;
         std::vector<Hinge> disk_layers;
         std::vector<uint8_t> disk_fallback;   // primary residents with no RAM copy
+    };
+    // A busy primary already owes the previous plan its link budget.
+    // Once settled, continue a burst or sample again at half recurrence.
+    struct Cadence {
+        int64_t rows = 0;
+        bool dirty = true, moved = false;
+        bool due(int experts, int top_k, bool busy, bool vacancies) const;
+        void planned(bool changed) {
+            rows = 0;
+            dirty = false;
+            moved = changed;
+        }
     };
     struct Move {
         size_t in, out;

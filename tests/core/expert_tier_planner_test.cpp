@@ -59,6 +59,55 @@ void seed() {
     check(forecast.hit[5] > forecast.hit[0], "descending pack prior");
 }
 
+void route_windows() {
+    SessionDemand demand;
+    demand.reset(2, 4, 2);
+    auto a = std::make_shared<SessionDemand::Slot>(), b = std::make_shared<SessionDemand::Slot>();
+    a->counts.resize(demand.size());
+    b->counts.resize(demand.size());
+    std::vector<SessionDemand::Segment> active{{a, 1, 25}, {b, 2, 47}};
+    const int32_t first[] = {0, 1, 1, 2, 1, 3};
+    const int32_t second[] = {2, 3, 0, 2, 2, 3};
+    for (auto e : {0, 1, 2, 3}) ++a->counts[4 + e];
+    demand.log_routes(active, 1, first, 3);
+    for (const auto& s : active) s.slot->accumulate(s.rows, 3, s.remaining);
+    active[0].rows = 2;
+    active[1].rows = 1;
+    for (auto e : {0, 2, 3}) ++a->counts[4 + e];
+    demand.log_routes(active, 1, second, 3);
+    for (const auto& s : active) s.slot->accumulate(s.rows, 3, s.remaining - s.rows);
+    check(a->counts == std::vector<uint32_t>({0, 0, 0, 0, 2, 1, 2, 1}), "first slot distinct credits");
+    check(b->counts == std::vector<uint32_t>({0, 0, 0, 0, 0, 2, 2, 2}), "second slot repeated IDs");
+    check(a->unflushed_rows == 3 && a->cohort_rows == 6 && a->last_remaining == 23, "dispatch widths");
+    check(b->unflushed_rows == 3 && b->cohort_rows == 6 && b->last_remaining == 46, "dispatch remainder");
+    SessionDemand direct = demand;
+    SessionDemand::Profile expected;
+    direct.observe(expected, a->counts, 3, false, 23, {}, 2);
+    a->flush(demand, false);
+    a->flush(demand, false);
+    check(a->profile.p == expected.p && a->profile.mass == expected.mass, "duplicate flush");
+    check(!a->unflushed_rows && !a->cohort_rows && !a->last_remaining &&
+          std::accumulate(a->counts.begin(), a->counts.end(), 0) == 0 && b->counts[5] == 2, "independent flush");
+}
+
+void cadence() {
+    Migration::Cadence c;
+    const auto due = [&](bool busy = false, bool free = false) { return c.due(512, 16, busy, free); };
+    check(due() && !due(true) && due(true, true), "dirty plan or available slot");
+    c.planned(true);
+    check(!due(true) && due(), "wait for the primary, then continue");
+    c.planned(false);
+    for (int i = 0; i < 16; ++i, ++c.rows) check(!due(), "replanned at equilibrium");
+    check(due() && !due(true) && due(true, true), "half recurrence or active refill");
+    c.planned(false);
+    c.rows += 3;
+    check(!c.due(8, 2, false, false) && !due(), "short interval");
+    ++c.rows;
+    check(c.due(8, 2, false, false) && !due(), "small population cadence");
+    c.dirty = true;
+    check(due() && !due(true), "slot change lost during transfer");
+}
+
 void free_link() {
     Migration::Window w;
     w.lanes.resize(1);
@@ -73,10 +122,18 @@ void free_link() {
     r.read_ms = 40;
     r.pool_ms = 50;
     ledger.observe(w, 0);
-    check(std::abs(w.cover_ms - 2.1) < 1e-6 && main.occupied_bytes == 0, "stage or wait billed twice");
+    check(std::abs(w.cover_ms - 3.1) < 1e-6 && main.occupied_bytes == 100 &&
+          main.interference_ms_per_byte == 0, "covered stage or wait billed twice");
+    r.main = 1000;
+    r.staged = 300;
+    ledger.observe(w, 0, 0.7);
+    check(std::abs(w.cover_ms - 2) < 1e-6 && main.occupied_bytes == 100, "partly exposed stage");
+    check(std::abs(ledger.seen.host.exposed.ms - 2) < 1e-6 &&
+          std::abs(main.interference_ms_per_byte - 0.005) < 1e-9, "direct refill competition");
     r.pool_ms = 50;
     ledger.observe(w, 0);
-    check(w.cover_ms == 0, "CPU stall became link credit");
+    check(w.cover_ms == 0 && main.occupied_bytes == 0 && main.interference_ms_per_byte == 0,
+          "CPU stall or stale transfer became link credit");
 
     Migration m;
     m.reset({1000}, 3);
@@ -269,6 +326,8 @@ void checkpoint() {
 }  // namespace
 
 int main() {
+    route_windows();
+    cadence();
     seed();
     free_link();
     redistribute();

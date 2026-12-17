@@ -106,6 +106,8 @@ model::Result ExpertTier::change_peer(int device, bool attach, int64_t reserve_m
     while (c < peers_.size() && s_.gpus.cards[c + 1].device != device) ++c;
     if (c == peers_.size()) return {model::Status::Refused, "unknown peer"};
     if (attach == (peers_[c] != nullptr)) return {};
+    observe_demand();
+    cadence_.dirty = true;
     const auto start = std::chrono::steady_clock::now();
     std::string err;
     if (!attach) {

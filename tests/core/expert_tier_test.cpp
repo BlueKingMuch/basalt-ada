@@ -727,11 +727,13 @@ int main() {
         for (int e : ids) CHECK(!counted.locate(0, e).dev);
         // Waiting for the host alone gives no credit. Five main hits
         // on this synthetic link leave room for one background copy.
-        counted.begin_token(1);
+        counted.begin_token(kExperts / (2 * spec.top_k));
         for (int e : ids) CHECK(!counted.locate(0, e).dev);
         const int32_t covered[] = {0, 1, 2, 3, 4, ids[0], ids[1]};
         CHECK(counted.lookup(0, covered, 7, lk, err));
         counted.begin_token(1);
+        // Until the first piece is submitted all backed victims remain readable.
+        for (int e = 0; e < kSlots; ++e) CHECK(counted.locate(0, e).dev);
         CHECK(counted.lookup(0, ids, 2, lk, err));
         CHECK(lk.host[0] && lk.host[1]);   // lookup cannot force an unpumped copy
         counted.settle();

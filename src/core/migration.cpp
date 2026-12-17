@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <numeric>
 
@@ -118,6 +119,49 @@ void SessionDemand::reset(size_t layers, size_t experts, size_t k,
         const double scale = peak > mean ? std::min(1 / mean, (recurrence_ - 1) / (peak - mean)) : 0;
         for (size_t e = 0; e < experts; ++e) p[e] = 1 + (p[e] - mean) * scale;
     }
+}
+
+bool Migration::Cadence::due(int experts, int top_k, bool busy, bool vacancies) const {
+    const int interval = std::max(4, experts / std::max(1, 2 * top_k));
+    return vacancies || (!busy && (dirty || moved || rows >= interval));
+}
+
+void SessionDemand::Slot::accumulate(int rows, int64_t cohort, int64_t remaining) {
+    if (rows <= 0) return;
+    unflushed_rows += rows;
+    cohort_rows += cohort;
+    last_remaining = remaining;
+}
+
+void SessionDemand::Slot::flush(SessionDemand& demand, bool prompting) {
+    if (!unflushed_rows) return;
+    demand.observe(profile, counts, unflushed_rows, prompting, last_remaining, {}, (double) cohort_rows / unflushed_rows);
+    std::fill(counts.begin(), counts.end(), 0);
+    unflushed_rows = cohort_rows = last_remaining = 0;
+}
+
+void SessionDemand::log_routes(const std::vector<Segment>& active, int layer, const int32_t* ids, int rows) {
+    if (active.empty() || !experts_ || (size_t) layer >= size() / experts_ || rows <= 0) return;
+    logged_.resize(experts_);
+    const size_t base = (size_t) layer * experts_;
+    auto* credited = active.front().slot->counts.data() + base;
+    int row = 0;
+    for (const auto& s : active) {
+        auto* counts = s.slot->counts.data() + base;
+        const int stop = std::min(rows, row + s.rows);
+        for (; row < stop; ++row)
+            for (size_t j = 0; j < k_; ++j) {
+                const size_t e = (size_t) ids[row * k_ + j];
+                if (e >= experts_) continue;
+                if (!logged_[e]) {
+                    --credited[e];
+                    logged_[e] = 1;
+                }
+                ++counts[e];
+            }
+    }
+    for (size_t i = 0; i < row * k_; ++i)
+        if ((size_t) ids[i] < experts_) logged_[ids[i]] = 0;
 }
 
 void SessionDemand::observe(Profile& slot, const std::vector<uint32_t>& counts, int64_t rows,
@@ -272,11 +316,25 @@ void SessionDemand::predict_window(const Active* hot, size_t count, bool correla
         const double base = shared * shared / (votes_ + 1);
         const double extra = shared * shared / (recurrence_ + 1) - base;
         const float noise = (float) ((1 - mass * shared / (mass + 1)) / (mass + 1));
+        const auto variance = [&](double p, size_t i) {
+            const double excess = std::max(0., p - population_[i] * scale) / std::max(p, std::numeric_limits<double>::min());
+            return base + excess * extra;
+        };
+        // One observed row has no survival product or common term.
+        if (count == 1 && rows == 1 && !correlated && observed) {
+            for (size_t i = 0; i < size(); ++i) {
+                const float p = slot->p[i], miss = std::max(0.0f, 1 - p);
+                const double v = variance(p, i);
+                out.variance[i] = p * miss * (float) ((1 - v) / (mass + 1) + v);
+                out.sampling[i] = p * miss * noise;
+                out.hit[i] = 1 - miss;
+            }
+            return;
+        }
         for (size_t i = 0; i < size(); ++i) {
             const float p = observed ? slot->p[i] : (float) (population_[i] / votes_);
             const float miss = std::max(0.0f, 1 - p);
-            const double pop = population_[i] * scale;
-            const double v = base + (p > pop ? (p - pop) / p * extra : 0);
+            const double v = variance(p, i);
             const float inv = (float) ((1 - v) / (mass + 1) + (common.empty() ? v : 0));
             const float slope = power(miss, rows - 1);
             const float survive = miss * slope;
@@ -704,17 +762,20 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
     std::vector<double> mean(layers);
     for (size_t layer = 0; layer < mean.size(); ++layer) {
         const size_t start = layer * experts_;
+        const auto format = classes_[start];
+        auto* lists = by_location_.data() + format * bucket_count;
         for (size_t i = start; i < start + experts_; ++i) {
             population.update(forecast.hit[i], noise[i]);
             mean[layer] += forecast.hit[i];
-            if (location[i] > 0 && evicted_[i]) ++confirmed_victims_;
-            if (location[i] >= 0) evicted_[i] = false;
+            const int tier = location[i];
+            confirmed_victims_ += (tier > 0) & evicted_[i];
+            evicted_[i] &= tier < 0;
             evicted |= evicted_[i];
-            if (location[i] == host || (size_t) location[i] < w.lanes.size() ||
-                (location[i] == disk && w.disk_bytes_ms > 0)) bucket(classes_[i], location[i]).push_back(i);
-            if (location[i] == disk && w.disk_bytes_ms > 0) {
+            if (tier >= host && tier < (int) w.lanes.size()) lists[tier + 2].push_back(i);
+            else if (tier == disk && w.disk_bytes_ms > 0) {
+                lists[0].push_back(i);
                 if (disk_class.empty()) disk_class.resize(sizes_.size());
-                disk_class[classes_[i]] = 1;
+                disk_class[format] = 1;
             }
         }
         mean[layer] /= experts_;
@@ -826,19 +887,24 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         Background background;
         size_t sources = 0;
         const size_t source = path.from < 0 ? 0 : (size_t) path.from;
+        size_t layer = first / experts_, limit = first + experts_;
         for (size_t i : bucket(path.format, path.from)) {
             if (i >= end) break;
             if (i < first || taken[i]) continue;
+            if (i >= limit) {
+                layer = i / experts_;
+                limit = (layer + 1) * experts_;
+            }
             ++sources;
             const double p = forecast.hit[i];
             // Only above-average working-set victims get first claim.
-            if (path.to > 0 && path.victim != (evicted_[i] && p > mean[i / experts_])) continue;
+            if (path.to > 0 && path.victim != (evicted_[i] && p > mean[layer])) continue;
             // Keep the unranked tail in the noise estimate. Truncating
             // it at the lowest resident biases the background itself.
             background.update(p, noise[i]);
             // At one price a source must beat a resident. A layer's hinge
             // can gain from any source, but only while that layer waits.
-            if (layered ? settled[i / experts_ * stride + source].exposed_ms > 0 : p > lowest) hot.push_back({p, i});
+            if (layered ? settled[layer * stride + source].exposed_ms > 0 : p > lowest) hot.push_back({p, i});
         }
         // With a disk tier the source is itself a ranked subset. A wide
         // spread among the destination's residents cannot justify pooling
@@ -877,8 +943,9 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
             for (size_t first = 0, last; first < pool.size(); first = last) {
                 last = pool.size();
                 if (layered) {
-                    for (last = first; last < pool.size() && pool[last].id / experts_ == pool[first].id / experts_;) ++last;
-                    r.of_layer[pool[first].id / experts_] = r.next.size();
+                    const size_t layer = pool[first].id / experts_, limit = (layer + 1) * experts_;
+                    for (last = first + 1; last < pool.size() && pool[last].id < limit;) ++last;
+                    r.of_layer[layer] = r.next.size();
                 }
                 r.next.push_back(first);
                 r.end.push_back(last);

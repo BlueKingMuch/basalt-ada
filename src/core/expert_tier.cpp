@@ -5,7 +5,6 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
-#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/moe/lanes.hpp"
@@ -3246,11 +3245,11 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: bus copies by row count: %s layer selections", tag, by_rows.c_str());
     if (reused_activations_)
         basalt::log::info(s_.area.c_str(), "TIER %s: %lld T1 CPU activation reuses", tag, (long long) reused_activations_);
-    if (plan_rounds_)
+    if (plan_rounds_) {
         basalt::log::info(s_.area.c_str(), "TIER %s: %llu placement rounds, %.4f ms submission per primary refill, %llu retained fetches",
                           tag, (unsigned long long) plan_rounds_, prices_.lanes.front().launch_ms,
                           (unsigned long long) retained_fetches_);
-    if (plan_rounds_ && exp_flag("resource_trace", 0)) {
+        // where the main card's slots ended up, next to what each layer waited for
         const std::string note = moe::layer_note(prices_, res_, (size_t) n_expert_);
         if (!note.empty()) basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, note.c_str());
     }

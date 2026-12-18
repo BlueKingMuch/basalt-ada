@@ -32,6 +32,7 @@
 #include "basalt/platform/system.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/moe/parked_demand.hpp"
 #include "basalt/core/plan/migration.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
@@ -430,7 +431,7 @@ private:
     using Demand = basalt::core::plan::SessionDemand;
     Demand demand_;
     basalt::core::ConversationCache* conversations_ = nullptr;
-    std::map<uint64_t, Demand::Profile> parked_profiles_;
+    basalt::core::moe::ParkedDemand parked_{true};   ///< weights rounded to float, as this tier has always priced them
     std::vector<float> recent_hit_;
     double expected_kept() const;
     int expected_rows(int64_t remaining) const;

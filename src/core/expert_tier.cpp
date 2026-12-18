@@ -5,8 +5,10 @@
 #include "basalt/core/expert_tier.hpp"
 
 #include "basalt/core/device.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/core/conversation_cache.hpp"
+#include "basalt/core/moe/lanes.hpp"
 #include "basalt/core/exact_slots.hpp"
 
 #include "basalt/core/load_progress.hpp"
@@ -468,7 +470,19 @@ void ExpertTier::fill_share_rates() {
     memory0_ = r0.mem_bytes;
     memory_ms_.assign(1 + peers_.size(), 0);
     memory_ms_[0] = memory0_ / 1e3;
-    prices_.lanes.resize(memory_ms_.size());
+    if (prices_.lanes.size() != memory_ms_.size()) {
+        // Cards behind one PCIe switch share its uplink. Without the driver's
+        // topology each card keeps a budget of its own. The cards never
+        // change, so an attach does not ask the driver again.
+        prices_.lanes.resize(memory_ms_.size());
+        std::vector<int> devices{main_dev};
+        for (size_t c = 0; c < peers_.size(); ++c) devices.push_back(s_.gpus.cards[c + 1].device);
+        for (size_t i = 0; i < prices_.lanes.size(); ++i) prices_.lanes[i].root = i;
+        if (moe::assign_lane_roots(devices, prices_.lanes))
+            for (size_t i = 0; i < devices.size(); ++i)
+                basalt::log::info(s_.area.c_str(), "tier lane %zu: device %d, PCIe root %zu", i, devices[i],
+                                  prices_.lanes[i].root);
+    }
     ledger_.routed.resize(n_layers_);
     rates_.assign((size_t) n_layers_, prefill::share_rates(r0.link_bytes, r0.sm_hz, 0, 0, s_.n_embd, s_.n_ff));
     for (size_t card = 0; card < blocks_.lo.size() && card < peers_.size(); ++card) {
@@ -1067,38 +1081,11 @@ void ExpertTier::prepare_resume(const uint8_t* data, size_t bytes, int64_t remai
 }
 
 void ExpertTier::protect_parked(int rows) {
-    auto& score = migration_.parked;
     const double link = prices_.lanes.empty() ? 0 : prices_.lanes.front().bytes_ms;
     const double refill = plan::LayerLedger::duration(cache_.mapped_bytes() + ext_.mapped_bytes() + row_bytes_, link);
-    if (!conversations_ || !conversations_->size() || !refill) {
-        parked_.clear();
-        score.clear();
-        return;
-    }
-    const auto now = s_.reproducible ? 0 : conversation_monotonic_ns();
-    const double row_ms = plan::LayerLedger::duration(one_each_ * s_.top_k, memory_ms_.front());
-    double total = 0, peak = 0;
-    score.assign(demand_.size(), 0);
-    auto it = parked_.begin();
-    for (const auto& entry : conversations_->entries()) {
-        while (it != parked_.end() && it->first < entry.park_id) it = parked_.erase(it);
-        if (it == parked_.end() || it->first != entry.park_id) {
-            it = parked_.try_emplace(it, entry.park_id);
-            const auto& buf = entry.live.state_a;
-            if (buf.size() >= profile_offset_ + profile_bytes())
-                demand_.load(it->second, buf.data() + profile_offset_, profile_bytes());
-        }
-        const auto& p = (it++)->second;
-        if (!p.mass) continue;
-        const double idle = s_.reproducible ? (conversations_->epoch() - entry.parked_epoch) * row_ms
-                                           : (now - entry.parked_at) / 1e6;
-        const double weight = refill / (idle + refill);
-        total += weight;
-        peak = std::max(peak, weight);
-        for (size_t i = 0; i < score.size(); ++i) score[i] += (float) weight * p.p[i];
-    }
-    parked_.erase(it, parked_.end());
-    migration_.finish_parked(total, peak, rows, {});
+    const double row_ms = memory_ms_.empty() ? 0 : plan::LayerLedger::duration(one_each_ * s_.top_k, memory_ms_.front());
+    parked_.protect(migration_, demand_, conversations_, profile_offset_, refill,
+                    moe::ParkedDemand::Clock::read(s_.reproducible, row_ms), rows, {});
 }
 
 void ExpertTier::end_routes() {
@@ -1158,7 +1145,6 @@ void ExpertTier::observe_layers() {
     main.exclusive = homes_.main > 0 && !reads_.is_open();
     for (size_t i = 0; i < w.lanes.size(); ++i) {
         auto& lane = w.lanes[i];
-        lane.root = i;
         lane.service_ms_per_byte = plan::LayerLedger::duration(1, memory_ms_[i]);
         if (i) {
             const auto c = i - 1;
@@ -3264,6 +3250,10 @@ void ExpertTier::report(const char* tag) const {
         basalt::log::info(s_.area.c_str(), "TIER %s: %llu placement rounds, %.4f ms submission per primary refill, %llu retained fetches",
                           tag, (unsigned long long) plan_rounds_, prices_.lanes.front().launch_ms,
                           (unsigned long long) retained_fetches_);
+    if (plan_rounds_ && exp_flag("resource_trace", 0)) {
+        const std::string note = moe::layer_note(prices_, res_, (size_t) n_expert_);
+        if (!note.empty()) basalt::log::info(s_.area.c_str(), "TIER %s: %s", tag, note.c_str());
+    }
     if (covered_windows_)
         basalt::log::info(s_.area.c_str(), "TIER %s: %llu windows, %.3f ms head, %.3f ms free link per window, %d clean pass waves",
                           tag, (unsigned long long) covered_windows_, total_head_ms_ / covered_windows_,

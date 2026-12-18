@@ -841,7 +841,8 @@ endif()
 
 # ---- core (GPU runtime) ---------------------------------------------
 add_library(core STATIC src/core/device.cu src/core/pinned.cu src/core/region_copy.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/pooled_kv.cpp src/core/file_reads.cpp src/core/graph.cpp src/core/weights.cpp src/core/loader.cpp
-                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp)
+                             src/core/host_plan.cpp src/core/checkpoint_transfer.cpp src/core/staged_copy.cpp src/core/prompt_stage.cpp src/core/card_link.cpp
+                             src/core/moe_lanes.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
 # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
@@ -1003,7 +1004,8 @@ basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu src/models/qwen4exp
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
-add_library(tiers STATIC src/core/migration.cpp src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/kv_tier_pool.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp src/core/cpu_warm.cpp)
+add_library(tiers STATIC src/core/migration.cpp src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/kv_tier_pool.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp src/core/cpu_warm.cpp
+                   src/core/moe_parked_demand.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -2190,6 +2192,13 @@ add_executable(expert_tier_planner_test tests/core/expert_tier_planner_test.cpp 
 target_include_directories(expert_tier_planner_test PRIVATE include)
 basalt_embed_manifest(expert_tier_planner_test)
 basalt_cpu_test(NAME expert_tier_planner_test COMMAND expert_tier_planner_test)
+
+# the MoE tiers' shared bookkeeping against the copies each tier kept before (no GPU)
+add_executable(moe_convergence_test tests/core/moe_convergence_test.cpp src/core/migration.cpp src/core/moe_parked_demand.cpp)
+target_include_directories(moe_convergence_test PRIVATE include)
+target_link_libraries(moe_convergence_test PRIVATE warnings)
+basalt_embed_manifest(moe_convergence_test)
+basalt_cpu_test(NAME moe_convergence_test COMMAND moe_convergence_test)
 
 add_executable(multi_bus_equalizer_test tests/core/multi_bus_equalizer_test.cpp)
 target_include_directories(multi_bus_equalizer_test PRIVATE include)

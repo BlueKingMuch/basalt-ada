@@ -1,8 +1,7 @@
 // src/models/qwen4exp/serve/tiers.cpp - tiers operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_engine.hpp"
-#include "basalt/platform/dynlib.hpp"
-#include <iomanip>
+#include "basalt/core/moe/lanes.hpp"
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -27,35 +26,6 @@ void QfnEngine::res_upload() {
 }
 
 namespace {
-// NVML topology levels below HOSTBRIDGE share a PCIe switch. Keep all
-// cards on one budget if the driver cannot establish independent paths.
-void root_groups(const std::vector<int>& devices, std::vector<basalt::core::plan::Migration::Lane>& lanes) {
-    if (devices.size() < 2) return;
-    const auto lib = basalt::platform::DynLib::open_nvml();
-    if (!lib) return;
-    const auto init = lib.sym<int (*)()>("nvmlInit_v2");
-    const auto shut = lib.sym<int (*)()>("nvmlShutdown");
-    const auto handle = lib.sym<int (*)(const char*, void**)>("nvmlDeviceGetHandleByPciBusId_v2");
-    const auto ancestor = lib.sym<int (*)(void*, void*, int*)>("nvmlDeviceGetTopologyCommonAncestor");
-    if (!init || !shut || !handle || !ancestor || init()) return;
-    std::vector<void*> cards(devices.size());
-    std::vector<size_t> roots(devices.size());
-    bool ok = true;
-    for (size_t i = 0; i < devices.size() && ok; ++i) {
-        std::string id;
-        ok = basalt::core::device_pci_bus_id(devices[i], id) && !handle(id.c_str(), &cards[i]);
-        roots[i] = i;
-        for (size_t j = 0; j < i && ok; ++j) {
-            int level = 0;
-            constexpr int host_bridge = 30;  // NVML_TOPOLOGY_HOSTBRIDGE
-            ok = !ancestor(cards[i], cards[j], &level);
-            if (level < host_bridge) { roots[i] = roots[j]; break; }
-        }
-    }
-    shut();
-    if (ok) for (size_t i = 0; i < devices.size(); ++i) lanes[i].root = roots[i];
-}
-
 double elapsed(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
@@ -138,7 +108,8 @@ void QfnEngine::rebuild_lanes() {
         remap(ledger_.rate_bytes, 1);
         remap(ledger_.rate_ms, 1);
     }
-    root_groups(devices, prices_.lanes);
+    // Without independent paths every card stays on the primary's budget.
+    basalt::core::moe::assign_lane_roots(devices, prices_.lanes);
     memory_rates_.clear();
     for (size_t i = 0; i < devices.size(); ++i) {
         const auto rates = basalt::core::device_rates(devices[i]);
@@ -380,53 +351,16 @@ void QfnEngine::observe_layers() {
 
 std::string QfnEngine::migration_note() const {
     std::ostringstream s;
-    s << "migration primary=" << ba_swaps << " ms=" << ba_ms
-      << " peer_victims=" << migration_.confirmed_victims() << " cover_ms=" << prices_.cover_ms
-      << " host_ms=" << prices_.host_per_hit_ms;
-    for (size_t i = 0; i < prices_.lanes.size(); ++i) {
-        const auto& lane = prices_.lanes[i];
-        if (i) s << " peer" << i << "=" << migration_peers_[i - 1]->swaps() << " tail_ms=" << lane.tail_per_hit_ms;
-        s << " GBps=" << lane.bytes_ms / 1e6 << " launch_ms=" << lane.launch_ms;
-    }
-    const size_t stride = prices_.lanes.size();
-    if (!prices_.layers.empty() && stride) {
-        size_t waiting = 0;
-        double exposed = 0, slack = 0;
-        for (size_t i = 0; i < prices_.layers.size(); i += stride) {
-            waiting += prices_.layers[i].exposed_ms > 0;
-            exposed += prices_.layers[i].exposed_ms;
-            slack += prices_.layers[i].slack_ms;
-        }
-        s << " host_layers=" << waiting << "/" << prices_.layers.size() / stride << " exposed_ms=" << exposed
-          << " slack_ms=" << slack << " host_us_per_MiB=" << prices_.host_ms_per_byte * 1048576e3
-          << " cover_us_per_MiB=" << prices_.lanes.front().service_ms_per_byte * 1048576e3;
-    }
+    s << "migration primary=" << ba_swaps << " ms=" << ba_ms;
+    std::vector<int64_t> swaps;
+    for (const auto* p : migration_peers_) swaps.push_back(p->swaps());
+    basalt::core::moe::write_prices(s, migration_, prices_, swaps);
     return s.str();
 }
 
 // Where the primary's slots are, next to what each layer waits for.
 std::string QfnEngine::layer_note() const {
-    std::ostringstream s;
-    const size_t stride = prices_.lanes.size(), layers = stride ? prices_.layers.size() / stride : 0;
-    if (!layers || host_res.size() != layers * (size_t) g.n_expert) return {};
-    const auto list = [&](const char* name, auto value) {
-        s << " " << name << "=";
-        for (size_t l = 0; l < layers; ++l) s << (l ? "," : "") << value(l);
-    };
-    s << "layers" << std::fixed << std::setprecision(0);
-    list("primary", [&](size_t l) {
-        return std::count_if(host_res.begin() + l * g.n_expert, host_res.begin() + (l + 1) * g.n_expert,
-                             [](int32_t slot) { return slot >= 0; });
-    });
-    for (size_t d = 0; d < stride; ++d) {
-        const std::string tier = d ? "peer" + std::to_string(d) : "host";
-        list((tier + "_exposed_us").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].exposed_ms * 1e3; });
-        list((tier + "_slack_us").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].slack_ms * 1e3; });
-        list((tier + "_share_pct").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].share * 1e2; });
-        list((tier + "_waited_pct").c_str(), [&](size_t l) { return prices_.layers[l * stride + d].waited * 1e2; });
-    }
-    list("cover_us", [&](size_t l) { return prices_.layers[l * stride].cover_ms * 1e3; });
-    return s.str();
+    return basalt::core::moe::layer_note(prices_, host_res, (size_t) g.n_expert);
 }
 
 void QfnEngine::apply_pending(bool wait) {
@@ -455,46 +389,17 @@ int QfnEngine::expected_rows(int64_t remaining) const {
 }
 
 void QfnEngine::protect_parked(int64_t remaining) {
-    auto& score = migration_.parked;
     const double link = prices_.lanes.empty() ? 0 : prices_.lanes.front().bytes_ms;
-    if (!conversations_ || !conversations_->size() || !demand_.size() || link <= 0 || !xcache.mapped_bytes()) {
-        parked_profiles_.clear();
-        score = recent_hit_;
-        return;
-    }
-    const double refill = xcache.mapped_bytes() / link;
     // In replay, one logical tick is the service time of a routed row
     // using the device's memory bandwidth. Waiting on the user costs zero.
-    const auto now = o.reproducible ? 0 : basalt::core::conversation_monotonic_ns();
     double row_ms = 0;
-    if (o.reproducible && memory_rates_[0] > 0) {
+    if (o.reproducible && !memory_rates_.empty() && memory_rates_[0] > 0) {
         const auto& layout = basalt::kernels::cpu::expert_layout();
         for (int l = 0; l < g.n_layers; ++l) row_ms += layout.blob_bytes(l) * g.n_expert_used / memory_rates_[0];
     }
-    // The RAM queue is in admission order. Merge it with the decoded
-    // profiles, dropping departures and unpacking each new admission once.
-    score.assign(demand_.size(), 0);
-    double total = 0, peak = 0;
-    auto it = parked_profiles_.begin();
-    for (const auto& entry : conversations_->entries()) {
-        while (it != parked_profiles_.end() && it->first < entry.park_id) it = parked_profiles_.erase(it);
-        if (it == parked_profiles_.end() || it->first != entry.park_id) {
-            it = parked_profiles_.try_emplace(it, entry.park_id);
-            const auto& bytes = entry.live.state_a;
-            if (bytes.size() >= kHeadBytes + demand_.bytes())
-                demand_.load(it->second, bytes.data() + kHeadBytes, bytes.size() - kHeadBytes);
-        }
-        const auto& parked = (it++)->second;
-        if (!parked.mass) continue;
-        const double idle = o.reproducible ? (conversations_->epoch() - entry.parked_epoch) * row_ms
-                                           : (now - entry.parked_at) / 1e6;
-        const float weight = (float) (refill / (idle + refill));
-        total += weight;
-        peak = std::max(peak, (double) weight);
-        for (size_t i = 0; i < score.size(); ++i) score[i] += weight * parked.p[i];
-    }
-    parked_profiles_.erase(it, parked_profiles_.end());
-    migration_.finish_parked(total, peak, expected_rows(remaining), recent_hit_);
+    parked_.protect(migration_, demand_, conversations_, kHeadBytes, link > 0 ? xcache.mapped_bytes() / link : 0,
+                    basalt::core::moe::ParkedDemand::Clock::read(o.reproducible, row_ms), expected_rows(remaining),
+                    recent_hit_);
 }
 
 // Both sides of the KV restore already fence the cards. Reuse those

@@ -28,6 +28,7 @@
 #include "basalt/prefill/peer_share.hpp"
 #include "basalt/platform/mapped_file.hpp"
 #include "basalt/core/file_reads.hpp"
+#include "basalt/core/moe/parked_demand.hpp"
 #include "basalt/core/plan/miss_split.hpp"
 #include "basalt/core/plan/layer_ledger.hpp"
 #include "basalt/core/tier_policy.hpp"
@@ -864,7 +865,7 @@ private:
     bool prompting_ = false, routed_ = false;
     ConversationCache* conversations_ = nullptr;
     size_t profile_offset_ = 0;
-    std::map<uint64_t, plan::SessionDemand::Profile> parked_;
+    moe::ParkedDemand parked_;
     plan::SessionDemand::Profile wake_;
     int main_device_ = -1;
     int64_t resumes_ = 0, restored_ = 0;

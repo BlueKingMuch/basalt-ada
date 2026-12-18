@@ -123,12 +123,10 @@ double QfnEngine::verify_read_ms(bool tier2) const {
     return std::max(prior.token_ms * segment, timing.fixed_ms + routed) + gdn;
 }
 
-bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta) {
+bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta, uint64_t grow) {
     prepare_prefill_rates();
-    auto cost = read_cost(rows, delta);
-    if (!o.reproducible && !pf_parts.empty() && pf_parts[0].first >= 0)
-        cost.copy_ms += prefill_copy_ms(rows, pos < 0 ? 0 : pos + rows);
-    return verify_read_pays(rows, tier2 ? 1 : S, verify_read_ms(tier2), cost, verify_read_timing_[tier2]);
+    const double verify = verify_read_timing_[tier2].read_ms(rows, tier2 ? 1 : S, verify_read_ms(tier2));
+    return verify > 0.0 && verify <= prefill_read_ms(pos, rows, delta, grow);
 }
 
 double QfnEngine::prefill_refill_ms(uint64_t bytes) const {
@@ -204,7 +202,8 @@ bool QfnEngine::clock_gives(int64_t short_bytes, std::string& err) {
 
 bool QfnEngine::reclaim_clock_to(int64_t floor_cells, uint64_t bytes, std::string& err, const char* what) {
     int64_t lo = floor_cells;
-    if (bytes == 0 || lo <= 0 || prefill_clock_bytes(lo) < bytes) return true;
+    bytes = std::min(bytes, prefill_clock_bytes(lo));
+    if (bytes == 0) return true;
     const auto live = ss.qsa_states[ss.qsa_primary()].clock_arena->cells();
     int64_t hi = live;
     while (lo < hi) {
@@ -429,9 +428,13 @@ bool QfnEngine::plan_clock(int64_t working_pages, double qsa_ms, bool changed, s
     } else if (live < want && clock_retry_) {
         int64_t room = room_above_reserve();
         if (every_expert_vram() && !pf_parts.empty() && o.prefill_chunk > 0) {
-            // Reserve the next cold prompt's private buffers beside the
-            // already loaded graphs. A held buffer is already paid for.
-            const auto need = basalt::prefill::Prefill::plan(g, ss, o.prefill_chunk, o.prefill_chunk, 0, read_depth()).single().bytes;
+            // At startup a single cold chunk needs no lookahead. A
+            // continuation must leave room for the historical prefix.
+            int64_t pos = 0;
+            for (const int b : planned_slots_)
+                if ((size_t) b < qsa_window_end_.size()) pos = std::max(pos, qsa_window_end_[b]);
+            const auto chunk = read_cap();
+            const auto need = basalt::prefill::Prefill::plan(g, ss, chunk, pos + chunk, pos ? 0 : 1, read_depth()).bytes;
             room -= std::max<int64_t>(0, (int64_t) need - (int64_t) pf_parts[0].own_bytes);
         }
         target = clock_free_target(live, want, std::max<int64_t>(0, room), growth);
@@ -493,8 +496,7 @@ bool QfnEngine::admit_gdn(int b, const basalt::model::PrefillRequest& r, std::st
     prepare_prefill_rates();
     const int64_t windows = 1 + (rows - 1) / S;
     const double wide = verify_read_timing_[false].read_ms(rows, S, verify_read_ms(false));
-    double batch = read_cost(rows, r.cached_prefix).ms(rows);
-    if (!pf_parts.empty() && pf_parts[0].first >= 0) batch += prefill_copy_ms(rows, r.pos + rows);
+    const double batch = prefill_read_ms(r.pos, rows, r.cached_prefix);
     const double host = std::min(verify_read_timing_[true].read_ms(rows, 1, verify_read_ms(true)), batch);
     const double saved = o.short_read < 0 || rows <= o.short_read ? std::max(0.0, host - wide) : 0.0;
     const auto& arena = *s.gdn_device_arena;

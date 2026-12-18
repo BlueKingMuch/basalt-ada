@@ -297,17 +297,18 @@ void QfnEngine::room_take() {
     regrow_due_ = false;
 }
 
+uint64_t QfnEngine::slot_grow_bytes(int b, int64_t positions) {
+    if (kv_floor <= 0 || positions <= 0) return 0;
+    auto& u = slot_state(b);
+    if (o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u)) return 0;
+    const auto cells = o.batch > 0 ? slot_cells(u, positions)
+                                   : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
+    return basalt::core::session_kv_grow_bytes(u, cells);
+}
+
 uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
     if (kv_floor <= 0) return 0;
-    int64_t add = 0;
-    if (positions > 0) {
-        basalt::core::SessionState& u = slot_state(b);
-        if (!(o.batch > 0 && cells_needed(u, positions) <= basalt::core::session_kv_cells(u))) {
-            const int64_t cells = o.batch > 0 ? slot_cells(u, positions)
-                                              : std::min<int64_t>(std::max<int64_t>(positions + kKvGrowCells, kv_floor), u.max_cells);
-            add = std::max<int64_t>(0, (int64_t) basalt::core::session_kv_grow_bytes(u, cells));
-        }
-    }
+    const int64_t add = (int64_t) slot_grow_bytes(b, positions);
     const int64_t missing_cache = (xcache.segmented() && xcache.mapped_bytes() < xcache.full_bytes())
                                       ? (xcache.full_bytes() - xcache.mapped_bytes())
                                       : 0;
@@ -914,10 +915,11 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         pf_parts[0].own == nullptr && !ss.ple.ready() && !src.complement_ready()) {
         size_t free_b = 0, total_b = 0;
         const int64_t want_w = (r.n_tokens + 255) & ~int64_t{255};
-        const auto need = basalt::prefill::Prefill::plan(g, *pf_parts[0].ses, want_w, 0, 0, read_depth()).bytes;
+        const auto need = basalt::prefill::Prefill::plan(g, *pf_parts[0].ses, want_w, r.pos + r.n_tokens,
+                                                           r.pos == 0 ? 1 : 0, read_depth()).bytes;
         const uint64_t reserve = (uint64_t) std::max<int64_t>(0, o.vram_reserve_mib) << 20;
         if (basalt::core::gpu_mem_info(&free_b, &total_b) == cudaSuccess &&
-            (uint64_t) free_b < reserve + (128ull << 20) + need)
+            (uint64_t) free_b < reserve + pool_headroom() + need)
             short_cap = 512;
         else
             (void) cudaGetLastError();

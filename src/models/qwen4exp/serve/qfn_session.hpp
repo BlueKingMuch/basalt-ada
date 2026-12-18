@@ -53,7 +53,7 @@ public:
     std::string kv_pool_line() const override;
     int64_t kv_bytes() const override;
     uint64_t kv_room_wanted(int64_t positions) override;
-    uint64_t prompt_room_wanted(int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr) override;
+    uint64_t prompt_room_wanted(int64_t pos, int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr) override;
     void kv_room_take() override;
     int64_t kv_ceiling() override;
     void bind_conversations(basalt::core::ConversationCache* cache) override { e_.conversations_ = cache; }

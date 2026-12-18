@@ -1097,15 +1097,13 @@ public:
                               s.kv_pool_line().c_str());
         return parked > 0;
     }
-    /// Before slot `b` reads `tokens` prompt tokens: while the read lacks room for buffers of its own (prompt_room_wanted),
-    /// idle conversations other than b's leave VRAM, the longest idle first - a read without that room borrows the
-    /// experts' and gives them back after it, which costs more than parking cached KV. As in pool_yield, one neither RAM
-    /// nor the disk tier keeps stays (pool_park's yield): its next turn would read it all again.
-    void pool_yield_read(int b, int64_t tokens, bool window_eligible = true) {
+    /// The model prices parking against the alternative at this logical
+    /// position. A session can have more KV cells mapped than it has read.
+    void pool_yield_read(int b, int64_t pos, int64_t tokens, bool window_eligible = true) {
         basalt::model::ModelSession& s = *sessions_[(size_t) b];
         constexpr uint64_t kMaxCost = (std::numeric_limits<uint64_t>::max)();
         uint64_t loan_cost = kMaxCost;
-        if (s.prompt_room_wanted(tokens, window_eligible, &loan_cost) == 0) return;
+        if (s.prompt_room_wanted(pos, tokens, window_eligible, &loan_cost) == 0) return;
         const auto now = Clock::now();
         int parked = 0;
         uint64_t parked_cost = 0;
@@ -1128,7 +1126,7 @@ public:
             }
             ++parked;
             loan_cost = kMaxCost;
-            if (s.prompt_room_wanted(tokens, window_eligible, &loan_cost) == 0) break;
+            if (s.prompt_room_wanted(pos, tokens, window_eligible, &loan_cost) == 0) break;
         }
         if (parked > 0)
             basalt::log::info("basalt serve", "KV pool: %d idle conversations left VRAM for a read of %lld tokens (%s)", parked,
@@ -2045,7 +2043,7 @@ Flow SessionRequest::read_to(int64_t to) {
     };
     // the read's buffers in memory of its own: idle conversations leave VRAM for them first
     const bool has_images = next_block_ < blocks_.size() && blocks_[next_block_].at < to;
-    if (at < to) rt_.pool_yield_read(rt_.active_slot(), to - at, !has_images);
+    if (at < to) rt_.pool_yield_read(rt_.active_slot(), at, to - at, !has_images);
     // A synchronized read may still own scratch during a decode turn.
     // In particular a failed window can bypass the normal prompt_end().
     struct PendingRead {

@@ -221,8 +221,8 @@ private:
                    ? kRingDecoding : 0;
     }
     using ReadLayout = basalt::prefill::Prefill::Layout;
-    ReadLayout priced_layout_{};
-    int64_t priced_pos_ = -1;
+    struct ReadPlanner;
+    std::pair<int64_t, int64_t> read_chunks(int64_t tokens, int64_t cap) const;
     struct SplitRegion {
         uint8_t *weights = nullptr, *session = nullptr, *buffers = nullptr;
         ReadLayout layout;
@@ -672,7 +672,7 @@ private:
     void slot_kv_trim(int b, int64_t positions);
     void room_take();
     uint64_t slot_room_wanted(int b, int64_t positions);
-    uint64_t read_room_wanted(int slot, int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
+    uint64_t read_room_wanted(int slot, int64_t pos, int64_t tokens, bool window_eligible = true, uint64_t* loan_cost_bytes = nullptr);   ///< qfn_read.cpp: what a read of `tokens` lacks for buffers of its own
     int64_t room_above_reserve() const;   ///< free device memory past the reserve and the window graphs' room
     int64_t slot_kv_bytes(int b);
     std::string kv_line(int b);
@@ -714,9 +714,11 @@ private:
     double step_ms(int slots) const;
     bool every_expert_vram() const;
     bool online_prefill() const;
-    double prefill_copy_ms(int64_t rows, int64_t end);
-    bool auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta = false);
-    basalt::model::PrefillSchedule prefill_read_cap(int64_t rows, int64_t pos, const std::vector<int64_t>& remaining);
+    uint64_t slot_grow_bytes(int slot, int64_t positions);
+    double prefill_read_ms(int64_t pos, int64_t rows, bool delta, uint64_t grow = 0);
+    bool auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delta = false, uint64_t grow = 0);
+    basalt::model::PrefillSchedule prefill_read_cap(int64_t rows, int64_t pos, const std::vector<int64_t>& remaining,
+                                                    uint64_t grow = 0);
     PrefillCost prefill_cost(PrefillRead read, bool with_peer) const;
     PrefillCost read_cost(int64_t rows, bool delta) const;
     void observe_prefill_read(const Observation& sample, int64_t pos, bool delta);
@@ -726,7 +728,7 @@ private:
     double verify_read_ms(bool tier2) const;
     void observe_verify_read(bool tier2, int rows, double ms);
     bool reclaim_prefill_clock(uint64_t bytes, std::string& err);
-    /// Shrinks the CLOCK pool to give back at least `bytes`, never below `floor_cells`; nothing when it cannot give them all.
+    /// Return up to the available surplus, rounded to the mapping granularity.
     bool reclaim_clock_to(int64_t floor_cells, uint64_t bytes, std::string& err, const char* what = "prefill");
     /// What a required allocation that is `short_bytes` short takes from the CLOCK pool above its minimum (kv_fit and
     /// graph_room, before they refuse). False with `err` empty: the pool had nothing to give.

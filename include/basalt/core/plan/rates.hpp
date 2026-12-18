@@ -314,16 +314,35 @@ struct PrefillCost {
     double picked = 0.0, floor_ms = 0.0, peer_token_ms = 0.0, copy_ms = 0.0;
     int64_t full_rows = 0;
     double full_transfer_ms = 0.0;
+    double context_ms = 0.0;  // per row and historical cell
+    uint64_t kv_page_bytes = 0;  // all streamed layers
+    int64_t page_cells = 1;
+    double h2d_gbps = 0.0, cover = 0.0;
+
+    double transfer_ms(double bytes) const {
+        return h2d_gbps > 0 ? bytes / (1e6 * h2d_gbps) : 0.0;
+    }
+    double history_bytes(int64_t pos) const {
+        return pos > 0 ? (double) kv_page_bytes * (1 + (pos - 1) / page_cells) : 0.0;
+    }
 
     double fraction(int64_t rows) const {
         if (rows <= 0) return 0.0;
         if (full_rows > 0 && rows >= full_rows) return 1.0;
         return picked > 0.0 && picked < 1.0 ? -std::expm1(rows * std::log1p(-picked)) : 1.0;
     }
-    double ms(int64_t rows) const {
+    double core_ms(int64_t rows, int64_t pos) const {
         const bool full = full_rows > 0 && rows >= full_rows;
-        return copy_ms + floor_ms + std::max({sweep_ms * fraction(rows) + rows * token_ms,
-                                              rows * peer_token_ms, full ? full_transfer_ms : 0.0});
+        return floor_ms + rows * context_ms * pos +
+               std::max({sweep_ms * fraction(rows) + rows * token_ms,
+                         rows * peer_token_ms, full ? full_transfer_ms : 0.0});
+    }
+    double kv_exposed_ms(double core, double offcard_bytes, int stages) const {
+        return std::max(0.0, transfer_ms(offcard_bytes) - (stages == 2 ? cover * core : 0.0));
+    }
+    double ms(int64_t rows, int64_t pos = 0, int stages = 2) const {
+        const double core = core_ms(rows, pos);
+        return copy_ms + core + kv_exposed_ms(core, history_bytes(pos), stages);
     }
 };
 
@@ -335,10 +354,11 @@ inline uint64_t parking_shortfall(uint64_t want, uint64_t room, uint64_t spare_c
 // Value both sides in ms per decode window. A chunk pays its own
 // dense pass and routed union. A mandatory allocation only needs to
 // preserve the smallest viable loan.
-inline double loan_loss_ms(const PrefillCost& cost, int64_t before, int64_t after, double rows_per_window) {
+inline double loan_loss_ms(const PrefillCost& cost, int64_t before, int64_t after, double rows_per_window,
+                           int64_t pos = 0, int stages = 2) {
     if (after >= before || before <= 0 || rows_per_window <= 0) return 0;
     if (after <= 0) return INFINITY;
-    return rows_per_window * std::max(0.0, cost.ms(after) / after - cost.ms(before) / before);
+    return rows_per_window * std::max(0.0, cost.ms(after, pos, stages) / after - cost.ms(before, pos, stages) / before);
 }
 
 template <class Price>
@@ -365,15 +385,26 @@ inline PrefillRead prefill_regime(bool delta, int64_t rows, int64_t peer_rows) {
     return delta ? PrefillRead::Cached : rows <= peer_rows ? PrefillRead::Peer : PrefillRead::Local;
 }
 
-// Fit (constant, union, rows). Each chunk observes the full intercept,
+// Fit (constant, union, rows, rows * position). Each chunk pays the intercept,
 // even if it routes only a small fraction of a sweep.
 struct PrefillTiming {
     double n = 0, u = 0, r = 0, t = 0;
     double uu = 0, ur = 0, rr = 0, ut = 0, rt = 0;
 
-    void observe(int64_t rows, double ms, const PrefillCost& cost) {
-        if (rows <= 0 || ms <= 0.0) return;
-        const double f = cost.fraction(rows), m = (double) rows;
+    double z = 0, uz = 0, rz = 0, zz = 0, zt = 0;
+    int64_t min_pos = INT64_MAX, max_pos = 0;
+
+    void observe(int64_t rows, double wall_ms, const PrefillCost& cost, int64_t pos = 0, double kv_exposed_ms = 0) {
+        const double ms = std::max(0.0, wall_ms - kv_exposed_ms);
+        if (rows <= 0 || pos < 0 || ms <= 0.0 || !std::isfinite(ms)) return;
+        const double f = cost.fraction(rows), m = (double) rows, work = m * pos;
+        min_pos = std::min(min_pos, pos);
+        max_pos = std::max(max_pos, pos);
+        z += work;
+        uz += f * work;
+        rz += m * work;
+        zz += work * work;
+        zt += work * ms;
         ++n;
         u += f;
         r += m;
@@ -387,39 +418,55 @@ struct PrefillTiming {
 
     PrefillCost estimate(PrefillCost prior) const {
         if (!n) return prior;
-        if (prior.picked == 0.0) {
-            // Resident reads already have a fixed bandwidth floor.
-            prior.token_ms = std::max(0.0, (rt - r * (prior.floor_ms + prior.sweep_ms)) / rr);
-            return prior;
-        }
-        // Anchor each coefficient with one sweep's work. Eliminate
-        // the intercept first, then refit at the dense bandwidth floor
-        // if the measurements would imply a negative dispatch cost.
-        const double recurrence = 1.0 / prior.picked;
-        const double scale = prior.token_ms > 0 ? std::max(recurrence, prior.sweep_ms / prior.token_ms) : recurrence;
-        const double residual = t - n * prior.floor_ms;
-        const double x = ut - u * prior.floor_ms + prior.sweep_ms;
-        const double y = rt - r * prior.floor_ms + scale * scale * prior.token_ms;
-        const auto solve = [&](double weight) {
-            const double a = uu + 1.0 - weight * u * u, b = rr + scale * scale - weight * r * r;
-            const double c = ur - weight * u * r;
-            const double d = x - weight * u * residual, e = y - weight * r * residual;
-            const double det = a * b - c * c;
-            prior.sweep_ms = (b * d - c * e) / det;
-            prior.token_ms = (a * e - c * d) / det;
-            if (prior.sweep_ms < 0) {
-                prior.sweep_ms = 0;
-                prior.token_ms = std::max(0.0, e / b);
-            } else if (prior.token_ms < 0) {
-                prior.token_ms = 0;
-                prior.sweep_ms = std::max(0.0, d / a);
+        // A single depth cannot distinguish attention from per-row work.
+        // Project the context column out of the normal equations, then
+        // recover its slope. Refit on the boundary if it would be negative.
+        const auto fit = [&](double inv) {
+            auto out = prior;
+            const double fixed = prior.floor_ms + (prior.picked == 0.0 ? prior.sweep_ms : 0.0);
+            const double target = zt - z * fixed;
+            const double rows = r - rz * z * inv, row2 = rr - rz * rz * inv;
+            const double row_ms = rt - r * fixed - rz * target * inv;
+            if (prior.picked == 0.0) {
+                if (row2 > 0) out.token_ms = std::max(0.0, row_ms / row2);
+            } else {
+                // Anchor dispatch, union and row work with one prior sweep.
+                const double recurrence = 1.0 / prior.picked;
+                const double scale = prior.token_ms > 0 ? std::max(recurrence, prior.sweep_ms / prior.token_ms) : recurrence;
+                const double unions = u - uz * z * inv;
+                const double residual = t - n * fixed - z * target * inv;
+                const double x = ut - u * fixed - uz * target * inv + prior.sweep_ms;
+                const double y = row_ms + scale * scale * prior.token_ms;
+                const auto solve = [&](double weight) {
+                    const double a = uu - uz * uz * inv + 1.0 - weight * unions * unions;
+                    const double b = row2 + scale * scale - weight * rows * rows;
+                    const double c = ur - uz * rz * inv - weight * unions * rows;
+                    const double d = x - weight * unions * residual, e = y - weight * rows * residual;
+                    const double det = a * b - c * c;
+                    out.sweep_ms = (b * d - c * e) / det;
+                    out.token_ms = (a * e - c * d) / det;
+                    if (out.sweep_ms < 0) {
+                        out.sweep_ms = 0;
+                        out.token_ms = std::max(0.0, e / b);
+                    } else if (out.token_ms < 0) {
+                        out.token_ms = 0;
+                        out.sweep_ms = std::max(0.0, d / a);
+                    }
+                };
+                const double weight = 1.0 / (n - z * z * inv + 1);
+                solve(weight);
+                const double setup = (residual - unions * out.sweep_ms - rows * out.token_ms) * weight;
+                if (setup < 0.0) solve(0.0);
+                else out.floor_ms += setup;
             }
+            out.context_ms = (zt - z * out.floor_ms - uz * out.sweep_ms - rz * out.token_ms) * inv;
+            return out;
         };
-        solve(1.0 / (n + 1));
-        const double setup = (residual - u * prior.sweep_ms - r * prior.token_ms) / (n + 1);
-        if (setup < 0.0) solve(0.0);
-        else prior.floor_ms += setup;
-        return prior;
+        if (min_pos < max_pos && zz > 0) {
+            const auto context = fit(1.0 / zz);
+            if (context.context_ms >= 0.0) return context;
+        }
+        return fit(0.0);
     }
 };
 

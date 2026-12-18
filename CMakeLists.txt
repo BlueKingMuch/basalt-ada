@@ -2199,6 +2199,12 @@ target_link_libraries(moe_convergence_test PRIVATE warnings)
 basalt_embed_manifest(moe_convergence_test)
 basalt_cpu_test(NAME moe_convergence_test COMMAND moe_convergence_test)
 
+add_executable(prefill_layout_physics_test tests/core/prefill_layout_physics_test.cpp)
+target_include_directories(prefill_layout_physics_test PRIVATE include)
+target_link_libraries(prefill_layout_physics_test PRIVATE warnings)
+basalt_embed_manifest(prefill_layout_physics_test)
+basalt_cpu_test(NAME prefill_layout_physics_test COMMAND prefill_layout_physics_test)
+
 add_executable(multi_bus_equalizer_test tests/core/multi_bus_equalizer_test.cpp)
 target_include_directories(multi_bus_equalizer_test PRIVATE include)
 target_link_libraries(multi_bus_equalizer_test PRIVATE warnings)

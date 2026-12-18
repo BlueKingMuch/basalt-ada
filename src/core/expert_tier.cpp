@@ -610,13 +610,16 @@ bool ExpertTier::load_ram(core::LoadPlan& plan, std::string& err) {
     ram_queued_ = true;
     // the layout: one span per layer, each with its swap spare
     ram_allocations_.resize((size_t) n_layers_);
-    uint64_t ram_total = 0;
-    for (uint64_t stride : ram_stride_)
-        ram_total += cover_ > 0 ? core::ram_padded(stride * (uint64_t) (cover_ + 1)) : 0;
-    const bool huge = !core::pin_reaches_cma(ram_total);   // (see pin_reaches_cma)
+    // The loader fills the host spans in layer order. Only the suffix that can reach CMA needs
+    // base pages. Account for the preceding spans before their first fault changes the free count.
+    platform::HostMemory memory;
+    (void) platform::host_available_memory(memory);
+    uint64_t prefix = 0;
     for (int l = 0; l < n_layers_; ++l) {
         if (cover_ <= 0) continue;
         const uint64_t span = ram_stride_[(size_t) l] * (uint64_t) (cover_ + 1);
+        prefix += core::ram_padded(span);
+        const bool huge = !core::pin_reaches_cma(prefix, memory);
         if (!ram_allocations_[(size_t) l].allocate(span, true, huge)) {
             err = s_.name + ": cannot allocate the RAM expert tier";
             return false;

@@ -1,16 +1,19 @@
-// tests/program/loan_moves_test.cpp - a prompt loan's table work: the re-lend split and the routed experts' trades.
+// tests/program/loan_moves_test.cpp - a prompt loan's table work: the re-lend split and the routed experts' trades,
+// the guided refill, and the chunk grid with the cache slots a chunk's buffers take.
 // The lend sequence runs on a model of the cache (each slot holds an expert's bytes or a loan's buffers) through the
 // same helpers the engine calls: no trade reads a slot of a loan still out, and every table entry names a slot that
 // holds its expert.
-#include "loan_moves.hpp"
+#include "basalt/core/moe/loan_plan.hpp"
 #include "basalt/core/plan/pools.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <utility>
 #include <vector>
 
-using namespace basalt::models::qwen4exp::serve;
+using namespace basalt::core::moe;
 
 static int g_fail = 0;
 #define CHECK(c)                                                                         \
@@ -285,6 +288,73 @@ int main() {
         CHECK(own_buffers_fit(1000, 0, 1000));    // no reserve: every free byte is the read's
         CHECK(!own_buffers_fit(1000, 0, 1001));   // one byte over, with no reserve
         CHECK(!own_buffers_fit(0, 0, 1));         // nothing free and no reserve
+    }
+    // The chunk grid and the cache's tail as the prompt path sized them before they moved to core: whole blobs or
+    // sized slots counted from the end, a request rounded up to the grid, and the bisection for the largest chunk.
+    {
+        const auto old_slots = [](uint64_t need, int64_t slots, int64_t bytes, const uint64_t* offsets,
+                                  uint64_t max_blob) -> int64_t {
+            if (need == 0) return 0;
+            if (offsets != nullptr) {
+                if (slots <= 0 || bytes <= 0 || need > (uint64_t) bytes) return slots + 1;
+                int64_t k = 0;
+                while (k < slots && (uint64_t) (bytes - (int64_t) offsets[slots - k]) < need) ++k;
+                return k;
+            }
+            const int64_t blob = (int64_t) max_blob;
+            if (blob <= 0) return slots + 1;
+            return (int64_t) ((need - 1) / (uint64_t) blob + 1);
+        };
+        const auto old_request = [](int64_t tokens, int64_t max_chunk) -> int64_t {
+            if (tokens <= 0 || max_chunk <= 0) return 0;
+            const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - 255 ? tokens
+                                                                                          : ((tokens + 255) / 256) * 256;
+            return std::min(max_chunk, rounded);
+        };
+        const auto old_biggest = [](int64_t ceiling, auto&& ok) -> int64_t {
+            if (ceiling < 256) return 0;
+            int64_t lo = 1, hi = ceiling / 256, best = 0;
+            while (lo <= hi) {
+                const int64_t mid = lo + (hi - lo) / 2;
+                if (ok(mid * 256)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
+            }
+            return best;
+        };
+        // Sized slots of 100, 300 and 200 bytes: the tail of 200 holds 150, the last two hold 500.
+        const std::vector<uint64_t> off{0, 100, 400, 600};
+        CHECK(cache_slots_for(150, 3, 600, off.data(), 0) == 1);
+        CHECK(cache_slots_for(500, 3, 600, off.data(), 0) == 2);
+        CHECK(cache_slots_for(601, 3, 600, off.data(), 0) == 4);   // more than the cache: one past its slots
+        CHECK(cache_slots_for(0, 3, 600, off.data(), 0) == 0);
+        CHECK(cache_slots_for(1025, 8, 8192, nullptr, 1024) == 2);   // whole blobs
+        CHECK(cache_slots_for(1, 8, 8192, nullptr, 0) == 9);        // no blob size: never fits
+        CHECK(request_chunk(1, 4096) == 256 && request_chunk(257, 4096) == 512 && request_chunk(5000, 4096) == 4096);
+        CHECK(request_chunk(0, 4096) == 0 && request_chunk(100, 0) == 0);
+        CHECK(request_chunk(std::numeric_limits<int64_t>::max(), std::numeric_limits<int64_t>::max()) ==
+              std::numeric_limits<int64_t>::max());
+        CHECK(biggest_chunk(5000, [](int64_t t) { return t <= 3000; }) == 2816 && biggest_chunk(255, [](int64_t) {
+                  return true;
+              }) == 0);
+        int64_t compared = 0;
+        for (int n = 0; n < 20000; ++n) {
+            const int64_t slots = below(64);
+            std::vector<uint64_t> sized(slots + 1);
+            for (int64_t s = 1; s <= slots; ++s) sized[s] = sized[s - 1] + 1 + below(4096);
+            const int64_t bytes = (int64_t) sized[slots];
+            const uint64_t need = below(3) ? below(bytes + 2) : (uint64_t) below(1 << 20);
+            const uint64_t blob = below(8) ? 1 + below(8192) : 0;
+            const uint64_t* offsets = below(2) ? sized.data() : nullptr;
+            CHECK(cache_slots_for(need, slots, bytes, offsets, blob) == old_slots(need, slots, bytes, offsets, blob));
+            const int64_t tokens = below(16) ? below(70000) - 10 : std::numeric_limits<int64_t>::max() - below(600);
+            const int64_t cap = below(16) ? below(20000) : std::numeric_limits<int64_t>::max();
+            CHECK(request_chunk(tokens, cap) == old_request(tokens, cap));
+            const int64_t ceiling = below(70000) - 100, limit = below(70000);
+            const auto fits = [&](int64_t t) { return t <= limit; };
+            CHECK(biggest_chunk(ceiling, fits) == old_biggest(ceiling, fits));
+            ++compared;
+        }
+        std::printf("loan_moves_test: %lld cache tails, chunk requests and chunk searches as before\n",
+                    (long long) compared);
     }
     if (g_fail == 0) std::printf("loan_moves_test: all passed\n");
     return g_fail == 0 ? 0 : 1;

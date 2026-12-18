@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include "basalt/core/expert_cache.hpp"
+#include "basalt/core/moe/loan_plan.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/decode/expert_dispatch.hpp"
@@ -45,17 +46,7 @@ struct SplitPart {
     std::string why;
 };
 
-/// The largest multiple of 256 in [0, ceiling] that `ok` accepts.  `ok` is monotone: false once too large.
-template <class Ok>
-int64_t biggest_chunk(int64_t ceiling, Ok&& ok) {
-    if (ceiling < 256) return 0;
-    int64_t lo = 1, hi = ceiling / 256, best = 0;   // n = T / 256, and ok() is monotone in n
-    while (lo <= hi) {
-        const int64_t mid = lo + (hi - lo) / 2;
-        if (ok(mid * 256)) { best = mid * 256; lo = mid + 1; } else hi = mid - 1;
-    }
-    return best;
-}
+using basalt::core::moe::biggest_chunk;   // the largest chunk on the prompt path's grid that a test accepts
 
 // One unit of background work at a time, on a persistent worker thread (starting a thread per job costs more than
 // the job's wake-up).  `join` waits for the job in flight.

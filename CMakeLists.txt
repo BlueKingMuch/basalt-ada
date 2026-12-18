@@ -204,7 +204,6 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/serve/qfn_commands.cpp
   src/models/qwen4exp/serve/kv.cpp
   src/models/qwen4exp/serve/loans.cpp
-  src/models/qwen4exp/serve/loan_moves.cpp
   src/models/qwen4exp/serve/memory.cpp
   src/models/qwen4exp/serve/prompt.cpp
   src/models/qwen4exp/serve/prompt_split.cpp
@@ -1005,7 +1004,7 @@ basalt_peer_sources(src/models/qwen4exp/kernels/q80_vhead.cu src/models/qwen4exp
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
 # ---- tiers: the storage and transfer tier shared by the models (VRAM slots, RAM and file source, peer card) ----
 add_library(tiers STATIC src/core/migration.cpp src/core/expert_source.cpp src/core/expert_cache.cpp src/core/peer_experts.cpp src/core/conversation_store.cpp src/core/kv_tier_pool.cpp src/core/conversation_memory.cpp src/core/kv_ssd_arena.cpp src/core/cpu_warm.cpp
-                   src/core/moe_parked_demand.cpp)
+                   src/core/moe_parked_demand.cpp src/core/moe_loan_plan.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
 # the routed-expert tier: slots, per-layer LRU, RAM tier with CPU compute, file reads, second cards
@@ -2349,15 +2348,14 @@ target_link_libraries(image_loan_test PRIVATE engine_session warnings)
 basalt_embed_manifest(image_loan_test)
 basalt_cpu_test(NAME image_loan_test COMMAND image_loan_test)
 set_tests_properties(image_loan_test PROPERTIES TIMEOUT 60)
-if(BASALT_MODEL_QWEN4EXP)
-# a prompt loan's table work: the re-lend split and the routed experts' trades, on a model of the cache (CPU only)
-add_executable(loan_moves_test tests/program/loan_moves_test.cpp src/models/qwen4exp/serve/loan_moves.cpp)
-target_include_directories(loan_moves_test PRIVATE include src/models/qwen4exp/serve)
+# a prompt loan's table work: the re-lend split, the routed experts' trades, the guided refill and the chunk grid,
+# on a model of the cache (CPU only)
+add_executable(loan_moves_test tests/program/loan_moves_test.cpp src/core/moe_loan_plan.cpp)
+target_include_directories(loan_moves_test PRIVATE include)
 target_link_libraries(loan_moves_test PRIVATE warnings)
 basalt_embed_manifest(loan_moves_test)
 basalt_cpu_test(NAME loan_moves_test COMMAND loan_moves_test)
 set_tests_properties(loan_moves_test PROPERTIES TIMEOUT 60)
-endif()
 # the rows a verify window keeps when it ends the reply or not (CPU only)
 add_executable(reply_rows_test tests/program/reply_rows_test.cpp)
 target_include_directories(reply_rows_test PRIVATE src/program/serve)

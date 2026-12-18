@@ -11,10 +11,19 @@
 #include <vector>
 
 #include "basalt/core/expert_cache.hpp"   // ExpertCache
+#include "basalt/core/moe/loan_plan.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"         // ModelGeometry
 #include "basalt/models/qwen4exp/decode/session.hpp"        // SessionState
 
 namespace basalt::models::qwen4exp::serve {
+
+// The loan's table work and chunk grid are the model-agnostic ones.
+using basalt::core::moe::LentEntry;
+using basalt::core::moe::RoutedTrade;
+using basalt::core::moe::guided_refill;
+using basalt::core::moe::own_buffers_fit;
+using basalt::core::moe::plan_routed_trades;
+using basalt::core::moe::request_chunk;
 
 /// How many of `xc`'s slots `need` bytes take, measured from the end (sized slots) or in whole blobs.
 int64_t cache_slots_for(const basalt::core::ExpertCache& xc, uint64_t need);
@@ -22,9 +31,6 @@ int64_t cache_slots_for(const basalt::core::ExpertCache& xc, uint64_t need);
 /// The slots a prompt chunk of `cells` tokens needs from `xc`'s tail.
 int64_t lend_slots(const basalt::core::ExpertCache& xc, const basalt::core::ModelGeometry& g,
                    const basalt::core::SessionState& ss, int64_t cells);
-
-/// One card's chunk request rounded up to the 256-token grid the prompt path works on, capped at `max_chunk`.
-int64_t request_chunk(int64_t tokens, int64_t max_chunk);
 
 /// How one card reads a part of `tokens` in chunks of at most `cap`: equal chunks for the fewest chunks, and with
 /// `head_ok` a first chunk of its own (`auto_fit` is the operator's --prefill auto-with-fit).  (chunk, head chunk).

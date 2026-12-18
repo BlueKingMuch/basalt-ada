@@ -1,11 +1,11 @@
-// basalt/program/serve/loan_moves.cpp - see loan_moves.hpp.
-#include "basalt/models/qwen4exp/shared_names.hpp"
-#include "loan_moves.hpp"
+// src/core/moe_loan_plan.cpp - see include/basalt/core/moe/loan_plan.hpp.
+#include "basalt/core/moe/loan_plan.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 
-namespace basalt::models::qwen4exp::serve {
+namespace basalt::core::moe {
 
 LoanSplit split_loan(const std::vector<LentEntry>& lent, int64_t first) {
     LoanSplit s;
@@ -83,4 +83,24 @@ bool own_buffers_fit(uint64_t free_bytes, uint64_t reserve_bytes, uint64_t need_
     return need_bytes > 0 && free_bytes > reserve_bytes && need_bytes <= free_bytes - reserve_bytes;
 }
 
-}  // namespace basalt::models::qwen4exp::serve
+int64_t cache_slots_for(uint64_t need, int64_t slots, int64_t bytes, const uint64_t* offsets, uint64_t blob) {
+    if (need == 0) return 0;
+    if (offsets != nullptr) {   // sized slots: from the end until they hold `need`
+        if (slots <= 0 || bytes <= 0 || need > (uint64_t) bytes) return slots + 1;
+        int64_t k = 0;
+        while (k < slots && (uint64_t) (bytes - (int64_t) offsets[slots - k]) < need) ++k;
+        return k;
+    }
+    if ((int64_t) blob <= 0) return slots + 1;
+    return (int64_t) ((need - 1) / blob + 1);
+}
+
+int64_t request_chunk(int64_t tokens, int64_t max_chunk) {
+    if (tokens <= 0 || max_chunk <= 0) return 0;
+    const int64_t rounded = tokens > std::numeric_limits<int64_t>::max() - (kChunkGrid - 1)
+                                ? tokens
+                                : ((tokens + (kChunkGrid - 1)) / kChunkGrid) * kChunkGrid;
+    return std::min(max_chunk, rounded);
+}
+
+}  // namespace basalt::core::moe

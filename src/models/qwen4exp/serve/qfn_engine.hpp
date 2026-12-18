@@ -445,13 +445,7 @@ private:
     bool wake_pending_ = false;
     bool wake_prefix();
     bool resume_fence(std::string& err);
-    struct SlotRoutes {
-        Demand::Profile profile;
-        Demand::Prompt part;
-        std::vector<uint32_t> prompt, window;
-        int64_t prompt_rows = 0, window_rows = 0, cohort_rows = 0, last_rem_tokens = 0;
-    };
-    std::vector<SlotRoutes> routes_;
+    std::vector<Demand::Slot> routes_;   ///< by slot, keeping the prompt reads' routes for the loan's refill
     std::vector<int> route_slots_;
     static void route_pool(void* user, const float* x, const int32_t* ids, int64_t rows, int64_t k,
                            float* out, int64_t layer);

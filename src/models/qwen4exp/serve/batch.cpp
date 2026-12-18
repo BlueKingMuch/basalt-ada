@@ -157,7 +157,7 @@ void QfnEngine::route_pool(void* user, const float* x, const int32_t* ids, int64
                            float* out, int64_t layer) {
     auto& rt = *static_cast<QfnEngine*>(user);
     for (int64_t r = 0; r < rows && r < (int64_t) rt.route_slots_.size(); ++r) {
-        auto* counts = rt.routes_[rt.route_slots_[r]].window.data() + layer * rt.g.n_expert;
+        auto* counts = rt.routes_[rt.route_slots_[r]].counts.data() + layer * rt.g.n_expert;
         for (int64_t j = 0; j < k; ++j) {
             const int id = ids[r * k + j];
             if (id >= 0 && id < rt.g.n_expert) ++counts[id];
@@ -170,8 +170,8 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
     route_slots_.clear();
     for (int i = 0; i < n; ++i) {
         auto& r = routes_[slots[i]];
-        if (verify_read_ || r.window_rows > UINT32_MAX - lens[i]) flush_slot_routes(slots[i]);
-        r.window.resize(demand_.size());
+        if (verify_read_ || r.unflushed_rows > UINT32_MAX - lens[i]) flush_slot_routes(slots[i]);
+        r.counts.resize(demand_.size());
         route_slots_.insert(route_slots_.end(), lens[i], slots[i]);
     }
     if (verify_read_) {
@@ -208,17 +208,7 @@ bool QfnEngine::route_begin(const int* slots, const int* lens, int n, std::strin
 // Accumulate integer counts until a forecast or a checkpoint needs the
 // profile. Verify reads stay separate from the preceding decode interval.
 void QfnEngine::flush_slot_routes(int b, bool prompt) {
-    auto& r = routes_[b];
-    if (!r.window_rows) return;
-    demand_.observe(r.profile, r.window, r.window_rows, prompt, r.last_rem_tokens, {},
-                    (double) r.cohort_rows / r.window_rows);
-    if (prompt) {
-        if (r.prompt.empty()) r.prompt.resize(r.window.size());
-        for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
-        r.prompt_rows += r.window_rows;
-    }
-    std::fill(r.window.begin(), r.window.end(), 0);
-    r.window_rows = r.cohort_rows = 0;
+    routes_[b].flush(demand_, prompt, true);
 }
 
 void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* reqs, int n, bool ok) {
@@ -228,15 +218,15 @@ void QfnEngine::route_end(const int* slots, const basalt::model::DecodeRequest* 
         auto& r = routes_[slots[i]];
         if (!ok) {
             // A failed verifier may have counted only a subset of layers.
-            r.window.clear();
-            r.window_rows = r.cohort_rows = 0;
+            r.counts.clear();
+            r.unflushed_rows = r.cohort_rows = 0;
             continue;
         }
         // Preserve the actual width at observation time. A checkpoint
         // or a later request can flush after the active set has changed.
-        r.cohort_rows += (int64_t) route_slots_.size() + std::max<int64_t>(0, (int64_t) planned_slots_.size() - n);
-        r.window_rows += reqs[i].n_tokens;
-        r.last_rem_tokens = reqs[i].rem_tokens;
+        r.accumulate(reqs[i].n_tokens,
+                     (int64_t) route_slots_.size() + std::max<int64_t>(0, (int64_t) planned_slots_.size() - n),
+                     reqs[i].rem_tokens);
         if (verify_read_) flush_slot_routes(slots[i], true);
     }
 }

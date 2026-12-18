@@ -44,14 +44,19 @@ public:
     void route(Prompt& part, int layer, const int32_t* ids, int rows, int used) const;
     void finish_prompt(Profile& slot, Prompt& part);
     // A dispatch credits distinct IDs to the first slot. A row log
-    // replaces just those credits, preserving earlier dispatches.
+    // replaces just those credits, preserving earlier dispatches. A slot
+    // can also keep the routes of the prompt rows it read, for a loan's
+    // refill choice: a flush with keep adds its prompt rows there.
     struct Slot {
         Profile profile;
         Prompt prompt;
         std::vector<uint32_t> counts;
         int64_t unflushed_rows = 0, cohort_rows = 0, last_remaining = 0;
+        std::vector<uint32_t> read_counts;
+        int64_t read_rows = 0;
         void accumulate(int rows, int64_t cohort, int64_t remaining);
-        void flush(SessionDemand& demand, bool prompting);
+        void flush(SessionDemand& demand, bool prompting, bool keep = false);
+        void keep_read(const std::vector<uint32_t>& routes, int64_t rows);
     };
     struct Segment {
         std::shared_ptr<Slot> slot;

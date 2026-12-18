@@ -134,11 +134,20 @@ void SessionDemand::Slot::accumulate(int rows, int64_t cohort, int64_t remaining
     last_remaining = remaining;
 }
 
-void SessionDemand::Slot::flush(SessionDemand& demand, bool prompting) {
+// The remaining tokens stay: a forecast right after a flush still sizes
+// the slot's next window by them.
+void SessionDemand::Slot::flush(SessionDemand& demand, bool prompting, bool keep) {
     if (!unflushed_rows) return;
     demand.observe(profile, counts, unflushed_rows, prompting, last_remaining, {}, (double) cohort_rows / unflushed_rows);
+    if (prompting && keep) keep_read(counts, unflushed_rows);
     std::fill(counts.begin(), counts.end(), 0);
-    unflushed_rows = cohort_rows = last_remaining = 0;
+    unflushed_rows = cohort_rows = 0;
+}
+
+void SessionDemand::Slot::keep_read(const std::vector<uint32_t>& routes, int64_t rows) {
+    if (read_counts.empty()) read_counts.resize(routes.size());
+    for (size_t i = 0; i < routes.size(); ++i) read_counts[i] += routes[i];
+    read_rows += rows;
 }
 
 void SessionDemand::log_routes(const std::vector<Segment>& active, int layer, const int32_t* ids, int rows) {

@@ -47,7 +47,7 @@ std::vector<int32_t> QfnEngine::peer_ranking() {
     for (int b : planned_slots_) {
         if ((size_t) b >= routes_.size()) continue;
         flush_slot_routes(b);
-        hot.push_back({&routes_[b].profile, expected_rows(routes_[b].last_rem_tokens)});
+        hot.push_back({&routes_[b].profile, expected_rows(routes_[b].last_remaining)});
     }
     protect_parked();
     return demand_.peer_order(hot, migration_.parked, available, vram_evicted);

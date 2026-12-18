@@ -86,7 +86,8 @@ void route_windows() {
     a->flush(demand, false);
     a->flush(demand, false);
     check(a->profile.p == expected.p && a->profile.mass == expected.mass, "duplicate flush");
-    check(!a->unflushed_rows && !a->cohort_rows && !a->last_remaining &&
+    // The remaining tokens stay for a forecast that follows the flush.
+    check(!a->unflushed_rows && !a->cohort_rows && a->last_remaining == 23 &&
           std::accumulate(a->counts.begin(), a->counts.end(), 0) == 0 && b->counts[5] == 2, "independent flush");
 }
 

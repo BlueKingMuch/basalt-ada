@@ -159,7 +159,7 @@ bool QfnRead::return_prompt(std::string& e) {
         rt_.pf_parts.size() != 1 || rt_.pf_parts.front().lent.empty() ||
         (rt_.sp.should_stop && rt_.sp.should_stop())) return refill(e);
     const auto& routes = rt_.routes_[slot_];
-    if (!routes.prompt_rows) return refill(e);
+    if (!routes.read_rows) return refill(e);
     auto& p = rt_.pf_parts.front();
     const auto& layout = basalt::kernels::cpu::expert_layout();
     const auto n = rt_.g.n_expert;
@@ -174,7 +174,7 @@ bool QfnRead::return_prompt(std::string& e) {
             for (const auto& peer : rt_.xpeers) remote |= peer->valid() && peer->has(l, ex);
             if (!remote) sizes[i] = layout.blob_bytes(l);
         }
-    auto next = guided_refill(p.lent, original_, sizes, routes.prompt, routes.prompt_rows,
+    auto next = guided_refill(p.lent, original_, sizes, routes.read_counts, routes.read_rows,
                               rt_.drive.d.usage, n, rt_.g.n_expert_used);
     auto expected = original_;
     uint64_t before = 0, after = 0;
@@ -735,7 +735,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
         rt_.split_suffix.clear();
         rt_.split_hist_tokens = 0;
         const int64_t recurrence = (rt_.g.n_expert + rt_.g.n_expert_used - 1) / rt_.g.n_expert_used;
-        const auto stop = std::max(b0, rt_.routes_[slot_].part.stop);
+        const auto stop = std::max(b0, rt_.routes_[slot_].prompt.stop);
         suffix_start_ = std::max(a0, stop - recurrence);
         rt_.sp.route_hist_reset(suffix_start_);
     }
@@ -771,13 +771,11 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
             return false;
         }
         auto& routes = rt_.routes_[slot_];
-        if (routes.prompt.empty()) routes.prompt.resize(counts.size());
-        for (size_t i = 0; i < counts.size(); ++i) routes.prompt[i] += counts[i];
         const int64_t rows = b0 - a0;
-        routes.prompt_rows += rows;
+        routes.keep_read(counts, rows);
         if (rt_.demand_.size()) {
-            routes.part.add(counts, tail, rows, std::max<int64_t>(0, b0 - suffix_start_));
-            if (b0 >= routes.part.stop) rt_.demand_.finish_prompt(routes.profile, routes.part);
+            routes.prompt.add(counts, tail, rows, std::max<int64_t>(0, b0 - suffix_start_));
+            if (b0 >= routes.prompt.stop) rt_.demand_.finish_prompt(routes.profile, routes.prompt);
         }
         if (rt_.conversations_) rt_.conversations_->advance_epoch(rows);
     }

@@ -823,7 +823,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     // A picture cut is not another window. Advancing an exclusive
     // peer's eviction on one slice and publishing it on the next would
     // change the placement halfway through the same checkpoint part.
-    if (!o.reproducible || !batch_adapt || !routes_[b].part.rows)
+    if (!o.reproducible || !batch_adapt || !routes_[b].prompt.rows)
         apply_pending(o.reproducible || !wake_pending_);
     if (!wake_pending_ && !xq_drain()) { e = "an adaptive refill failed"; return 1; }
     if (r.n_embeddings > 0 && mrope_host.empty()) { e = "qwen4exp: started without --vision"; return kReadFailed; }
@@ -928,7 +928,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
                                 : r.n_tokens <= eff_short;
     const bool window = self != nullptr && use_window && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
-        if (demand_.size()) demand_.finish_prompt(routes_[b].profile, routes_[b].part);
+        if (demand_.size()) demand_.finish_prompt(routes_[b].profile, routes_[b].prompt);
         // A verify read sees all experts and releases any idle private buffers.
         if (held_read_ && self && self->prompt_read_.get() == held_read_ && r.final_text &&
             r.n_tokens == r.text_remaining && !return_prefill(e, true)) return false;
@@ -956,7 +956,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         if (demand_.size()) {
             // A standalone image call has no rows_after. Its preceding
             // text already named the stopping point for this part.
-            auto& stop = routes_[b].part.stop;
+            auto& stop = routes_[b].prompt.stop;
             const auto end = r.pos + r.n_tokens;
             stop = r.rows_after >= 0 ? end + r.rows_after : std::max(stop, end);
         }

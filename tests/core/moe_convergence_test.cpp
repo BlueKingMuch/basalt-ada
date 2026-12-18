@@ -437,6 +437,47 @@ void settle(Migration::Window& prices_, ClockBook& ledger_, const Migration& mig
     }
     prices_.layers = left;
 }
+
+// QfnEngine::SlotRoutes with flush_slot_routes: the batch engine's slots.
+struct SlotRoutes {
+    SessionDemand::Profile profile;
+    SessionDemand::Prompt part;
+    std::vector<uint32_t> prompt, window;
+    int64_t prompt_rows = 0, window_rows = 0, cohort_rows = 0, last_rem_tokens = 0;
+};
+
+void flush_slot_routes(SessionDemand& demand_, SlotRoutes& r, bool prompt) {
+    if (!r.window_rows) return;
+    demand_.observe(r.profile, r.window, r.window_rows, prompt, r.last_rem_tokens, {},
+                    (double) r.cohort_rows / r.window_rows);
+    if (prompt) {
+        if (r.prompt.empty()) r.prompt.resize(r.window.size());
+        for (size_t j = 0; j < r.window.size(); ++j) r.prompt[j] += r.window[j];
+        r.prompt_rows += r.window_rows;
+    }
+    std::fill(r.window.begin(), r.window.end(), 0);
+    r.window_rows = r.cohort_rows = 0;
+}
+
+// core::plan::SessionDemand::Slot as the expert tier's slots used it.
+struct TierSlot {
+    SessionDemand::Profile profile;
+    std::vector<uint32_t> counts;
+    int64_t unflushed_rows = 0, cohort_rows = 0, last_remaining = 0;
+    void accumulate(int rows, int64_t cohort, int64_t remaining) {
+        if (rows <= 0) return;
+        unflushed_rows += rows;
+        cohort_rows += cohort;
+        last_remaining = remaining;
+    }
+    void flush(SessionDemand& demand, bool prompting) {
+        if (!unflushed_rows) return;
+        demand.observe(profile, counts, unflushed_rows, prompting, last_remaining, {},
+                       (double) cohort_rows / unflushed_rows);
+        std::fill(counts.begin(), counts.end(), 0);
+        unflushed_rows = cohort_rows = last_remaining = 0;
+    }
+};
 }  // namespace before
 
 // A random routing profile, saved behind `offset` bytes of model state. Some
@@ -846,6 +887,144 @@ void equilibrium() {
                     "quiet windows\n", clocks ? "clocks" : "routes", total, last, promoted, layers * hot, 299 - last);
     }
 }
+bool same_profile(const SessionDemand::Profile& a, const SessionDemand::Profile& b) {
+    return same_bits(a.p, b.p) && same(a.mass, b.mass) && std::memcmp(&a.prior, &b.prior, sizeof a.prior) == 0;
+}
+
+// The population behind a fresh profile, as a checkpoint writes it.
+std::vector<uint8_t> population(const SessionDemand& demand) {
+    std::vector<uint8_t> bytes(demand.bytes());
+    demand.save({}, bytes.data());
+    return bytes;
+}
+
+// Both serving paths' slot accounting against the shared slot: decode
+// windows, verify reads, failed windows, prompt reads and their refill
+// counts, forecasts right after a flush, and resets.
+void slot_routes() {
+    constexpr size_t layers = 3, experts = 16, k = 2;
+    int ops = 0, kept = 0;
+    for (int seq = 0; seq < 24; ++seq) {
+        SessionDemand old_demand, new_demand;
+        old_demand.reset(layers, experts, k);
+        new_demand.reset(layers, experts, k);
+        std::vector<before::SlotRoutes> old_slots(3);
+        std::vector<SessionDemand::Slot> new_slots(3);
+        const auto route = [&](std::vector<uint32_t>& a, std::vector<uint32_t>& b, int rows) {
+            for (int r = 0; r < rows; ++r)
+                for (size_t l = 0; l < layers; ++l)
+                    for (size_t j = 0; j < k; ++j) {
+                        const size_t i = l * experts + (size_t) below(experts);
+                        ++a[i];
+                        ++b[i];
+                    }
+        };
+        for (int step = 0; step < 300; ++step) {
+            const size_t b = (size_t) below(old_slots.size());
+            auto& o = old_slots[b];
+            auto& s = new_slots[b];
+            const uint64_t op = below(12);
+            if (op < 6) {   // a decode window or a verify read through the windows
+                const bool verify = op == 5;
+                const int len = 1 + (int) below(4);
+                if (verify || o.window_rows > UINT32_MAX - len) before::flush_slot_routes(old_demand, o, false);
+                if (verify || s.unflushed_rows > UINT32_MAX - len) s.flush(new_demand, false, true);
+                o.window.resize(old_demand.size());
+                s.counts.resize(new_demand.size());
+                route(o.window, s.counts, len);
+                if (below(16) == 0) {   // the verifier failed
+                    o.window.clear();
+                    o.window_rows = o.cohort_rows = 0;
+                    s.counts.clear();
+                    s.unflushed_rows = s.cohort_rows = 0;
+                } else {
+                    const int64_t cohort = len + (int64_t) below(8), remaining = (int64_t) below(600);
+                    o.cohort_rows += cohort;
+                    o.window_rows += len;
+                    o.last_rem_tokens = remaining;
+                    s.accumulate(len, cohort, remaining);
+                    if (verify) {
+                        before::flush_slot_routes(old_demand, o, true);
+                        s.flush(new_demand, true, true);
+                    }
+                }
+            } else if (op < 8) {   // a prompt read's own route counts
+                std::vector<uint32_t> counts(old_demand.size()), tail(old_demand.size()), unused(old_demand.size());
+                const int64_t rows = 1 + (int64_t) below(300), recent = (int64_t) below(rows + 1);
+                route(counts, unused, (int) rows);
+                for (size_t i = 0; i < counts.size(); ++i) tail[i] = counts[i] / 2;
+                if (o.prompt.empty()) o.prompt.resize(counts.size());
+                for (size_t i = 0; i < counts.size(); ++i) o.prompt[i] += counts[i];
+                o.prompt_rows += rows;
+                s.keep_read(counts, rows);
+                o.part.stop = s.prompt.stop = (int64_t) below(2) ? 0 : 1 << 20;
+                o.part.add(counts, tail, rows, recent);
+                s.prompt.add(counts, tail, rows, recent);
+                if (o.part.stop == 0) old_demand.finish_prompt(o.profile, o.part);
+                if (s.prompt.stop == 0) new_demand.finish_prompt(s.profile, s.prompt);
+            } else if (op < 10) {   // the prompt ends: its refill counts go
+                before::flush_slot_routes(old_demand, o, false);
+                old_demand.finish_prompt(o.profile, o.part);
+                o.prompt.clear();
+                o.prompt_rows = 0;
+                s.flush(new_demand, false, true);
+                new_demand.finish_prompt(s.profile, s.prompt);
+                s.read_counts.clear();
+                s.read_rows = 0;
+            } else if (op < 11) {   // a forecast sizes the slot by its last remaining tokens
+                before::flush_slot_routes(old_demand, o, false);
+                s.flush(new_demand, false, true);
+                check(o.last_rem_tokens == s.last_remaining, "a forecast after a flush lost the remaining tokens");
+            } else {   // the slot starts a new sequence
+                before::flush_slot_routes(old_demand, o, false);
+                s.flush(new_demand, false, true);
+                o = {};
+                s = {};
+            }
+            kept += s.read_rows > 0;
+            check(same_profile(o.profile, s.profile) && o.prompt == s.read_counts && o.prompt_rows == s.read_rows &&
+                  o.window_rows == s.unflushed_rows && o.cohort_rows == s.cohort_rows &&
+                  o.last_rem_tokens == s.last_remaining && o.part.rows == s.prompt.rows &&
+                  population(old_demand) == population(new_demand), "slot routes differ from the old copy");
+            ++ops;
+        }
+    }
+    // The expert tier's slots never keep reads: the shared slot without keep
+    // is its former slot.
+    int tier_ops = 0;
+    for (int seq = 0; seq < 24; ++seq) {
+        SessionDemand old_demand, new_demand;
+        old_demand.reset(layers, experts, k);
+        new_demand.reset(layers, experts, k);
+        before::TierSlot o;
+        SessionDemand::Slot s;
+        o.counts.resize(old_demand.size());
+        s.counts.resize(new_demand.size());
+        for (int step = 0; step < 200; ++step) {
+            if (below(3)) {
+                const int rows = (int) below(5) - 1;
+                for (int r = 0; r < std::max(rows, 0); ++r)
+                    for (size_t l = 0; l < layers; ++l) {
+                        const size_t i = l * experts + (size_t) below(experts);
+                        ++o.counts[i];
+                        ++s.counts[i];
+                    }
+                const int64_t cohort = (int64_t) below(8), remaining = (int64_t) below(600);
+                o.accumulate(rows, cohort, remaining);
+                s.accumulate(rows, cohort, remaining);
+            } else {
+                const bool prompting = below(4) == 0;
+                o.flush(old_demand, prompting);
+                s.flush(new_demand, prompting);
+            }
+            check(same_profile(o.profile, s.profile) && o.counts == s.counts && s.read_counts.empty() &&
+                  population(old_demand) == population(new_demand), "tier slot differs from the old copy");
+            ++tier_ops;
+        }
+    }
+    std::printf("slot routes: %d batch-slot and %d tier-slot steps bit-identical to the old copies "
+                "(%d with prompt-read counts kept)\n", ops, tier_ops, kept);
+}
 }  // namespace
 
 int main() {
@@ -855,6 +1034,7 @@ int main() {
         route_ledger();
         clock_ledger();
         equilibrium();
+        slot_routes();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

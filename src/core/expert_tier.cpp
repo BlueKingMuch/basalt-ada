@@ -1169,9 +1169,9 @@ void ExpertTier::observe_layers() {
                               ? rates_[lane.first_layer].link1 / 1e3 : 0;
         }
     }
-    const auto price = s_.reproducible ? plan::PoolPrice{} : cpu_price();
+    const auto price = planning_price();
     w.host_ms_per_byte = price.measured() ? price.pass_byte_ms() : plan::LayerLedger::duration(1, main.bytes_ms);
-    const double disk = s_.reproducible ? main.bytes_ms : file_bytes_per_second() / 1e3;
+    const double disk = file_bytes_per_second() / 1e3;
     w.disk_ms_per_byte = plan::LayerLedger::duration(1, disk);
     const double keep = std::exp(-(double) s_.top_k / n_expert_);
     ledger_.observe(w, keep, head_ms_);
@@ -1275,7 +1275,7 @@ void ExpertTier::plan_window(int64_t remaining) {
         w.useful_windows = horizon / active_.size();
     }
     fill_empty(w, location);
-    const auto price = s_.reproducible ? plan::PoolPrice{} : cpu_price();
+    const auto price = planning_price();
     for (size_t i = 0; i < w.lanes.size(); ++i) {
         auto& lane = w.lanes[i];
         if (lane.bytes_ms <= 0) continue;
@@ -1858,7 +1858,7 @@ void ExpertTier::finish_cpu() {
         pool_->finish_split_multi_native();
         note_wave();
     }
-    if (!fetch_active_.exchange(false, std::memory_order_acquire)) return;
+    if (!fetch_active_.exchange(false, std::memory_order_acquire) || s_.reproducible) return;
     const cudaError_t q = fetch_main_ ? cudaEventQuery(fetch_ev_) : cudaSuccess;   // never a sync: the bus may still be copying
     const bool peer_busy = fetch_peer_ && fetch_peer_->fetch_busy();
     if (q == cudaSuccess || q == cudaErrorNotReady) {
@@ -2281,7 +2281,7 @@ int ExpertTier::fetch_impl(int layer, Lookup& lk, const Use* use, const int* sta
     bool equalized = equalize_ && use_scratch && s_.cpu_first == 0 && n_ord > 0 && link0 > 0;
     uint8_t to[kMaxK];   // [index in order] 0 the pool, 1 the main card's link, 2 the second card's
     if (equalized) {
-        const plan::PoolPrice price = cpu_price();
+        const plan::PoolPrice price = planning_price();
         const auto rows_of = [&](int i) { return use ? use[i].nt : start ? start[i + 1] - start[i] : 1; };
         // Probing the bus on every full wave would leave only single
         // jobs to price memory. Let the pool run a clean pass first.

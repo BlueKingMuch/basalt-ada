@@ -157,7 +157,7 @@ bool ExpertTier::refill_peer(size_t c, std::string& err) {
     if (!live.pending.empty()) {
         if (!p.read_ready(live.mark)) return true;
         double bytes, ms;
-        if (link <= 0 && p.copy_time(bytes, ms)) {
+        if (!s_.reproducible && link <= 0 && p.copy_time(bytes, ms)) {
             link = bytes * 1e3 / ms;
             for (int l = lo; l < lo + layers; ++l) rates_[l].link1 = link;
             basalt::log::info("basalt peer", "CUDA%d refill link %.2f GB/s", p.device(), link / 1e9);

@@ -441,14 +441,17 @@ public:
     }
     /// Prices and observed demand used to plan a prompt after settling the tier.
     const prefill::ShareRates& share_rates(int layer) const { return rates_[layer]; }
-    double file_bytes_per_second() const {
-        const auto& io = reads_.stats();
+    // Keep timing samples for the report. Reproducible plans use the same link prior as decode.
+    plan::PoolPrice planning_price() const { return s_.reproducible ? plan::PoolPrice{} : cpu_price(); }
+    double file_bytes_per_second(const FileReads::Stats* prompt = nullptr) const {
+        if (s_.reproducible) return rates_.empty() ? 0.0 : rates_.front().link0;
+        const auto& io = prompt && prompt->read_us > 0 ? *prompt : reads_.stats();
         return io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : load_bytes_s_;
     }
     /// The expert bytes the CPU pool reads a second: from its measured waves (cpu_price), and until one has run from the
     /// share the bus and the pool settled at.
     double cpu_bytes_per_second(int layer, int rows) const {
-        if (const plan::PoolPrice price = cpu_price(); price.measured()) return price.bytes_per_ms() * 1e3;
+        if (const plan::PoolPrice price = planning_price(); price.measured()) return price.bytes_per_ms() * 1e3;
         const double bus = bus_share_[policy::bus_regime(rows)].load(std::memory_order_relaxed);
         return (rates_[layer].link0 + rates_[layer].link1) * (1 - bus) / bus;
     }

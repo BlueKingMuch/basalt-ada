@@ -2381,7 +2381,7 @@ private:
             const int w = std::min(wmax, n - i);
             const auto start = std::chrono::steady_clock::now();
             if (!step(tokens + i, w, pos + i, false, nullptr, nullptr, err)) return false;
-            if (w == wmax) {
+            if (w == wmax && !m_.tiers().reproducible) {
                 const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 step_seconds_ += (elapsed - step_seconds_) / ++measured;
                 timed_width_ = wmax;

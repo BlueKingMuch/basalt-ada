@@ -720,6 +720,15 @@ int main() {
         core::ExpertTier counted(spec);
         core::LoadPlan second;
         if (!counted.open({}, nullptr, second, err) || !loader.run(second, err) || !counted.attach(err)) return 1;
+        // The same reproducible placement and rates after a timed prompt and an observed fetch.
+        const double cpu = counted.cpu_bytes_per_second(0, 1);
+        const int jobs[] = {0, kExperts};
+        counted.note_cpu_wave(1, bytes, jobs, 0, 0);
+        CHECK(counted.cpu_price().measured() && !counted.planning_price().measured());
+        core::FileReads::Stats io;
+        io.direct_bytes = bytes;
+        io.read_us = 1;
+        CHECK(counted.file_bytes_per_second(&io) == counted.share_rates(0).link0);
         const int32_t ids[] = {kSlots + 1, kSlots + 2};
         std::vector<int32_t> prompt;
         for (int i = 0; i < 256; ++i) prompt.insert(prompt.end(), ids, ids + 2);
@@ -730,6 +739,8 @@ int main() {
         CHECK(counted.lookup(0, ids, 2, lk, err));
         CHECK(counted.fetch(0, lk) == 1);
         counted.await_fetch(nullptr);
+        counted.finish_cpu();
+        CHECK(counted.cpu_bytes_per_second(0, 1) == cpu);
         counted.release_fetch(nullptr);
         counted.promote(0, lk);
         counted.settle();

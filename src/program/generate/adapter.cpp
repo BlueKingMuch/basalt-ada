@@ -484,8 +484,9 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
                 const double bw = basalt::core::device_h2d_gbps(d);
                 if (bw > 0.0) {
                     started.card_h2d_gbps.emplace_back(d, bw);
-                    for (auto& card : lreq.gpus.cards)
-                        if (card.device == d) card.h2d = bw * 1e9;
+                    if (!o.reproducible)
+                        for (auto& card : lreq.gpus.cards)
+                            if (card.device == d) card.h2d = bw * 1e9;
                 }
             }
         }

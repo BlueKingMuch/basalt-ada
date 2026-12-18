@@ -762,8 +762,8 @@ private:
         l.gpu = tier_->share_for(tl) || !split_share_ ? tier_->share_rates(tl) : split_rates_;
         l.memory = memory_;
         const auto& io = host_.reads.stats();
-        l.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier_->file_bytes_per_second();
-        const core::plan::PoolPrice price = tier_->cpu_price();
+        l.disk = tier_->file_bytes_per_second(&io);
+        const core::plan::PoolPrice price = tier_->planning_price();
         l.cpu = tier_->cpu_bytes_per_second(tl, 1);
         l.cpu_pass_rows = price.measured() ? price.rows_per_pass() : 1;
         l.cpu_lost = price.displaced();

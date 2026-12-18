@@ -361,8 +361,8 @@ prefillp::Dims DsModel::prompt_dims() const {
             a.blob = (double) pack_.experts[tier_lo(c) + l].blob_bytes;
             a.gpu = tier->share_rates(l);
             a.memory = memory;
-            a.disk = io.read_us > 0 ? (io.direct_bytes + io.cached_bytes) * 1e6 / io.read_us : tier->file_bytes_per_second();
-            const core::plan::PoolPrice pool = tier->cpu_price();
+            a.disk = tier->file_bytes_per_second(&io);
+            const core::plan::PoolPrice pool = tier->planning_price();
             a.cpu = tier->cpu_bytes_per_second(l, 1);
             a.cpu_pass_rows = pool.measured() ? pool.rows_per_pass() : 1;
             a.cpu_lost = pool.displaced();

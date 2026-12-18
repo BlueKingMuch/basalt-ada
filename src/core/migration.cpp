@@ -1,4 +1,5 @@
 #include "basalt/core/plan/migration.hpp"
+#include "basalt/core/plan/layer_ledger.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -1125,6 +1126,249 @@ std::vector<Migration::Move> Migration::select(const Window& w, const std::vecto
         }
     }
     return moves;
+}
+
+double LayerLedger::record(Migration::Hinge& sum, double& volume, Migration::Hinge& price, double keep,
+                           const Sample& s) const {
+    const double exposed = std::min(s.cost_ms, s.lead_ms);
+    sum.cover_ms = sum.cover_ms * keep + s.cover_ms;
+    sum.service_ms = sum.service_ms * keep + s.service_ms;
+    sum.exposed_ms = sum.exposed_ms * keep + exposed;
+    sum.slack_ms = sum.slack_ms * keep + (exposed > 0 ? 0 : std::max(0.0, s.spare_ms));
+    sum.share = sum.share * keep + (exposed > 0 ? s.volume : 0);
+    sum.waited = sum.waited * keep + (exposed > 0);
+    volume = volume * keep + s.volume;
+    price = {sum.cover_ms / windows, sum.service_ms / windows, sum.exposed_ms / windows,
+             sum.slack_ms / windows, volume > 0 ? sum.share / volume : 0, sum.waited / windows};
+    if (exposed > price.exposed_ms) {
+        price.exposed_ms = exposed;
+        price.slack_ms = 0;
+        price.waited = 1;
+    }
+    return exposed;
+}
+
+void LayerLedger::observe(Migration::Window& w, double keep, double head_ms) {
+    const size_t stride = w.lanes.size(), layers = routed.size();
+    if (!stride || !layers) return;
+    if (sums.size() != layers * stride) {
+        sums.assign(layers * stride, {});
+        bytes.assign(sums.size(), 0);
+        reads.assign(layers, {});
+        read_bytes.assign(layers, 0);
+        windows = squares = 0;
+    }
+    windows = windows * keep + 1;
+    squares = squares * keep * keep + 1;
+    w.layers.resize(sums.size());
+    w.disk_layers.resize(layers);
+    w.cover_ms = head_ms;
+    for (auto& lane : w.lanes) {
+        lane.occupied_bytes = 0;
+        lane.refill.age(keep);
+    }
+    seen.begin(Phase::Decode, seen.slots, seen.rows);
+    seen.wall_ms = head_ms;
+    auto& main = w.lanes.front();
+    for (size_t l = 0; l < layers; ++l) {
+        auto& m = seen.layer(l);
+        const auto& r = routed[l];
+        const double local = r.main * main.service_ms_per_byte;
+        const double stage = duration(r.staged, main.bytes_ms);
+        m.staged(r.staged, stage, stage - local);
+        m.cover_ms = std::max(local, stage) + r.staged * main.service_ms_per_byte;
+        const double cpu = r.pool_ms > 0 ? r.pool_ms : r.host * w.host_ms_per_byte;
+        m.cpu(cpu, cpu - m.cover_ms);
+        const double io = r.read_ms > 0 ? r.read_ms : r.disk * w.disk_ms_per_byte;
+        if (io > 0) m.peer(Migration::disk, io, io - m.cover_ms);
+        if (r.lane) {
+            auto& p = w.lanes[r.lane];
+            p.occupied_bytes += r.peer_fetch;
+            const double service = std::max(r.peer * p.service_ms_per_byte, duration(r.peer_fetch, p.bytes_ms))
+                                 + r.peer_fetch * p.service_ms_per_byte;
+            m.peer((int) r.lane, service, service - m.cover_ms);
+        }
+        const auto join = m.join();
+        m.wait_ms = join.first_ms;
+        // Charge covered staging as occupied bytes. The exposed tail
+        // is outside the core interval and cannot fund more copies.
+        main.occupied_bytes += std::min(local, stage) * main.bytes_ms;
+        seen.host.record(r.staged, stage, m.staged_exposed_ms);
+        seen.wall_ms += m.cover_ms + m.wait_ms;
+        w.cover_ms += m.cover_ms - m.staged_exposed_ms;
+        const auto charge = [&](int id, double n, double service, double price, Migration::Hinge& sum,
+                                double& volume, Migration::Hinge& h) {
+            const bool last = id == join.last;
+            const double lead = (last ? join.marginal_ms() : 0) + (id == -1 ? m.staged_exposed_ms : 0);
+            const double others = last ? join.second_ms : join.first_ms;
+            const double exposed = record(sum, volume, h, keep, {m.cover_ms, service, m.cover_ms + others - service,
+                                                                 lead, n * price, n});
+            if (id > 0) {
+                w.lanes[id].refill.pending_ms += lead - exposed;
+                w.lanes[id].refill.fraction += exposed;
+            }
+        };
+        const size_t base = l * stride;
+        charge(-1, r.host + r.staged + r.peer_fetch, std::max(cpu, stage), w.host_ms_per_byte,
+               sums[base], bytes[base], w.layers[base]);
+        charge(Migration::disk, r.disk, io, w.disk_ms_per_byte, reads[l], read_bytes[l], w.disk_layers[l]);
+        for (size_t d = 1; d < stride; ++d) {
+            const double service = d == r.lane ? m.peers.back().service_ms : 0;
+            charge((int) d, d == r.lane ? r.peer : 0, service, w.lanes[d].service_ms_per_byte,
+                   sums[base + d], bytes[base + d], w.layers[base + d]);
+        }
+    }
+    main.interference_ms_per_byte = duration(duration(seen.host.exposed.ms, seen.wall_ms), main.bytes_ms);
+    for (auto& lane : w.lanes) lane.refill.fraction = duration(lane.refill.fraction, w.cover_ms);
+    Migration::regularize(w.layers, stride, windows * windows / squares);
+    Migration::regularize(w.disk_layers, 1, windows * windows / squares);
+    std::fill(routed.begin(), routed.end(), Routes{});
+}
+
+// A layer ends max(0, service - cover) late. Its mean over windows hides
+// that hinge: a layer that never waits gains nothing from another expert,
+// and one with cover to spare can lose experts for free only up to that
+// spare. Keep, per layer and producer, the mean overhang that only this
+// producer could remove and the mean growth it could absorb, smoothed
+// over the routing recurrence like the demand they are priced against.
+void LayerLedger::observe(Migration::Window& w, double keep, const std::vector<Observation::Layer>& clocks,
+                          size_t layers, const std::vector<int>& devices, const std::vector<double>& memory,
+                          bool replay) {
+    const size_t stride = w.lanes.size(), tiers = stride + 1;
+    // A graph that rang no layer timed nothing. Replay never reads clocks.
+    if (!replay && std::none_of(clocks.begin(), clocks.end(), [](const auto& l) { return l.cover_ms > 0; })) return;
+    if (sums.size() != layers * stride) {
+        sums.assign(layers * stride, {});
+        bytes.assign(layers * stride, 0);
+        rate_ms.assign(tiers, 0);
+        rate_bytes.assign(tiers, 0);
+        windows = squares = 0;
+        w.layers.assign(layers * stride, {});
+    }
+    windows = windows * keep + 1;
+    squares = squares * keep * keep + 1;
+    // A peer's clocks name its card. The primary's own share is the cover.
+    const auto lane_of = [&](int device) {
+        for (size_t d = 1; d < stride && d < devices.size(); ++d)
+            if (devices[d] == device) return d;
+        return stride;
+    };
+    // A hit's own cost comes from the whole window, where every tier has
+    // enough routes to measure it. The pool and a staged copy serve the
+    // host's experts side by side. Unmeasured tiers start from topology.
+    for (size_t d = 0; d < tiers; ++d) {
+        rate_ms[d] *= keep;
+        rate_bytes[d] *= keep;
+        for (size_t l = 0; l < layers; ++l) rate_bytes[d] += tier_bytes[l * tiers + d];
+    }
+    for (size_t l = 0; !replay && l < clocks.size() && l < layers; ++l) {
+        const auto& m = clocks[l];
+        rate_ms[0] += std::max(m.cpu_ms, m.staged_ms);
+        rate_ms[stride] += std::max(0.0, m.cover_ms - m.staged_exposed_ms);
+        for (const auto& p : m.peers)
+            if (const size_t d = lane_of(p.device); d < stride) rate_ms[d] += p.service_ms;
+    }
+    const auto rate = [&](size_t d, double bytes_ms) {
+        if (!replay && rate_bytes[d] > 0 && rate_ms[d] > 0) return rate_ms[d] / rate_bytes[d];
+        return bytes_ms > 0 ? 1 / bytes_ms : 0;
+    };
+    w.host_ms_per_byte = rate(0, w.lanes[0].bytes_ms);
+    for (size_t d = 1; d < stride; ++d) w.lanes[d].service_ms_per_byte = rate(d, memory[d]);
+    w.lanes[0].service_ms_per_byte = rate(stride, memory[0]);
+
+    std::vector<double> service(stride), tail(stride);
+    pool_ms *= keep;
+    pool_bytes *= keep;
+    pool_late *= keep;
+    for (size_t l = 0; l < layers; ++l) {
+        const double* routes = tier_bytes.data() + l * tiers;
+        double cover = 0, staged = 0, staged_exposed = 0;
+        std::fill(service.begin(), service.end(), 0.0);
+        std::fill(tail.begin(), tail.end(), 0.0);
+        if (replay) {
+            // The primary reads its own share from VRAM while the host's
+            // crosses the link and each peer reads its own memory.
+            cover = memory[0] > 0 ? routes[stride] / memory[0] : 0;
+            service[0] = w.lanes[0].bytes_ms > 0 ? routes[0] / w.lanes[0].bytes_ms : 0;
+            for (size_t d = 1; d < stride; ++d) service[d] = memory[d] > 0 ? routes[d] / memory[d] : 0;
+            for (size_t d = 0; d < stride; ++d) tail[d] = std::max(0.0, service[d] - cover);
+        } else if (l < clocks.size()) {
+            const auto& m = clocks[l];
+            cover = m.cover_ms;
+            staged = m.staged_ms;
+            staged_exposed = m.staged_exposed_ms;
+            service[0] = m.cpu_ms;
+            tail[0] = m.cpu_tail_ms;
+            for (const auto& p : m.peers)
+                if (const size_t d = lane_of(p.device); d < stride) { service[d] = p.service_ms; tail[d] = p.tail_ms; }
+        }
+        // Producers run side by side. Only the last one holds the layer,
+        // and only for its lead over the next. A staged copy holds the
+        // device itself and adds to whatever the host's rows cost.
+        size_t last = 0;
+        double first = 0, second = 0;
+        for (size_t d = 0; d < stride; ++d) {
+            if (tail[d] > first) { second = first; first = tail[d]; last = d; }
+            else second = std::max(second, tail[d]);
+        }
+        if (!replay && l < clocks.size()) {
+            const double pool = std::max(0.0, routes[0] - (double) clocks[l].staged_bytes);
+            pool_ms += clocks[l].cpu_ms;
+            pool_bytes += pool;
+            if (!last && first > second) pool_late += pool;
+        }
+        for (size_t d = 0; d < stride; ++d) {
+            const double others = d == last ? second : first;
+            const double lead = (d == last ? first - second : 0) + (d ? 0 : staged_exposed);
+            const double cost = routes[d] * (d ? w.lanes[d].service_ms_per_byte : w.host_ms_per_byte);
+            const double exposed = record(sums[l * stride + d], bytes[l * stride + d], w.layers[l * stride + d], keep,
+                                          {cover, d ? service[d] : std::max(service[d], staged),
+                                           cover + others - service[d], lead, cost, routes[d]});
+            // Only the part beyond the routed work can be due to a
+            // queued refill. Discard it unless a timed copy confirms it.
+            if (d && !replay) w.lanes[d].refill.pending_ms += lead - exposed;
+        }
+    }
+    // Decayed means weigh recent windows more. Their evidence is that of
+    // (sum of weights)^2 / (sum of squared weights) equal windows.
+    Migration::regularize(w.layers, stride, windows * windows / squares);
+}
+
+void LayerLedger::remap(Migration::Window& w, std::vector<size_t> from, size_t previous) {
+    const size_t width = from.size();
+    from.push_back(previous);
+    const auto move = [&](auto& data, size_t extra) {
+        if (data.empty()) return;
+        const size_t stride = previous + extra, rows = data.size() / stride;
+        auto old = std::move(data);
+        data.assign(rows * (width + extra), {});
+        for (size_t row = 0; row < rows; ++row)
+            for (size_t i = 0; i < width + extra; ++i)
+                if (from[i] < stride) data[row * (width + extra) + i] = old[row * stride + from[i]];
+    };
+    move(w.layers, 0);
+    move(sums, 0);
+    move(bytes, 0);
+    move(tier_bytes, 1);
+    move(rate_bytes, 1);
+    move(rate_ms, 1);
+}
+
+void LayerLedger::settle(Migration::Window& w, const Migration& migration) {
+    const auto debit = [&](auto& book, auto& prices, const auto& left) {
+        if (left.size() != book.size() || prices.size() != book.size()) return;
+        for (size_t i = 0; i < left.size(); ++i) {
+            auto& sum = book[i];
+            const auto& h = left[i];
+            const auto& was = prices[i];
+            sum.service_ms = std::max(0.0, sum.service_ms + (h.service_ms - was.service_ms) * windows);
+            sum.exposed_ms = std::max(0.0, sum.exposed_ms + (h.exposed_ms - was.exposed_ms) * windows);
+            sum.slack_ms = std::max(0.0, sum.slack_ms + (h.slack_ms - was.slack_ms) * windows);
+        }
+        prices = left;
+    };
+    debit(sums, w.layers, migration.settled());
+    debit(reads, w.disk_layers, migration.settled_disk());
 }
 
 }  // namespace basalt::core::plan

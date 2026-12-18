@@ -4,6 +4,7 @@
 #include "basalt/core/conversation_cache.hpp"
 #include "basalt/core/moe/lanes.hpp"
 #include "basalt/core/moe/parked_demand.hpp"
+#include "basalt/core/plan/layer_ledger.hpp"
 #include "basalt/core/plan/migration.hpp"
 
 #include <algorithm>
@@ -22,7 +23,10 @@ namespace {
 using basalt::core::ConversationCache;
 using basalt::core::SavedConversation;
 using basalt::core::moe::ParkedDemand;
+using basalt::core::plan::LayerLedger;
 using basalt::core::plan::Migration;
+using basalt::core::plan::Observation;
+using basalt::core::plan::Phase;
 using basalt::core::plan::SessionDemand;
 
 void check(bool ok, const char* message) {
@@ -167,6 +171,272 @@ std::string layers(const Migration::Window& prices_, const std::vector<int32_t>&
     list("cover_us", [&](size_t l) { return prices_.layers[l * stride].cover_ms * 1e3; });
     return s.str();
 }
+
+// core::plan::LayerLedger: routes priced at the window's rates, a read
+// hinge per layer for the file.
+struct RouteLedger {
+    std::vector<LayerLedger::Routes> routed;
+    Observation seen;
+    std::vector<Migration::Hinge> sums, reads;
+    std::vector<double> bytes, read_bytes;
+    double windows = 0, squares = 0;
+
+    static double duration(double n, double bytes_ms) { return bytes_ms > 0 ? n / bytes_ms : 0; }
+
+    void observe(Migration::Window& w, double keep, double head_ms = 0) {
+        const size_t stride = w.lanes.size(), layers = routed.size();
+        if (!stride || !layers) return;
+        if (sums.size() != layers * stride) {
+            sums.assign(layers * stride, {});
+            bytes.assign(sums.size(), 0);
+            reads.assign(layers, {});
+            read_bytes.assign(layers, 0);
+            windows = squares = 0;
+        }
+        windows = windows * keep + 1;
+        squares = squares * keep * keep + 1;
+        w.layers.resize(sums.size());
+        w.disk_layers.resize(layers);
+        w.cover_ms = head_ms;
+        for (auto& lane : w.lanes) {
+            lane.occupied_bytes = 0;
+            lane.refill.age(keep);
+        }
+        seen.begin(Phase::Decode, seen.slots, seen.rows);
+        seen.wall_ms = head_ms;
+        auto& main = w.lanes.front();
+        for (size_t l = 0; l < layers; ++l) {
+            auto& m = seen.layer(l);
+            const auto& r = routed[l];
+            const double local = r.main * main.service_ms_per_byte;
+            const double stage = duration(r.staged, main.bytes_ms);
+            m.staged(r.staged, stage, stage - local);
+            m.cover_ms = std::max(local, stage) + r.staged * main.service_ms_per_byte;
+            const double cpu = r.pool_ms > 0 ? r.pool_ms : r.host * w.host_ms_per_byte;
+            m.cpu(cpu, cpu - m.cover_ms);
+            const double io = r.read_ms > 0 ? r.read_ms : r.disk * w.disk_ms_per_byte;
+            if (io > 0) m.peer(Migration::disk, io, io - m.cover_ms);
+            if (r.lane) {
+                auto& p = w.lanes[r.lane];
+                p.occupied_bytes += r.peer_fetch;
+                const double service = std::max(r.peer * p.service_ms_per_byte, duration(r.peer_fetch, p.bytes_ms))
+                                     + r.peer_fetch * p.service_ms_per_byte;
+                m.peer((int) r.lane, service, service - m.cover_ms);
+            }
+            const auto join = m.join();
+            m.wait_ms = join.first_ms;
+            main.occupied_bytes += std::min(local, stage) * main.bytes_ms;
+            seen.host.record(r.staged, stage, m.staged_exposed_ms);
+            seen.wall_ms += m.cover_ms + m.wait_ms;
+            w.cover_ms += m.cover_ms - m.staged_exposed_ms;
+            const auto record = [&](int id, double n, double service, double price, Migration::Hinge& sum,
+                                    double& volume, Migration::Hinge& h) {
+                const bool last = id == join.last;
+                const double lead = (last ? join.marginal_ms() : 0) + (id == -1 ? m.staged_exposed_ms : 0);
+                const double exposed = std::min(n * price, lead);
+                const double others = last ? join.second_ms : join.first_ms;
+                if (id > 0) {
+                    w.lanes[id].refill.pending_ms += lead - exposed;
+                    w.lanes[id].refill.fraction += exposed;
+                }
+                sum.cover_ms = sum.cover_ms * keep + m.cover_ms;
+                sum.service_ms = sum.service_ms * keep + service;
+                sum.exposed_ms = sum.exposed_ms * keep + exposed;
+                sum.slack_ms = sum.slack_ms * keep + (exposed ? 0 : std::max(0.0, m.cover_ms + others - service));
+                sum.share = sum.share * keep + (exposed ? n : 0);
+                sum.waited = sum.waited * keep + (exposed > 0);
+                volume = volume * keep + n;
+                h = {sum.cover_ms / windows, sum.service_ms / windows, sum.exposed_ms / windows,
+                     sum.slack_ms / windows, volume ? sum.share / volume : 0, sum.waited / windows};
+                if (exposed > h.exposed_ms) {
+                    h.exposed_ms = exposed;
+                    h.slack_ms = 0;
+                    h.waited = 1;
+                }
+            };
+            const size_t base = l * stride;
+            record(-1, r.host + r.staged + r.peer_fetch, std::max(cpu, stage), w.host_ms_per_byte,
+                   sums[base], bytes[base], w.layers[base]);
+            record(Migration::disk, r.disk, io, w.disk_ms_per_byte, reads[l], read_bytes[l], w.disk_layers[l]);
+            for (size_t d = 1; d < stride; ++d) {
+                const double service = d == r.lane ? m.peers.back().service_ms : 0;
+                record((int) d, d == r.lane ? r.peer : 0, service, w.lanes[d].service_ms_per_byte,
+                       sums[base + d], bytes[base + d], w.layers[base + d]);
+            }
+        }
+        main.interference_ms_per_byte = duration(duration(seen.host.exposed.ms, seen.wall_ms), main.bytes_ms);
+        for (auto& lane : w.lanes) lane.refill.fraction = duration(lane.refill.fraction, w.cover_ms);
+        Migration::regularize(w.layers, stride, windows * windows / squares);
+        Migration::regularize(w.disk_layers, 1, windows * windows / squares);
+        std::fill(routed.begin(), routed.end(), LayerLedger::Routes{});
+    }
+
+    void settle(Migration::Window& w, const Migration& migration) {
+        const auto debit = [&](auto& book, auto& prices, const auto& left) {
+            if (left.size() != book.size() || prices.size() != book.size()) return;
+            for (size_t i = 0; i < left.size(); ++i) {
+                auto& sum = book[i];
+                const auto& h = left[i];
+                const auto& was = prices[i];
+                sum.service_ms = std::max(0.0, sum.service_ms + (h.service_ms - was.service_ms) * windows);
+                sum.exposed_ms = std::max(0.0, sum.exposed_ms + (h.exposed_ms - was.exposed_ms) * windows);
+                sum.slack_ms = std::max(0.0, sum.slack_ms + (h.slack_ms - was.slack_ms) * windows);
+            }
+            prices = left;
+        };
+        debit(sums, w.layers, migration.settled());
+        debit(reads, w.disk_layers, migration.settled_disk());
+    }
+};
+
+// QfnEngine::LayerLedger with QfnEngine::observe_layers, the remap in
+// rebuild_lanes and the settle in xq_round. peers[j] is the card of
+// migration_peers_[j].
+struct ClockBook {
+    std::vector<Migration::Hinge> sums;
+    std::vector<double> bytes, routed, rate_ms, rate_bytes;
+    double windows = 0, squares = 0, pool_ms = 0, pool_bytes = 0, pool_late = 0;
+};
+
+void observe_layers(Migration::Window& prices_, ClockBook& ledger_, const std::vector<Observation::Layer>& seen,
+                    int64_t n_layers, const std::vector<int>& peers, const std::vector<double>& memory_rates_,
+                    bool reproducible, float fast_decay) {
+    auto& w = prices_;
+    auto& book = ledger_;
+    const size_t stride = w.lanes.size(), tiers = stride + 1, layers = (size_t) n_layers;
+    if (!reproducible && std::none_of(seen.begin(), seen.end(), [](const auto& l) { return l.cover_ms > 0; })) return;
+    if (book.sums.size() != layers * stride) {
+        book.sums.assign(layers * stride, {});
+        book.bytes.assign(layers * stride, 0);
+        book.rate_ms.assign(tiers, 0);
+        book.rate_bytes.assign(tiers, 0);
+        book.windows = book.squares = 0;
+        w.layers.assign(layers * stride, {});
+    }
+    const double keep = fast_decay;
+    book.windows = book.windows * keep + 1;
+    book.squares = book.squares * keep * keep + 1;
+    for (size_t d = 0; d < tiers; ++d) {
+        book.rate_ms[d] *= keep;
+        book.rate_bytes[d] *= keep;
+        for (size_t l = 0; l < layers; ++l) book.rate_bytes[d] += book.routed[l * tiers + d];
+    }
+    for (size_t l = 0; !reproducible && l < seen.size() && l < layers; ++l) {
+        const auto& m = seen[l];
+        book.rate_ms[0] += std::max(m.cpu_ms, m.staged_ms);
+        book.rate_ms[stride] += std::max(0.0, m.cover_ms - m.staged_exposed_ms);
+        for (const auto& p : m.peers)
+            for (size_t j = 0; j < peers.size(); ++j)
+                if (peers[j] == p.device) book.rate_ms[j + 1] += p.service_ms;
+    }
+    const auto rate = [&](size_t d, double bytes_ms) {
+        if (!reproducible && book.rate_bytes[d] > 0 && book.rate_ms[d] > 0) return book.rate_ms[d] / book.rate_bytes[d];
+        return bytes_ms > 0 ? 1 / bytes_ms : 0;
+    };
+    w.host_ms_per_byte = rate(0, w.lanes[0].bytes_ms);
+    for (size_t d = 1; d < stride; ++d) w.lanes[d].service_ms_per_byte = rate(d, memory_rates_[d]);
+    w.lanes[0].service_ms_per_byte = rate(stride, memory_rates_[0]);
+
+    std::vector<double> service(stride), tail(stride);
+    book.pool_ms *= keep;
+    book.pool_bytes *= keep;
+    book.pool_late *= keep;
+    for (size_t l = 0; l < layers; ++l) {
+        const double* bytes = book.routed.data() + l * tiers;
+        double cover = 0, staged = 0, staged_exposed = 0;
+        std::fill(service.begin(), service.end(), 0.0);
+        std::fill(tail.begin(), tail.end(), 0.0);
+        if (reproducible) {
+            cover = memory_rates_[0] > 0 ? bytes[stride] / memory_rates_[0] : 0;
+            service[0] = w.lanes[0].bytes_ms > 0 ? bytes[0] / w.lanes[0].bytes_ms : 0;
+            for (size_t d = 1; d < stride; ++d) service[d] = memory_rates_[d] > 0 ? bytes[d] / memory_rates_[d] : 0;
+            for (size_t d = 0; d < stride; ++d) tail[d] = std::max(0.0, service[d] - cover);
+        } else if (l < seen.size()) {
+            const auto& m = seen[l];
+            cover = m.cover_ms;
+            staged = m.staged_ms;
+            staged_exposed = m.staged_exposed_ms;
+            service[0] = m.cpu_ms;
+            tail[0] = m.cpu_tail_ms;
+            for (const auto& p : m.peers)
+                for (size_t j = 0; j < peers.size(); ++j)
+                    if (peers[j] == p.device) { service[j + 1] = p.service_ms; tail[j + 1] = p.tail_ms; }
+        }
+        size_t last = 0;
+        double first = 0, second = 0;
+        for (size_t d = 0; d < stride; ++d) {
+            if (tail[d] > first) { second = first; first = tail[d]; last = d; }
+            else second = std::max(second, tail[d]);
+        }
+        if (!reproducible && l < seen.size()) {
+            const double pool = std::max(0.0, bytes[0] - (double) seen[l].staged_bytes);
+            book.pool_ms += seen[l].cpu_ms;
+            book.pool_bytes += pool;
+            if (!last && first > second) book.pool_late += pool;
+        }
+        for (size_t d = 0; d < stride; ++d) {
+            const double others = d == last ? second : first;
+            const double explained = bytes[d] * (d ? w.lanes[d].service_ms_per_byte : w.host_ms_per_byte);
+            const double lead = (d == last ? first - second : 0) + (d ? 0 : staged_exposed);
+            const double exposed = std::min(explained, lead);
+            if (d && !reproducible) w.lanes[d].refill.pending_ms += lead - exposed;
+            const double slack = exposed > 0 ? 0 : std::max(0.0, cover + others - service[d]);
+            auto& sum = book.sums[l * stride + d];
+            double& routed = book.bytes[l * stride + d];
+            sum.cover_ms = sum.cover_ms * keep + cover;
+            sum.service_ms = sum.service_ms * keep + (d ? service[d] : std::max(service[d], staged));
+            sum.exposed_ms = sum.exposed_ms * keep + exposed;
+            sum.slack_ms = sum.slack_ms * keep + slack;
+            sum.share = sum.share * keep + (exposed > 0 ? bytes[d] : 0);
+            sum.waited = sum.waited * keep + (exposed > 0);
+            routed = routed * keep + bytes[d];
+            auto& hinge = w.layers[l * stride + d];
+            hinge = {sum.cover_ms / book.windows, sum.service_ms / book.windows,
+                     sum.exposed_ms / book.windows, sum.slack_ms / book.windows,
+                     routed > 0 ? sum.share / routed : 0, sum.waited / book.windows};
+            if (exposed > hinge.exposed_ms) {
+                hinge.exposed_ms = exposed;
+                hinge.slack_ms = 0;
+                hinge.waited = 1;
+            }
+        }
+    }
+    Migration::regularize(w.layers, stride, book.windows * book.windows / book.squares);
+}
+
+// from[i]: the former lane of lane i, `previous` lanes before.
+void remap(Migration::Window& prices_, ClockBook& ledger_, std::vector<size_t> from, size_t previous) {
+    const size_t width = from.size();
+    from.push_back(previous);
+    const auto remap = [&](auto& data, size_t extra) {
+        if (data.empty()) return;
+        const size_t stride = previous + extra, rows = data.size() / stride;
+        auto old = std::move(data);
+        data.assign(rows * (width + extra), {});
+        for (size_t row = 0; row < rows; ++row)
+            for (size_t i = 0; i < width + extra; ++i)
+                if (from[i] < stride) data[row * (width + extra) + i] = old[row * stride + from[i]];
+    };
+    remap(prices_.layers, 0);
+    remap(ledger_.sums, 0);
+    remap(ledger_.bytes, 0);
+    remap(ledger_.routed, 1);
+    remap(ledger_.rate_bytes, 1);
+    remap(ledger_.rate_ms, 1);
+}
+
+void settle(Migration::Window& prices_, ClockBook& ledger_, const Migration& migration_) {
+    if (migration_.settled().size() != ledger_.sums.size()) return;
+    const auto& left = migration_.settled();
+    for (size_t i = 0; i < ledger_.sums.size(); ++i) {
+        auto& sum = ledger_.sums[i];
+        const auto& was = prices_.layers[i];
+        sum.service_ms = std::max(0.0, sum.service_ms + (left[i].service_ms - was.service_ms) * ledger_.windows);
+        sum.exposed_ms = std::max(0.0, sum.exposed_ms + (left[i].exposed_ms - was.exposed_ms) * ledger_.windows);
+        sum.slack_ms = std::max(0.0, sum.slack_ms + (left[i].slack_ms - was.slack_ms) * ledger_.windows);
+    }
+    prices_.layers = left;
+}
 }  // namespace before
 
 // A random routing profile, saved behind `offset` bytes of model state. Some
@@ -304,12 +574,287 @@ void notes() {
     }
     std::printf("notes: %d price and layer notes byte-identical to the old format\n", compared);
 }
+bool same(double a, double b) { return std::memcmp(&a, &b, sizeof a) == 0; }
+
+bool same_window(const Migration::Window& a, const Migration::Window& b) {
+    if (a.lanes.size() != b.lanes.size()) return false;
+    for (size_t i = 0; i < a.lanes.size(); ++i) {
+        const auto &x = a.lanes[i], &y = b.lanes[i];
+        if (x.root != y.root || !same(x.bytes_ms, y.bytes_ms) || !same(x.occupied_bytes, y.occupied_bytes) ||
+            !same(x.tail_per_hit_ms, y.tail_per_hit_ms) || !same(x.launch_ms, y.launch_ms) ||
+            !same(x.interference_ms_per_byte, y.interference_ms_per_byte) || x.limit != y.limit ||
+            x.exclusive != y.exclusive || !same(x.cycle_ms, y.cycle_ms) ||
+            !same(x.service_ms_per_byte, y.service_ms_per_byte) || !same(x.refill.pending_ms, y.refill.pending_ms) ||
+            !same(x.refill.blocked_ms, y.refill.blocked_ms) || !same(x.refill.copy_ms, y.refill.copy_ms) ||
+            !same(x.refill.fraction, y.refill.fraction) || !same(x.p2p_bytes_ms, y.p2p_bytes_ms))
+            return false;
+    }
+    return same(a.cover_ms, b.cover_ms) && same(a.useful_windows, b.useful_windows) &&
+           same(a.host_per_hit_ms, b.host_per_hit_ms) && same_bits(a.layers, b.layers) &&
+           same(a.host_ms_per_byte, b.host_ms_per_byte) && same(a.disk_ms_per_byte, b.disk_ms_per_byte) &&
+           same_bits(a.disk_layers, b.disk_layers);
+}
+
+// A placement for the settle step: random demand over random owners.
+std::vector<Migration::Move> select_some(Migration& m, const Migration::Window& w, size_t layers, size_t experts) {
+    m.forecast.hit.resize(layers * experts);
+    m.forecast.variance.resize(layers * experts);
+    std::vector<int> location(layers * experts);
+    for (size_t i = 0; i < location.size(); ++i) {
+        m.forecast.hit[i] = below(3) ? (float) uniform() : 0.0f;
+        m.forecast.variance[i] = below(2) ? (float) (0.1 * uniform()) : 0.0f;
+        const uint64_t at = below(10);
+        location[i] = at < 3 ? 0 : at < 5 && w.lanes.size() > 1 ? 1 + (int) below(w.lanes.size() - 1)
+                    : at < 6 ? Migration::disk : Migration::host;
+    }
+    return m.select(w, location);
+}
+
+void route_ledger() {
+    int windows = 0, settles = 0, moved = 0;
+    for (int seq = 0; seq < 48; ++seq) {
+        const size_t lanes = 1 + below(3), layers = 2 + below(8), experts = 4 + below(12);
+        Migration::Window a;
+        a.lanes.resize(lanes);
+        for (size_t i = 0; i < lanes; ++i) {
+            auto& lane = a.lanes[i];
+            lane.root = i;
+            lane.bytes_ms = below(8) ? 1e6 + 2e7 * uniform() : 0;
+            lane.service_ms_per_byte = 1e-8 + 1e-7 * uniform();
+            lane.refill.pending_ms = uniform();
+            lane.refill.blocked_ms = uniform();
+            lane.refill.copy_ms = uniform();
+        }
+        a.host_ms_per_byte = 1e-8 + 1e-7 * uniform();
+        a.disk_ms_per_byte = below(2) ? 1e-7 * uniform() : 0;
+        a.disk_bytes_ms = 4e6;
+        a.useful_windows = 1 + 40 * uniform();
+        auto b = a;
+        before::RouteLedger old;
+        LayerLedger shared;
+        old.routed.resize(layers);
+        shared.routed.resize(layers);
+        Migration m;
+        m.reset(std::vector<size_t>(layers, 1u << 20), experts);
+        for (int step = 0; step < 64; ++step) {
+            for (auto& r : old.routed) {
+                r = {};
+                r.main = below(4) ? below(1u << 26) : 0;
+                r.host = below(3) ? below(1u << 25) : 0;
+                r.disk = below(4) == 0 ? below(1u << 24) : 0;
+                r.staged = below(3) == 0 ? below(1u << 24) : 0;
+                r.pool_ms = below(3) == 0 ? uniform() : 0;
+                r.read_ms = below(5) == 0 ? uniform() : 0;
+                r.lane = lanes > 1 && below(2) ? 1 + below(lanes - 1) : 0;
+                if (r.lane) {
+                    r.peer = below(1u << 25);
+                    r.peer_fetch = below(3) == 0 ? below(1u << 23) : 0;
+                }
+            }
+            shared.routed = old.routed;
+            old.seen.rows = shared.seen.rows = 1 + (int64_t) below(8);
+            const double keep = below(8) ? std::exp(-1.0 / (1 + 64 * uniform())) : 0;
+            const double head = below(3) ? uniform() : 0;
+            old.observe(a, keep, head);
+            shared.observe(b, keep, head);
+            check(same_window(a, b) && same_bits(old.sums, shared.sums) && same_bits(old.reads, shared.reads) &&
+                  same_bits(old.bytes, shared.bytes) && same_bits(old.read_bytes, shared.read_bytes) &&
+                  same(old.windows, shared.windows) && same(old.squares, shared.squares),
+                  "route ledger differs from the old copy");
+            ++windows;
+            if (below(3) == 0) {
+                const auto moves = select_some(m, b, layers, experts);
+                old.settle(a, m);
+                shared.settle(b, m);
+                check(same_window(a, b) && same_bits(old.sums, shared.sums) && same_bits(old.reads, shared.reads),
+                      "route settle differs from the old copy");
+                ++settles;
+                moved += !moves.empty();
+            }
+        }
+    }
+    std::printf("route ledger: %d windows and %d settles (%d with moves) bit-identical to the old copy\n", windows,
+                settles, moved);
+}
+
+std::vector<Observation::Layer> random_clocks(size_t layers, const std::vector<int>& devices) {
+    std::vector<Observation::Layer> clocks(layers - 1 + below(3));
+    const bool silent = below(12) == 0;   // a graph that rang no layer
+    for (auto& m : clocks) {
+        m.cover_ms = silent || below(6) == 0 ? 0 : uniform();
+        m.cpu(uniform(), uniform() - 0.5);
+        if (below(2)) m.staged(below(1u << 22), uniform(), uniform() - 0.3);
+        for (size_t d = 0; d < devices.size(); ++d)
+            if (below(2)) {
+                const double service = uniform();
+                m.peer(devices[d], service, service * uniform() - 0.2);
+            }
+        if (below(8) == 0) m.peer(99, uniform(), uniform());   // no lane of this tier
+    }
+    return clocks;
+}
+
+void clock_ledger() {
+    int windows = 0, remaps = 0, settles = 0, moved = 0, early = 0;
+    const std::vector<int> cards{3, 5, 8};
+    for (int seq = 0; seq < 48; ++seq) {
+        const bool replay = seq % 2;
+        const size_t layers = 2 + below(8), experts = 4 + below(12);
+        std::vector<int> peers;
+        for (int c : cards)
+            if (below(2)) peers.push_back(c);
+        Migration::Window a;
+        std::vector<double> memory;
+        const auto fresh_lane = [&](Migration::Window& w) {
+            auto& lane = w.lanes.emplace_back();
+            lane.bytes_ms = below(8) ? 1e6 + 2e7 * uniform() : 0;
+            lane.refill.pending_ms = uniform();
+            memory.push_back(below(8) ? 1e7 + 5e8 * uniform() : 0);
+        };
+        for (size_t i = 0; i <= peers.size(); ++i) fresh_lane(a);
+        a.useful_windows = 1 + 40 * uniform();
+        a.cover_ms = 1;
+        auto b = a;
+        before::ClockBook old;
+        LayerLedger shared;
+        Migration m;
+        m.reset(std::vector<size_t>(layers, 1u << 20), experts);
+        for (int step = 0; step < 80; ++step) {
+            if (below(10) == 0) {
+                // A peer drains or attaches: surviving lanes keep their columns.
+                std::vector<int> next;
+                for (int c : cards)
+                    if (below(2)) next.push_back(c);
+                std::vector<size_t> from{0};
+                for (int c : next) {
+                    const auto it = std::find(peers.begin(), peers.end(), c);
+                    from.push_back(it == peers.end() ? peers.size() + 2 : (size_t) (it - peers.begin()) + 1);
+                }
+                const size_t previous = a.lanes.size();
+                auto was = std::move(a.lanes);
+                auto kept = std::move(memory);
+                a.lanes.clear();
+                for (size_t i = 0; i < from.size(); ++i) {
+                    if (from[i] < previous) {
+                        a.lanes.push_back(was[from[i]]);
+                        memory.push_back(kept[from[i]]);
+                    } else fresh_lane(a);
+                    a.lanes.back().root = 0;
+                }
+                b.lanes = a.lanes;
+                before::remap(a, old, from, previous);
+                shared.remap(b, from, previous);
+                peers = next;
+                check(same_window(a, b) && same_bits(old.sums, shared.sums) && same_bits(old.bytes, shared.bytes) &&
+                      same_bits(old.routed, shared.tier_bytes) && same_bits(old.rate_ms, shared.rate_ms) &&
+                      same_bits(old.rate_bytes, shared.rate_bytes), "clock remap differs from the old copy");
+                ++remaps;
+            }
+            const size_t tiers = a.lanes.size() + 1;
+            old.routed.assign(layers * tiers, 0);
+            for (auto& v : old.routed) v = below(3) ? (double) below(1u << 25) : 0;
+            shared.tier_bytes = old.routed;
+            std::vector<int> devices{0};
+            devices.insert(devices.end(), peers.begin(), peers.end());
+            auto clocks = random_clocks(layers, devices);
+            const float keep = (float) std::exp(-1.0 / (1 + 64 * uniform()));
+            const double windows_before = shared.windows;
+            before::observe_layers(a, old, clocks, (int64_t) layers, peers, memory, replay, keep);
+            shared.observe(b, keep, clocks, layers, devices, memory, replay);
+            early += shared.windows == windows_before;
+            check(same_window(a, b) && same_bits(old.sums, shared.sums) && same_bits(old.bytes, shared.bytes) &&
+                  same_bits(old.rate_ms, shared.rate_ms) && same_bits(old.rate_bytes, shared.rate_bytes) &&
+                  same(old.windows, shared.windows) && same(old.squares, shared.squares) &&
+                  same(old.pool_ms, shared.pool_ms) && same(old.pool_bytes, shared.pool_bytes) &&
+                  same(old.pool_late, shared.pool_late), "clock ledger differs from the old copy");
+            ++windows;
+            if (below(3) == 0) {
+                const auto moves = select_some(m, b, layers, experts);
+                before::settle(a, old, m);
+                shared.settle(b, m);
+                check(same_window(a, b) && same_bits(old.sums, shared.sums), "clock settle differs from the old copy");
+                ++settles;
+                moved += !moves.empty();
+            }
+        }
+    }
+    std::printf("clock ledger: %d windows (%d timed nothing), %d remaps and %d settles (%d with moves) "
+                "bit-identical to the old copy, live and replay\n", windows, early, remaps, settles, moved);
+}
+
+// Routes that follow the placement come to rest, under either kind of
+// evidence, and stay there: zero churn at equilibrium.
+void equilibrium() {
+    constexpr size_t layers = 8, experts = 32, hot = 6;
+    const size_t blob = 1u << 20;
+    for (const bool clocks : {false, true}) {
+        Migration m;
+        m.reset(std::vector<size_t>(layers, blob), experts);
+        m.forecast.hit.assign(layers * experts, 0);
+        m.forecast.variance.assign(layers * experts, 0);
+        std::vector<int> location(layers * experts, Migration::host);
+        for (size_t l = 0; l < layers; ++l)
+            for (size_t e = 0; e < experts; ++e) {
+                const size_t i = l * experts + e;
+                if (e < hot) m.forecast.hit[i] = 1;
+                if (e < hot / 2 || (e >= hot && e < hot + hot / 2)) location[i] = 0;   // half hot, half cold
+            }
+        Migration::Window w;
+        w.lanes.resize(1);
+        w.lanes[0].bytes_ms = 2e7;
+        w.lanes[0].service_ms_per_byte = 2e-8;
+        w.host_ms_per_byte = 1e-7;
+        w.useful_windows = 32;
+        const std::vector<double> memory{1 / 2e-8};
+        LayerLedger ledger;
+        ledger.routed.resize(layers);
+        int last = -1, total = 0;
+        for (int window = 0; window < 300; ++window) {
+            double primary = 0, host = 0;
+            ledger.tier_bytes.assign(layers * 2, 0);
+            for (size_t l = 0; l < layers; ++l) {
+                uint64_t on = 0, off = 0;
+                for (size_t e = 0; e < hot; ++e) (location[l * experts + e] == 0 ? on : off) += blob;
+                ledger.routed[l].main = on;
+                ledger.routed[l].host = off;
+                ledger.tier_bytes[l * 2] = (double) off;
+                ledger.tier_bytes[l * 2 + 1] = (double) on;
+                primary += (double) on;
+                host += (double) off;
+            }
+            if (clocks) {
+                // As the batch engine prices replay: topology and routed work only.
+                w.cover_ms = (primary + host) / memory[0];
+                w.host_per_hit_ms = host > 0 ? blob / w.lanes[0].bytes_ms : 0;
+                ledger.observe(w, std::exp(-1.0 / 32), {}, layers, {0}, memory, true);
+            } else ledger.observe(w, std::exp(-1.0 / 32));
+            const auto moves = m.select(w, location);
+            for (const auto& v : moves) std::swap(location[v.in], location[v.out]);
+            if (!moves.empty()) {
+                ledger.settle(w, m);
+                last = window;
+                total += (int) moves.size();
+            }
+        }
+        size_t promoted = 0;
+        for (size_t l = 0; l < layers; ++l)
+            for (size_t e = 0; e < hot; ++e) promoted += location[l * experts + e] == 0;
+        // Hot experts move up only while the host's share still holds a
+        // layer up. Covered, the rest stays: no move pays and none happens.
+        check(promoted > layers * hot / 2 && last >= 0 && last < 50, "no equilibrium");
+        std::printf("equilibrium (%s): %d moves until window %d (%zu of %zu hot experts on the primary), then %d "
+                    "quiet windows\n", clocks ? "clocks" : "routes", total, last, promoted, layers * hot, 299 - last);
+    }
+}
 }  // namespace
 
 int main() {
     try {
         parked_demand();
         notes();
+        route_ledger();
+        clock_ledger();
+        equilibrium();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
         return 1;

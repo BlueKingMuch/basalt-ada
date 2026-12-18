@@ -126,6 +126,47 @@ void orthogonal() {
     CHECK(std::abs(offload.estimate(prior).sweep_ms / truth.sweep_ms - 1) < 0.02);
 }
 
+void cold_start() {
+    // At short separations a small scheduling error makes an unanchored
+    // slope unusable at full depth. Exercise both resident and routed fits.
+    for (double picked : {0.0, 8.0 / 256}) {
+        PrefillCost prior{24.617, 0.09};
+        prior.picked = picked;
+        prior.floor_ms = 2.107;
+        prior.context_cells = 1048576;
+        prior.context_ms = 5.5e-8;
+        auto truth = prior;
+        truth.context_ms = 6.46e-8;
+        constexpr int64_t n = 4096;
+        PrefillTiming fit;
+        for (auto pos : {0, 2048}) {
+            const double noise = pos ? 25 : -25;
+            fit.observe(n, truth.core_ms(n, pos) + noise, prior, pos);
+        }
+        const auto cold = fit.estimate(prior);
+        const auto error = [&](const PrefillCost& cost, int64_t pos) {
+            return std::abs(cost.core_ms(n, pos) / truth.core_ms(n, pos) - 1);
+        };
+        for (auto pos : {324000, 864000}) CHECK(error(cold, pos) < 0.10);
+        CHECK(std::abs(cold.context_ms / prior.context_ms - 1) < 0.05);
+        for (auto pos : {324000, 504000, 684000, 864000}) {
+            const double wait = 335.0 * pos / 864000;
+            fit.observe(n, truth.core_ms(n, pos) + wait, prior, pos, wait);
+        }
+        const auto deep = fit.estimate(prior);
+        for (auto pos : {324000, 864000}) CHECK(error(deep, pos) < 0.01);
+        CHECK(std::abs(deep.context_ms / truth.context_ms - 1) < 0.02);
+        std::printf("context prior %.4g, short %.4g, deep %.4g, 864K error %.4g -> %.4g\n",
+                    prior.context_ms, cold.context_ms, deep.context_ms, error(cold, 864000), error(deep, 864000));
+
+        PrefillTiming one_depth;
+        one_depth.observe(n, prior.core_ms(n, 864000), prior, 864000);
+        const auto single = one_depth.estimate(prior);
+        CHECK(single.context_ms == prior.context_ms);
+        CHECK(std::abs(single.token_ms - prior.token_ms) < 1e-10);
+    }
+}
+
 void jitter() {
     auto b = room();
     b.reproducible = true;
@@ -192,6 +233,7 @@ int main() {
     partial();
     cold();
     orthogonal();
+    cold_start();
     jitter();
     accounting();
     fuzz();

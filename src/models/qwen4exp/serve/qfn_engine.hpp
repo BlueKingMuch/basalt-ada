@@ -34,6 +34,7 @@
 #include "basalt/core/moe/parked_demand.hpp"
 #include "basalt/core/plan/layer_ledger.hpp"
 #include "basalt/core/plan/migration.hpp"
+#include "basalt/core/plan/prefill_layout.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
@@ -211,6 +212,17 @@ private:
         uint64_t own_bytes = 0;
         bool own_now = false;
         bool release_own();
+
+        // Shared by verify pricing, parking and lending. The layer range
+        // and expert layout are fixed for the lifetime of this participant.
+        struct Suffix {
+            std::vector<core::plan::PrefillLoan> sums;
+            std::vector<int32_t> owners;
+            int64_t slots = -1, first = -1, min_keep = -1;
+            uint64_t places = 0, usage = 0;
+            double miss_ms = 0;
+            bool mirrored = false, held = false;
+        } suffix{};
     };
     std::vector<PfPart> pf_parts{};
     QfnRead* held_read_ = nullptr;  ///< borrowed from the admitting session until the next chunk or a pool change
@@ -791,6 +803,7 @@ private:
     int measured_windows_ = 0;
     std::vector<float> prior_usage_;
     std::vector<float> decode_usage_;
+    uint64_t decode_usage_generation_ = 0;
     std::vector<int> planned_slots_;
     std::vector<int> draft_slots_;   ///< planned slots with a next token and device-backed recurrent state
     uint64_t last_qsa_misses_ = 0;

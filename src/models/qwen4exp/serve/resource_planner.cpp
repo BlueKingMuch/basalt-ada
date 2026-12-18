@@ -67,8 +67,19 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
     shape.n_head_kv = g.n_head_kv;
     shape.head_dim = g.head_dim;
     prior.page_cells = shape.page_size;
+    prior.context_cells = o.max_context;
+    // The BF16 scorer in qsa_select.cu shares a pooled key across eight
+    // m16 query-head tiles. The wide scorer loads a key per query.
+    // Each block writes one FP32 score that the radix selector reads.
+    const double queries = g.idx_key_dim == shape.idx_dim && g.idx_q_heads > 0
+                               ? 8.0 * 16 / g.idx_q_heads : 1.0;
     for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
         const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
+        if (g.idx_block > 0 && prefill_vram_gbps_ > 0) {
+            const auto key = g.idx_key_dim * (st.idx_pooled_bf16 ? sizeof(uint16_t) : sizeof(float));
+            prior.context_ms += (key / queries + 2 * sizeof(float)) /
+                                (g.idx_block * prefill_vram_gbps_ * bytes_per_gbps_ms);
+        }
         if (st.kv_mode == 1)
             prior.kv_page_bytes += basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(st));
     }
@@ -90,7 +101,8 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
 
 PrefillCost QfnEngine::read_cost(int64_t rows, bool delta) const {
     const auto limit = sp.peer_routed_rows_max();
-    return prefill_cost(prefill_regime(delta, rows, limit), rows <= limit);
+    // Only single-chunk continuations feed the cached-read estimator.
+    return prefill_cost(prefill_regime(delta && rows <= read_cap(), rows, limit), rows <= limit);
 }
 
 void QfnEngine::observe_prefill_read(const Observation& sample, int64_t pos, bool delta) {
@@ -103,8 +115,10 @@ void QfnEngine::observe_prefill_read(const Observation& sample, int64_t pos, boo
         basis.picked = (double) g.n_expert_used / g.n_expert;
         if (sample.rows > sp.peer_routed_rows_max()) basis.full_rows = basalt::prefill::Prefill::full_stream_rows_min();
     }
-    prefill_timing_[!resident][(int) read].observe(sample.rows, sample.wall_ms, basis, pos,
-                                                          sample.kv_history.exposed.ms);
+    // On a resident model the loan is priced separately. For offload
+    // keep the ordinary expert sweep and remove only the KV wait.
+    const auto& transfer = resident ? sample.host : sample.kv_history;
+    prefill_timing_[!resident][(int) read].observe(sample.rows, sample.wall_ms, basis, pos, transfer.exposed.ms);
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
@@ -290,6 +304,7 @@ void QfnEngine::observe_decode_window(int rows, int slots, int tier2, double ms)
             const float count = std::max(0.0f, d.usage[j] - prior_usage_[j]);
             decode_usage_[j] = (decode_usage_[j] + count) / 2.0f;
         }
+        ++decode_usage_generation_;
     }
 }
 

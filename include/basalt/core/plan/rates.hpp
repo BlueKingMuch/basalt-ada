@@ -318,6 +318,7 @@ struct PrefillCost {
     uint64_t kv_page_bytes = 0;  // all streamed layers
     int64_t page_cells = 1;
     double h2d_gbps = 0.0, cover = 0.0;
+    int64_t context_cells = 0;  // depth of one full-context prior sample
 
     double transfer_ms(double bytes) const {
         return h2d_gbps > 0 ? bytes / (1e6 * h2d_gbps) : 0.0;
@@ -418,24 +419,25 @@ struct PrefillTiming {
 
     PrefillCost estimate(PrefillCost prior) const {
         if (!n) return prior;
-        // A single depth cannot distinguish attention from per-row work.
-        // Project the context column out of the normal equations, then
-        // recover its slope. Refit on the boundary if it would be negative.
-        const auto fit = [&](double inv) {
+        // Fit deviations from the indexer prior. One sweep's worth of
+        // rows at full depth anchors the context column, so a short
+        // calibration interval has little leverage on a long read.
+        const double recurrence = prior.picked > 0 ? 1.0 / prior.picked : 1.0;
+        const double scale = prior.token_ms > 0 ? std::max(recurrence, prior.sweep_ms / prior.token_ms) : recurrence;
+        const double z0 = scale * prior.context_cells;
+        const auto fit = [&](double anchor, double inv) {
             auto out = prior;
             const double fixed = prior.floor_ms + (prior.picked == 0.0 ? prior.sweep_ms : 0.0);
-            const double target = zt - z * fixed;
+            const double target = zt - zz * anchor - z * fixed;
             const double rows = r - rz * z * inv, row2 = rr - rz * rz * inv;
-            const double row_ms = rt - r * fixed - rz * target * inv;
+            const double row_ms = rt - rz * anchor - r * fixed - rz * target * inv;
             if (prior.picked == 0.0) {
                 if (row2 > 0) out.token_ms = std::max(0.0, row_ms / row2);
             } else {
                 // Anchor dispatch, union and row work with one prior sweep.
-                const double recurrence = 1.0 / prior.picked;
-                const double scale = prior.token_ms > 0 ? std::max(recurrence, prior.sweep_ms / prior.token_ms) : recurrence;
                 const double unions = u - uz * z * inv;
-                const double residual = t - n * fixed - z * target * inv;
-                const double x = ut - u * fixed - uz * target * inv + prior.sweep_ms;
+                const double residual = t - z * anchor - n * fixed - z * target * inv;
+                const double x = ut - uz * anchor - u * fixed - uz * target * inv + prior.sweep_ms;
                 const double y = row_ms + scale * scale * prior.token_ms;
                 const auto solve = [&](double weight) {
                     const double a = uu - uz * uz * inv + 1.0 - weight * unions * unions;
@@ -459,14 +461,14 @@ struct PrefillTiming {
                 if (setup < 0.0) solve(0.0);
                 else out.floor_ms += setup;
             }
-            out.context_ms = (zt - z * out.floor_ms - uz * out.sweep_ms - rz * out.token_ms) * inv;
+            out.context_ms = anchor + (zt - zz * anchor - z * out.floor_ms - uz * out.sweep_ms - rz * out.token_ms) * inv;
             return out;
         };
-        if (min_pos < max_pos && zz > 0) {
-            const auto context = fit(1.0 / zz);
-            if (context.context_ms >= 0.0) return context;
-        }
-        return fit(0.0);
+        // One depth cannot separate row and attention work. Keep the
+        // known slope in that case, and refit at zero for a negative one.
+        const double inv = min_pos < max_pos && zz > 0 ? 1.0 / (zz + z0 * z0) : 0.0;
+        const auto out = fit(prior.context_ms, inv);
+        return out.context_ms >= 0.0 ? out : fit(0.0, 0.0);
     }
 };
 

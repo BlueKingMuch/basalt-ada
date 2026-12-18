@@ -200,6 +200,12 @@ int QfnEngine::serve() {
                       ? std::vector<std::pair<int32_t, int32_t>>{} : profile);
     }
     prefill_work_rows_ = 0;
+    for (auto& tier : prefill_timing_)
+        for (auto& timing : tier) timing = {};
+    for (auto& timing : verify_read_timing_) {
+        timing.ms.clear();
+        timing.full_decode_ms = 0;
+    }
     warm_batch_graphs();
     const int code = basalt::program::serve::run_session(o, model_file, *adapter, started);
     at_exit();

@@ -1,7 +1,6 @@
 // src/models/qwen4exp/serve/qfn_read.cpp - how Flash-Next lends the prompt path its buffers: slots of the expert cache, or
 // memory of its own, and gives them back.
 #include "basalt/core/gpu_mem_info.hpp"
-#include "basalt/core/plan/prefill_layout.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_read.hpp"
 #include <mutex>
@@ -314,7 +313,57 @@ struct QfnEngine::ReadPlanner {
     QfnEngine& rt;
     PfPart& part;
     core::plan::PrefillBudget budget;
-    std::vector<Loan> suffix;
+    // A residency update can change owners without moving the vector.
+    // Compare its contents, and track RAM home changes independently.
+    int64_t prepare_suffix() {
+        auto& p = part;
+        auto& cache = p.suffix;
+        const auto& g = rt.g;
+        const bool held = rt.held_read_ != nullptr;
+        const auto& locations = held ? rt.held_read_->original_ : rt.host_res;
+        const bool mirrored = rt.src.complement_ready();
+        const auto places = rt.src.places_generation();
+        const double miss_ms = rt.o.reproducible ? 0.0 : rt.miss_ms_;
+        const auto usage = miss_ms > 0 ? rt.decode_usage_generation_ : 0;
+        if (cache.slots == budget.slots && cache.first == p.first && cache.held == held &&
+            cache.mirrored == mirrored && cache.places == places && cache.usage == usage &&
+            cache.miss_ms == miss_ms && cache.owners == locations) return cache.min_keep;
+
+        cache.slots = budget.slots;
+        cache.first = cache.min_keep = p.first;
+        cache.held = held;
+        cache.mirrored = mirrored;
+        cache.places = places;
+        cache.usage = usage;
+        cache.miss_ms = miss_ms;
+        cache.owners = locations;
+        // The original resident_lent_slots() suffix can grow or change
+        // owners after a shrink, so verify each current home directly.
+        auto& suffix = cache.sums;
+        suffix.assign((size_t) std::max<int64_t>(0, budget.slots - p.first) + 1, Loan{});
+        for (int64_t l = p.lb; l < p.le; ++l) {
+            const auto payload = basalt::kernels::cpu::expert_layout().blob_bytes(l);
+            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                const size_t i = (size_t) (l * g.n_expert + ex);
+                const auto slot = locations[i];
+                if (slot < cache.min_keep || slot >= budget.slots) continue;
+                if (mirrored && !rt.src.has_resident(l, ex)) {
+                    cache.min_keep = slot + 1;
+                    continue;
+                }
+                auto& item = suffix[(size_t) (budget.slots - slot)];
+                item.payload += payload;
+                if (miss_ms > 0 && i < rt.decode_usage_.size())
+                    item.miss_ms += std::min(1.0f, rt.decode_usage_[i]) * miss_ms;
+            }
+        }
+        for (size_t i = 1; i < suffix.size(); ++i) {
+            suffix[i].slots = (int64_t) i;
+            suffix[i].payload += suffix[i - 1].payload;
+            suffix[i].miss_ms += suffix[i - 1].miss_ms;
+        }
+        return cache.min_keep;
+    }
 
     ReadPlanner(QfnEngine& engine, PfPart& p, int64_t pos, uint64_t grow = 0) : rt(engine), part(p) {
         rt.prepare_prefill_rates();
@@ -324,33 +373,7 @@ struct QfnEngine::ReadPlanner {
         budget.layout_ms = rt.loan_layout_ms_;
         budget.refill_ms_per_byte = rt.refill_ms_per_byte_;
         budget.slots = p.cache->slots();
-        budget.min_keep = p.first;
-        const auto& locations = rt.held_read_ ? rt.held_read_->original_ : rt.host_res;
-        const bool mirrored = rt.src.complement_ready();
-        // The original resident_lent_slots() suffix can grow or change
-        // owners after a shrink, so verify each current home directly.
-        suffix.resize((size_t) std::max<int64_t>(0, budget.slots - p.first) + 1);
-        for (int64_t l = p.lb; l < p.le; ++l) {
-            const auto payload = basalt::kernels::cpu::expert_layout().blob_bytes(l);
-            for (int64_t ex = 0; ex < g.n_expert; ++ex) {
-                const size_t i = (size_t) (l * g.n_expert + ex);
-                const auto slot = locations[i];
-                if (slot < budget.min_keep || slot >= budget.slots) continue;
-                if (mirrored && !rt.src.has_resident(l, ex)) {
-                    budget.min_keep = slot + 1;
-                    continue;
-                }
-                auto& item = suffix[(size_t) (budget.slots - slot)];
-                item.payload += payload;
-                if (i < rt.decode_usage_.size())
-                    item.miss_ms += std::min(1.0f, rt.decode_usage_[i]) * rt.miss_ms_;
-            }
-        }
-        for (size_t i = 1; i < suffix.size(); ++i) {
-            suffix[i].slots = (int64_t) i;
-            suffix[i].payload += suffix[i - 1].payload;
-            suffix[i].miss_ms += suffix[i - 1].miss_ms;
-        }
+        budget.min_keep = prepare_suffix();
         if (!rt.stages.empty() || rt.pf_parts.size() != 1 || core::exp_flag("beside_loan", 0) == 1) return;
         size_t free = 0, total = 0;
         if (core::gpu_mem_info(&free, &total) != cudaSuccess) {
@@ -371,6 +394,7 @@ struct QfnEngine::ReadPlanner {
 
     Loan tail(uint64_t bytes) const {
         const auto count = serve_loans::cache_slots_for(*part.cache, bytes);
+        const auto& suffix = part.suffix.sums;
         return (size_t) count < suffix.size() ? suffix[(size_t) count] : Loan{};
     }
 

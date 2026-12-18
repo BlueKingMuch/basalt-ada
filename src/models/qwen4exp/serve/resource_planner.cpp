@@ -51,7 +51,7 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
             }
         }
     }
-    const double link = o.reproducible ? main_link_gbps : decode_link_gbps();
+    const double link = !o.reproducible && decode_link_gbps() > 0 ? decode_link_gbps() : prefill_link_gbps_;
     const double cpu_share = !o.no_pool && pool.active_workers() > 0 ? o.prefill_cpu_share : 0.0;
     const double streamed_ms = transfer_ms((uint64_t) (host_bytes * (1.0 - cpu_share)), link);
     const double cpu_ms = o.reproducible ? 0.0 : cpu_miss_ms_ * host_count * cpu_share;
@@ -62,6 +62,18 @@ PrefillCost QfnEngine::prefill_cost(PrefillRead read, bool with_peer) const {
     PrefillCost prior{std::max({streamed_ms, cpu_ms, peer_ms, vram_ms}),
                       work / (std::max(1.0, prefill_sm_hz_) * 64e-3)};
     prior.floor_ms = transfer_ms(prefill_dense_weight_bytes, prefill_vram_gbps_);
+    prior.h2d_gbps = link;
+    auto shape = basalt::kernels::qsa_real_shapes();
+    shape.n_head_kv = g.n_head_kv;
+    shape.head_dim = g.head_dim;
+    prior.page_cells = shape.page_size;
+    for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+        const auto& st = ss.qsa_states[ss.qsa_ord0 + j];
+        if (st.kv_mode == 1)
+            prior.kv_page_bytes += basalt::kernels::kv_block_bytes(shape, basalt::core::qsa_kv_format(st));
+    }
+    if (g.n_layers > 0 && basalt::core::exp_flag("kv_lookahead", 1) != 0)
+        prior.cover = (g.n_layers - 1.0) / g.n_layers;
     if (!resident) {
         prior.picked = (double) g.n_expert_used / g.n_expert;
         if (!with_peer) {
@@ -81,7 +93,7 @@ PrefillCost QfnEngine::read_cost(int64_t rows, bool delta) const {
     return prefill_cost(prefill_regime(delta, rows, limit), rows <= limit);
 }
 
-void QfnEngine::observe_prefill_read(const Observation& sample, bool delta) {
+void QfnEngine::observe_prefill_read(const Observation& sample, int64_t pos, bool delta) {
     if (o.reproducible) return;
     if (!delta) prefill_work_rows_ += sample.rows;
     const auto read = prefill_regime(delta, sample.rows, sp.peer_routed_rows_max());
@@ -91,7 +103,8 @@ void QfnEngine::observe_prefill_read(const Observation& sample, bool delta) {
         basis.picked = (double) g.n_expert_used / g.n_expert;
         if (sample.rows > sp.peer_routed_rows_max()) basis.full_rows = basalt::prefill::Prefill::full_stream_rows_min();
     }
-    prefill_timing_[!resident][(int) read].observe(sample.rows, sample.wall_ms, basis);
+    prefill_timing_[!resident][(int) read].observe(sample.rows, sample.wall_ms, basis, pos,
+                                                          sample.kv_history.exposed.ms);
 }
 
 double QfnEngine::verify_read_ms(bool tier2) const {
@@ -119,6 +132,7 @@ bool QfnEngine::auto_short_read(int64_t pos, int64_t rows, bool tier2, bool delt
 }
 
 double QfnEngine::prefill_refill_ms(uint64_t bytes) const {
+    if (o.reproducible) return transfer_ms(bytes, prefill_link_gbps_);
     return loan_layout_ms_ + (refill_ms_per_byte_ > 0.0 ? bytes * refill_ms_per_byte_
                                                        : transfer_ms(bytes, decode_link_gbps()));
 }
@@ -134,6 +148,7 @@ void QfnEngine::prepare_prefill_rates() {
     const basalt::core::DeviceRates rates = basalt::core::device_rates(dev);
     prefill_sm_hz_ = std::max(1.0, rates.sm_hz);
     prefill_vram_gbps_ = rates.mem_bytes / 1e9;
+    prefill_link_gbps_ = main_link_gbps > 0 ? main_link_gbps : rates.link_bytes / 1e9;
     for (auto& timing : verify_read_timing_)
         timing.fixed_ms = transfer_ms(prefill_dense_weight_bytes, prefill_vram_gbps_);
 }
@@ -309,7 +324,10 @@ double QfnEngine::loan_price_ms(int64_t larger, int64_t smaller) {
     // current cohort. Use the actual cold-row/window mix thereafter.
     const double rows = prefill_work_rows_ > 0 ? prefill_work_rows_ / std::max<double>(1, bt_windows)
                                                : before / std::max(1.0, migration_remaining_);
-    return loan_loss_ms(read_cost(before, false), before, after, rows);
+    int64_t pos = 0;
+    for (const int slot : planned_slots_)
+        if ((size_t) slot < qsa_window_end_.size()) pos = std::max(pos, qsa_window_end_[slot]);
+    return loan_loss_ms(read_cost(before, false), before, after, rows, pos, sp.kv_stage_count());
 }
 
 double QfnEngine::expert_tail_ms(uint64_t bytes, bool more) {

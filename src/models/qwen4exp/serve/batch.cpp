@@ -440,11 +440,14 @@ void QfnEngine::record_observation(const Observation& sample, bool chunk) {
         basalt::log::info("basalt resource",
             "sample phase=%s slots=%d rows=%lld tokens=%lld wall_ms=%.4f gpu_ms=%.4f gpu_core_ms=%.4f "
             "cpu_ms=%.4f cpu_tail_ms=%.4f "
-            "link=%d covered_bytes=%llu exposed_bytes=%llu covered_ms=%.4f exposed_ms=%.4f",
+            "link=%d covered_bytes=%llu exposed_bytes=%llu covered_ms=%.4f exposed_ms=%.4f "
+            "kv_covered_bytes=%llu kv_exposed_bytes=%llu kv_exposed_ms=%.4f",
             sample.phase == basalt::core::plan::Phase::Decode ? "decode" : "prefill", sample.slots,
             (long long) sample.rows, (long long) sample.tokens, sample.wall_ms, sample.gpu_ms, sample.gpu_core_ms, sample.cpu_ms,
             sample.cpu_tail_ms, device, (unsigned long long) link.covered.bytes,
-            (unsigned long long) link.exposed.bytes, link.covered.ms, link.exposed.ms);
+            (unsigned long long) link.exposed.bytes, link.covered.ms, link.exposed.ms,
+            (unsigned long long) sample.kv_history.covered.bytes, (unsigned long long) sample.kv_history.exposed.bytes,
+            sample.kv_history.exposed.ms);
     };
     report(-1, sample.host);
     for (const auto& p : sample.peers) report(p.device, p.link);

@@ -72,6 +72,7 @@ struct Observation {
     // its own share of the experts, a staged copy's wait included.
     double join_ms = 0;
     Link host;
+    Link kv_history;  // subset of host, excluding append and expert copies
     struct Peer { int device; Link link; };
     std::vector<Peer> peers;
     // One expert layer of the window. A producer's tail is the part of
@@ -131,6 +132,7 @@ struct Observation {
         tokens = 0;
         wall_ms = gpu_ms = gpu_core_ms = cpu_ms = cpu_tail_ms = join_ms = 0;
         host = {};
+        kv_history = {};
         peers.clear();
         for (auto& l : layers) l.reset();
     }
@@ -158,6 +160,7 @@ struct Observation {
         join_ms += other.join_ms;
         cpu(other.cpu_ms, other.cpu_tail_ms);
         host.merge(other.host);
+        kv_history.merge(other.kv_history);
         for (const auto& p : other.peers) peer(p.device).merge(p.link);
         // Stages own disjoint layer ranges. Repeated chunks add up.
         for (size_t i = 0; i < other.layers.size(); ++i) layer(i).merge(other.layers[i]);

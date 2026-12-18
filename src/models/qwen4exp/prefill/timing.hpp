@@ -36,11 +36,11 @@ struct Service {
     Mark start, end, demand;
     uint64_t bytes;
     int device;
-    bool direct;
+    bool direct, history = false;
     Service(cudaStream_t stream, uint64_t n, int dev, bool serial)
         : bytes(n), device(dev), direct(serial) { start.record(stream); }
     void collect(core::plan::Observation& sample) const {
-        auto& link = device < 0 ? sample.host : sample.peer(device);
+        auto& link = history ? sample.kv_history : device < 0 ? sample.host : sample.peer(device);
         const double ms = start.until(end);
         link.record(bytes, ms, direct ? ms : demand.until(end));
     }
@@ -96,12 +96,12 @@ struct CopyQueue {
         }
         return done;
     }
-    void collect(core::plan::Observation& sample) const {
+    void collect(core::plan::Observation& sample, bool history = false) const {
         size_t w = 0;
         for (size_t i = 0; i < issued; ++i) {
             while (w < needed && waits[w].through <= i) ++w;
             const auto& s = sent[i];
-            auto& link = s.device < 0 ? sample.host : sample.peer(s.device);
+            auto& link = history ? sample.kv_history : s.device < 0 ? sample.host : sample.peer(s.device);
             link.record(s.bytes, s.start.until(s.end), w == needed ? 0.0 : waits[w].ready.until(s.end));
         }
     }
@@ -149,7 +149,8 @@ struct ChunkTiming {
         for (const auto& c : cpu) sample.cpu(c.ms, c.join.until(c.resume));
         for (const auto& s : work) s.collect(sample);
         copies.collect(sample);
-        kv.collect(sample);
+        kv.collect(sample, true);
+        sample.host.merge(sample.kv_history);
         for (const auto& peer : peers) peer->collect(sample);
         // Input uploads, ring dependencies, the host future and peer
         // returns join in stream order. Refills happen outside this span.

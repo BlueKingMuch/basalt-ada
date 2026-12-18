@@ -62,14 +62,17 @@ int main() {
     stage.gpu(6, 9);
     stage.tokens = stage.rows;
     stage.host.record(200, 2, 2);
+    stage.kv_history.record(100, 1, 1);
     stage.peer(7).record(321, 3, 3);
     w.merge_work(stage);
     CHECK(w.phase == Phase::Prefill && w.tokens == 18000 && w.wall_ms == 11 && w.gpu_ms == 14);
     CHECK(w.gpu_core_ms == 5);
     CHECK(w.host.covered.bytes == 123 && w.host.exposed.bytes == 200);
+    CHECK(w.kv_history.exposed.ms == 1 && w.kv_history.exposed.bytes == 100);
     CHECK(w.peers.size() == 1 && w.peer(7).covered.bytes == 123 && w.peer(7).exposed.bytes == 321);
     w.begin(Phase::Decode, 1, 1);
     CHECK(w.phase == Phase::Decode && w.peers.empty() && !w.tokens && !w.host.exposed.bytes);
+    CHECK(!w.kv_history.exposed.ms && !w.kv_history.exposed.bytes);
 
     // Layer 2: the CPU ends 3 ms after the device's share, the peer 1 ms
     // after it. Layer 0 is covered. Layer 5 only waits for a staged copy.

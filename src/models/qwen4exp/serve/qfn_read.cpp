@@ -783,7 +783,7 @@ bool QfnRead::read(int64_t a0, int64_t b0, const std::function<void(int64_t)>& p
     // layout and refill traffic to the first and last trace records.
     if (ok && !rt_.multi_gpu && !split.chunk && (span_end_ > a0 || rt_.every_expert_vram()))
         for (const auto& entry : chunks)
-            rt_.observe_prefill_read(entry.second.sample, delta_ && chunks.size() == 1);
+            rt_.observe_prefill_read(entry.second.sample, entry.first, delta_ && chunks.size() == 1);
     success = ok;
     if (!guard.close()) { success = false; return false; }
     if (ok && !chunks.empty()) {

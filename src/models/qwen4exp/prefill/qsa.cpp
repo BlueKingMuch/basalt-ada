@@ -110,7 +110,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         } else if (p0 > 0) {
             const auto blocks = (p0 + s.page_size - 1) / s.page_size;
             const auto fmt = core::qsa_kv_format(st);
-            if (timing) timing->work.emplace_back(m.cs, blocks * basalt::kernels::kv_block_bytes(s, fmt), -1, true);
+            if (timing) {
+                auto& copy = timing->work.emplace_back(m.cs, blocks * basalt::kernels::kv_block_bytes(s, fmt), -1, true);
+                copy.history = true;
+            }
             basalt::kernels::kv_stage_from_host(pools_of(cur_stage, m.ident_table), st.host, fmt, blocks, s, m.cs,
                                                 st.host_arena != nullptr ? st.host_arena->chunk_pages() : 0);
             if (timing) timing->work.back().end.record(m.cs);

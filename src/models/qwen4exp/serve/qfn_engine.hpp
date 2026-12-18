@@ -719,7 +719,7 @@ private:
     basalt::model::PrefillSchedule prefill_read_cap(int64_t rows, int64_t pos, const std::vector<int64_t>& remaining);
     PrefillCost prefill_cost(PrefillRead read, bool with_peer) const;
     PrefillCost read_cost(int64_t rows, bool delta) const;
-    void observe_prefill_read(const Observation& sample, bool delta);
+    void observe_prefill_read(const Observation& sample, int64_t pos, bool delta);
     double prefill_refill_ms(uint64_t bytes) const;
     double refill_ms_per_byte_ = 0.0;
     double loan_layout_ms_ = 0.0;
@@ -737,6 +737,7 @@ private:
     void prepare_prefill_rates();
     double prefill_sm_hz_ = 0.0;
     double prefill_vram_gbps_ = 0.0;
+    double prefill_link_gbps_ = 0.0;
     std::vector<int64_t> prefill_decode_remaining_;
     VerifyReadTiming verify_read_timing_[2];
     PrefillTiming prefill_timing_[2][3];  ///< residency and PrefillRead
